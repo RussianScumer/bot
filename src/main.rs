@@ -13,7 +13,12 @@ async fn main() {
     let bot = Bot::from_env();
 
     teloxide::repl(bot, |bot: Bot, msg: Message| async move {
-        bot.send_dice(msg.chat.id).await?;
+        if let Some(text) = msg.text() {
+            bot.send_message(msg.chat.id, text).await?;
+            if let Some(user) = &msg.from {
+                log::info!("{}", user.username.as_deref().unwrap_or("no username"));
+            }
+        }
         Ok(())
     })
     .await;
