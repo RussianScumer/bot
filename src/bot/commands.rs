@@ -15,4 +15,5 @@ pub enum Command {
     My,
     /// ECHO MESSAGE
     Echo(String),
+    AddStudent(String),
 }

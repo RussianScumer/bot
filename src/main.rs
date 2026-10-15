@@ -59,6 +59,9 @@ async fn answer(bot: Bot, msg: Message, cmd: Command) -> ResponseResult<()> {
                 bot.send_message(msg.chat.id, result).await?;
             }
         }
+        Command::AddStudent(text) => {
+            bot.send_message(msg.chat.id, text).await?;
+        }
     }
     Ok(())
 }
