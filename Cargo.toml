@@ -12,3 +12,4 @@ log = "0.4.34"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 anyhow = "1.0.104"
+sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
