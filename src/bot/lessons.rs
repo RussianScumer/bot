@@ -1,0 +1,346 @@
+//! Расписание: неделя репетитора, карточка урока с отменой и уроки ученика в `/my`.
+//! Перенос урока — в `reschedule`.
+//!
+//! Как и в `flow`, каждый экран — функция, возвращающая `Screen`, а всё состояние
+//! лежит в `callback_data`. Урок каждый раз перечитывается из базы: кнопка могла
+//! пролежать долго, и урок за это время могли отменить или он мог пройти.
+
+use super::flow::Screen;
+use super::keyboards::{button, none};
+use crate::callback::Action;
+use crate::config::Config;
+use crate::db::Db;
+use crate::models::{LessonDetails, LessonStatus, Student};
+use crate::schedule::week_start;
+use crate::{notify, text};
+use anyhow::Result;
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, Utc};
+use teloxide::{
+    prelude::*,
+    types::{InlineKeyboardButton, InlineKeyboardMarkup},
+};
+
+/// Сколько ближайших уроков показывать ученику в `/my` с кнопками.
+const MY_LESSONS: usize = 10;
+
+/// Уроки недели, начинающейся с `monday`, по дням, и навигация по неделям.
+pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<Screen> {
+    let next = monday + TimeDelta::weeks(1);
+    let from = monday.and_time(NaiveTime::MIN);
+    let to = next.and_time(NaiveTime::MIN);
+    // Границы местные, а база в UTC: берём с запасом в день с каждой стороны,
+    // как в `flow::local_busy`, и отсекаем лишнее по местной дате.
+    let lessons: Vec<_> = db
+        .lessons_between(
+            from.and_utc() - TimeDelta::days(1),
+            to.and_utc() + TimeDelta::days(1),
+        )
+        .await?
+        .into_iter()
+        .filter(|l| (monday..next).contains(&config.local(l.starts_at).date()))
+        .collect();
+
+    let mut lines = vec![format!(
+        "Неделя {} – {}",
+        text::date(monday),
+        text::date(next - TimeDelta::days(1))
+    )];
+    if lessons.is_empty() {
+        lines.push("Уроков нет".to_string());
+    }
+    let mut rows = Vec::new();
+    // chunk_by склеивает только соседей, поэтому база отдаёт уроки по порядку.
+    let day = |l: &LessonDetails| config.local(l.starts_at).date();
+    for lessons in lessons.chunk_by(|a, b| day(a) == day(b)) {
+        lines.push(String::new());
+        lines.push(text::day_button(day(&lessons[0])));
+        for lesson in lessons {
+            let start = config.local(lesson.starts_at);
+            let series = if lesson.series_id.is_some() {
+                " ↻"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "{} {}{series}",
+                text::time(start),
+                lesson.student_name
+            ));
+            rows.push(vec![button(
+                format!(
+                    "{} {} {}",
+                    text::day_button(start.date()),
+                    text::time(start),
+                    lesson.student_name
+                ),
+                Action::OpenLesson {
+                    lesson_id: lesson.id,
+                },
+            )]);
+        }
+    }
+    rows.push(vec![
+        button(
+            "« Пред. неделя",
+            Action::Week {
+                monday: monday - TimeDelta::weeks(1),
+            },
+        ),
+        button("След. неделя »", Action::Week { monday: next }),
+    ]);
+    Ok(Screen::new(
+        lines.join("\n"),
+        InlineKeyboardMarkup::new(rows),
+    ))
+}
+
+/// Карточка урока: кто, когда, серия или разовый, и что с ним можно сделать.
+pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(lesson_gone());
+    };
+    let start = config.local(lesson.starts_at);
+    let mut lines = vec![
+        lesson.student_name.clone(),
+        format!(
+            "{}–{}",
+            text::moment(start),
+            text::time(config.local(lesson.ends_at))
+        ),
+        match lesson.series_id {
+            Some(_) => "Повторяется каждую неделю".to_string(),
+            None => "Разовый урок".to_string(),
+        },
+    ];
+
+    let materials = db.material_count(lesson.id).await?;
+    if materials > 0 {
+        lines.push(format!("📎 Материалов: {materials}"));
+    }
+
+    let mut rows = Vec::new();
+    let lesson_id = lesson.id;
+    match locked(config, &lesson) {
+        Some(reason) => {
+            lines.push(reason.to_string());
+            if materials > 0 {
+                rows.push(vec![button(
+                    "📎 Показать материалы",
+                    Action::ShowMaterials { lesson_id },
+                )]);
+            }
+        }
+        None => {
+            rows.push(vec![button(
+                "📎 Материалы",
+                Action::AttachMaterials { lesson_id },
+            )]);
+            rows.push(vec![button("Перенести", Action::MoveLesson { lesson_id })]);
+            rows.push(vec![button(
+                "Отменить урок",
+                Action::AskCancel {
+                    lesson_id,
+                    whole_series: false,
+                },
+            )]);
+            if lesson.series_id.is_some() {
+                rows.push(vec![button(
+                    "Отменить серию",
+                    Action::AskCancel {
+                        lesson_id,
+                        whole_series: true,
+                    },
+                )]);
+            }
+        }
+    }
+    rows.push(vec![to_week(config, &lesson)]);
+    Ok(Screen::new(
+        lines.join("\n"),
+        InlineKeyboardMarkup::new(rows),
+    ))
+}
+
+/// «Точно отменить?»: промахнуться пальцем по кнопке в метро легко.
+pub async fn ask_cancel_screen(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    whole_series: bool,
+) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(lesson_gone());
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(back_to_lesson(reason, lesson_id));
+    }
+    let start = config.local(lesson.starts_at);
+    let question = if whole_series && lesson.series_id.is_some() {
+        format!(
+            "Отменить серию? {}: {} в {}, все уроки начиная с {}",
+            lesson.student_name,
+            text::every_weekday(start.date().weekday()),
+            text::time(start),
+            text::date(start.date())
+        )
+    } else {
+        format!(
+            "Отменить урок? {}, {}",
+            lesson.student_name,
+            text::moment(start)
+        )
+    };
+    let keyboard = InlineKeyboardMarkup::new([
+        vec![button(
+            "Да, отменить",
+            Action::CancelLesson {
+                lesson_id,
+                whole_series,
+            },
+        )],
+        vec![button("Нет", Action::OpenLesson { lesson_id })],
+    ]);
+    Ok(Screen::new(question, keyboard))
+}
+
+/// Отменяет урок или все следующие уроки серии и уведомляет ученика.
+pub async fn cancel(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    whole_series: bool,
+) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(lesson_gone());
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(back_to_lesson(reason, lesson_id));
+    }
+    // Серия отменяется с выбранного урока: прошедшие уроки уже были, их не трогаем.
+    // У разового урока серии нет, и `whole_series` (его мог подделать клиент) не важен.
+    let starts = match lesson.series_id {
+        Some(series_id) if whole_series => db.cancel_series(series_id, lesson.starts_at).await?,
+        _ if db.cancel_lesson(lesson.id).await? => vec![lesson.starts_at],
+        _ => Vec::new(),
+    };
+    if starts.is_empty() {
+        // Урок успели отменить между проверкой и запросом.
+        return Ok(back_to_lesson("Урок уже отменён", lesson_id));
+    }
+
+    let starts: Vec<_> = starts.into_iter().map(|at| config.local(at)).collect();
+    let summary = text::lessons_summary(&starts, &[]);
+    let (done, notice) = match starts.len() {
+        1 => ("Урок отменён", format!("Урок отменён: {summary}")),
+        _ => ("Уроки отменены", format!("Уроки отменены: {summary}")),
+    };
+    let mut done = format!("{done}. {}: {summary}", lesson.student_name);
+    if !notify::send(bot, lesson.user_id, notice).await {
+        done.push_str("\nУченику сообщение не доставлено");
+    }
+    let keyboard = InlineKeyboardMarkup::new([vec![to_week(config, &lesson)]]);
+    Ok(Screen::new(done, keyboard))
+}
+
+/// Будущие уроки ученика, под каждым кнопка «не смогу прийти», а если к уроку
+/// есть материалы, то и «материалы».
+pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Screen> {
+    let lessons = db.student_lessons_from(student.id, now_utc(config)).await?;
+    if lessons.is_empty() {
+        return Ok(Screen::new("Ближайших уроков нет", none()));
+    }
+    let mut lines = vec!["Ваши уроки:".to_string()];
+    let mut rows = Vec::new();
+    for lesson in lessons.iter().take(MY_LESSONS) {
+        let start = config.local(lesson.starts_at);
+        lines.push(text::moment(start));
+        let lesson_id = lesson.id;
+        let day = format!("{} {}", text::day_button(start.date()), text::time(start));
+        let mut row = vec![button(
+            format!("Не смогу: {day}"),
+            Action::CantCome { lesson_id },
+        )];
+        if db.material_count(lesson_id).await? > 0 {
+            row.push(button(
+                format!("📎 {day}"),
+                Action::ShowMaterials { lesson_id },
+            ));
+        }
+        rows.push(row);
+    }
+    if lessons.len() > MY_LESSONS {
+        lines.push(format!("и ещё {}", lessons.len() - MY_LESSONS));
+    }
+    Ok(Screen::new(
+        lines.join("\n"),
+        InlineKeyboardMarkup::new(rows),
+    ))
+}
+
+/// «Не смогу прийти» от ученика: репетитор получает сообщение с кнопкой карточки
+/// урока, а отменять или переносить решает сам. Возвращает ответ ученику.
+pub async fn cant_come(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    lesson_id: i64,
+) -> Result<&'static str> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    let lesson = db
+        .lesson(lesson_id)
+        .await?
+        .filter(|l| l.student_id == student.id);
+    let Some(lesson) = lesson else {
+        return Ok("Урок не найден");
+    };
+    if locked(config, &lesson).is_some() {
+        return Ok("Этот урок уже прошёл или отменён");
+    }
+    let text = format!(
+        "{} не сможет прийти: {}",
+        student.name,
+        text::moment(config.local(lesson.starts_at))
+    );
+    let keyboard = InlineKeyboardMarkup::new([vec![button(
+        "Открыть урок",
+        Action::OpenLesson { lesson_id },
+    )]]);
+    Ok(if notify::send_with(bot, config.id, text, keyboard).await {
+        "Репетитор получил сообщение"
+    } else {
+        "Не удалось передать сообщение, напишите репетитору сами"
+    })
+}
+
+/// Почему урок нельзя отменить или перенести; `None` — можно.
+pub(super) fn locked(config: &Config, lesson: &LessonDetails) -> Option<&'static str> {
+    if lesson.status == LessonStatus::Cancelled {
+        Some("Урок отменён")
+    } else if lesson.starts_at <= now_utc(config) {
+        Some("Урок уже прошёл")
+    } else {
+        None
+    }
+}
+
+pub(super) fn now_utc(config: &Config) -> DateTime<Utc> {
+    config.now().with_timezone(&Utc)
+}
+
+/// «К неделе»: неделя, в которую попадает урок.
+pub(super) fn to_week(config: &Config, lesson: &LessonDetails) -> InlineKeyboardButton {
+    let monday = week_start(config.local(lesson.starts_at).date());
+    button("« К неделе", Action::Week { monday })
+}
+
+pub(super) fn back_to_lesson(text: &str, lesson_id: i64) -> Screen {
+    let keyboard =
+        InlineKeyboardMarkup::new([vec![button("« К уроку", Action::OpenLesson { lesson_id })]]);
+    Screen::new(text, keyboard)
+}
+
+pub(super) fn lesson_gone() -> Screen {
+    Screen::new("Урок не найден", none())
+}

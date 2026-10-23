@@ -1,10 +1,56 @@
-use crate::models::{Student, User};
+use crate::invite::{self, InviteError};
+use crate::models::{
+    Invite, Lesson, LessonDetails, Material, MaterialKind, Student, UpcomingLesson, User,
+};
+use crate::schedule::Interval;
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use sqlx::{
-    SqlitePool,
+    Executor, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
+use std::collections::HashSet;
 use std::str::FromStr;
+
+/// Время урока в UTC, как оно лежит в базе.
+pub type UtcInterval = Interval<DateTime<Utc>>;
+
+/// Итог `add_lessons`.
+#[derive(Debug)]
+pub enum Booking {
+    /// Уроки записаны в том порядке, в каком их передали.
+    Added(Vec<Lesson>),
+    /// Часть времени уже занята, поэтому не записано ничего. Внутри — те из
+    /// переданных уроков, что пересеклись с занятыми.
+    Conflicts(Vec<UtcInterval>),
+}
+
+/// Занятое уроком время вместе с id урока: переносимые уроки по id отличаются от чужих.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyLesson {
+    pub lesson_id: i64,
+    pub time: UtcInterval,
+}
+
+/// Перенос одного урока для `move_lessons`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LessonMove {
+    pub lesson_id: i64,
+    /// Начало, которое было у урока, когда репетитор выбирал время.
+    pub from: DateTime<Utc>,
+    pub to: UtcInterval,
+}
+
+/// Итог `move_lessons`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Moving {
+    Moved,
+    /// Новое время части уроков занято, ничего не перенесено. Внутри — их новое время.
+    Conflicts(Vec<UtcInterval>),
+    /// Какой-то урок уже не там, где был: его перенесли или отменили, например
+    /// повторным нажатием «перенести». Ничего не перенесено.
+    Stale,
+}
 
 #[derive(Clone)]
 pub struct Db {
@@ -81,20 +127,74 @@ impl Db {
         name: &str,
         note: Option<&str>,
     ) -> Result<Student> {
-        let student = sqlx::query_as::<_, Student>(
-            "INSERT INTO students (user_id, name, note) VALUES (?, ?, ?)
-             ON CONFLICT(user_id) DO UPDATE
-                 SET name = excluded.name,
-                     note = COALESCE(excluded.note, students.note),
-                     active = 1
-             RETURNING id, user_id, name, note, active",
+        add_student(&self.pool, user_id, name, note).await
+    }
+
+    /// Сохраняет приглашение с готовым токеном.
+    pub async fn create_invite(
+        &self,
+        token: &str,
+        name: &str,
+        note: Option<&str>,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Invite> {
+        let invite = sqlx::query_as::<_, Invite>(
+            "INSERT INTO invites (token, name, note, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)
+             RETURNING id, token, name, note, created_at, expires_at, used_by",
         )
-        .bind(user_id)
+        .bind(token)
         .bind(name)
         .bind(note)
+        .bind(created_at)
+        .bind(expires_at)
         .fetch_one(&self.pool)
         .await?;
-        Ok(student)
+        Ok(invite)
+    }
+
+    /// Принимает приглашение: делает пользователя учеником с именем и заметкой
+    /// из приглашения и помечает приглашение использованным.
+    ///
+    /// Внешний `Result` — сбой базы, внутренний — причина отказа. Ученик добавляется
+    /// и приглашение помечается в одной транзакции: либо оба, либо ничего.
+    pub async fn accept_invite(
+        &self,
+        token: &str,
+        user_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Result<Student, InviteError>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let invite = sqlx::query_as::<_, Invite>(
+            "SELECT id, token, name, note, created_at, expires_at, used_by
+             FROM invites WHERE token = ?",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(invite) = invite else {
+            return Ok(Err(InviteError::NotFound));
+        };
+        if let Err(err) = invite::check(&invite, now) {
+            return Ok(Err(err));
+        }
+
+        // Как при переносе: условие `used_by IS NULL` и `rows_affected` не дают
+        // принять одно приглашение дважды, даже если проверку выше кто-то обошёл.
+        let marked = sqlx::query("UPDATE invites SET used_by = ? WHERE id = ? AND used_by IS NULL")
+            .bind(user_id)
+            .bind(invite.id)
+            .execute(&mut *tx)
+            .await?;
+        if marked.rows_affected() == 0 {
+            return Ok(Err(InviteError::Used));
+        }
+        let student = add_student(&mut *tx, user_id, &invite.name, invite.note.as_deref()).await?;
+
+        tx.commit().await?;
+        Ok(Ok(student))
     }
 
     pub async fn active_students(&self) -> Result<Vec<Student>> {
@@ -126,6 +226,497 @@ impl Db {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    pub async fn student_by_id(&self, id: i64) -> Result<Option<Student>> {
+        let student = sqlx::query_as::<_, Student>(
+            "SELECT id, user_id, name, note, active FROM students WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(student)
+    }
+
+    /// Ученик по Telegram id пользователя, активный или нет.
+    pub async fn student_by_user_id(&self, user_id: i64) -> Result<Option<Student>> {
+        let student = sqlx::query_as::<_, Student>(
+            "SELECT id, user_id, name, note, active FROM students WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(student)
+    }
+
+    /// Занятые интервалы: активные уроки, пересекающиеся с `[from, to)`.
+    pub async fn busy_intervals(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<UtcInterval>> {
+        busy_intervals(&self.pool, from, to).await
+    }
+
+    /// Активные уроки, пересекающиеся с `[from, to)`, вместе с id.
+    pub async fn busy_lessons(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<BusyLesson>> {
+        busy_lessons(&self.pool, from, to).await
+    }
+
+    /// Записывает уроки ученику, если ни один не пересекается с уже занятым временем.
+    /// Несколько уроков получают общий `series_id` — id первого из них, один урок
+    /// остаётся разовым с `NULL`.
+    ///
+    /// Проверка и вставка идут в одной транзакции: экран подтверждения мог висеть
+    /// долго, и за это время время могли занять.
+    pub async fn add_lessons(&self, student_id: i64, lessons: &[UtcInterval]) -> Result<Booking> {
+        // IMMEDIATE сразу берёт блокировку на запись, поэтому между проверкой
+        // и вставкой никто другой урок не запишет.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let mut conflicts = Vec::new();
+        for lesson in lessons {
+            // Транзакция передаётся перезаимствованием: `&mut *tx` даёт `&mut SqliteConnection`,
+            // а `tx` остаётся у нас для следующих запросов и commit.
+            if !busy_intervals(&mut *tx, lesson.start, lesson.end)
+                .await?
+                .is_empty()
+            {
+                conflicts.push(*lesson);
+            }
+        }
+        if !conflicts.is_empty() {
+            // Выходим без commit: Drop у `tx` откатит транзакцию сам.
+            return Ok(Booking::Conflicts(conflicts));
+        }
+
+        let mut added = Vec::with_capacity(lessons.len());
+        for lesson in lessons {
+            let lesson = sqlx::query_as::<_, Lesson>(
+                "INSERT INTO lessons (student_id, starts_at, ends_at) VALUES (?, ?, ?)
+                 RETURNING id, student_id, starts_at, ends_at, series_id, status, reminded",
+            )
+            .bind(student_id)
+            .bind(lesson.start)
+            .bind(lesson.end)
+            .fetch_one(&mut *tx)
+            .await?;
+            added.push(lesson);
+        }
+
+        if added.len() > 1 {
+            let series_id = added[0].id;
+            for lesson in &mut added {
+                sqlx::query("UPDATE lessons SET series_id = ? WHERE id = ?")
+                    .bind(series_id)
+                    .bind(lesson.id)
+                    .execute(&mut *tx)
+                    .await?;
+                lesson.series_id = Some(series_id);
+            }
+        }
+
+        tx.commit().await?;
+        Ok(Booking::Added(added))
+    }
+
+    /// Активные уроки активных учеников, начинающиеся в `(from, to]`.
+    pub async fn upcoming_lessons(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<UpcomingLesson>> {
+        let lessons = sqlx::query_as::<_, UpcomingLesson>(
+            "SELECT l.id AS lesson_id, l.starts_at, s.user_id, s.name AS student_name,
+                    (SELECT MIN(r.minutes_before) FROM reminders_sent r
+                     WHERE r.lesson_id = l.id) AS sent_min
+             FROM lessons l JOIN students s ON s.id = l.student_id
+             WHERE l.status = 'active' AND s.active = 1
+               AND ? < l.starts_at AND l.starts_at <= ?
+             ORDER BY l.starts_at",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(lessons)
+    }
+
+    /// Активные уроки, начинающиеся в `[from, to)`, по времени начала.
+    /// Уроки убранных из списка учеников тоже: они всё ещё занимают время.
+    pub async fn lessons_between(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<LessonDetails>> {
+        let lessons = sqlx::query_as::<_, LessonDetails>(
+            "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
+                    l.student_id, s.name AS student_name, s.user_id
+             FROM lessons l JOIN students s ON s.id = l.student_id
+             WHERE l.status = 'active' AND ? <= l.starts_at AND l.starts_at < ?
+             ORDER BY l.starts_at",
+        )
+        .bind(from)
+        .bind(to)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(lessons)
+    }
+
+    /// Активные уроки ученика, которые начинаются не раньше `from`, по времени начала.
+    pub async fn student_lessons_from(
+        &self,
+        student_id: i64,
+        from: DateTime<Utc>,
+    ) -> Result<Vec<LessonDetails>> {
+        let lessons = sqlx::query_as::<_, LessonDetails>(
+            "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
+                    l.student_id, s.name AS student_name, s.user_id
+             FROM lessons l JOIN students s ON s.id = l.student_id
+             WHERE l.status = 'active' AND l.student_id = ? AND ? <= l.starts_at
+             ORDER BY l.starts_at",
+        )
+        .bind(student_id)
+        .bind(from)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(lessons)
+    }
+
+    /// Урок по id в любом статусе.
+    pub async fn lesson(&self, id: i64) -> Result<Option<LessonDetails>> {
+        let lesson = sqlx::query_as::<_, LessonDetails>(
+            "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
+                    l.student_id, s.name AS student_name, s.user_id
+             FROM lessons l JOIN students s ON s.id = l.student_id
+             WHERE l.id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(lesson)
+    }
+
+    /// Отменяет урок. `false`, если он уже отменён или его нет.
+    pub async fn cancel_lesson(&self, id: i64) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE lessons SET status = 'cancelled' WHERE id = ? AND status = 'active'",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Отменяет активные уроки серии, начинающиеся не раньше `from`. Прошедшие
+    /// уроки остаются как были. Возвращает начала отменённых уроков по порядку.
+    pub async fn cancel_series(
+        &self,
+        series_id: i64,
+        from: DateTime<Utc>,
+    ) -> Result<Vec<DateTime<Utc>>> {
+        let mut starts = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "UPDATE lessons SET status = 'cancelled'
+             WHERE series_id = ? AND status = 'active' AND ? <= starts_at
+             RETURNING starts_at",
+        )
+        .bind(series_id)
+        .bind(from)
+        .fetch_all(&self.pool)
+        .await?;
+        // Порядок строк у RETURNING не гарантирован.
+        starts.sort();
+        Ok(starts)
+    }
+
+    /// Активные уроки серии, начинающиеся не раньше `from`, по времени начала.
+    pub async fn series_lessons_from(
+        &self,
+        series_id: i64,
+        from: DateTime<Utc>,
+    ) -> Result<Vec<LessonDetails>> {
+        let lessons = sqlx::query_as::<_, LessonDetails>(
+            "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
+                    l.student_id, s.name AS student_name, s.user_id
+             FROM lessons l JOIN students s ON s.id = l.student_id
+             WHERE l.status = 'active' AND l.series_id = ? AND ? <= l.starts_at
+             ORDER BY l.starts_at",
+        )
+        .bind(series_id)
+        .bind(from)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(lessons)
+    }
+
+    /// Переносит уроки, если их новое время свободно, и меняет `series_id` урокам
+    /// из `regroup`: `None` выводит урок из серии, `Some` возвращает в серию.
+    ///
+    /// Как и в `add_lessons`, проверка и запись идут в одной транзакции. Переносимые уроки
+    /// себе не мешают, а вот уроки, которые есть только в `regroup`, остаются на месте
+    /// и время занимают.
+    ///
+    /// Защита от двойного нажатия — оптимистическая блокировка: урок обновляется,
+    /// только если он всё ещё активен и начинается в `from`. Повторное нажатие
+    /// не найдёт урок на старом месте и получит `Stale`, а не сдвинет серию второй раз.
+    pub async fn move_lessons(
+        &self,
+        moves: &[LessonMove],
+        regroup: &[(i64, Option<i64>)],
+    ) -> Result<Moving> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let moving: HashSet<i64> = moves.iter().map(|m| m.lesson_id).collect();
+        let mut conflicts = Vec::new();
+        for m in moves {
+            let mut busy = busy_lessons(&mut *tx, m.to.start, m.to.end).await?;
+            busy.retain(|b| !moving.contains(&b.lesson_id));
+            if !busy.is_empty() {
+                conflicts.push(m.to);
+            }
+        }
+        if !conflicts.is_empty() {
+            return Ok(Moving::Conflicts(conflicts));
+        }
+
+        for m in moves {
+            let updated = sqlx::query(
+                "UPDATE lessons SET starts_at = ?, ends_at = ?
+                 WHERE id = ? AND starts_at = ? AND status = 'active'",
+            )
+            .bind(m.to.start)
+            .bind(m.to.end)
+            .bind(m.lesson_id)
+            .bind(m.from)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 0 {
+                // Без commit: уже перенесённые в этой транзакции уроки откатятся.
+                return Ok(Moving::Stale);
+            }
+            // Отправленные напоминания относились к старому времени. Без отметок урок
+            // напомнится заново, как только что записанный: перенесённый за 20 минут
+            // до начала получит одно «за 30», а не все пропущенные.
+            sqlx::query("DELETE FROM reminders_sent WHERE lesson_id = ?")
+                .bind(m.lesson_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for &(lesson_id, series_id) in regroup {
+            sqlx::query("UPDATE lessons SET series_id = ? WHERE id = ?")
+                .bind(series_id)
+                .bind(lesson_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
+        Ok(Moving::Moved)
+    }
+
+    /// Отмечает, что напоминание за `minutes_before` минут об уроке отправлено.
+    /// Повторная отметка ничего не меняет.
+    pub async fn mark_reminded(&self, lesson_id: i64, minutes_before: u64) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO reminders_sent (lesson_id, minutes_before) VALUES (?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(minutes_before as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Прикрепляет материал к уроку. Возвращает, сколько материалов у урока теперь.
+    pub async fn add_material(
+        &self,
+        lesson_id: i64,
+        kind: MaterialKind,
+        file_id: Option<&str>,
+        text: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        sqlx::query(
+            "INSERT INTO materials (lesson_id, kind, file_id, text, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(kind)
+        .bind(file_id)
+        .bind(text)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        self.material_count(lesson_id).await
+    }
+
+    /// Все материалы урока в порядке добавления.
+    pub async fn materials(&self, lesson_id: i64) -> Result<Vec<Material>> {
+        let materials = sqlx::query_as::<_, Material>(
+            "SELECT id, kind, file_id, text FROM materials WHERE lesson_id = ? ORDER BY id",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(materials)
+    }
+
+    /// Материалы урока, которые ещё не уходили с напоминанием.
+    pub async fn unsent_materials(&self, lesson_id: i64) -> Result<Vec<Material>> {
+        let materials = sqlx::query_as::<_, Material>(
+            "SELECT id, kind, file_id, text FROM materials
+             WHERE lesson_id = ? AND sent = 0 ORDER BY id",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(materials)
+    }
+
+    /// Отмечает отправленными материалы урока с id не больше `last_id`: добавленные
+    /// после выборки останутся неотправленными и уйдут со следующим напоминанием.
+    pub async fn mark_materials_sent(&self, lesson_id: i64, last_id: i64) -> Result<()> {
+        sqlx::query("UPDATE materials SET sent = 1 WHERE lesson_id = ? AND id <= ?")
+            .bind(lesson_id)
+            .bind(last_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Удаляет все материалы урока. Возвращает, сколько удалено.
+    pub async fn clear_materials(&self, lesson_id: i64) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM materials WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn material_count(&self, lesson_id: i64) -> Result<i64> {
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM materials WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Следующие сообщения пользователя до `expires_at` прикрепляются к уроку.
+    /// Прежний черновик пользователя заменяется.
+    pub async fn start_draft(
+        &self,
+        user_id: i64,
+        lesson_id: i64,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, expires_at) VALUES (?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE
+             SET lesson_id = excluded.lesson_id, expires_at = excluded.expires_at",
+        )
+        .bind(user_id)
+        .bind(lesson_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Урок, к которому прикрепляются сообщения пользователя; `None`, если черновика
+    /// нет или он истёк.
+    pub async fn draft(&self, user_id: i64, now: DateTime<Utc>) -> Result<Option<i64>> {
+        let lesson_id = sqlx::query_scalar(
+            "SELECT lesson_id FROM material_drafts WHERE user_id = ? AND expires_at > ?",
+        )
+        .bind(user_id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(lesson_id)
+    }
+
+    pub async fn end_draft(&self, user_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM material_drafts WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+/// `Db::add_student` для любого executor: и пула, и открытой транзакции.
+async fn add_student<'e, E>(
+    executor: E,
+    user_id: i64,
+    name: &str,
+    note: Option<&str>,
+) -> Result<Student>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let student = sqlx::query_as::<_, Student>(
+        "INSERT INTO students (user_id, name, note) VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE
+             SET name = excluded.name,
+                 note = COALESCE(excluded.note, students.note),
+                 active = 1
+         RETURNING id, user_id, name, note, active",
+    )
+    .bind(user_id)
+    .bind(name)
+    .bind(note)
+    .fetch_one(executor)
+    .await?;
+    Ok(student)
+}
+
+/// `busy_lessons` без id.
+async fn busy_intervals<'e, E>(
+    executor: E,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<UtcInterval>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let busy = busy_lessons(executor, from, to).await?;
+    Ok(busy.into_iter().map(|b| b.time).collect())
+}
+
+/// Условие то же, что в `Interval::overlaps`: `start < to AND from < end`.
+///
+/// Время хранится текстом RFC 3339 в UTC, и SQL сравнивает строки посимвольно.
+/// Это совпадает с хронологическим порядком, пока у всех значений один формат,
+/// поэтому в базу не должно попадать время с долями секунды (см. `Config::now`).
+///
+/// Принимает любой executor: и пул, и открытую транзакцию.
+async fn busy_lessons<'e, E>(
+    executor: E,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<BusyLesson>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let rows = sqlx::query_as::<_, (i64, DateTime<Utc>, DateTime<Utc>)>(
+        "SELECT id, starts_at, ends_at FROM lessons
+         WHERE status = 'active' AND starts_at < ? AND ? < ends_at
+         ORDER BY starts_at",
+    )
+    .bind(to)
+    .bind(from)
+    .fetch_all(executor)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(lesson_id, start, end)| BusyLesson {
+            lesson_id,
+            time: Interval::new(start, end),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -295,6 +886,537 @@ mod tests {
                 .execute(&db.pool)
                 .await;
         assert!(reversed.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Урок 2026-11-03 с часа `start` до `end` по UTC.
+    fn at(start: u32, end: u32) -> UtcInterval {
+        use chrono::TimeZone;
+        Interval::new(
+            Utc.with_ymd_and_hms(2026, 11, 3, start, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 3, end, 0, 0).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn lessons_booking_and_busy_intervals() {
+        let path = std::env::temp_dir().join(format!("bot-test-booking-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+
+        // Разовый урок: series_id пустой.
+        let Booking::Added(one) = db.add_lessons(ivan.id, &[at(10, 11)]).await.unwrap() else {
+            panic!("свободное время должно записаться");
+        };
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].series_id, None);
+
+        // Серия: общий series_id — id первого урока.
+        let Booking::Added(series) = db
+            .add_lessons(ivan.id, &[at(12, 13), at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        assert!(series.iter().all(|l| l.series_id == Some(series[0].id)));
+
+        // Пересечения считаются так же, как в Interval::overlaps: вплотную не мешает.
+        assert_eq!(
+            db.busy_intervals(at(9, 10).start, at(9, 10).end)
+                .await
+                .unwrap(),
+            []
+        );
+        assert_eq!(
+            db.busy_intervals(at(11, 12).start, at(11, 12).end)
+                .await
+                .unwrap(),
+            []
+        );
+        assert_eq!(
+            db.busy_intervals(at(10, 13).start, at(10, 13).end)
+                .await
+                .unwrap(),
+            [at(10, 11), at(12, 13)]
+        );
+
+        // Конфликт хотя бы у одного урока: не записывается ни один, даже свободный.
+        let Booking::Conflicts(conflicts) = db
+            .add_lessons(ivan.id, &[at(16, 17), at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("занятое время не должно записаться");
+        };
+        assert_eq!(conflicts, [at(14, 15)]);
+        assert_eq!(
+            db.busy_intervals(at(16, 17).start, at(16, 17).end)
+                .await
+                .unwrap(),
+            []
+        );
+
+        // Отменённый урок время не занимает.
+        sqlx::query("UPDATE lessons SET status = 'cancelled' WHERE id = ?")
+            .bind(one[0].id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.busy_intervals(at(10, 11).start, at(10, 11).end)
+                .await
+                .unwrap(),
+            []
+        );
+        assert!(matches!(
+            db.add_lessons(ivan.id, &[at(10, 11)]).await.unwrap(),
+            Booking::Added(_)
+        ));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn upcoming_lessons_with_sent_reminders() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-reminders-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(2, None, "Мария")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let maria = db.add_student(2, "Мария", None).await.unwrap();
+        let Booking::Added(lessons) = db.add_lessons(ivan.id, &[at(10, 11)]).await.unwrap() else {
+            panic!("свободное время должно записаться");
+        };
+        db.add_lessons(maria.id, &[at(12, 13)]).await.unwrap();
+        // Урок ученицы, убранной из списка, не напоминается.
+        db.deactivate_student(maria.user_id).await.unwrap();
+
+        // Граница: урок ровно в `to` входит, ровно в `from` — уже нет.
+        assert!(
+            db.upcoming_lessons(at(8, 9).start, at(8, 9).end)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let upcoming = db
+            .upcoming_lessons(at(9, 10).start, at(9, 10).end)
+            .await
+            .unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].lesson_id, lessons[0].id);
+        assert_eq!(upcoming[0].user_id, 1);
+        assert_eq!(upcoming[0].student_name, "Иван");
+        assert_eq!(upcoming[0].sent_min, None);
+        assert!(
+            db.upcoming_lessons(at(10, 13).start, at(10, 13).end)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // sent_min — самое близкое к уроку отправленное напоминание; повтор не ломается.
+        db.mark_reminded(lessons[0].id, 1440).await.unwrap();
+        db.mark_reminded(lessons[0].id, 30).await.unwrap();
+        db.mark_reminded(lessons[0].id, 30).await.unwrap();
+        let upcoming = db
+            .upcoming_lessons(at(9, 13).start, at(9, 13).end)
+            .await
+            .unwrap();
+        assert_eq!(upcoming[0].sent_min, Some(30));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Урок в день `day` ноября 2026 с 10 до 11 по UTC.
+    fn nov(day: u32) -> UtcInterval {
+        use chrono::TimeZone;
+        Interval::new(
+            Utc.with_ymd_and_hms(2026, 11, day, 10, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, day, 11, 0, 0).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn lessons_by_period_and_cancellation() {
+        use crate::models::LessonStatus;
+
+        let path = std::env::temp_dir().join(format!("bot-test-cancel-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(2, None, "Мария")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let maria = db.add_student(2, "Мария", None).await.unwrap();
+        assert_eq!(
+            db.student_by_user_id(2).await.unwrap().unwrap().id,
+            maria.id
+        );
+        assert!(db.student_by_user_id(3).await.unwrap().is_none());
+
+        // Серия Ивана по вторникам и разовый урок Марии между ними.
+        let Booking::Added(series) = db
+            .add_lessons(ivan.id, &[nov(3), nov(10), nov(17), nov(24)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(one) = db.add_lessons(maria.id, &[nov(5)]).await.unwrap() else {
+            panic!("свободное время должно записаться");
+        };
+
+        // Период: по порядку, с именем ученика, конец не включается.
+        let week = db
+            .lessons_between(nov(3).start, nov(10).start)
+            .await
+            .unwrap();
+        let names: Vec<_> = week.iter().map(|l| l.student_name.as_str()).collect();
+        assert_eq!(names, ["Иван", "Мария"]);
+        assert_eq!(week[1].user_id, 2);
+
+        // Уроки ученика: только свои и не раньше `from`.
+        let ivan_from_10 = db
+            .student_lessons_from(ivan.id, nov(10).start)
+            .await
+            .unwrap();
+        assert_eq!(ivan_from_10.len(), 3);
+        assert!(ivan_from_10.iter().all(|l| l.student_id == ivan.id));
+
+        // Разовый урок: отменяется один раз и освобождает время.
+        assert!(db.cancel_lesson(one[0].id).await.unwrap());
+        assert!(!db.cancel_lesson(one[0].id).await.unwrap());
+        assert_eq!(
+            db.lesson(one[0].id).await.unwrap().unwrap().status,
+            LessonStatus::Cancelled
+        );
+        assert_eq!(
+            db.busy_intervals(nov(5).start, nov(5).end).await.unwrap(),
+            []
+        );
+
+        // Серия с третьего урока: первые два остаются.
+        let series_id = series[0].series_id.unwrap();
+        let cancelled = db.cancel_series(series_id, nov(17).start).await.unwrap();
+        assert_eq!(cancelled, [nov(17).start, nov(24).start]);
+        let left: Vec<_> = db
+            .student_lessons_from(ivan.id, nov(1).start)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.starts_at)
+            .collect();
+        assert_eq!(left, [nov(3).start, nov(10).start]);
+        // Повторная отмена серии ничего не находит, а освободившееся время снова берётся.
+        assert!(
+            db.cancel_series(series_id, nov(17).start)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            db.add_lessons(maria.id, &[nov(24)]).await.unwrap(),
+            Booking::Added(_)
+        ));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Урок в день `day` ноября 2026 с `start` до `end` часов по UTC.
+    fn nov_at(day: u32, start: u32, end: u32) -> UtcInterval {
+        use chrono::TimeZone;
+        Interval::new(
+            Utc.with_ymd_and_hms(2026, 11, day, start, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, day, end, 0, 0).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn moving_lessons() {
+        let path = std::env::temp_dir().join(format!("bot-test-move-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(2, None, "Мария")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let maria = db.add_student(2, "Мария", None).await.unwrap();
+
+        // Серия Ивана по вторникам 10–11 и урок Марии в среду 12–13.
+        let Booking::Added(series) = db
+            .add_lessons(ivan.id, &[nov(3), nov(10), nov(17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.add_lessons(maria.id, &[nov_at(11, 12, 13)])
+            .await
+            .unwrap();
+        let series_id = series[0].series_id.unwrap();
+
+        // Ищутся только уроки серии с выбранного.
+        let from_10: Vec<_> = db
+            .series_lessons_from(series_id, nov(10).start)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        assert_eq!(from_10, [series[1].id, series[2].id]);
+
+        // Серия со второго урока на полчаса позже: урок задевает своё старое место,
+        // и это не мешает.
+        let half_hour = |l: &Lesson| LessonMove {
+            lesson_id: l.id,
+            from: l.starts_at,
+            to: Interval::new(
+                l.starts_at + chrono::TimeDelta::minutes(30),
+                l.ends_at + chrono::TimeDelta::minutes(30),
+            ),
+        };
+        let moves: Vec<_> = series[1..].iter().map(half_hour).collect();
+        db.mark_reminded(series[1].id, 1440).await.unwrap();
+        assert_eq!(db.move_lessons(&moves, &[]).await.unwrap(), Moving::Moved);
+        let moved = db.lesson(series[1].id).await.unwrap().unwrap();
+        assert_eq!(moved.starts_at, moves[0].to.start);
+        assert_eq!(moved.series_id, Some(series_id));
+        // Первый урок не тронут.
+        assert_eq!(
+            db.lesson(series[0].id).await.unwrap().unwrap().starts_at,
+            nov(3).start
+        );
+        // Напоминание по старому времени забыто: по новому урок напомнится заново.
+        let upcoming = db
+            .upcoming_lessons(nov(10).start - chrono::TimeDelta::days(1), nov(10).end)
+            .await
+            .unwrap();
+        assert_eq!(upcoming[0].sent_min, None);
+
+        // Повторное нажатие: уроков на старом месте уже нет, второго сдвига не будет.
+        assert_eq!(db.move_lessons(&moves, &[]).await.unwrap(), Moving::Stale);
+        assert_eq!(
+            db.lesson(series[2].id).await.unwrap().unwrap().starts_at,
+            moves[1].to.start
+        );
+
+        // Один урок на занятое Марией время: отказ, урок на месте.
+        let onto_maria = LessonMove {
+            lesson_id: series[0].id,
+            from: nov(3).start,
+            to: nov_at(11, 12, 13),
+        };
+        assert_eq!(
+            db.move_lessons(&[onto_maria], &[(series[0].id, None)])
+                .await
+                .unwrap(),
+            Moving::Conflicts(vec![nov_at(11, 12, 13)])
+        );
+        let first = db.lesson(series[0].id).await.unwrap().unwrap();
+        assert_eq!(first.starts_at, nov(3).start);
+        assert_eq!(first.series_id, Some(series_id));
+
+        // На свободное время: урок переносится и выходит из серии.
+        let one = LessonMove {
+            to: nov_at(4, 15, 16),
+            ..onto_maria
+        };
+        assert_eq!(
+            db.move_lessons(&[one], &[(series[0].id, None)])
+                .await
+                .unwrap(),
+            Moving::Moved
+        );
+        let first = db.lesson(series[0].id).await.unwrap().unwrap();
+        assert_eq!(first.starts_at, nov_at(4, 15, 16).start);
+        assert_eq!(first.series_id, None);
+
+        // Отмена переноса: урок на старом месте и снова в серии.
+        let undo = LessonMove {
+            lesson_id: series[0].id,
+            from: nov_at(4, 15, 16).start,
+            to: nov(3),
+        };
+        assert_eq!(
+            db.move_lessons(&[undo], &[(series[0].id, Some(series_id))])
+                .await
+                .unwrap(),
+            Moving::Moved
+        );
+        let first = db.lesson(series[0].id).await.unwrap().unwrap();
+        assert_eq!(first.starts_at, nov(3).start);
+        assert_eq!(first.series_id, Some(series_id));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invites_accept_once_and_expire() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let path = std::env::temp_dir().join(format!("bot-test-invites-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, Some("masha"), "Мария С."))
+            .await
+            .unwrap();
+        db.upsert_user(&user(2, None, "Пётр")).await.unwrap();
+
+        let now = Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap();
+        let week = now + TimeDelta::days(7);
+        db.create_invite("tokenA", "Маша", Some("9 класс"), now, week)
+            .await
+            .unwrap();
+        db.create_invite("tokenB", "Пётр", None, now, now + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        // Токен уникален.
+        assert!(
+            db.create_invite("tokenA", "Другой", None, now, week)
+                .await
+                .is_err()
+        );
+
+        assert_eq!(
+            db.accept_invite("nope", 1, now).await.unwrap().unwrap_err(),
+            InviteError::NotFound
+        );
+
+        // Имя и заметка берутся из приглашения, а не из Telegram.
+        let masha = db.accept_invite("tokenA", 1, now).await.unwrap().unwrap();
+        assert_eq!(masha.name, "Маша");
+        assert_eq!(masha.note.as_deref(), Some("9 класс"));
+        assert!(masha.active);
+
+        // Вторым по той же ссылке нельзя, и ученика не появляется.
+        assert_eq!(
+            db.accept_invite("tokenA", 2, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Used
+        );
+        assert!(db.student_by_user_id(2).await.unwrap().is_none());
+
+        // Просроченное не принимается и остаётся неиспользованным.
+        let late = now + TimeDelta::hours(1);
+        assert_eq!(
+            db.accept_invite("tokenB", 2, late)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Expired
+        );
+        assert!(db.student_by_user_id(2).await.unwrap().is_none());
+        let used_by: Option<i64> =
+            sqlx::query_scalar("SELECT used_by FROM invites WHERE token = 'tokenB'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(used_by, None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn materials_are_sent_once_and_drafts_expire() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let path =
+            std::env::temp_dir().join(format!("bot-test-materials-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let Booking::Added(lessons) = db
+            .add_lessons(ivan.id, &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (first, second) = (lessons[0].id, lessons[1].id);
+        let now = Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap();
+
+        // Черновик живёт до срока, новый заменяет прежний.
+        db.start_draft(1, first, now + TimeDelta::minutes(30))
+            .await
+            .unwrap();
+        assert_eq!(db.draft(1, now).await.unwrap(), Some(first));
+        assert_eq!(db.draft(2, now).await.unwrap(), None);
+        assert_eq!(
+            db.draft(1, now + TimeDelta::minutes(30)).await.unwrap(),
+            None
+        );
+        db.start_draft(1, second, now + TimeDelta::minutes(30))
+            .await
+            .unwrap();
+        assert_eq!(db.draft(1, now).await.unwrap(), Some(second));
+        db.end_draft(1).await.unwrap();
+        assert_eq!(db.draft(1, now).await.unwrap(), None);
+
+        let count = db
+            .add_material(
+                first,
+                MaterialKind::Text,
+                None,
+                Some("Повторить дроби"),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        let count = db
+            .add_material(first, MaterialKind::Document, Some("FILE"), Some("ДЗ"), now)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        // Текст без файла и файл без file_id не сохраняются.
+        assert!(
+            db.add_material(first, MaterialKind::Photo, None, None, now)
+                .await
+                .is_err()
+        );
+
+        let unsent = db.unsent_materials(first).await.unwrap();
+        assert_eq!(unsent.len(), 2);
+        assert_eq!(unsent[1].kind, MaterialKind::Document);
+        assert_eq!(unsent[1].file_id.as_deref(), Some("FILE"));
+        assert!(db.unsent_materials(second).await.unwrap().is_empty());
+
+        // Отправленные не уходят повторно, добавленные после — уходят.
+        db.mark_materials_sent(first, unsent[1].id).await.unwrap();
+        assert!(db.unsent_materials(first).await.unwrap().is_empty());
+        db.add_material(first, MaterialKind::Text, None, Some("Ещё"), now)
+            .await
+            .unwrap();
+        assert_eq!(db.unsent_materials(first).await.unwrap().len(), 1);
+        assert_eq!(db.materials(first).await.unwrap().len(), 3);
+
+        assert_eq!(db.clear_materials(first).await.unwrap(), 3);
+        assert_eq!(db.material_count(first).await.unwrap(), 0);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

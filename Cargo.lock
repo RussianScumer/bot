@@ -116,6 +116,7 @@ dependencies = [
  "dotenvy",
  "log",
  "pretty_env_logger",
+ "rand",
  "sqlx",
  "teloxide",
  "tokio",

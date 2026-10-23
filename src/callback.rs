@@ -3,12 +3,13 @@
 //!
 //! Формат: короткий префикс варианта и поля через двоеточие, например `tm:42:202611031700`.
 //! Дата пишется как `ГГГГММДД`, дата со временем как `ГГГГММДДЧЧММ` (секунды не хранятся),
-//! повтор как число недель (1 — разово), флаги как 0 или 1.
+//! повтор как число недель (1 — разово), флаги как 0 или 1, срок как `ДДЧЧММ`
+//! (`DayTime`), отсутствующее число как пустое поле.
 //!
 //! Эти строки присылает клиент, и подделать их несложно. Разобранный `Action` — просьба,
 //! а не приказ: обработчик проверяет, кто нажал, что урок существует и что время свободно.
 
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use std::fmt;
 use std::str::FromStr;
 
@@ -17,9 +18,21 @@ pub const MAX_CALLBACK_BYTES: usize = 64;
 
 const DATE: &str = "%Y%m%d";
 const DATE_TIME: &str = "%Y%m%d%H%M";
+const CLOCK: &str = "%H%M";
+
+/// Момент без месяца и года: день месяца и время суток. Для срока в несколько минут
+/// этого хватает, а в кнопке он занимает 6 байт вместо 12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DayTime {
+    /// 1..=31.
+    pub day: u32,
+    pub time: NaiveTime,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// Запись урока: показать список учеников, первый экран `/add`.
+    AddLesson,
     /// Запись урока: выбран ученик.
     PickStudent { student_id: i64 },
     /// Запись урока: выбран день.
@@ -42,15 +55,58 @@ pub enum Action {
         weeks: u32,
         skip_taken: bool,
     },
+    /// Карточка урока.
+    OpenLesson { lesson_id: i64 },
+    /// Спросить «точно отменить?»; `whole_series` — как у `CancelLesson`.
+    AskCancel { lesson_id: i64, whole_series: bool },
     /// Отменить урок; `whole_series` — вместе со всеми следующими уроками серии.
     CancelLesson { lesson_id: i64, whole_series: bool },
-    /// Перенести урок на новое время.
+    /// Перенос: начало. У урока серии спросить «только этот или этот и следующие».
+    MoveLesson { lesson_id: i64 },
+    /// Перенос: выбор дня. `whole_series` — вместе со всеми следующими уроками серии.
+    MovePickDay { lesson_id: i64, whole_series: bool },
+    /// Перенос: выбран день, выбор времени.
+    MovePickTime {
+        lesson_id: i64,
+        whole_series: bool,
+        date: NaiveDate,
+    },
+    /// Перенос: выбрано новое начало урока, экран подтверждения.
+    MoveConfirm {
+        lesson_id: i64,
+        whole_series: bool,
+        start: NaiveDateTime,
+    },
+    /// Перенести; `skip_taken` — уроки серии, чьё новое время занято, оставить на месте.
     Reschedule {
         lesson_id: i64,
+        whole_series: bool,
         start: NaiveDateTime,
+        skip_taken: bool,
+    },
+    /// Вернуть урок на прежнее время `back_to`; кнопка действует до `until`.
+    ///
+    /// `series_id` — серия, из которой урок вышел, когда его переносили отдельно:
+    /// туда он и вернётся. `None` — урок переносили вместе с серией (тогда он в ней
+    /// и остался, и назад едут все её следующие уроки) или он разовый.
+    UndoMove {
+        lesson_id: i64,
+        back_to: NaiveDateTime,
+        until: DayTime,
+        series_id: Option<i64>,
     },
     /// Показать неделю, начинающуюся с `monday`.
     Week { monday: NaiveDate },
+    /// Ученик сообщает, что не сможет прийти на урок.
+    CantCome { lesson_id: i64 },
+    /// Материалы: следующие сообщения репетитора прикрепляются к уроку.
+    AttachMaterials { lesson_id: i64 },
+    /// Материалы: закончить прикреплять, вернуться к карточке урока.
+    MaterialsDone { lesson_id: i64 },
+    /// Материалы: удалить все материалы урока.
+    ClearMaterials { lesson_id: i64 },
+    /// Материалы: прислать их сейчас нажавшему (репетитору или ученику урока).
+    ShowMaterials { lesson_id: i64 },
     /// Бросить текущий диалог.
     Abort,
 }
@@ -88,6 +144,7 @@ impl std::error::Error for ParseActionError {}
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            Action::AddLesson => write!(f, "ad"),
             Action::PickStudent { student_id } => write!(f, "st:{student_id}"),
             Action::PickDay { student_id, date } => {
                 write!(f, "dy:{student_id}:{}", date.format(DATE))
@@ -111,14 +168,71 @@ impl fmt::Display for Action {
                 start.format(DATE_TIME),
                 u8::from(skip_taken)
             ),
+            Action::OpenLesson { lesson_id } => write!(f, "ls:{lesson_id}"),
+            Action::AskCancel {
+                lesson_id,
+                whole_series,
+            } => write!(f, "ca:{lesson_id}:{}", u8::from(whole_series)),
             Action::CancelLesson {
                 lesson_id,
                 whole_series,
             } => write!(f, "cl:{lesson_id}:{}", u8::from(whole_series)),
-            Action::Reschedule { lesson_id, start } => {
-                write!(f, "mv:{lesson_id}:{}", start.format(DATE_TIME))
-            }
+            Action::MoveLesson { lesson_id } => write!(f, "mo:{lesson_id}"),
+            Action::MovePickDay {
+                lesson_id,
+                whole_series,
+            } => write!(f, "md:{lesson_id}:{}", u8::from(whole_series)),
+            Action::MovePickTime {
+                lesson_id,
+                whole_series,
+                date,
+            } => write!(
+                f,
+                "mt:{lesson_id}:{}:{}",
+                u8::from(whole_series),
+                date.format(DATE)
+            ),
+            Action::MoveConfirm {
+                lesson_id,
+                whole_series,
+                start,
+            } => write!(
+                f,
+                "mc:{lesson_id}:{}:{}",
+                u8::from(whole_series),
+                start.format(DATE_TIME)
+            ),
+            Action::Reschedule {
+                lesson_id,
+                whole_series,
+                start,
+                skip_taken,
+            } => write!(
+                f,
+                "mv:{lesson_id}:{}:{}:{}",
+                u8::from(whole_series),
+                start.format(DATE_TIME),
+                u8::from(skip_taken)
+            ),
             Action::Week { monday } => write!(f, "wk:{}", monday.format(DATE)),
+            Action::UndoMove {
+                lesson_id,
+                back_to,
+                until,
+                series_id,
+            } => write!(
+                f,
+                "un:{lesson_id}:{}:{:02}{}:{}",
+                back_to.format(DATE_TIME),
+                until.day,
+                until.time.format(CLOCK),
+                series_id.map(|id| id.to_string()).unwrap_or_default()
+            ),
+            Action::CantCome { lesson_id } => write!(f, "nc:{lesson_id}"),
+            Action::AttachMaterials { lesson_id } => write!(f, "am:{lesson_id}"),
+            Action::MaterialsDone { lesson_id } => write!(f, "mf:{lesson_id}"),
+            Action::ClearMaterials { lesson_id } => write!(f, "mz:{lesson_id}"),
+            Action::ShowMaterials { lesson_id } => write!(f, "mw:{lesson_id}"),
             Action::Abort => write!(f, "x"),
         }
     }
@@ -130,6 +244,7 @@ impl FromStr for Action {
     fn from_str(s: &str) -> Result<Action, ParseActionError> {
         let parts: Vec<&str> = s.split(':').collect();
         let action = match parts.as_slice() {
+            ["ad"] => Action::AddLesson,
             ["st", id] => Action::PickStudent {
                 student_id: number(id)?,
             },
@@ -152,16 +267,66 @@ impl FromStr for Action {
                 weeks: number(weeks)?,
                 skip_taken: flag(skip)?,
             },
+            ["ls", id] => Action::OpenLesson {
+                lesson_id: number(id)?,
+            },
+            ["ca", id, whole] => Action::AskCancel {
+                lesson_id: number(id)?,
+                whole_series: flag(whole)?,
+            },
             ["cl", id, whole] => Action::CancelLesson {
                 lesson_id: number(id)?,
                 whole_series: flag(whole)?,
             },
-            ["mv", id, start] => Action::Reschedule {
+            ["mo", id] => Action::MoveLesson {
                 lesson_id: number(id)?,
+            },
+            ["md", id, whole] => Action::MovePickDay {
+                lesson_id: number(id)?,
+                whole_series: flag(whole)?,
+            },
+            ["mt", id, whole, date] => Action::MovePickTime {
+                lesson_id: number(id)?,
+                whole_series: flag(whole)?,
+                date: day(date)?,
+            },
+            ["mc", id, whole, start] => Action::MoveConfirm {
+                lesson_id: number(id)?,
+                whole_series: flag(whole)?,
                 start: moment(start)?,
+            },
+            ["mv", id, whole, start, skip] => Action::Reschedule {
+                lesson_id: number(id)?,
+                whole_series: flag(whole)?,
+                start: moment(start)?,
+                skip_taken: flag(skip)?,
             },
             ["wk", monday] => Action::Week {
                 monday: day(monday)?,
+            },
+            ["un", id, back_to, until, series] => Action::UndoMove {
+                lesson_id: number(id)?,
+                back_to: moment(back_to)?,
+                until: day_time(until)?,
+                series_id: match *series {
+                    "" => None,
+                    series => Some(number(series)?),
+                },
+            },
+            ["nc", id] => Action::CantCome {
+                lesson_id: number(id)?,
+            },
+            ["am", id] => Action::AttachMaterials {
+                lesson_id: number(id)?,
+            },
+            ["mf", id] => Action::MaterialsDone {
+                lesson_id: number(id)?,
+            },
+            ["mz", id] => Action::ClearMaterials {
+                lesson_id: number(id)?,
+            },
+            ["mw", id] => Action::ShowMaterials {
+                lesson_id: number(id)?,
             },
             ["x"] => Action::Abort,
             [prefix, ..] if PREFIXES.contains(prefix) => {
@@ -174,7 +339,10 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 9] = ["st", "dy", "tm", "rp", "ok", "cl", "mv", "wk", "x"];
+const PREFIXES: [&str; 22] = [
+    "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "un", "wk",
+    "nc", "am", "mf", "mz", "mw", "x",
+];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
 fn number<T: FromStr>(s: &str) -> Result<T, ParseActionError> {
@@ -201,6 +369,19 @@ fn moment(s: &str) -> Result<NaiveDateTime, ParseActionError> {
     NaiveDateTime::parse_from_str(s, DATE_TIME).map_err(|_| ParseActionError::BadDate)
 }
 
+/// День месяца и время `ДДЧЧММ`.
+fn day_time(s: &str) -> Result<DayTime, ParseActionError> {
+    let (Some(day), Some(time)) = (s.get(..2), s.get(2..)) else {
+        return Err(ParseActionError::BadDate);
+    };
+    let day: u32 = number(day).map_err(|_| ParseActionError::BadDate)?;
+    if s.len() != 6 || !(1..=31).contains(&day) {
+        return Err(ParseActionError::BadDate);
+    }
+    let time = NaiveTime::parse_from_str(time, CLOCK).map_err(|_| ParseActionError::BadDate)?;
+    Ok(DayTime { day, time })
+}
+
 fn flag(s: &str) -> Result<bool, ParseActionError> {
     match s {
         "0" => Ok(false),
@@ -225,6 +406,7 @@ mod tests {
     fn all_actions() -> Vec<Action> {
         let start = dt("2026-11-03 17:00");
         vec![
+            Action::AddLesson,
             Action::PickStudent { student_id: 42 },
             Action::PickDay {
                 student_id: 42,
@@ -251,6 +433,11 @@ mod tests {
                 weeks: 8,
                 skip_taken: false,
             },
+            Action::OpenLesson { lesson_id: 7 },
+            Action::AskCancel {
+                lesson_id: 7,
+                whole_series: true,
+            },
             Action::CancelLesson {
                 lesson_id: 7,
                 whole_series: false,
@@ -259,12 +446,36 @@ mod tests {
                 lesson_id: 7,
                 whole_series: true,
             },
+            Action::MoveLesson { lesson_id: 7 },
+            Action::MovePickDay {
+                lesson_id: 7,
+                whole_series: true,
+            },
+            Action::MovePickTime {
+                lesson_id: 7,
+                whole_series: false,
+                date: date("2026-11-04"),
+            },
+            Action::MoveConfirm {
+                lesson_id: 7,
+                whole_series: true,
+                start: dt("2026-11-04 18:00"),
+            },
             Action::Reschedule {
                 lesson_id: 7,
+                whole_series: false,
                 start: dt("2026-12-31 23:59"),
+                skip_taken: true,
             },
             Action::Week {
                 monday: date("2026-11-02"),
+            },
+            Action::CantCome { lesson_id: 7 },
+            Action::AttachMaterials { lesson_id: 7 },
+            Action::MaterialsDone { lesson_id: 7 },
+            Action::ClearMaterials { lesson_id: 7 },
+            Action::ShowMaterials {
+                lesson_id: i64::MIN,
             },
             Action::Abort,
             // Самая длинная строка: максимальные по длине числа.
@@ -277,6 +488,31 @@ mod tests {
             Action::CancelLesson {
                 lesson_id: i64::MAX,
                 whole_series: true,
+            },
+            Action::Reschedule {
+                lesson_id: i64::MIN,
+                whole_series: true,
+                start,
+                skip_taken: true,
+            },
+            Action::UndoMove {
+                lesson_id: 7,
+                back_to: start,
+                until: DayTime {
+                    day: 4,
+                    time: NaiveTime::from_hms_opt(0, 5, 0).unwrap(),
+                },
+                series_id: None,
+            },
+            // Самая длинная строка из всех: ровно 64 байта.
+            Action::UndoMove {
+                lesson_id: i64::MIN,
+                back_to: start,
+                until: DayTime {
+                    day: 31,
+                    time: NaiveTime::from_hms_opt(23, 59, 0).unwrap(),
+                },
+                series_id: Some(i64::MIN),
             },
         ]
     }
@@ -324,11 +560,17 @@ mod tests {
         assert_eq!(rejected("st"), ParseActionError::WrongFieldCount);
         assert_eq!(rejected("st:1:2"), ParseActionError::WrongFieldCount);
         assert_eq!(rejected("x:1"), ParseActionError::WrongFieldCount);
+        assert_eq!(rejected("ad:1"), ParseActionError::WrongFieldCount);
+        assert_eq!(rejected("am"), ParseActionError::WrongFieldCount);
         assert_eq!(
             rejected("ok:42:202611031700:8"),
             ParseActionError::WrongFieldCount
         );
         assert_eq!(rejected("cl:7:1:"), ParseActionError::WrongFieldCount);
+        assert_eq!(
+            rejected("mv:7:202611031700"),
+            ParseActionError::WrongFieldCount
+        );
     }
 
     #[test]
@@ -362,6 +604,26 @@ mod tests {
         // Лишние или недостающие цифры.
         assert_eq!(rejected("wk:202611020"), ParseActionError::BadDate);
         assert_eq!(rejected("tm:42:20261103170"), ParseActionError::BadDate);
+        assert_eq!(
+            rejected("un:7:202611031700:032460:"),
+            ParseActionError::BadDate
+        );
+        assert_eq!(
+            rejected("un:7:202611031700:000905:"),
+            ParseActionError::BadDate
+        );
+        assert_eq!(
+            rejected("un:7:202611031700:320905:"),
+            ParseActionError::BadDate
+        );
+        assert_eq!(
+            rejected("un:7:202611031700:30905:"),
+            ParseActionError::BadDate
+        );
+        assert_eq!(
+            rejected("un:7:202611031700:+30905:"),
+            ParseActionError::BadDate
+        );
     }
 
     #[test]
@@ -369,5 +631,6 @@ mod tests {
         assert_eq!(rejected("cl:7:2"), ParseActionError::BadFlag);
         assert_eq!(rejected("cl:7:true"), ParseActionError::BadFlag);
         assert_eq!(rejected("ok:42:202611031700:8:"), ParseActionError::BadFlag);
+        assert_eq!(rejected("md:7:yes"), ParseActionError::BadFlag);
     }
 }

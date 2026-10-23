@@ -1,0 +1,207 @@
+//! Материалы к уроку: комментарий и файлы, которые ученик и репетитор получат вместе
+//! с первым напоминанием.
+//!
+//! Репетитор нажимает «📎 Материалы» у урока, и всё, что он пришлёт боту до «Готово»,
+//! прикрепляется к этому уроку. Какой урок сейчас пополняется, лежит в базе
+//! (`material_drafts`): текст и файлы в `callback_data` не помещаются.
+
+use super::flow::Screen;
+use super::keyboards::button;
+use super::lessons::{back_to_lesson, lesson_gone, lesson_screen, locked, now_utc};
+use crate::callback::Action;
+use crate::config::Config;
+use crate::db::Db;
+use crate::models::{MaterialKind, Student};
+use crate::{notify, text};
+use anyhow::Result;
+use chrono::TimeDelta;
+use std::sync::Arc;
+use teloxide::{prelude::*, types::InlineKeyboardMarkup};
+
+/// Сколько ждать следующего материала: забытый черновик не должен навсегда
+/// перехватывать сообщения репетитора.
+const DRAFT_MINUTES: i64 = 30;
+
+/// Экран прикрепления: следующие сообщения репетитора пойдут к этому уроку.
+pub async fn attach_screen(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    notice: Option<&str>,
+) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(lesson_gone());
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(back_to_lesson(reason, lesson_id));
+    }
+    db.start_draft(config.id, lesson_id, draft_expires(config))
+        .await?;
+    let count = db.material_count(lesson_id).await?;
+
+    let mut lines = Vec::new();
+    if let Some(notice) = notice {
+        lines.push(notice.to_string());
+    }
+    lines.push(format!(
+        "📎 Материалы к уроку: {}, {}",
+        lesson.student_name,
+        text::moment(config.local(lesson.starts_at))
+    ));
+    lines.push(
+        "Пришлите комментарий или файлы: документы, фото, видео, аудио, голосовые. \
+         Ученик получит их вместе с первым напоминанием."
+            .to_string(),
+    );
+    lines.push(format!("Прикреплено: {count}"));
+    Ok(Screen::new(lines.join("\n"), keyboard(lesson_id, count)))
+}
+
+/// «Готово»: сообщения больше не прикрепляются, показывается карточка урока.
+pub async fn done(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
+    db.end_draft(config.id).await?;
+    lesson_screen(config, db, lesson_id).await
+}
+
+/// Удаляет материалы урока, ещё не прошедшего и не отменённого.
+pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(lesson_gone());
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(back_to_lesson(reason, lesson_id));
+    }
+    let removed = db.clear_materials(lesson_id).await?;
+    let notice = text::count(removed as usize, ["материал", "материала", "материалов"]);
+    attach_screen(config, db, lesson_id, Some(&format!("Удалено: {notice}"))).await
+}
+
+/// Присылает материалы урока репетитору или его ученику (`student`).
+/// Возвращает подсказку для нажавшего.
+pub async fn show(
+    bot: &Bot,
+    db: &Db,
+    user_id: i64,
+    student: Option<&Student>,
+    lesson_id: i64,
+) -> Result<&'static str> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    let lesson = db
+        .lesson(lesson_id)
+        .await?
+        .filter(|l| student.is_none_or(|s| s.id == l.student_id));
+    if lesson.is_none() {
+        return Ok("Урок не найден");
+    }
+    let materials = db.materials(lesson_id).await?;
+    if materials.is_empty() {
+        return Ok("Материалов нет");
+    }
+    Ok(if notify::send_materials(bot, user_id, &materials).await {
+        "Материалы отправлены"
+    } else {
+        "Не все материалы удалось отправить"
+    })
+}
+
+/// Сообщение без команды. Если репетитор прикрепляет материалы, сохраняет его
+/// к уроку; остальные сообщения бот, как и раньше, не замечает.
+pub async fn on_message(bot: Bot, msg: Message, config: Arc<Config>, db: Db) -> ResponseResult<()> {
+    let Some(from) = &msg.from else {
+        return Ok(());
+    };
+    // Неизвестная команда тоже попадает сюда: это не материал.
+    if !config.is_admin(from.id.0 as i64) || msg.text().is_some_and(|t| t.starts_with('/')) {
+        return Ok(());
+    }
+    let reply = attach(&config, &db, &msg).await.unwrap_or_else(|err| {
+        log::error!("Не удалось сохранить материал: {err:#}");
+        Some(Screen::new(
+            "Что-то пошло не так, попробуйте ещё раз",
+            InlineKeyboardMarkup::default(),
+        ))
+    });
+    if let Some(reply) = reply {
+        bot.send_message(msg.chat.id, reply.text)
+            .reply_markup(reply.keyboard)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Сохраняет сообщение репетитора как материал урока из черновика.
+/// `None` — черновика нет, отвечать не нужно.
+async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen>> {
+    let Some(lesson_id) = db.draft(config.id, now_utc(config)).await? else {
+        return Ok(None);
+    };
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        db.end_draft(config.id).await?;
+        return Ok(Some(lesson_gone()));
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        db.end_draft(config.id).await?;
+        return Ok(Some(back_to_lesson(
+            &format!("{reason}, материал не сохранён"),
+            lesson_id,
+        )));
+    }
+    let Some((kind, file_id, text)) = material_of(msg) else {
+        return Ok(Some(Screen::new(
+            "Такое сообщение прикрепить нельзя. Подойдут текст, документ, фото, видео, \
+             аудио или голосовое",
+            keyboard(lesson_id, db.material_count(lesson_id).await?),
+        )));
+    };
+    let count = db
+        .add_material(lesson_id, kind, file_id, text, now_utc(config))
+        .await?;
+    // Пока репетитор присылает материалы, черновик не истекает.
+    db.start_draft(config.id, lesson_id, draft_expires(config))
+        .await?;
+    Ok(Some(Screen::new(
+        format!(
+            "📎 Добавлено к уроку {}, {}. Всего: {count}",
+            lesson.student_name,
+            text::moment(config.local(lesson.starts_at))
+        ),
+        keyboard(lesson_id, count),
+    )))
+}
+
+/// Тип, `file_id` и текст материала из сообщения; `None`, если сообщение не текст
+/// и не файл подходящего типа. Из фото берётся самый большой размер.
+fn material_of(msg: &Message) -> Option<(MaterialKind, Option<&str>, Option<&str>)> {
+    if let Some(text) = msg.text() {
+        return Some((MaterialKind::Text, None, Some(text)));
+    }
+    let (kind, file_id) = if let Some(document) = msg.document() {
+        (MaterialKind::Document, &document.file.id)
+    } else if let Some(photo) = msg.photo().and_then(<[_]>::last) {
+        (MaterialKind::Photo, &photo.file.id)
+    } else if let Some(video) = msg.video() {
+        (MaterialKind::Video, &video.file.id)
+    } else if let Some(audio) = msg.audio() {
+        (MaterialKind::Audio, &audio.file.id)
+    } else if let Some(voice) = msg.voice() {
+        (MaterialKind::Voice, &voice.file.id)
+    } else {
+        return None;
+    };
+    Some((kind, Some(file_id.as_str()), msg.caption()))
+}
+
+fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
+    let mut rows = vec![vec![button("Готово", Action::MaterialsDone { lesson_id })]];
+    if count > 0 {
+        rows.push(vec![
+            button("Показать", Action::ShowMaterials { lesson_id }),
+            button("Очистить", Action::ClearMaterials { lesson_id }),
+        ]);
+    }
+    InlineKeyboardMarkup::new(rows)
+}
+
+fn draft_expires(config: &Config) -> chrono::DateTime<chrono::Utc> {
+    now_utc(config) + TimeDelta::minutes(DRAFT_MINUTES)
+}

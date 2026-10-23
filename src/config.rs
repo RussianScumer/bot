@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::prelude::*;
+use chrono::{TimeDelta, prelude::*};
 use chrono_tz::Tz;
 use std::{env, str::FromStr};
 
@@ -7,10 +7,12 @@ pub struct Config {
     pub id: i64,
     pub time: NaiveTime,
     pub timezone: Tz,
-    pub minutes: u64,
+    /// За сколько минут до урока напоминать, по возрастанию, без повторов.
+    pub reminders: Vec<u64>,
     pub day_start: NaiveTime,
     pub day_end: NaiveTime,
     pub step_minutes: u64,
+    pub lesson_minutes: u64,
     pub database_url: String,
 }
 
@@ -27,6 +29,7 @@ impl Config {
             "временем в формате ЧЧ:ММ",
         )?;
         let step_minutes = parse_or("STEP_MINUTES", 60, "целым неотрицательным числом минут")?;
+        let lesson_minutes = parse_or("LESSON_MINUTES", 60, "целым неотрицательным числом минут")?;
 
         if day_start >= day_end {
             bail!(
@@ -38,11 +41,15 @@ impl Config {
         if step_minutes == 0 {
             bail!("STEP_MINUTES должен быть больше нуля");
         }
+        if lesson_minutes == 0 {
+            bail!("LESSON_MINUTES должен быть больше нуля");
+        }
 
         Ok(Config {
             day_start,
             day_end,
             step_minutes,
+            lesson_minutes,
             id: parse_required("ADMIN_ID", "числом")?,
             time: parse_or(
                 "REMINDER_TIME",
@@ -54,7 +61,15 @@ impl Config {
                 chrono_tz::Europe::Moscow,
                 "названием часового пояса, например Europe/Moscow",
             )?,
-            minutes: parse_or("REMINDER_MINUTES", 30, "целым неотрицательным числом минут")?,
+            reminders: match read_optional("REMINDER_MINUTES")? {
+                Some(value) => parse_minutes_list(&value).with_context(|| {
+                    format!(
+                        "REMINDER_MINUTES должен быть списком минут больше нуля через запятую, \
+                         например 1440,30,5, а получено «{value}»"
+                    )
+                })?,
+                None => vec![5, 30, 24 * 60],
+            },
             database_url: read_optional("DATABASE_URL")?
                 .unwrap_or_else(|| "sqlite://bot.db".to_string()),
         })
@@ -64,10 +79,35 @@ impl Config {
         self.id == id
     }
 
-    /// Текущее время в часовом поясе репетитора.
+    /// Текущее время в часовом поясе репетитора, без долей секунды.
+    ///
+    /// База хранит время текстом и сравнивает строки посимвольно. Доли секунды
+    /// дали бы другой формат строки, и такое сравнение начало бы врать.
     pub fn now(&self) -> DateTime<Tz> {
-        Utc::now().with_timezone(&self.timezone)
+        Utc::now().trunc_subsecs(0).with_timezone(&self.timezone)
     }
+
+    /// Время из базы (UTC) по местному времени репетитора.
+    pub fn local(&self, at: DateTime<Utc>) -> NaiveDateTime {
+        at.with_timezone(&self.timezone).naive_local()
+    }
+
+    /// Длительность урока.
+    pub fn lesson(&self) -> TimeDelta {
+        // Влезает: минуты из .env, а TimeDelta держит тысячи лет.
+        TimeDelta::minutes(self.lesson_minutes as i64)
+    }
+}
+
+/// «1440, 30,5» → [5, 30, 1440]. None, если список пуст или есть не число либо ноль.
+fn parse_minutes_list(value: &str) -> Option<Vec<u64>> {
+    let mut list = value
+        .split(',')
+        .map(|item| item.trim().parse().ok().filter(|&m: &u64| m > 0))
+        .collect::<Option<Vec<_>>>()?;
+    list.sort_unstable();
+    list.dedup();
+    Some(list)
 }
 
 /// Значение переменной или None, если она не задана или пустая.
@@ -98,5 +138,21 @@ fn parse_or<T: FromStr>(name: &str, default: T, expected: &str) -> Result<T> {
     match read_optional(name)? {
         Some(value) => parse_value(name, &value, expected),
         None => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reminder_minutes_list() {
+        assert_eq!(parse_minutes_list("1440,30,5"), Some(vec![5, 30, 1440]));
+        assert_eq!(parse_minutes_list(" 30 , 5,30"), Some(vec![5, 30]));
+        assert_eq!(parse_minutes_list("30"), Some(vec![30]));
+        assert_eq!(parse_minutes_list(""), None);
+        assert_eq!(parse_minutes_list("30,,5"), None);
+        assert_eq!(parse_minutes_list("30,0"), None);
+        assert_eq!(parse_minutes_list("полчаса"), None);
     }
 }

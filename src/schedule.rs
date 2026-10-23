@@ -1,4 +1,5 @@
-use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
+use std::collections::HashSet;
 use std::iter;
 
 /// Полуинтервал [start, end): урок 10:00–11:00 не мешает уроку с 11:00.
@@ -71,6 +72,22 @@ pub fn free_slots(
     .collect()
 }
 
+/// Части занятых интервалов, попавшие в день `day` до `day_end`, в виде времени дня
+/// для `free_slots`. Урок, начатый накануне и идущий за полночь, занимает день с 00:00.
+pub fn busy_on(
+    day: NaiveDate,
+    day_end: NaiveTime,
+    busy: &[Interval<NaiveDateTime>],
+) -> Vec<Interval> {
+    let (from, to) = (day.and_time(NaiveTime::MIN), day.and_time(day_end));
+    busy.iter()
+        .filter_map(|b| {
+            let (start, end) = (b.start.max(from), b.end.min(to));
+            (start < end).then(|| Interval::new(start.time(), end.time()))
+        })
+        .collect()
+}
+
 /// Самая длинная серия — полгода. Опечатка вроде 500 недель не должна создать 500 уроков.
 pub const MAX_SERIES_WEEKS: u32 = 26;
 
@@ -131,6 +148,71 @@ pub fn shift_series(
     starts.into_iter().map(move |start| start + by)
 }
 
+/// Урок, который переносится: где он сейчас и где окажется.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Move {
+    pub lesson_id: i64,
+    pub from: Interval<NaiveDateTime>,
+    pub to: Interval<NaiveDateTime>,
+}
+
+/// Сдвигает уроки на `by`, сохраняя длительность каждого. Разница одна на всех,
+/// поэтому у серии сохраняется ритм: был каждый вторник в 17:00, стал каждую среду в 18:00.
+pub fn shift_lessons(lessons: &[(i64, Interval<NaiveDateTime>)], by: TimeDelta) -> Vec<Move> {
+    let starts = shift_series(lessons.iter().map(|(_, from)| from.start), by);
+    lessons
+        .iter()
+        .zip(starts)
+        .map(|(&(lesson_id, from), start)| Move {
+            lesson_id,
+            from,
+            to: Interval::new(start, start + (from.end - from.start)),
+        })
+        .collect()
+}
+
+/// Переносы, разделённые на те, что встают на свободное время, и остальные.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveCheck {
+    pub free: Vec<Move>,
+    pub taken: Vec<Move>,
+}
+
+/// Делит переносы на свободные и занятые. `busy` — занятые уроки вместе с id,
+/// в том числе сами переносимые на старых местах.
+///
+/// Переносимый урок со своего старого места уходит, поэтому старое место ему
+/// не мешает: урок 16:00–17:00 можно сдвинуть на 16:30. Это касается всех переносимых
+/// уроков, а не только выбранного: при сдвиге серии на неделю урок встаёт на старое
+/// место следующего, который тоже уезжает.
+///
+/// Но урок с занятым новым временем остаётся на старом месте, и это место снова
+/// занято. Оно может помешать другому уроку серии, поэтому проверка повторяется,
+/// пока занятых не перестанет прибавляться. Занятых только больше, так что цикл конечен.
+pub fn check_moves(moves: &[Move], busy: &[(i64, Interval<NaiveDateTime>)]) -> MoveCheck {
+    let mut moving: HashSet<i64> = moves.iter().map(|m| m.lesson_id).collect();
+    loop {
+        let mut others = busy.to_vec();
+        others.retain(|(id, _)| !moving.contains(id));
+        let (taken, free): (Vec<Move>, Vec<Move>) = moves
+            .iter()
+            .partition(|m| others.iter().any(|(_, b)| m.to.overlaps(b)));
+        let before = moving.len();
+        for m in &taken {
+            moving.remove(&m.lesson_id);
+        }
+        // Новых занятых нет: картина устоялась.
+        if moving.len() == before {
+            return MoveCheck { free, taken };
+        }
+    }
+}
+
+/// Понедельник недели, в которую попадает `day`.
+pub fn week_start(day: NaiveDate) -> NaiveDate {
+    day - TimeDelta::days(day.weekday().num_days_from_monday() as i64)
+}
+
 /// Длительность в минутах или None, если она нулевая или не помещается в TimeDelta.
 fn minutes(minutes: u64) -> Option<TimeDelta> {
     TimeDelta::try_minutes(i64::try_from(minutes).ok()?).filter(|d| *d > TimeDelta::zero())
@@ -139,7 +221,7 @@ fn minutes(minutes: u64) -> Option<TimeDelta> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Datelike, TimeZone, Utc, Weekday};
+    use chrono::{TimeZone, Utc, Weekday};
 
     /// Время из строки "ЧЧ:ММ".
     fn t(s: &str) -> NaiveTime {
@@ -449,6 +531,31 @@ mod tests {
     }
 
     #[test]
+    fn busy_on_clips_to_the_day() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
+        let all = [
+            // Накануне: в день не попадает.
+            busy("2026-11-02 17:00", "2026-11-02 18:00"),
+            // С вечера накануне до утра: занимает день с полуночи.
+            busy("2026-11-02 23:00", "2026-11-03 01:00"),
+            busy("2026-11-03 10:00", "2026-11-03 11:00"),
+            // Заходит за конец рабочего дня: обрезается по нему.
+            busy("2026-11-03 20:30", "2026-11-03 22:00"),
+            // Целиком после конца рабочего дня и на следующий день.
+            busy("2026-11-03 21:00", "2026-11-03 22:00"),
+            busy("2026-11-04 10:00", "2026-11-04 11:00"),
+        ];
+        assert_eq!(
+            busy_on(day, t("21:00"), &all),
+            vec![
+                span("00:00", "01:00"),
+                span("10:00", "11:00"),
+                span("20:30", "21:00")
+            ]
+        );
+    }
+
+    #[test]
     fn shift_one_day_forward() {
         let shifted: Vec<_> =
             shift_series(series("2026-11-03 17:00", 2), TimeDelta::days(1)).collect();
@@ -468,5 +575,92 @@ mod tests {
             shift_series(series("2026-12-29 17:00", 2), TimeDelta::days(-1)).collect();
         assert!(shifted.iter().all(|l| l.weekday() == Weekday::Mon));
         assert_eq!(shifted, dts(&["2026-12-28 17:00", "2027-01-04 17:00"]));
+    }
+
+    /// Уроки серии с id 1, 2, ... длиной в час.
+    fn numbered(starts: &[NaiveDateTime]) -> Vec<(i64, Interval<NaiveDateTime>)> {
+        (1..)
+            .zip(starts)
+            .map(|(id, &start)| (id, Interval::new(start, start + TimeDelta::hours(1))))
+            .collect()
+    }
+
+    fn moved_ids(moves: &[Move]) -> Vec<i64> {
+        moves.iter().map(|m| m.lesson_id).collect()
+    }
+
+    #[test]
+    fn shift_keeps_rhythm_and_length() {
+        let lessons = vec![
+            (1, busy("2026-11-03 17:00", "2026-11-03 18:00")),
+            (2, busy("2026-11-10 17:00", "2026-11-10 17:45")),
+        ];
+        let moves = shift_lessons(&lessons, TimeDelta::hours(25));
+        assert_eq!(
+            moves.iter().map(|m| m.to).collect::<Vec<_>>(),
+            [
+                busy("2026-11-04 18:00", "2026-11-04 19:00"),
+                busy("2026-11-11 18:00", "2026-11-11 18:45"),
+            ]
+        );
+        assert_eq!(moves[1].from, lessons[1].1);
+    }
+
+    #[test]
+    fn lesson_moved_half_an_hour_does_not_block_itself() {
+        let lessons = numbered(&dts(&["2026-11-03 16:00"]));
+        let moves = shift_lessons(&lessons, TimeDelta::minutes(30));
+        let check = check_moves(&moves, &lessons);
+        assert_eq!(check.free, moves);
+        assert!(check.taken.is_empty());
+    }
+
+    #[test]
+    fn series_moved_later_same_day() {
+        // Вторники 17:00 → вторники 17:30: каждый урок задевает своё старое место,
+        // и это не конфликт.
+        let lessons = numbered(&series("2026-11-03 17:00", 4));
+        let moves = shift_lessons(&lessons, TimeDelta::minutes(30));
+        let check = check_moves(&moves, &lessons);
+        assert_eq!(moved_ids(&check.free), [1, 2, 3, 4]);
+        // Чужой урок мешает только своему вторнику.
+        let mut busy_too = lessons.clone();
+        busy_too.push((9, busy("2026-11-17 18:00", "2026-11-17 19:00")));
+        let check = check_moves(&moves, &busy_too);
+        assert_eq!(moved_ids(&check.free), [1, 2, 4]);
+        assert_eq!(moved_ids(&check.taken), [3]);
+    }
+
+    #[test]
+    fn series_moved_a_week_lands_on_its_own_old_places() {
+        // Урок 3.11 встаёт на место урока 10.11, который тоже уезжает.
+        let lessons = numbered(&series("2026-11-03 17:00", 3));
+        let moves = shift_lessons(&lessons, TimeDelta::weeks(1));
+        let check = check_moves(&moves, &lessons);
+        assert_eq!(moved_ids(&check.free), [1, 2, 3]);
+    }
+
+    #[test]
+    fn lesson_left_in_place_blocks_the_previous_one() {
+        // Сдвиг на неделю, а 24.11 занято чужим уроком: третий урок остаётся на 17.11,
+        // второму туда уже нельзя, и так по цепочке до первого.
+        let lessons = numbered(&series("2026-11-03 17:00", 3));
+        let moves = shift_lessons(&lessons, TimeDelta::weeks(1));
+        let mut all = lessons.clone();
+        all.push((9, busy("2026-11-24 17:00", "2026-11-24 18:00")));
+        let check = check_moves(&moves, &all);
+        assert!(check.free.is_empty());
+        assert_eq!(moved_ids(&check.taken), [1, 2, 3]);
+    }
+
+    #[test]
+    fn week_starts_on_monday() {
+        let day = |s| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        // Понедельник остаётся собой, воскресенье относится к прошедшему понедельнику.
+        assert_eq!(week_start(day("2026-11-02")), day("2026-11-02"));
+        assert_eq!(week_start(day("2026-11-05")), day("2026-11-02"));
+        assert_eq!(week_start(day("2026-11-08")), day("2026-11-02"));
+        // Неделя через границу года.
+        assert_eq!(week_start(day("2027-01-01")), day("2026-12-28"));
     }
 }
