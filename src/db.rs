@@ -4,7 +4,7 @@ use crate::models::{
 };
 use crate::schedule::Interval;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{
     Executor, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -528,6 +528,15 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Отмечает, что сводка за `day` отправлена. `false`, если уже была отмечена.
+    pub async fn mark_digest(&self, day: NaiveDate) -> Result<bool> {
+        let result = sqlx::query("INSERT OR IGNORE INTO digests_sent (day) VALUES (?)")
+            .bind(day)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Прикрепляет материал к уроку. Возвращает, сколько материалов у урока теперь.

@@ -14,6 +14,7 @@ mod bot;
 mod callback;
 mod config;
 mod db;
+mod digest;
 mod invite;
 mod models;
 mod notify;
@@ -39,6 +40,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     tokio::spawn(reminders::run(bot.clone(), config.clone(), db.clone()));
+    tokio::spawn(digest::run(bot.clone(), config.clone(), db.clone()));
 
     Dispatcher::builder(bot, bot::schema())
         .dependencies(dptree::deps![config, db])

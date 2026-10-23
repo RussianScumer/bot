@@ -24,8 +24,6 @@ pub enum Command {
     Week,
     /// my upcoming lessons
     My,
-    /// ECHO MESSAGE
-    Echo(String),
     /// add student: @username or id, then optional name
     AddStudent(String),
     /// list active students
@@ -197,15 +195,6 @@ pub async fn answer(
                 .reply_markup(screen.keyboard)
                 .await?;
         }
-        Command::Echo(text) => {
-            if let Some(user) = &msg.from {
-                let mut result = String::new();
-                result.push_str(&text);
-                result.push_str(" ");
-                result.push_str(user.username.as_deref().unwrap_or("no username"));
-                bot.send_message(msg.chat.id, result).await?;
-            }
-        }
         Command::AddStudent(args) => {
             // Команда только для репетитора, так что отправитель и есть репетитор.
             let tutor = msg.from.as_ref().map(|user| user.full_name());
@@ -244,7 +233,7 @@ pub async fn answer(
     Ok(())
 }
 
-/// Выполняет /my: уроки ученика, для остальных подсказка.
+/// Выполняет /my: уроки ученика, репетитору — оставшиеся на сегодня.
 async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
     let failed = || flow::Screen::new("Не удалось получить уроки", keyboards::none());
     let Some(user) = &msg.from else {
@@ -257,19 +246,21 @@ async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
             return failed();
         }
     };
-    let text = match role {
-        Role::Student(student) => {
-            return lessons::my_screen(config, db, &student)
-                .await
-                .unwrap_or_else(|err| {
-                    log::error!("Не удалось получить уроки ученика {}: {err:#}", student.id);
-                    failed()
-                });
-        }
-        Role::Tutor => "Ваше расписание: /week",
-        Role::Stranger => "Вы пока не записаны к репетитору",
-    };
-    flow::Screen::new(text, keyboards::none())
+    match role {
+        Role::Student(student) => lessons::my_screen(config, db, &student)
+            .await
+            .unwrap_or_else(|err| {
+                log::error!("Не удалось получить уроки ученика {}: {err:#}", student.id);
+                failed()
+            }),
+        Role::Tutor => lessons::today_screen(config, db)
+            .await
+            .unwrap_or_else(|err| {
+                log::error!("Не удалось получить уроки на сегодня: {err:#}");
+                failed()
+            }),
+        Role::Stranger => flow::Screen::new("Вы пока не записаны к репетитору", keyboards::none()),
+    }
 }
 
 /// Выполняет /addstudent, уведомляет ученика и возвращает текст ответа.
@@ -519,6 +510,6 @@ mod tests {
             .into_iter()
             .map(|c| c.command)
             .collect();
-        assert_eq!(names, ["/start", "/help", "/my", "/echo"]);
+        assert_eq!(names, ["/start", "/help", "/my"]);
     }
 }

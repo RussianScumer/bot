@@ -5,7 +5,8 @@ use std::{env, str::FromStr};
 
 pub struct Config {
     pub id: i64,
-    pub time: NaiveTime,
+    /// Когда присылать репетитору ежедневную сводку; `None` — не присылать.
+    pub digest_time: Option<NaiveTime>,
     pub timezone: Tz,
     /// За сколько минут до урока напоминать, по возрастанию, без повторов.
     pub reminders: Vec<u64>,
@@ -51,11 +52,14 @@ impl Config {
             step_minutes,
             lesson_minutes,
             id: parse_required("ADMIN_ID", "числом")?,
-            time: parse_or(
-                "REMINDER_TIME",
-                NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-                "временем в формате ЧЧ:ММ",
-            )?,
+            digest_time: match read_optional("DIGEST_TIME")? {
+                Some(value) => Some(parse_value(
+                    "DIGEST_TIME",
+                    &value,
+                    "временем в формате ЧЧ:ММ",
+                )?),
+                None => None,
+            },
             timezone: parse_or(
                 "TIMEZONE",
                 chrono_tz::Europe::Moscow,

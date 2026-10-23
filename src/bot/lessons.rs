@@ -1,4 +1,4 @@
-//! Расписание: неделя репетитора, карточка урока с отменой и уроки ученика в `/my`.
+//! Расписание: неделя и сегодняшние уроки репетитора, карточка урока с отменой и уроки ученика в `/my`.
 //! Перенос урока — в `reschedule`.
 //!
 //! Как и в `flow`, каждый экран — функция, возвращающая `Screen`, а всё состояние
@@ -88,6 +88,40 @@ pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<
         ),
         button("След. неделя »", Action::Week { monday: next }),
     ]);
+    Ok(Screen::new(
+        lines.join("\n"),
+        InlineKeyboardMarkup::new(rows),
+    ))
+}
+
+/// Уроки репетитора, оставшиеся на сегодня: идущий сейчас и ещё не начавшиеся.
+pub async fn today_screen(config: &Config, db: &Db) -> Result<Screen> {
+    let now = now_utc(config);
+    let today = config.local(now).date();
+    // Идущий урок начался раньше `now`, поэтому берём с запасом и отсекаем
+    // по местной дате и концу урока, как в `week_screen`.
+    let lessons: Vec<_> = db
+        .lessons_between(now - TimeDelta::days(1), now + TimeDelta::days(1))
+        .await?
+        .into_iter()
+        .filter(|l| config.local(l.starts_at).date() == today && l.ends_at > now)
+        .collect();
+    if lessons.is_empty() {
+        return Ok(Screen::new("На сегодня уроков больше нет", none()));
+    }
+
+    let mut lines = vec![format!("Сегодня, {}:", text::day_button(today))];
+    let mut rows = Vec::new();
+    for lesson in &lessons {
+        let start = config.local(lesson.starts_at);
+        lines.push(format!("{} {}", text::time(start), lesson.student_name));
+        rows.push(vec![button(
+            format!("{} {}", text::time(start), lesson.student_name),
+            Action::OpenLesson {
+                lesson_id: lesson.id,
+            },
+        )]);
+    }
     Ok(Screen::new(
         lines.join("\n"),
         InlineKeyboardMarkup::new(rows),
