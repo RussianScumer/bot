@@ -14,25 +14,25 @@ use teloxide::{prelude::*, types::BotCommand, utils::command::BotCommands};
 #[derive(BotCommands, PartialEq, Clone)]
 #[command(rename_rule = "lowercase")]
 pub enum Command {
-    /// show welcome
+    /// welcome screen
     Start(String),
-    /// show help
+    /// Помощь
     Help,
-    /// add a lesson
+    /// Добавить урок
     Add,
-    /// lessons of the week
+    /// Расписание на неделю
     Week,
-    /// my upcoming lessons
+    /// Расписание на сегодня
     My,
-    /// add student: @username or id, then optional name
+    /// Добавить ученика: @username или id, опционально добавить имя
     AddStudent(String),
-    /// list active students
+    /// Показать всех учеников
     Students,
-    /// remove student: @username or id
+    /// Удалить ученика: @username или id
     DelStudent(String),
-    /// list users who wrote to the bot
+    /// Список пользователей писавших боту
     Users,
-    /// invite link for a new student: name, then optional note after a comma
+    /// Ссылка приглашение для ученика: имя, комментарий
     Invite(String),
 }
 
@@ -152,11 +152,10 @@ pub async fn answer(
         Command::Start(_) => {
             if let Some(user) = &msg.from {
                 let mut result = String::new();
-                result.push_str("Help to see commands");
+                result.push_str("/help чтобы посмотреть команды");
                 result.push_str(" ");
                 result.push_str(user.username.as_deref().unwrap_or("no username"));
-                bot.send_message(msg.chat.id, "Help to see commands")
-                    .await?;
+                bot.send_message(msg.chat.id, result).await?;
             }
         }
         Command::Help => {
@@ -179,8 +178,8 @@ pub async fn answer(
             let screen = lessons::week_screen(&config, &db, monday)
                 .await
                 .unwrap_or_else(|err| {
-                    log::error!("Не удалось получить уроки недели: {err:#}");
-                    flow::Screen::new("Не удалось получить уроки недели", keyboards::none())
+                    log::error!("Не удалось получить уроки на неделю: {err:#}");
+                    flow::Screen::new("Не удалось получить уроки на неделю", keyboards::none())
                 });
             bot.send_message(msg.chat.id, screen.text)
                 .reply_markup(screen.keyboard)
@@ -235,7 +234,7 @@ pub async fn answer(
 
 /// Выполняет /my: уроки ученика, репетитору — оставшиеся на сегодня.
 async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
-    let failed = || flow::Screen::new("Не удалось получить уроки", keyboards::none());
+    let failed = || flow::Screen::new("Не удалось получить уроки на сегодня", keyboards::none());
     let Some(user) = &msg.from else {
         return failed();
     };
