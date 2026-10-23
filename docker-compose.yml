@@ -1,0 +1,12 @@
+services:
+  bot:
+    image: ghcr.io/russianscumer/bot:latest
+    env_file: .env
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
