@@ -4,11 +4,13 @@
 //! Формат: короткий префикс варианта и поля через двоеточие, например `tm:42:202611031700`.
 //! Дата пишется как `ГГГГММДД`, дата со временем как `ГГГГММДДЧЧММ` (секунды не хранятся),
 //! повтор как число недель (1 — разово), флаги как 0 или 1, срок как `ДДЧЧММ`
-//! (`DayTime`), отсутствующее число как пустое поле.
+//! (`DayTime`), отсутствующее число как пустое поле. Кому урок, пишется как id ученика (`12`)
+//! или `g` и id группы (`g12`).
 //!
 //! Эти строки присылает клиент, и подделать их несложно. Разобранный `Action` — просьба,
 //! а не приказ: обработчик проверяет, кто нажал, что урок существует и что время свободно.
 
+use crate::models::Who;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use std::fmt;
 use std::str::FromStr;
@@ -33,24 +35,21 @@ pub struct DayTime {
 pub enum Action {
     /// Запись урока: показать список учеников, первый экран `/add`.
     AddLesson,
-    /// Запись урока: выбран ученик.
-    PickStudent { student_id: i64 },
+    /// Запись урока: выбран ученик или группа.
+    PickStudent { who: Who },
     /// Запись урока: выбран день.
-    PickDay { student_id: i64, date: NaiveDate },
+    PickDay { who: Who, date: NaiveDate },
     /// Запись урока: выбрано время начала.
-    PickTime {
-        student_id: i64,
-        start: NaiveDateTime,
-    },
+    PickTime { who: Who, start: NaiveDateTime },
     /// Запись урока: выбрано число недель, 1 — разовый урок.
     PickRepeat {
-        student_id: i64,
+        who: Who,
         start: NaiveDateTime,
         weeks: u32,
     },
     /// Создать серию; `skip_taken` — пропустить занятые даты вместо отказа.
     ConfirmSeries {
-        student_id: i64,
+        who: Who,
         start: NaiveDateTime,
         weeks: u32,
         skip_taken: bool,
@@ -141,30 +140,50 @@ impl fmt::Display for ParseActionError {
 
 impl std::error::Error for ParseActionError {}
 
+/// Кодировка для `callback_data`: `12` — ученик, `g12` — группа.
+impl fmt::Display for Who {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Who::Student(id) => write!(f, "{id}"),
+            Who::Group(id) => write!(f, "g{id}"),
+        }
+    }
+}
+
+/// Обратно к `Display`. Голое число — ученик: так записаны кнопки до групп.
+impl FromStr for Who {
+    type Err = ParseActionError;
+
+    fn from_str(s: &str) -> Result<Who, ParseActionError> {
+        match s.strip_prefix('g') {
+            Some(id) => Ok(Who::Group(number(id)?)),
+            None => Ok(Who::Student(number(s)?)),
+        }
+    }
+}
+
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Action::AddLesson => write!(f, "ad"),
-            Action::PickStudent { student_id } => write!(f, "st:{student_id}"),
-            Action::PickDay { student_id, date } => {
-                write!(f, "dy:{student_id}:{}", date.format(DATE))
+            Action::PickStudent { who } => write!(f, "st:{who}"),
+            Action::PickDay { who, date } => {
+                write!(f, "dy:{who}:{}", date.format(DATE))
             }
-            Action::PickTime { student_id, start } => {
-                write!(f, "tm:{student_id}:{}", start.format(DATE_TIME))
+            Action::PickTime { who, start } => {
+                write!(f, "tm:{who}:{}", start.format(DATE_TIME))
             }
-            Action::PickRepeat {
-                student_id,
-                start,
-                weeks,
-            } => write!(f, "rp:{student_id}:{}:{weeks}", start.format(DATE_TIME)),
+            Action::PickRepeat { who, start, weeks } => {
+                write!(f, "rp:{who}:{}:{weeks}", start.format(DATE_TIME))
+            }
             Action::ConfirmSeries {
-                student_id,
+                who,
                 start,
                 weeks,
                 skip_taken,
             } => write!(
                 f,
-                "ok:{student_id}:{}:{weeks}:{}",
+                "ok:{who}:{}:{weeks}:{}",
                 start.format(DATE_TIME),
                 u8::from(skip_taken)
             ),
@@ -245,24 +264,22 @@ impl FromStr for Action {
         let parts: Vec<&str> = s.split(':').collect();
         let action = match parts.as_slice() {
             ["ad"] => Action::AddLesson,
-            ["st", id] => Action::PickStudent {
-                student_id: number(id)?,
-            },
+            ["st", id] => Action::PickStudent { who: id.parse()? },
             ["dy", id, date] => Action::PickDay {
-                student_id: number(id)?,
+                who: id.parse()?,
                 date: day(date)?,
             },
             ["tm", id, start] => Action::PickTime {
-                student_id: number(id)?,
+                who: id.parse()?,
                 start: moment(start)?,
             },
             ["rp", id, start, weeks] => Action::PickRepeat {
-                student_id: number(id)?,
+                who: id.parse()?,
                 start: moment(start)?,
                 weeks: number(weeks)?,
             },
             ["ok", id, start, weeks, skip] => Action::ConfirmSeries {
-                student_id: number(id)?,
+                who: id.parse()?,
                 start: moment(start)?,
                 weeks: number(weeks)?,
                 skip_taken: flag(skip)?,
@@ -407,31 +424,55 @@ mod tests {
         let start = dt("2026-11-03 17:00");
         vec![
             Action::AddLesson,
-            Action::PickStudent { student_id: 42 },
+            Action::PickStudent {
+                who: Who::Student(42),
+            },
             Action::PickDay {
-                student_id: 42,
+                who: Who::Student(42),
                 date: date("2026-11-03"),
             },
             Action::PickTime {
-                student_id: 42,
+                who: Who::Student(42),
                 start,
             },
             Action::PickRepeat {
-                student_id: 42,
+                who: Who::Student(42),
                 start,
                 weeks: 1,
             },
             Action::ConfirmSeries {
-                student_id: 42,
+                who: Who::Student(42),
                 start,
                 weeks: 8,
                 skip_taken: true,
             },
             Action::ConfirmSeries {
-                student_id: 42,
+                who: Who::Student(42),
                 start: dt("2027-01-05 09:05"),
                 weeks: 8,
                 skip_taken: false,
+            },
+            Action::PickStudent {
+                who: Who::Group(12),
+            },
+            Action::PickDay {
+                who: Who::Group(12),
+                date: date("2026-11-03"),
+            },
+            Action::PickTime {
+                who: Who::Group(12),
+                start,
+            },
+            Action::PickRepeat {
+                who: Who::Group(12),
+                start,
+                weeks: 4,
+            },
+            Action::ConfirmSeries {
+                who: Who::Group(i64::MIN),
+                start,
+                weeks: u32::MAX,
+                skip_taken: true,
             },
             Action::OpenLesson { lesson_id: 7 },
             Action::AskCancel {
@@ -480,7 +521,7 @@ mod tests {
             Action::Abort,
             // Самая длинная строка: максимальные по длине числа.
             Action::ConfirmSeries {
-                student_id: i64::MIN,
+                who: Who::Student(i64::MIN),
                 start,
                 weeks: u32::MAX,
                 skip_taken: true,
@@ -533,13 +574,71 @@ mod tests {
     #[test]
     fn encoding_is_compact() {
         let action = Action::ConfirmSeries {
-            student_id: 42,
+            who: Who::Student(42),
             start: dt("2026-11-03 17:00"),
             weeks: 8,
             skip_taken: true,
         };
         assert_eq!(action.to_string(), "ok:42:202611031700:8:1");
         assert_eq!(Action::Abort.to_string(), "x");
+        assert_eq!(
+            Action::PickStudent {
+                who: Who::Group(12)
+            }
+            .to_string(),
+            "st:g12"
+        );
+    }
+
+    #[test]
+    fn who_round_trips() {
+        assert_eq!(Who::Student(12).to_string(), "12");
+        assert_eq!(Who::Group(12).to_string(), "g12");
+        for who in [
+            Who::Student(0),
+            Who::Student(42),
+            Who::Student(i64::MIN),
+            Who::Group(0),
+            Who::Group(12),
+            Who::Group(i64::MAX),
+            Who::Group(i64::MIN),
+        ] {
+            assert_eq!(who.to_string().parse::<Who>(), Ok(who));
+        }
+    }
+
+    #[test]
+    fn old_student_buttons_still_parse() {
+        assert_eq!(
+            "st:42".parse::<Action>(),
+            Ok(Action::PickStudent {
+                who: Who::Student(42)
+            })
+        );
+        assert_eq!(
+            "ok:42:202611031700:8:1".parse::<Action>(),
+            Ok(Action::ConfirmSeries {
+                who: Who::Student(42),
+                start: dt("2026-11-03 17:00"),
+                weeks: 8,
+                skip_taken: true,
+            })
+        );
+    }
+
+    #[test]
+    fn group_without_number_is_rejected() {
+        for data in [
+            "st:g",
+            "st:G12",
+            "st:gg12",
+            "st:g+1",
+            "st:g 1",
+            "dy:g:20261103",
+            "st:12g",
+        ] {
+            assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
+        }
     }
 
     fn rejected(data: &str) -> ParseActionError {

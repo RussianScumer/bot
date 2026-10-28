@@ -42,10 +42,6 @@ pub struct Lesson {
 }
 
 /// Группа учеников с общими уроками.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "используется в следующих слайсах")
-)]
 #[derive(Debug, Clone, FromRow)]
 pub struct Group {
     pub id: i64,
@@ -56,10 +52,6 @@ pub struct Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Who {
     Student(i64),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "используется в следующих слайсах")
-    )]
     Group(i64),
 }
 

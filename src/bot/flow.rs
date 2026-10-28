@@ -1,4 +1,4 @@
-//! Запись урока кнопками: ученик → день → время → повтор → подтверждение.
+//! Запись урока кнопками: ученик или группа → день → время → повтор → подтверждение.
 //!
 //! Всё состояние диалога лежит в `callback_data` нажатой кнопки, а не в памяти бота,
 //! поэтому кнопки старого сообщения работают и после перезапуска.
@@ -11,7 +11,7 @@ use super::role::Role;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::{Booking, Db, UtcInterval};
-use crate::models::{Student, Who};
+use crate::models::{Group, Student, Who};
 use crate::schedule::{Interval, SeriesCheck, busy_on, check_series, free_slots, weekly_series};
 use crate::{notify, text};
 use anyhow::Result;
@@ -129,22 +129,18 @@ fn reply_or_log(reply: Result<&'static str>, action: Action) -> &'static str {
 async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Result<Screen> {
     match action {
         Action::AddLesson => students_screen(db).await,
-        Action::PickStudent { student_id } => days_screen(config, db, student_id).await,
-        Action::PickDay { student_id, date } => times_screen(config, db, student_id, date).await,
-        Action::PickTime { student_id, start } => {
-            repeat_screen(config, db, student_id, start).await
+        Action::PickStudent { who } => days_screen(config, db, who).await,
+        Action::PickDay { who, date } => times_screen(config, db, who, date).await,
+        Action::PickTime { who, start } => repeat_screen(config, db, who, start).await,
+        Action::PickRepeat { who, start, weeks } => {
+            confirm_screen(config, db, who, start, weeks, None).await
         }
-        Action::PickRepeat {
-            student_id,
-            start,
-            weeks,
-        } => confirm_screen(config, db, student_id, start, weeks, None).await,
         Action::ConfirmSeries {
-            student_id,
+            who,
             start,
             weeks,
             skip_taken,
-        } => save(bot, config, db, student_id, start, weeks, skip_taken).await,
+        } => save(bot, config, db, who, start, weeks, skip_taken).await,
         Action::UndoMove {
             lesson_id,
             back_to,
@@ -230,27 +226,43 @@ async fn edit(
     }
 }
 
-/// Первый экран `/add`.
+/// Первый экран `/add`: активные ученики, затем группы.
 pub async fn students_screen(db: &Db) -> Result<Screen> {
     let students = db.active_students().await?;
-    if students.is_empty() {
+    let groups = db.groups().await?;
+    if students.is_empty() && groups.is_empty() {
         return Ok(Screen::notice(
             "Учеников пока нет. Добавьте ученика: /addstudent",
             None,
         ));
     }
-    let buttons = students
-        .into_iter()
-        .map(|s| button(s.name, Action::PickStudent { student_id: s.id }))
-        .collect();
+    let students = students.into_iter().map(|s| {
+        button(
+            s.name,
+            Action::PickStudent {
+                who: Who::Student(s.id),
+            },
+        )
+    });
+    let groups = groups.into_iter().map(|g| {
+        button(
+            group_title(&g.name),
+            Action::PickStudent {
+                who: Who::Group(g.id),
+            },
+        )
+    });
+    let buttons = students.chain(groups).collect();
     Ok(Screen::new("Кого записать?", menu(buttons, 2, None)))
 }
 
-/// Ближайшие дни, где есть хоть одно свободное время.
-async fn days_screen(config: &Config, db: &Db, student_id: i64) -> Result<Screen> {
-    let Some(student) = active_student(db, student_id).await? else {
-        return Ok(student_gone());
+/// Ближайшие дни, где есть хоть одно свободное время. Это же первый экран записи
+/// урока группы.
+pub async fn days_screen(config: &Config, db: &Db, who: Who) -> Result<Screen> {
+    let Some(target) = target(db, who).await? else {
+        return Ok(gone(who));
     };
+    let title = target.title();
     let now = config.now().naive_local();
     let today = now.date();
     let days: Vec<NaiveDate> = today.iter_days().take(DAYS_AHEAD as usize).collect();
@@ -266,32 +278,28 @@ async fn days_screen(config: &Config, db: &Db, student_id: i64) -> Result<Screen
     let buttons: Vec<_> = days
         .into_iter()
         .filter(|&day| !day_free_slots(config, config.lesson_minutes, day, &busy, now).is_empty())
-        .map(|date| button(text::day_button(date), Action::PickDay { student_id, date }))
+        .map(|date| button(text::day_button(date), Action::PickDay { who, date }))
         .collect();
     if buttons.is_empty() {
         return Ok(Screen::notice(
             format!(
                 "{}: в ближайшие {DAYS_AHEAD} дней свободного времени нет",
-                student.name
+                title
             ),
             back,
         ));
     }
     Ok(Screen::new(
-        format!("{}: выберите день", student.name),
+        format!("{}: выберите день", title),
         menu(buttons, 3, back),
     ))
 }
 
-async fn times_screen(
-    config: &Config,
-    db: &Db,
-    student_id: i64,
-    date: NaiveDate,
-) -> Result<Screen> {
-    let Some(student) = active_student(db, student_id).await? else {
-        return Ok(student_gone());
+async fn times_screen(config: &Config, db: &Db, who: Who, date: NaiveDate) -> Result<Screen> {
+    let Some(target) = target(db, who).await? else {
+        return Ok(gone(who));
     };
+    let title = target.title();
     let now = config.now().naive_local();
     let busy = local_busy(
         config,
@@ -301,45 +309,37 @@ async fn times_screen(
     )
     .await?;
 
-    let back = Some(Action::PickStudent { student_id });
+    let back = Some(Action::PickStudent { who });
     let buttons: Vec<_> = day_free_slots(config, config.lesson_minutes, date, &busy, now)
         .into_iter()
         .map(|slot| {
             let start = date.and_time(slot);
-            button(text::time(start), Action::PickTime { student_id, start })
+            button(text::time(start), Action::PickTime { who, start })
         })
         .collect();
     if buttons.is_empty() {
         return Ok(Screen::notice(
             format!(
                 "{}: на {} свободного времени уже нет",
-                student.name,
+                title,
                 text::date(date)
             ),
             back,
         ));
     }
     Ok(Screen::new(
-        format!(
-            "{}, {}: выберите время",
-            student.name,
-            text::day_button(date)
-        ),
+        format!("{}, {}: выберите время", title, text::day_button(date)),
         menu(buttons, 4, back),
     ))
 }
 
-async fn repeat_screen(
-    config: &Config,
-    db: &Db,
-    student_id: i64,
-    start: NaiveDateTime,
-) -> Result<Screen> {
-    let Some(student) = active_student(db, student_id).await? else {
-        return Ok(student_gone());
+async fn repeat_screen(config: &Config, db: &Db, who: Who, start: NaiveDateTime) -> Result<Screen> {
+    let Some(target) = target(db, who).await? else {
+        return Ok(gone(who));
     };
+    let title = target.title();
     let back = Some(Action::PickDay {
-        student_id,
+        who,
         date: start.date(),
     });
     if start < config.now().naive_local() {
@@ -352,18 +352,11 @@ async fn repeat_screen(
                 1 => "Разово".to_string(),
                 _ => text::count(weeks as usize, ["неделя", "недели", "недель"]),
             };
-            button(
-                label,
-                Action::PickRepeat {
-                    student_id,
-                    start,
-                    weeks,
-                },
-            )
+            button(label, Action::PickRepeat { who, start, weeks })
         })
         .collect();
     Ok(Screen::new(
-        format!("{}, {}. Повторять?", student.name, text::moment(start)),
+        format!("{}, {}. Повторять?", title, text::moment(start)),
         menu(buttons, 2, back),
     ))
 }
@@ -372,16 +365,17 @@ async fn repeat_screen(
 async fn confirm_screen(
     config: &Config,
     db: &Db,
-    student_id: i64,
+    who: Who,
     start: NaiveDateTime,
     weeks: u32,
     warning: Option<&str>,
 ) -> Result<Screen> {
-    let (student, starts, check) = match prepare(config, db, student_id, start, weeks).await? {
+    let (target, starts, check) = match prepare(config, db, who, start, weeks).await? {
         Ok(prepared) => prepared,
         Err(screen) => return Ok(screen),
     };
-    let back = Some(Action::PickTime { student_id, start });
+    let title = target.title();
+    let back = Some(Action::PickTime { who, start });
 
     let mut lines = Vec::new();
     if let Some(warning) = warning {
@@ -389,7 +383,7 @@ async fn confirm_screen(
     }
     lines.push(format!(
         "{}: {}",
-        student.name,
+        title,
         text::lessons_summary(&starts, &[])
     ));
 
@@ -399,7 +393,7 @@ async fn confirm_screen(
         buttons.push(button(
             "Создать",
             Action::ConfirmSeries {
-                student_id,
+                who,
                 start,
                 weeks,
                 skip_taken: false,
@@ -413,7 +407,7 @@ async fn confirm_screen(
         buttons.push(button(
             "Создать только свободные",
             Action::ConfirmSeries {
-                student_id,
+                who,
                 start,
                 weeks,
                 skip_taken: true,
@@ -423,50 +417,60 @@ async fn confirm_screen(
     Ok(Screen::new(lines.join("\n"), menu(buttons, 1, back)))
 }
 
-/// Сохраняет уроки и уведомляет ученика. Всё проверяется заново: кнопка могла
+/// Сохраняет уроки и уведомляет ученика; участникам группы ничего не шлёт. Всё проверяется заново: кнопка могла
 /// пролежать долго, а её данные мог подделать клиент.
 async fn save(
     bot: &Bot,
     config: &Config,
     db: &Db,
-    student_id: i64,
+    who: Who,
     start: NaiveDateTime,
     weeks: u32,
     skip_taken: bool,
 ) -> Result<Screen> {
-    let (student, _, check) = match prepare(config, db, student_id, start, weeks).await? {
+    let (target, _, check) = match prepare(config, db, who, start, weeks).await? {
         Ok(prepared) => prepared,
         Err(screen) => return Ok(screen),
     };
     let changed = "Пока вы выбирали, часть времени заняли";
     if check.free.is_empty() || (!check.taken.is_empty() && !skip_taken) {
-        return confirm_screen(config, db, student_id, start, weeks, Some(changed)).await;
+        return confirm_screen(config, db, who, start, weeks, Some(changed)).await;
     }
 
     let Some(lessons) = to_utc_lessons(config, &check.free) else {
-        let back = Some(Action::PickTime { student_id, start });
+        let back = Some(Action::PickTime { who, start });
         return Ok(Screen::notice(
             "Такого времени нет из-за перевода часов",
             back,
         ));
     };
-    match db.add_lessons(Who::Student(student.id), &lessons).await? {
-        Booking::Conflicts(_) => {
-            confirm_screen(config, db, student_id, start, weeks, Some(changed)).await
-        }
+    match db.add_lessons(who, &lessons).await? {
+        Booking::Conflicts(_) => confirm_screen(config, db, who, start, weeks, Some(changed)).await,
         Booking::Added(lessons) => {
             let summary = text::lessons_summary(&check.free, &check.taken);
-            let notice = match check.free.len() {
-                1 => format!("Вам назначен урок: {summary}"),
-                _ => format!("Вам назначены уроки: {summary}"),
+            let title = target.title();
+            let one = check.free.len() == 1;
+            let done = match target {
+                Target::Student(student) => {
+                    let notice = match one {
+                        true => format!("Вам назначен урок: {summary}"),
+                        false => format!("Вам назначены уроки: {summary}"),
+                    };
+                    let mut done = match one {
+                        true => format!("Урок добавлен. {title}: {summary}"),
+                        false => format!("Уроки добавлены. {title}: {summary}"),
+                    };
+                    if !notify::send(bot, student.user_id, notice).await {
+                        done.push_str("\nУченику сообщение не доставлено");
+                    }
+                    done
+                }
+                // В группе пока может никого не быть: участникам скажут, когда их добавят.
+                Target::Group(_) => match one {
+                    true => format!("Занятие добавлено. {title}: {summary}"),
+                    false => format!("Занятия добавлены. {title}: {summary}"),
+                },
             };
-            let mut done = match check.free.len() {
-                1 => format!("Урок добавлен. {}: {summary}", student.name),
-                _ => format!("Уроки добавлены. {}: {summary}", student.name),
-            };
-            if !notify::send(bot, student.user_id, notice).await {
-                done.push_str("\nУченику сообщение не доставлено");
-            }
             // Материалы удобно прикрепить сразу, к первому уроку серии; к остальным —
             // из карточки урока.
             let keyboard = match lessons.first() {
@@ -489,14 +493,14 @@ async fn save(
 async fn prepare(
     config: &Config,
     db: &Db,
-    student_id: i64,
+    who: Who,
     start: NaiveDateTime,
     weeks: u32,
-) -> Result<Result<(Student, Vec<NaiveDateTime>, SeriesCheck), Screen>> {
-    let Some(student) = active_student(db, student_id).await? else {
-        return Ok(Err(student_gone()));
+) -> Result<Result<(Target, Vec<NaiveDateTime>, SeriesCheck), Screen>> {
+    let Some(target) = target(db, who).await? else {
+        return Ok(Err(gone(who)));
     };
-    let back = Some(Action::PickTime { student_id, start });
+    let back = Some(Action::PickTime { who, start });
     if start < config.now().naive_local() {
         return Ok(Err(Screen::notice("Это время уже прошло", back)));
     }
@@ -515,15 +519,48 @@ async fn prepare(
     let lesson = config.lesson();
     let busy = local_busy(config, db, first, last + lesson).await?;
     let check = check_series(starts.iter().copied(), lesson, &busy);
-    Ok(Ok((student, starts, check)))
+    Ok(Ok((target, starts, check)))
 }
 
-async fn active_student(db: &Db, student_id: i64) -> Result<Option<Student>> {
-    Ok(db.student_by_id(student_id).await?.filter(|s| s.active))
+/// Кого записывают: активного ученика или группу.
+enum Target {
+    Student(Student),
+    Group(Group),
 }
 
-fn student_gone() -> Screen {
-    Screen::notice("Ученика нет в списке", Some(Action::AddLesson))
+impl Target {
+    /// Подпись на экранах: имя ученика или `👥 <группа>`.
+    fn title(&self) -> String {
+        match self {
+            Target::Student(student) => student.name.clone(),
+            Target::Group(group) => group_title(&group.name),
+        }
+    }
+}
+
+/// Ученик, если он есть и активен, или группа, если она есть.
+async fn target(db: &Db, who: Who) -> Result<Option<Target>> {
+    Ok(match who {
+        Who::Student(id) => db
+            .student_by_id(id)
+            .await?
+            .filter(|s| s.active)
+            .map(Target::Student),
+        Who::Group(id) => db.group_by_id(id).await?.map(Target::Group),
+    })
+}
+
+/// Подпись группы, как у её уроков.
+pub(super) fn group_title(name: &str) -> String {
+    format!("👥 {name}")
+}
+
+fn gone(who: Who) -> Screen {
+    let text = match who {
+        Who::Student(_) => "Ученика нет в списке",
+        Who::Group(_) => "Группы нет в списке",
+    };
+    Screen::notice(text, Some(Action::AddLesson))
 }
 
 /// Свободные начала уроков длиной `lesson_minutes` в день `day` по местному времени репетитора.
@@ -600,4 +637,84 @@ pub(super) fn to_utc(config: &Config, local: Interval<NaiveDateTime>) -> Option<
         Some(at.with_timezone(&Utc))
     };
     Some(Interval::new(utc(local.start)?, utc(local.end)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::User;
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-flow-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    async fn student(db: &Db, id: i64, name: &str) -> Student {
+        db.upsert_user(&User {
+            id,
+            username: None,
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(id, name, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn students_screen_lists_students_then_groups() {
+        let (db, path) = open("screen").await;
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        db.deactivate_student(petr.user_id).await.unwrap();
+        let group = db.upsert_group("Python").await.unwrap();
+
+        let screen = students_screen(&db).await.unwrap();
+        let buttons: Vec<(String, String)> = screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => (b.text.clone(), data.clone()),
+                other => panic!("не кнопка с данными: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            buttons,
+            [
+                ("Иван".to_string(), format!("st:{}", ivan.id)),
+                ("👥 Python".to_string(), format!("st:g{}", group.id)),
+                ("Выйти".to_string(), "x".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn target_finds_active_student_or_group() {
+        let (db, path) = open("target").await;
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        db.deactivate_student(petr.user_id).await.unwrap();
+        let group = db.upsert_group("Python").await.unwrap();
+
+        let found = target(&db, Who::Student(ivan.id)).await.unwrap().unwrap();
+        assert_eq!(found.title(), "Иван");
+        assert!(target(&db, Who::Student(petr.id)).await.unwrap().is_none());
+        let found = target(&db, Who::Group(group.id)).await.unwrap().unwrap();
+        assert_eq!(found.title(), "👥 Python");
+        assert!(
+            target(&db, Who::Group(group.id + 1000))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
