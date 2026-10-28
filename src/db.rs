@@ -686,6 +686,7 @@ impl Db {
         Ok(group)
     }
 
+    /// Группа по id, если она есть.
     pub async fn group_by_id(&self, id: i64) -> Result<Option<Group>> {
         let group = sqlx::query_as::<_, Group>("SELECT id, name FROM groups WHERE id = ?")
             .bind(id)
@@ -1167,7 +1168,7 @@ mod tests {
             .await
             .unwrap();
         let mut students = Vec::new();
-        for (id, name) in [(1, "Иван"), (2, "Мария"), (3, "Пётр")] {
+        for (id, name) in [(1, "Мария"), (2, "Иван"), (3, "Пётр")] {
             db.upsert_user(&user(id, None, name)).await.unwrap();
             students.push(db.add_student(id, name, None).await.unwrap());
         }
@@ -1195,7 +1196,7 @@ mod tests {
         };
         assert_eq!(l[0].group_id, Some(g.id));
         assert_eq!(l[0].student_id, None);
-        assert_eq!(db.lesson_recipients(l[0].id).await.unwrap(), [1, 2]);
+        assert_eq!(db.lesson_recipients(l[0].id).await.unwrap(), [2, 1]);
 
         assert!(matches!(
             db.add_lessons(Who::Student(students[1].id), &[at(12, 13)]).await.unwrap(),
@@ -1207,7 +1208,7 @@ mod tests {
         ));
 
         db.cancel_lesson(l[0].id).await.unwrap();
-        assert_eq!(db.lesson_recipients(l[0].id).await.unwrap(), [1, 2]);
+        assert_eq!(db.lesson_recipients(l[0].id).await.unwrap(), [2, 1]);
 
         db.deactivate_student(1).await.unwrap();
         assert!(db.lesson_recipients(one[0].id).await.unwrap().is_empty());
