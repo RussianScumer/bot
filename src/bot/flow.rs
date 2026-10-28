@@ -3,6 +3,7 @@
 //! Всё состояние диалога лежит в `callback_data` нажатой кнопки, а не в памяти бота,
 //! поэтому кнопки старого сообщения работают и после перезапуска.
 
+use super::groups;
 use super::keyboards::{button, menu, none};
 use super::lessons;
 use super::materials;
@@ -187,6 +188,11 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::ClearMaterials { lesson_id } => materials::clear(config, db, lesson_id).await,
         // Обрабатывается в `on_callback` без смены экрана.
         Action::ShowMaterials { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        Action::GroupMembers { group_id } => groups::members_screen(config, db, group_id).await,
+        Action::ToggleMember {
+            group_id,
+            student_id,
+        } => groups::toggle(bot, config, db, group_id, student_id).await,
         Action::Abort => Ok(Screen::new("Ничего не изменено", none())),
     }
 }
@@ -450,6 +456,10 @@ async fn save(
             let summary = text::lessons_summary(&check.free, &check.taken);
             let title = target.title();
             let one = check.free.len() == 1;
+            let group_id = match &target {
+                Target::Group(group) => Some(group.id),
+                Target::Student(_) => None,
+            };
             let done = match target {
                 Target::Student(student) => {
                     let notice = match one {
@@ -471,17 +481,25 @@ async fn save(
                     false => format!("Занятия добавлены. {title}: {summary}"),
                 },
             };
+            // Группу репетитор наполняет сразу после создания её уроков.
+            let mut rows = Vec::new();
+            if let Some(group_id) = group_id {
+                rows.push(vec![button(
+                    "👥 Состав группы",
+                    Action::GroupMembers { group_id },
+                )]);
+            }
             // Материалы удобно прикрепить сразу, к первому уроку серии; к остальным —
             // из карточки урока.
-            let keyboard = match lessons.first() {
-                Some(first) => InlineKeyboardMarkup::new([vec![button(
+            if let Some(first) = lessons.first() {
+                rows.push(vec![button(
                     "📎 Материалы к первому уроку",
                     Action::AttachMaterials {
                         lesson_id: first.id,
                     },
-                )]]),
-                None => none(),
-            };
+                )]);
+            }
+            let keyboard = InlineKeyboardMarkup::new(rows);
             Ok(Screen::new(done, keyboard))
         }
     }

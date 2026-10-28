@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod flow;
+pub mod groups;
 pub mod keyboards;
 pub mod lessons;
 pub mod materials;

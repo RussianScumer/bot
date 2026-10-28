@@ -106,6 +106,10 @@ pub enum Action {
     ClearMaterials { lesson_id: i64 },
     /// Материалы: прислать их сейчас нажавшему (репетитору или ученику урока).
     ShowMaterials { lesson_id: i64 },
+    /// Группа: состав с галочками.
+    GroupMembers { group_id: i64 },
+    /// Группа: добавить ученика или убрать его из группы.
+    ToggleMember { group_id: i64, student_id: i64 },
     /// Бросить текущий диалог.
     Abort,
 }
@@ -252,6 +256,11 @@ impl fmt::Display for Action {
             Action::MaterialsDone { lesson_id } => write!(f, "mf:{lesson_id}"),
             Action::ClearMaterials { lesson_id } => write!(f, "mz:{lesson_id}"),
             Action::ShowMaterials { lesson_id } => write!(f, "mw:{lesson_id}"),
+            Action::GroupMembers { group_id } => write!(f, "gm:{group_id}"),
+            Action::ToggleMember {
+                group_id,
+                student_id,
+            } => write!(f, "tg:{group_id}:{student_id}"),
             Action::Abort => write!(f, "x"),
         }
     }
@@ -345,6 +354,13 @@ impl FromStr for Action {
             ["mw", id] => Action::ShowMaterials {
                 lesson_id: number(id)?,
             },
+            ["gm", id] => Action::GroupMembers {
+                group_id: number(id)?,
+            },
+            ["tg", group, student] => Action::ToggleMember {
+                group_id: number(group)?,
+                student_id: number(student)?,
+            },
             ["x"] => Action::Abort,
             [prefix, ..] if PREFIXES.contains(prefix) => {
                 return Err(ParseActionError::WrongFieldCount);
@@ -356,9 +372,9 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 22] = [
+const PREFIXES: [&str; 24] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "un", "wk",
-    "nc", "am", "mf", "mz", "mw", "x",
+    "nc", "am", "mf", "mz", "mw", "gm", "tg", "x",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -518,6 +534,11 @@ mod tests {
             Action::ShowMaterials {
                 lesson_id: i64::MIN,
             },
+            Action::GroupMembers { group_id: 12 },
+            Action::ToggleMember {
+                group_id: 12,
+                student_id: 42,
+            },
             Action::Abort,
             // Самая длинная строка: максимальные по длине числа.
             Action::ConfirmSeries {
@@ -554,6 +575,11 @@ mod tests {
                     time: NaiveTime::from_hms_opt(23, 59, 0).unwrap(),
                 },
                 series_id: Some(i64::MIN),
+            },
+            Action::GroupMembers { group_id: i64::MIN },
+            Action::ToggleMember {
+                group_id: i64::MIN,
+                student_id: i64::MIN,
             },
         ]
     }
@@ -637,6 +663,25 @@ mod tests {
             "dy:g:20261103",
             "st:12g",
         ] {
+            assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
+        }
+    }
+
+    #[test]
+    fn group_actions_are_checked() {
+        assert_eq!(Action::GroupMembers { group_id: 3 }.to_string(), "gm:3");
+        assert_eq!(
+            Action::ToggleMember {
+                group_id: 3,
+                student_id: 42
+            }
+            .to_string(),
+            "tg:3:42"
+        );
+        for data in ["gm", "tg:3", "tg:3:42:1"] {
+            assert_eq!(rejected(data), ParseActionError::WrongFieldCount, "{data}");
+        }
+        for data in ["gm:g3", "tg:3:x"] {
             assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
         }
     }

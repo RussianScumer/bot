@@ -3,7 +3,7 @@ use super::{flow, keyboards, lessons};
 use crate::config::Config;
 use crate::db::Db;
 use crate::invite::{self, InviteError};
-use crate::models::{Student, User};
+use crate::models::{Student, User, Who};
 use crate::notify;
 use crate::schedule::week_start;
 use crate::text;
@@ -20,6 +20,8 @@ pub enum Command {
     Help,
     /// Добавить урок
     Add,
+    /// Создать группу и записать её на занятие: название
+    AddGroup(String),
     /// Расписание на неделю
     Week,
     /// Расписание на сегодня
@@ -42,6 +44,7 @@ impl Command {
         matches!(
             self,
             Command::Add
+                | Command::AddGroup(_)
                 | Command::Week
                 | Command::AddStudent(_)
                 | Command::Students
@@ -96,6 +99,17 @@ pub fn parse_add_student(args: &str) -> Result<(StudentRef<'_>, Option<&str>), &
 pub fn parse_del_student(args: &str) -> Result<StudentRef<'_>, &'static str> {
     const USAGE: &str = "Использование: /delstudent @username или /delstudent <id>";
     parse_student_ref(args.trim()).ok_or(USAGE)
+}
+
+/// Разбирает аргумент `/addgroup <название>`: название без пробелов по краям.
+pub fn parse_add_group(args: &str) -> Result<&str, &'static str> {
+    const USAGE: &str = "Использование: /addgroup <название>";
+    let name = args.trim();
+    if name.is_empty() {
+        Err(USAGE)
+    } else {
+        Ok(name)
+    }
 }
 
 fn parse_student_ref(who: &str) -> Option<StudentRef<'_>> {
@@ -194,6 +208,12 @@ pub async fn answer(
                 .reply_markup(screen.keyboard)
                 .await?;
         }
+        Command::AddGroup(args) => {
+            let screen = add_group(&config, &db, &args).await;
+            bot.send_message(msg.chat.id, screen.text)
+                .reply_markup(screen.keyboard)
+                .await?;
+        }
         Command::AddStudent(args) => {
             // Команда только для репетитора, так что отправитель и есть репетитор.
             let tutor = msg.from.as_ref().map(|user| user.full_name());
@@ -230,6 +250,30 @@ pub async fn answer(
         }
     }
     Ok(())
+}
+
+/// Выполняет /addgroup: находит или создаёт группу и показывает первый экран записи.
+async fn add_group(config: &Config, db: &Db, args: &str) -> flow::Screen {
+    let name = match parse_add_group(args) {
+        Ok(name) => name,
+        Err(usage) => return flow::Screen::new(usage, keyboards::none()),
+    };
+    let group = match db.upsert_group(name).await {
+        Ok(group) => group,
+        Err(err) => {
+            log::error!("Не удалось создать группу {name}: {err:#}");
+            return flow::Screen::new("Не удалось создать группу", keyboards::none());
+        }
+    };
+    flow::days_screen(config, db, Who::Group(group.id))
+        .await
+        .unwrap_or_else(|err| {
+            log::error!(
+                "Не удалось получить свободное время для группы {}: {err:#}",
+                group.id
+            );
+            flow::Screen::new("Не удалось получить свободное время", keyboards::none())
+        })
 }
 
 /// Выполняет /my: уроки ученика, репетитору — оставшиеся на сегодня.
@@ -501,6 +545,14 @@ mod tests {
         assert_eq!(parse_del_student("42"), Ok(StudentRef::Id(42)));
         assert!(parse_del_student("").is_err());
         assert!(parse_del_student("@ivan Иван").is_err());
+    }
+
+    #[test]
+    fn parse_add_group_args() {
+        assert_eq!(parse_add_group("  Python  "), Ok("Python"));
+        assert_eq!(parse_add_group("Английский B1"), Ok("Английский B1"));
+        assert!(parse_add_group("").is_err());
+        assert!(parse_add_group("   ").is_err());
     }
 
     #[test]

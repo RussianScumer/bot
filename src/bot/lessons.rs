@@ -6,6 +6,7 @@
 //! пролежать долго, и урок за это время могли отменить или он мог пройти.
 
 use super::flow::Screen;
+use super::groups;
 use super::keyboards::{button, none};
 use crate::callback::Action;
 use crate::config::Config;
@@ -124,7 +125,7 @@ pub async fn today_screen(config: &Config, db: &Db) -> Result<Screen> {
     ))
 }
 
-/// Карточка урока: кто, когда, серия или разовый, и что с ним можно сделать.
+/// Карточка урока: кто (у группы и участники), когда, серия или разовый, и что с ним можно сделать.
 pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
     let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok(lesson_gone());
@@ -142,6 +143,14 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
             None => "Разовый урок".to_string(),
         },
     ];
+
+    if let Some(group_id) = lesson.group_id {
+        let names = groups::member_names(db, group_id).await?;
+        lines.push(match names.is_empty() {
+            true => "Участников пока нет".to_string(),
+            false => format!("Участники: {}", names.join(", ")),
+        });
+    }
 
     let materials = db.material_count(lesson.id).await?;
     if materials > 0 {
@@ -183,6 +192,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
                 )]);
             }
         }
+    }
+    // Вне `locked` намеренно: состав относится к будущим урокам группы, что бы ни было с этим.
+    if let Some(group_id) = lesson.group_id {
+        rows.push(vec![button("👥 Состав", Action::GroupMembers { group_id })]);
     }
     rows.push(vec![to_week(config, &lesson)]);
     Ok(Screen::new(
