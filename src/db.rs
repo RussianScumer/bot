@@ -1300,6 +1300,38 @@ mod tests {
         let titles: Vec<_> = week.iter().map(|l| l.title.as_str()).collect();
         assert_eq!(titles, ["Иван", "👥 Python"]);
 
+        let Booking::Added(gseries) = db
+            .add_lessons(Who::Group(g.id), &[at(16, 17), at(18, 19)])
+            .await
+            .unwrap()
+        else {
+            panic!("ожидалась запись");
+        };
+        let sid = gseries[0].series_id.unwrap();
+        let from_second = db.series_lessons_from(sid, at(18, 19).start).await.unwrap();
+        assert_eq!(from_second.len(), 1);
+        assert_eq!(from_second[0].id, gseries[1].id);
+        let all = db.series_lessons_from(sid, at(16, 17).start).await.unwrap();
+        assert_eq!(all.len(), 2);
+        for l in &all {
+            assert_eq!(l.title, "👥 Python");
+            assert_eq!(l.group_id, Some(g.id));
+            assert_eq!(l.student_id, None);
+        }
+        let Booking::Added(sseries) = db
+            .add_lessons(Who::Student(ivan.id), &[at(20, 21), at(22, 23)])
+            .await
+            .unwrap()
+        else {
+            panic!("ожидалась запись");
+        };
+        let sl = db
+            .series_lessons_from(sseries[0].series_id.unwrap(), at(20, 21).start)
+            .await
+            .unwrap();
+        assert_eq!(sl.len(), 2);
+        assert!(sl.iter().all(|l| l.title == "Иван" && l.group_id.is_none()));
+
         db.deactivate_student(1).await.unwrap();
         let upcoming = db
             .upcoming_lessons(at(9, 10).start, at(12, 13).start)
