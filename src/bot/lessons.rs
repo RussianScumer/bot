@@ -61,17 +61,13 @@ pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<
             } else {
                 ""
             };
-            lines.push(format!(
-                "{} {}{series}",
-                text::time(start),
-                lesson.student_name
-            ));
+            lines.push(format!("{} {}{series}", text::time(start), lesson.title));
             rows.push(vec![button(
                 format!(
                     "{} {} {}",
                     text::day_button(start.date()),
                     text::time(start),
-                    lesson.student_name
+                    lesson.title
                 ),
                 Action::OpenLesson {
                     lesson_id: lesson.id,
@@ -114,9 +110,9 @@ pub async fn today_screen(config: &Config, db: &Db) -> Result<Screen> {
     let mut rows = Vec::new();
     for lesson in &lessons {
         let start = config.local(lesson.starts_at);
-        lines.push(format!("{} {}", text::time(start), lesson.student_name));
+        lines.push(format!("{} {}", text::time(start), lesson.title));
         rows.push(vec![button(
-            format!("{} {}", text::time(start), lesson.student_name),
+            format!("{} {}", text::time(start), lesson.title),
             Action::OpenLesson {
                 lesson_id: lesson.id,
             },
@@ -135,7 +131,7 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     };
     let start = config.local(lesson.starts_at);
     let mut lines = vec![
-        lesson.student_name.clone(),
+        lesson.title.clone(),
         format!(
             "{}–{}",
             text::moment(start),
@@ -212,17 +208,13 @@ pub async fn ask_cancel_screen(
     let question = if whole_series && lesson.series_id.is_some() {
         format!(
             "Отменить серию? {}: {} в {}, все уроки начиная с {}",
-            lesson.student_name,
+            lesson.title,
             text::every_weekday(start.date().weekday()),
             text::time(start),
             text::date(start.date())
         )
     } else {
-        format!(
-            "Отменить урок? {}, {}",
-            lesson.student_name,
-            text::moment(start)
-        )
+        format!("Отменить урок? {}, {}", lesson.title, text::moment(start))
     };
     let keyboard = InlineKeyboardMarkup::new([
         vec![button(
@@ -237,7 +229,7 @@ pub async fn ask_cancel_screen(
     Ok(Screen::new(question, keyboard))
 }
 
-/// Отменяет урок или все следующие уроки серии и уведомляет ученика.
+/// Отменяет урок или все следующие уроки серии и уведомляет учеников урока.
 pub async fn cancel(
     bot: &Bot,
     config: &Config,
@@ -269,8 +261,9 @@ pub async fn cancel(
         1 => ("Урок отменён", format!("Урок отменён: {summary}")),
         _ => ("Уроки отменены", format!("Уроки отменены: {summary}")),
     };
-    let mut done = format!("{done}. {}: {summary}", lesson.student_name);
-    if !notify::send(bot, lesson.user_id, notice).await {
+    let mut done = format!("{done}. {}: {summary}", lesson.title);
+    let recipients = db.lesson_recipients(lesson.id).await?;
+    if !notify::send_all(bot, &recipients, &notice).await {
         done.push_str("\nУченику сообщение не доставлено");
     }
     let keyboard = InlineKeyboardMarkup::new([vec![to_week(config, &lesson)]]);
@@ -288,7 +281,11 @@ pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Sc
     let mut rows = Vec::new();
     for lesson in lessons.iter().take(MY_LESSONS) {
         let start = config.local(lesson.starts_at);
-        lines.push(text::moment(start));
+        lines.push(if lesson.group_id.is_some() {
+            format!("{} {}", text::moment(start), lesson.title)
+        } else {
+            text::moment(start)
+        });
         let lesson_id = lesson.id;
         let day = format!("{} {}", text::day_button(start.date()), text::time(start));
         let mut row = vec![button(
@@ -322,21 +319,28 @@ pub async fn cant_come(
     lesson_id: i64,
 ) -> Result<&'static str> {
     // Чужой урок для ученика выглядит так же, как несуществующий.
-    let lesson = db
-        .lesson(lesson_id)
+    if !db
+        .lesson_recipients(lesson_id)
         .await?
-        .filter(|l| l.student_id == student.id);
-    let Some(lesson) = lesson else {
+        .contains(&student.user_id)
+    {
+        return Ok("Урок не найден");
+    }
+    let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok("Урок не найден");
     };
     if locked(config, &lesson).is_some() {
         return Ok("Этот урок уже прошёл или отменён");
     }
-    let text = format!(
-        "{} не сможет прийти: {}",
-        student.name,
-        text::moment(config.local(lesson.starts_at))
-    );
+    let moment = text::moment(config.local(lesson.starts_at));
+    let text = if lesson.group_id.is_some() {
+        format!(
+            "{} ({}) не сможет прийти: {moment}",
+            student.name, lesson.title
+        )
+    } else {
+        format!("{} не сможет прийти: {moment}", student.name)
+    };
     let keyboard = InlineKeyboardMarkup::new([vec![button(
         "Открыть урок",
         Action::OpenLesson { lesson_id },

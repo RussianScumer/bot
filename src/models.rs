@@ -68,14 +68,13 @@ pub enum Who {
 pub struct UpcomingLesson {
     pub lesson_id: i64,
     pub starts_at: DateTime<Utc>,
-    /// Telegram id ученика: в личном чате это и id чата.
-    pub user_id: i64,
-    pub student_name: String,
+    /// Имя ученика или `👥 <группа>` у группового урока.
+    pub title: String,
     /// Самое близкое к уроку уже отправленное напоминание, в минутах до начала.
     pub sent_min: Option<i64>,
 }
 
-/// Урок вместе с учеником: для недели репетитора, карточки урока и `/my`.
+/// Урок с подписью: для недели репетитора, карточки урока и `/my`.
 #[derive(Debug, Clone, FromRow)]
 pub struct LessonDetails {
     pub id: i64,
@@ -83,10 +82,16 @@ pub struct LessonDetails {
     pub ends_at: DateTime<Utc>,
     pub series_id: Option<i64>,
     pub status: LessonStatus,
-    pub student_id: i64,
-    pub student_name: String,
-    /// Telegram id ученика: в личном чате это и id чата.
-    pub user_id: i64,
+    /// Ученик урока; `None` у группового.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "используется в следующих слайсах")
+    )]
+    pub student_id: Option<i64>,
+    /// Группа урока; `None` у урока ученика.
+    pub group_id: Option<i64>,
+    /// Имя ученика или `👥 <группа>` у группового урока.
+    pub title: String,
 }
 
 /// Приглашение по ссылке `t.me/<бот>?start=<token>`.

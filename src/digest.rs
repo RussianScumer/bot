@@ -72,11 +72,11 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<
         let materials = db.material_count(lesson.id).await?;
         items.push(DigestItem {
             start,
-            student: &lesson.student_name,
+            student: &lesson.title,
             materials,
         });
         rows.push(vec![button(
-            format!("{} {}", text::time(start), lesson.student_name),
+            format!("{} {}", text::time(start), lesson.title),
             Action::OpenLesson {
                 lesson_id: lesson.id,
             },

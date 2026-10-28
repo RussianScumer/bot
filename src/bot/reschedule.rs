@@ -123,7 +123,7 @@ pub async fn start_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<Sc
     Ok(Screen::new(
         format!(
             "{}, {}. Перенести только этот урок или этот и все следующие уроки серии?",
-            target.lesson.student_name,
+            target.lesson.title,
             text::moment(target.start(config))
         ),
         menu(buttons, 1, Some(Action::OpenLesson { lesson_id })),
@@ -177,14 +177,14 @@ pub async fn days_screen(
         return Ok(Screen::notice(
             format!(
                 "{}: в ближайшие {DAYS_AHEAD} дней свободного времени нет",
-                lesson.student_name
+                lesson.title
             ),
             back,
         ));
     }
     let mut question = format!(
         "{}, {}. На какой день перенести?",
-        lesson.student_name,
+        lesson.title,
         text::moment(target.start(config))
     );
     if target.whole_series {
@@ -235,7 +235,7 @@ pub async fn times_screen(
     Ok(Screen::new(
         format!(
             "{}, {} → {}: выберите время",
-            target.lesson.student_name,
+            target.lesson.title,
             text::short_moment(target.start(config)),
             text::day_button(date)
         ),
@@ -271,14 +271,14 @@ pub async fn confirm_screen(
     lines.push(if target.whole_series && moves.len() > 1 {
         format!(
             "{}: {} {}",
-            target.lesson.student_name,
+            target.lesson.title,
             text::count(moves.len(), ["урок", "урока", "уроков"]),
             text::series_move(first.from.start, first.to.start, &[])
         )
     } else {
         format!(
             "{}: {}",
-            target.lesson.student_name,
+            target.lesson.title,
             text::lesson_move(first.from.start, first.to.start)
         )
     });
@@ -354,7 +354,7 @@ pub async fn save(
             // если его новое время было занято, а от первого перенесённого `target`
             // при отмене найдёт ровно перенесённые уроки серии.
             let first = check.free[0];
-            let name = &target.lesson.student_name;
+            let name = &target.lesson.title;
             let (mut done, notice) = if target.whole_series && target.lessons.len() > 1 {
                 let skipped: Vec<_> = check.taken.iter().map(|m| m.from.start).collect();
                 let summary = text::series_move(first.from.start, first.to.start, &skipped);
@@ -369,7 +369,8 @@ pub async fn save(
                     format!("Урок перенесён: {summary}"),
                 )
             };
-            if !notify::send(bot, target.lesson.user_id, notice).await {
+            let recipients = db.lesson_recipients(target.lesson.id).await?;
+            if !notify::send_all(bot, &recipients, &notice).await {
                 done.push_str("\nУченику сообщение не доставлено");
             }
             let until = config.now().naive_local() + TimeDelta::minutes(UNDO_MINUTES);
@@ -444,7 +445,7 @@ pub async fn undo(
         Moving::Stale => Ok(back_to_lesson("Урок уже перенесён или отменён", lesson_id)),
         Moving::Moved => {
             let first = check.free[0];
-            let name = &target.lesson.student_name;
+            let name = &target.lesson.title;
             let summary = if target.whole_series && target.lessons.len() > 1 {
                 format!(
                     "занятия снова {} в {}, начиная с {}",
@@ -456,12 +457,8 @@ pub async fn undo(
                 text::lesson_move(first.from.start, first.to.start)
             };
             let mut done = format!("Перенос отменён. {name}: {summary}");
-            if !notify::send(
-                bot,
-                target.lesson.user_id,
-                format!("Перенос отменён: {summary}"),
-            )
-            .await
+            let recipients = db.lesson_recipients(lesson_id).await?;
+            if !notify::send_all(bot, &recipients, &format!("Перенос отменён: {summary}")).await
             {
                 done.push_str("\nУченику сообщение не доставлено");
             }

@@ -19,6 +19,16 @@ pub async fn send(bot: &Bot, user_id: i64, text: impl Into<String>) -> bool {
     }
 }
 
+/// Как `send`, но одно сообщение нескольким пользователям по очереди. `true`, если
+/// дошло всем; пустой список — тоже `true`.
+pub async fn send_all(bot: &Bot, user_ids: &[i64], text: &str) -> bool {
+    let mut delivered = true;
+    for &user_id in user_ids {
+        delivered &= send(bot, user_id, text).await;
+    }
+    delivered
+}
+
 /// Как `send`, но с кнопками под сообщением.
 pub async fn send_with(
     bot: &Bot,

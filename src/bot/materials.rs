@@ -45,7 +45,7 @@ pub async fn attach_screen(
     }
     lines.push(format!(
         "📎 Материалы к уроку: {}, {}",
-        lesson.student_name,
+        lesson.title,
         text::moment(config.local(lesson.starts_at))
     ));
     lines.push(
@@ -76,7 +76,7 @@ pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
     attach_screen(config, db, lesson_id, Some(&format!("Удалено: {notice}"))).await
 }
 
-/// Присылает материалы урока репетитору или его ученику (`student`).
+/// Присылает материалы урока репетитору или ученику урока (`student`).
 /// Возвращает подсказку для нажавшего.
 pub async fn show(
     bot: &Bot,
@@ -86,11 +86,15 @@ pub async fn show(
     lesson_id: i64,
 ) -> Result<&'static str> {
     // Чужой урок для ученика выглядит так же, как несуществующий.
-    let lesson = db
-        .lesson(lesson_id)
-        .await?
-        .filter(|l| student.is_none_or(|s| s.id == l.student_id));
-    if lesson.is_none() {
+    if db.lesson(lesson_id).await?.is_none() {
+        return Ok("Урок не найден");
+    }
+    if let Some(student) = student
+        && !db
+            .lesson_recipients(lesson_id)
+            .await?
+            .contains(&student.user_id)
+    {
         return Ok("Урок не найден");
     }
     let materials = db.materials(lesson_id).await?;
@@ -162,7 +166,7 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
     Ok(Some(Screen::new(
         format!(
             "📎 Добавлено к уроку {}, {}. Всего: {count}",
-            lesson.student_name,
+            lesson.title,
             text::moment(config.local(lesson.starts_at))
         ),
         keyboard(lesson_id, count),

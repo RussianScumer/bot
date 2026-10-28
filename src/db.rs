@@ -329,18 +329,21 @@ impl Db {
         Ok(Booking::Added(added))
     }
 
-    /// Активные уроки активных учеников, начинающиеся в `(from, to]`.
+    /// Активные уроки, начинающиеся в `(from, to]`: уроки активных учеников и все групповые.
     pub async fn upcoming_lessons(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<UpcomingLesson>> {
         let lessons = sqlx::query_as::<_, UpcomingLesson>(
-            "SELECT l.id AS lesson_id, l.starts_at, s.user_id, s.name AS student_name,
+            "SELECT l.id AS lesson_id, l.starts_at,
+                    COALESCE(s.name, '👥 ' || g.name) AS title,
                     (SELECT MIN(r.minutes_before) FROM reminders_sent r
                      WHERE r.lesson_id = l.id) AS sent_min
-             FROM lessons l JOIN students s ON s.id = l.student_id
-             WHERE l.status = 'active' AND s.active = 1
+             FROM lessons l
+             LEFT JOIN students s ON s.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status = 'active' AND (s.active = 1 OR l.group_id IS NOT NULL)
                AND ? < l.starts_at AND l.starts_at <= ?
              ORDER BY l.starts_at",
         )
@@ -360,8 +363,10 @@ impl Db {
     ) -> Result<Vec<LessonDetails>> {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, s.name AS student_name, s.user_id
-             FROM lessons l JOIN students s ON s.id = l.student_id
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+             FROM lessons l
+             LEFT JOIN students s ON s.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
              WHERE l.status = 'active' AND ? <= l.starts_at AND l.starts_at < ?
              ORDER BY l.starts_at",
         )
@@ -372,7 +377,8 @@ impl Db {
         Ok(lessons)
     }
 
-    /// Активные уроки ученика, которые начинаются не раньше `from`, по времени начала.
+    /// Активные уроки ученика и групп, где он участник, которые начинаются не раньше `from`,
+    /// по времени начала.
     pub async fn student_lessons_from(
         &self,
         student_id: i64,
@@ -380,13 +386,19 @@ impl Db {
     ) -> Result<Vec<LessonDetails>> {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, s.name AS student_name, s.user_id
-             FROM lessons l JOIN students s ON s.id = l.student_id
-             WHERE l.status = 'active' AND l.student_id = ? AND ? <= l.starts_at
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+             FROM lessons l
+             LEFT JOIN students s ON s.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status = 'active' AND ? <= l.starts_at
+               AND (l.student_id = ?
+                    OR l.group_id IN (SELECT m.group_id FROM group_members m
+                                      WHERE m.student_id = ?))
              ORDER BY l.starts_at",
         )
-        .bind(student_id)
         .bind(from)
+        .bind(student_id)
+        .bind(student_id)
         .fetch_all(&self.pool)
         .await?;
         Ok(lessons)
@@ -396,8 +408,10 @@ impl Db {
     pub async fn lesson(&self, id: i64) -> Result<Option<LessonDetails>> {
         let lesson = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, s.name AS student_name, s.user_id
-             FROM lessons l JOIN students s ON s.id = l.student_id
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+             FROM lessons l
+             LEFT JOIN students s ON s.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
              WHERE l.id = ?",
         )
         .bind(id)
@@ -446,8 +460,10 @@ impl Db {
     ) -> Result<Vec<LessonDetails>> {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, s.name AS student_name, s.user_id
-             FROM lessons l JOIN students s ON s.id = l.student_id
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+             FROM lessons l
+             LEFT JOIN students s ON s.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
              WHERE l.status = 'active' AND l.series_id = ? AND ? <= l.starts_at
              ORDER BY l.starts_at",
         )
@@ -1087,7 +1103,7 @@ mod tests {
         );
         let l = db.lesson(7).await.unwrap().unwrap();
         assert_eq!(l.starts_at, at(10, 11).start);
-        assert_eq!(l.student_name, "Иван");
+        assert_eq!(l.title, "Иван");
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reminders_sent WHERE lesson_id = 7")
             .fetch_one(&db.pool)
             .await
@@ -1226,6 +1242,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_lessons_in_reads() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-group-reads-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let mut students = Vec::new();
+        for (id, name) in [(1, "Иван"), (2, "Мария")] {
+            db.upsert_user(&user(id, None, name)).await.unwrap();
+            students.push(db.add_student(id, name, None).await.unwrap());
+        }
+        let (ivan, maria) = (&students[0], &students[1]);
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+
+        let Booking::Added(own) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("ожидалась запись");
+        };
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(g.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("ожидалась запись");
+        };
+
+        let mine = db
+            .student_lessons_from(ivan.id, at(0, 1).start)
+            .await
+            .unwrap();
+        let titles: Vec<_> = mine.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(titles, ["Иван", "👥 Python"]);
+        let ids: Vec<_> = mine.iter().map(|l| l.id).collect();
+        assert_eq!(ids, [own[0].id, group[0].id]);
+        assert!(
+            db.student_lessons_from(maria.id, at(0, 1).start)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let l = db.lesson(group[0].id).await.unwrap().unwrap();
+        assert_eq!(l.title, "👥 Python");
+        assert_eq!(l.group_id, Some(g.id));
+        assert_eq!(l.student_id, None);
+
+        let week = db
+            .lessons_between(at(9, 10).start, at(14, 15).start)
+            .await
+            .unwrap();
+        let titles: Vec<_> = week.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(titles, ["Иван", "👥 Python"]);
+
+        db.deactivate_student(1).await.unwrap();
+        let upcoming = db
+            .upcoming_lessons(at(9, 10).start, at(12, 13).start)
+            .await
+            .unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].lesson_id, group[0].id);
+        assert_eq!(upcoming[0].title, "👥 Python");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn lessons_booking_and_busy_intervals() {
         let path = std::env::temp_dir().join(format!("bot-test-booking-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -1353,8 +1441,7 @@ mod tests {
             .unwrap();
         assert_eq!(upcoming.len(), 1);
         assert_eq!(upcoming[0].lesson_id, lessons[0].id);
-        assert_eq!(upcoming[0].user_id, 1);
-        assert_eq!(upcoming[0].student_name, "Иван");
+        assert_eq!(upcoming[0].title, "Иван");
         assert_eq!(upcoming[0].sent_min, None);
         assert!(
             db.upcoming_lessons(at(10, 13).start, at(10, 13).end)
@@ -1426,9 +1513,9 @@ mod tests {
             .lessons_between(nov(3).start, nov(10).start)
             .await
             .unwrap();
-        let names: Vec<_> = week.iter().map(|l| l.student_name.as_str()).collect();
+        let names: Vec<_> = week.iter().map(|l| l.title.as_str()).collect();
         assert_eq!(names, ["Иван", "Мария"]);
-        assert_eq!(week[1].user_id, 2);
+        assert_eq!(week[1].student_id, Some(maria.id));
 
         // Уроки ученика: только свои и не раньше `from`.
         let ivan_from_10 = db
@@ -1436,7 +1523,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ivan_from_10.len(), 3);
-        assert!(ivan_from_10.iter().all(|l| l.student_id == ivan.id));
+        assert!(ivan_from_10.iter().all(|l| l.student_id == Some(ivan.id)));
 
         // Разовый урок: отменяется один раз и освобождает время.
         assert!(db.cancel_lesson(one[0].id).await.unwrap());

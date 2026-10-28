@@ -63,13 +63,12 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
         };
         // Каждому своё сообщение: недошедшее одному не мешает другому.
         let student = format!("Напоминание: урок {when}{attached}");
-        if notify::send(bot, lesson.user_id, student).await {
-            notify::send_materials(bot, lesson.user_id, &materials).await;
+        for user_id in db.lesson_recipients(lesson.lesson_id).await? {
+            if notify::send(bot, user_id, student.clone()).await {
+                notify::send_materials(bot, user_id, &materials).await;
+            }
         }
-        let tutor = format!(
-            "Напоминание: {}, урок {when}{attached}",
-            lesson.student_name
-        );
+        let tutor = format!("Напоминание: {}, урок {when}{attached}", lesson.title);
         if notify::send(bot, config.id, tutor).await {
             notify::send_materials(bot, config.id, &materials).await;
         }
