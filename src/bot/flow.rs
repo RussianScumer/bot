@@ -11,7 +11,7 @@ use super::role::Role;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::{Booking, Db, UtcInterval};
-use crate::models::Student;
+use crate::models::{Student, Who};
 use crate::schedule::{Interval, SeriesCheck, busy_on, check_series, free_slots, weekly_series};
 use crate::{notify, text};
 use anyhow::Result;
@@ -450,7 +450,7 @@ async fn save(
             back,
         ));
     };
-    match db.add_lessons(student.id, &lessons).await? {
+    match db.add_lessons(Who::Student(student.id), &lessons).await? {
         Booking::Conflicts(_) => {
             confirm_screen(config, db, student_id, start, weeks, Some(changed)).await
         }

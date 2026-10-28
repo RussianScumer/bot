@@ -28,7 +28,10 @@ pub enum LessonStatus {
 #[derive(Debug, Clone, FromRow)]
 pub struct Lesson {
     pub id: i64,
-    pub student_id: i64,
+    /// Ученик разового или серийного урока; `None` у группового.
+    pub student_id: Option<i64>,
+    /// Группа группового урока; `None` у урока ученика.
+    pub group_id: Option<i64>,
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
     /// Общий у всех уроков одной повторяющейся серии, `None` у разового.
@@ -36,6 +39,28 @@ pub struct Lesson {
     pub status: LessonStatus,
     /// Напоминание об этом уроке уже отправлено.
     pub reminded: bool,
+}
+
+/// Группа учеников с общими уроками.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "используется в следующих слайсах")
+)]
+#[derive(Debug, Clone, FromRow)]
+pub struct Group {
+    pub id: i64,
+    pub name: String,
+}
+
+/// Чей урок: ученика или группы. Хранится в `lessons.student_id` или `lessons.group_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Student(i64),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "используется в следующих слайсах")
+    )]
+    Group(i64),
 }
 
 /// Урок, о котором, возможно, пора напомнить.

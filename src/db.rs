@@ -1,6 +1,7 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    Invite, Lesson, LessonDetails, Material, MaterialKind, Student, UpcomingLesson, User,
+    Group, Invite, Lesson, LessonDetails, Material, MaterialKind, Student, UpcomingLesson, User,
+    Who,
 };
 use crate::schedule::Interval;
 use anyhow::{Context, Result};
@@ -266,13 +267,13 @@ impl Db {
         busy_lessons(&self.pool, from, to).await
     }
 
-    /// Записывает уроки ученику, если ни один не пересекается с уже занятым временем.
+    /// Записывает уроки ученику или группе, если ни один не пересекается с уже занятым временем.
     /// Несколько уроков получают общий `series_id` — id первого из них, один урок
     /// остаётся разовым с `NULL`.
     ///
     /// Проверка и вставка идут в одной транзакции: экран подтверждения мог висеть
     /// долго, и за это время время могли занять.
-    pub async fn add_lessons(&self, student_id: i64, lessons: &[UtcInterval]) -> Result<Booking> {
+    pub async fn add_lessons(&self, who: Who, lessons: &[UtcInterval]) -> Result<Booking> {
         // IMMEDIATE сразу берёт блокировку на запись, поэтому между проверкой
         // и вставкой никто другой урок не запишет.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -293,13 +294,18 @@ impl Db {
             return Ok(Booking::Conflicts(conflicts));
         }
 
+        let (student_id, group_id) = match who {
+            Who::Student(id) => (Some(id), None),
+            Who::Group(id) => (None, Some(id)),
+        };
         let mut added = Vec::with_capacity(lessons.len());
         for lesson in lessons {
             let lesson = sqlx::query_as::<_, Lesson>(
-                "INSERT INTO lessons (student_id, starts_at, ends_at) VALUES (?, ?, ?)
-                 RETURNING id, student_id, starts_at, ends_at, series_id, status, reminded",
+                "INSERT INTO lessons (student_id, group_id, starts_at, ends_at) VALUES (?, ?, ?, ?)
+                 RETURNING id, student_id, group_id, starts_at, ends_at, series_id, status, reminded",
             )
             .bind(student_id)
+            .bind(group_id)
             .bind(lesson.start)
             .bind(lesson.end)
             .fetch_one(&mut *tx)
@@ -654,6 +660,101 @@ impl Db {
             .await?;
         Ok(())
     }
+
+    /// Находит группу по имени без учёта регистра или создаёт её. Имя обрезается по краям.
+    pub async fn upsert_group(&self, name: &str) -> Result<Group> {
+        let name = name.trim();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Сравниваем в Rust: `NOCASE` в SQLite сворачивает только латиницу,
+        // а `Питон` и `питон` должны быть одной группой.
+        let existing = sqlx::query_as::<_, Group>("SELECT id, name FROM groups")
+            .fetch_all(&mut *tx)
+            .await?;
+        let lower = name.to_lowercase();
+        if let Some(group) = existing
+            .into_iter()
+            .find(|g| g.name.to_lowercase() == lower)
+        {
+            return Ok(group);
+        }
+        let group =
+            sqlx::query_as::<_, Group>("INSERT INTO groups (name) VALUES (?) RETURNING id, name")
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok(group)
+    }
+
+    pub async fn group_by_id(&self, id: i64) -> Result<Option<Group>> {
+        let group = sqlx::query_as::<_, Group>("SELECT id, name FROM groups WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(group)
+    }
+
+    /// Все группы по имени.
+    pub async fn groups(&self) -> Result<Vec<Group>> {
+        let groups = sqlx::query_as::<_, Group>("SELECT id, name FROM groups ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(groups)
+    }
+
+    /// `students.id` участников группы, активных и нет, по возрастанию.
+    pub async fn group_member_ids(&self, group_id: i64) -> Result<Vec<i64>> {
+        let ids = sqlx::query_scalar(
+            "SELECT student_id FROM group_members WHERE group_id = ? ORDER BY student_id",
+        )
+        .bind(group_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    /// Добавляет ученика в группу или убирает из неё. `true`, если после вызова он участник.
+    /// Неизвестная группа или ученик дают ошибку внешнего ключа.
+    pub async fn toggle_member(&self, group_id: i64, student_id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let removed =
+            sqlx::query("DELETE FROM group_members WHERE group_id = ? AND student_id = ?")
+                .bind(group_id)
+                .bind(student_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if removed > 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO group_members (group_id, student_id) VALUES (?, ?)")
+            .bind(group_id)
+            .bind(student_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Telegram id активных учеников, которым адресован урок: его ученик или участники
+    /// его группы по имени. Статус урока не смотрим: уведомление об отмене уходит уже
+    /// после отмены. Нет урока — пустой список.
+    pub async fn lesson_recipients(&self, lesson_id: i64) -> Result<Vec<i64>> {
+        let ids = sqlx::query_scalar(
+            "SELECT s.user_id
+             FROM lessons l
+             JOIN students s
+               ON s.id = l.student_id
+               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
+             WHERE l.id = ? AND s.active = 1
+             ORDER BY s.name, s.id",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
 }
 
 /// `Db::add_student` для любого executor: и пула, и открытой транзакции.
@@ -865,12 +966,13 @@ mod tests {
 
         // Значения по умолчанию: разовый, активный, без напоминания.
         let lesson = sqlx::query_as::<_, Lesson>(
-            "SELECT id, student_id, starts_at, ends_at, series_id, status, reminded FROM lessons",
+            "SELECT id, student_id, group_id, starts_at, ends_at, series_id, status, reminded FROM lessons",
         )
         .fetch_one(&db.pool)
         .await
         .unwrap();
-        assert_eq!(lesson.student_id, ivan.id);
+        assert_eq!(lesson.student_id, Some(ivan.id));
+        assert_eq!(lesson.group_id, None);
         assert_eq!(lesson.starts_at, starts_at);
         assert_eq!(lesson.ends_at, ends_at);
         assert_eq!(lesson.series_id, None);
@@ -910,6 +1012,219 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_keeps_lessons_and_links() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-migration-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема до групп.
+        sqlx::migrate!("./migrations")
+            .run_to(20261025000000, &pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Иван')",
+            "INSERT INTO students (id, user_id, name) VALUES (3, 1, 'Иван')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        for (id, iv, status) in [(7, at(10, 11), "active"), (9, at(12, 13), "cancelled")] {
+            sqlx::query(
+                "INSERT INTO lessons (id, student_id, starts_at, ends_at, series_id, status)
+                 VALUES (?, 3, ?, ?, 7, ?)",
+            )
+            .bind(id)
+            .bind(iv.start)
+            .bind(iv.end)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO reminders_sent (lesson_id, minutes_before) VALUES (7, 60)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO materials (lesson_id, kind, text, created_at)
+             VALUES (9, 'text', 'Повторить дроби', ?)",
+        )
+        .bind(at(9, 10).start)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, expires_at) VALUES (1, 9, ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        let rows = sqlx::query_as::<_, (i64, Option<i64>, Option<i64>, Option<i64>, String)>(
+            "SELECT id, student_id, group_id, series_id, status FROM lessons ORDER BY id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (7, Some(3), None, Some(7), "active".to_string()),
+                (9, Some(3), None, Some(7), "cancelled".to_string()),
+            ]
+        );
+        let l = db.lesson(7).await.unwrap().unwrap();
+        assert_eq!(l.starts_at, at(10, 11).start);
+        assert_eq!(l.student_name, "Иван");
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM reminders_sent WHERE lesson_id = 7")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        let m = db.materials(9).await.unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].text.as_deref(), Some("Повторить дроби"));
+        assert_eq!(db.draft(1, at(10, 11).start).await.unwrap(), Some(9));
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        let idx: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'lessons_starts_at'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(idx, 1);
+        let orphan = sqlx::query(
+            "INSERT INTO materials (lesson_id, kind, text, created_at) VALUES (999, 'text', 'x', ?)",
+        )
+        .bind(at(9, 10).start)
+        .execute(&db.pool)
+        .await;
+        assert!(orphan.is_err());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn groups_upsert_and_membership() {
+        let path = std::env::temp_dir().join(format!("bot-test-groups-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+
+        let p = db.upsert_group("Python").await.unwrap();
+        let again = db.upsert_group("  python ").await.unwrap();
+        assert_eq!(again.id, p.id);
+        assert_eq!(again.name, "Python");
+        let a = db.upsert_group("Питон").await.unwrap();
+        let b = db.upsert_group("питон").await.unwrap();
+        assert_eq!(a.id, b.id);
+        assert_ne!(a.id, p.id);
+
+        let names: Vec<_> = db
+            .groups()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names, ["Python", "Питон"]);
+        assert_eq!(db.group_by_id(p.id).await.unwrap().unwrap().name, "Python");
+        assert!(db.group_by_id(999).await.unwrap().is_none());
+
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        assert!(db.toggle_member(p.id, ivan.id).await.unwrap());
+        assert_eq!(db.group_member_ids(p.id).await.unwrap(), [ivan.id]);
+        assert!(!db.toggle_member(p.id, ivan.id).await.unwrap());
+        assert!(db.group_member_ids(p.id).await.unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_lessons_and_recipients() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-recipients-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let mut students = Vec::new();
+        for (id, name) in [(1, "Иван"), (2, "Мария"), (3, "Пётр")] {
+            db.upsert_user(&user(id, None, name)).await.unwrap();
+            students.push(db.add_student(id, name, None).await.unwrap());
+        }
+        let g = db.upsert_group("Python").await.unwrap();
+        for s in &students {
+            db.toggle_member(g.id, s.id).await.unwrap();
+        }
+        db.deactivate_student(3).await.unwrap();
+
+        let Booking::Added(one) = db
+            .add_lessons(Who::Student(students[0].id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("ожидалась запись");
+        };
+        assert_eq!(db.lesson_recipients(one[0].id).await.unwrap(), [1]);
+
+        let Booking::Added(l) = db
+            .add_lessons(Who::Group(g.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("ожидалась запись");
+        };
+        assert_eq!(l[0].group_id, Some(g.id));
+        assert_eq!(l[0].student_id, None);
+        assert_eq!(db.lesson_recipients(l[0].id).await.unwrap(), [1, 2]);
+
+        assert!(matches!(
+            db.add_lessons(Who::Student(students[1].id), &[at(12, 13)]).await.unwrap(),
+            Booking::Conflicts(c) if c == [at(12, 13)]
+        ));
+        assert!(matches!(
+            db.add_lessons(Who::Group(g.id), &[at(10, 11)]).await.unwrap(),
+            Booking::Conflicts(c) if c == [at(10, 11)]
+        ));
+
+        db.cancel_lesson(l[0].id).await.unwrap();
+        assert_eq!(db.lesson_recipients(l[0].id).await.unwrap(), [1, 2]);
+
+        db.deactivate_student(1).await.unwrap();
+        assert!(db.lesson_recipients(one[0].id).await.unwrap().is_empty());
+        assert!(db.lesson_recipients(999).await.unwrap().is_empty());
+
+        let both_null = sqlx::query("INSERT INTO lessons (starts_at, ends_at) VALUES (?, ?)")
+            .bind(at(15, 16).start)
+            .bind(at(15, 16).end)
+            .execute(&db.pool)
+            .await;
+        assert!(both_null.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn lessons_booking_and_busy_intervals() {
         let path = std::env::temp_dir().join(format!("bot-test-booking-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -920,7 +1235,11 @@ mod tests {
         let ivan = db.add_student(1, "Иван", None).await.unwrap();
 
         // Разовый урок: series_id пустой.
-        let Booking::Added(one) = db.add_lessons(ivan.id, &[at(10, 11)]).await.unwrap() else {
+        let Booking::Added(one) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
             panic!("свободное время должно записаться");
         };
         assert_eq!(one.len(), 1);
@@ -928,7 +1247,7 @@ mod tests {
 
         // Серия: общий series_id — id первого урока.
         let Booking::Added(series) = db
-            .add_lessons(ivan.id, &[at(12, 13), at(14, 15)])
+            .add_lessons(Who::Student(ivan.id), &[at(12, 13), at(14, 15)])
             .await
             .unwrap()
         else {
@@ -958,7 +1277,7 @@ mod tests {
 
         // Конфликт хотя бы у одного урока: не записывается ни один, даже свободный.
         let Booking::Conflicts(conflicts) = db
-            .add_lessons(ivan.id, &[at(16, 17), at(14, 15)])
+            .add_lessons(Who::Student(ivan.id), &[at(16, 17), at(14, 15)])
             .await
             .unwrap()
         else {
@@ -985,7 +1304,9 @@ mod tests {
             []
         );
         assert!(matches!(
-            db.add_lessons(ivan.id, &[at(10, 11)]).await.unwrap(),
+            db.add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+                .await
+                .unwrap(),
             Booking::Added(_)
         ));
 
@@ -1005,10 +1326,16 @@ mod tests {
         db.upsert_user(&user(2, None, "Мария")).await.unwrap();
         let ivan = db.add_student(1, "Иван", None).await.unwrap();
         let maria = db.add_student(2, "Мария", None).await.unwrap();
-        let Booking::Added(lessons) = db.add_lessons(ivan.id, &[at(10, 11)]).await.unwrap() else {
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
             panic!("свободное время должно записаться");
         };
-        db.add_lessons(maria.id, &[at(12, 13)]).await.unwrap();
+        db.add_lessons(Who::Student(maria.id), &[at(12, 13)])
+            .await
+            .unwrap();
         // Урок ученицы, убранной из списка, не напоминается.
         db.deactivate_student(maria.user_id).await.unwrap();
 
@@ -1079,13 +1406,17 @@ mod tests {
 
         // Серия Ивана по вторникам и разовый урок Марии между ними.
         let Booking::Added(series) = db
-            .add_lessons(ivan.id, &[nov(3), nov(10), nov(17), nov(24)])
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10), nov(17), nov(24)])
             .await
             .unwrap()
         else {
             panic!("свободное время должно записаться");
         };
-        let Booking::Added(one) = db.add_lessons(maria.id, &[nov(5)]).await.unwrap() else {
+        let Booking::Added(one) = db
+            .add_lessons(Who::Student(maria.id), &[nov(5)])
+            .await
+            .unwrap()
+        else {
             panic!("свободное время должно записаться");
         };
 
@@ -1138,7 +1469,9 @@ mod tests {
                 .is_empty()
         );
         assert!(matches!(
-            db.add_lessons(maria.id, &[nov(24)]).await.unwrap(),
+            db.add_lessons(Who::Student(maria.id), &[nov(24)])
+                .await
+                .unwrap(),
             Booking::Added(_)
         ));
 
@@ -1169,13 +1502,13 @@ mod tests {
 
         // Серия Ивана по вторникам 10–11 и урок Марии в среду 12–13.
         let Booking::Added(series) = db
-            .add_lessons(ivan.id, &[nov(3), nov(10), nov(17)])
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10), nov(17)])
             .await
             .unwrap()
         else {
             panic!("свободное время должно записаться");
         };
-        db.add_lessons(maria.id, &[nov_at(11, 12, 13)])
+        db.add_lessons(Who::Student(maria.id), &[nov_at(11, 12, 13)])
             .await
             .unwrap();
         let series_id = series[0].series_id.unwrap();
@@ -1360,7 +1693,7 @@ mod tests {
         db.upsert_user(&user(1, None, "Иван")).await.unwrap();
         let ivan = db.add_student(1, "Иван", None).await.unwrap();
         let Booking::Added(lessons) = db
-            .add_lessons(ivan.id, &[at(10, 11), at(12, 13)])
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
             .await
             .unwrap()
         else {
