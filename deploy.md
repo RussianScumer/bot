@@ -89,6 +89,14 @@ docker compose ps              # status
 docker compose restart         # restart; data in ./data persists
 ```
 
+## Release notes
+
+To announce a release, add a new entry at the top of `src/RELEASES.md` before merging to `master`. On start the bot sends it once to the tutor and the active students.
+
+- Ids are dates (`## YYYY-MM-DD`, `.2` for a second release on the same day). Never rename a deployed id: it would be sent again.
+- A deploy without a new entry sends nothing.
+- Running the bot locally with the production token and a copy of the production DB that lacks the mark would send the announcement for real.
+
 ## Rollback
 
 Every build is also tagged with the commit SHA. To roll back, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`.

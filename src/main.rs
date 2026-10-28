@@ -18,6 +18,7 @@ mod digest;
 mod invite;
 mod models;
 mod notify;
+mod releases;
 mod reminders;
 mod schedule;
 mod text;
@@ -41,6 +42,7 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::spawn(reminders::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(digest::run(bot.clone(), config.clone(), db.clone()));
+    tokio::spawn(releases::announce(bot.clone(), config.clone(), db.clone()));
 
     Dispatcher::builder(bot, bot::schema())
         .dependencies(dptree::deps![config, db])

@@ -561,6 +561,15 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Отмечает, что новости версии `id` разосланы. `false`, если уже были отмечены.
+    pub async fn mark_release(&self, id: &str) -> Result<bool> {
+        let result = sqlx::query("INSERT OR IGNORE INTO releases_sent (id) VALUES (?)")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Прикрепляет материал к уроку. Возвращает, сколько материалов у урока теперь.
     pub async fn add_material(
         &self,
@@ -1880,6 +1889,26 @@ mod tests {
         assert_eq!(db.clear_materials(first).await.unwrap(), 3);
         assert_eq!(db.material_count(first).await.unwrap(), 0);
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn releases_are_marked_once() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-releases-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+
+        let db = Db::connect(&url).await.unwrap();
+        assert!(db.mark_release("2026-10-28").await.unwrap());
+        assert!(!db.mark_release("2026-10-28").await.unwrap());
+        assert!(db.mark_release("2026-10-28.2").await.unwrap());
+        drop(db);
+
+        // После перезапуска отметка сохраняется.
+        let db = Db::connect(&url).await.unwrap();
+        assert!(!db.mark_release("2026-10-28").await.unwrap());
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
