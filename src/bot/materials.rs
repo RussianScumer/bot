@@ -5,9 +5,11 @@
 //! прикрепляется к этому уроку. Какой урок сейчас пополняется, лежит в базе
 //! (`material_drafts`): текст и файлы в `callback_data` не помещаются.
 
+use super::commands::{STRANGER_HINT, STUDENT_HINT};
 use super::flow::Screen;
 use super::keyboards::button;
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen, locked, now_utc};
+use super::role::Role;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -109,28 +111,53 @@ pub async fn show(
 }
 
 /// Сообщение без команды. Если репетитор прикрепляет материалы, сохраняет его
-/// к уроку; остальные сообщения бот, как и раньше, не замечает.
+/// к уроку. Иначе в личном чате подсказывает, куда смотреть, чтобы сообщение
+/// не пропало молча.
 pub async fn on_message(bot: Bot, msg: Message, config: Arc<Config>, db: Db) -> ResponseResult<()> {
     let Some(from) = &msg.from else {
         return Ok(());
     };
-    // Неизвестная команда тоже попадает сюда: это не материал.
-    if !config.is_admin(from.id.0 as i64) || msg.text().is_some_and(|t| t.starts_with('/')) {
+    // Неизвестная команда тоже попадает сюда: это не материал, и подсказка ей не нужна.
+    if msg.text().is_some_and(|t| t.starts_with('/')) {
         return Ok(());
     }
-    let reply = attach(&config, &db, &msg).await.unwrap_or_else(|err| {
-        log::error!("Не удалось сохранить материал: {err:#}");
-        Some(Screen::new(
-            "Что-то пошло не так, попробуйте ещё раз",
-            InlineKeyboardMarkup::default(),
-        ))
-    });
-    if let Some(reply) = reply {
-        bot.send_message(msg.chat.id, reply.text)
-            .reply_markup(reply.keyboard)
-            .await?;
+    let user_id = from.id.0 as i64;
+    if config.is_admin(user_id) {
+        let reply = attach(&config, &db, &msg).await.unwrap_or_else(|err| {
+            log::error!("Не удалось сохранить материал: {err:#}");
+            Some(Screen::new(
+                "Что-то пошло не так, попробуйте ещё раз",
+                InlineKeyboardMarkup::default(),
+            ))
+        });
+        if let Some(reply) = reply {
+            bot.send_message(msg.chat.id, reply.text)
+                .reply_markup(reply.keyboard)
+                .await?;
+            return Ok(());
+        }
     }
+    if !msg.chat.is_private() {
+        return Ok(());
+    }
+    let role = match Role::of(&config, &db, user_id).await {
+        Ok(role) => role,
+        Err(err) => {
+            log::error!("Не удалось найти ученика {}: {err:#}", from.id);
+            return Ok(());
+        }
+    };
+    bot.send_message(msg.chat.id, hint(&role)).await?;
     Ok(())
+}
+
+/// Подсказка в ответ на сообщение, которое бот не может обработать.
+fn hint(role: &Role) -> &'static str {
+    match role {
+        Role::Tutor => "Сообщение не прикреплено ни к одному уроку. Команды: /help",
+        Role::Student(_) => STUDENT_HINT,
+        Role::Stranger => STRANGER_HINT,
+    }
 }
 
 /// Сохраняет сообщение репетитора как материал урока из черновика.
@@ -208,4 +235,32 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
 
 fn draft_expires(config: &Config) -> chrono::DateTime<chrono::Utc> {
     now_utc(config) + TimeDelta::minutes(DRAFT_MINUTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hint_by_role() {
+        assert_eq!(
+            hint(&Role::Tutor),
+            "Сообщение не прикреплено ни к одному уроку. Команды: /help"
+        );
+        let student = Student {
+            id: 1,
+            user_id: 1001,
+            name: "Иван".to_string(),
+            note: None,
+            active: true,
+        };
+        assert_eq!(
+            hint(&Role::Student(student)),
+            "Ваши ближайшие уроки и кнопка «Не смогу» — в /my"
+        );
+        assert_eq!(
+            hint(&Role::Stranger),
+            "Чтобы записаться к репетитору, попросите у него ссылку-приглашение"
+        );
+    }
 }
