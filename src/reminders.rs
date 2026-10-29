@@ -5,13 +5,15 @@
 //! после перезапуска напоминания не дублируются, а пропущенные за время простоя
 //! сводятся к одному, самому свежему.
 
+use crate::bot::keyboards::button;
+use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
 use crate::{notify, text};
 use anyhow::Result;
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use std::{sync::Arc, time::Duration};
-use teloxide::prelude::*;
+use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 use tokio::time::MissedTickBehavior;
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -64,16 +66,34 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
         // Каждому своё сообщение: недошедшее одному не мешает другому.
         let student = format!("Напоминание: урок {when}{attached}");
         for user_id in db.lesson_recipients(lesson.lesson_id).await? {
-            if notify::send(bot, user_id, student.clone()).await {
+            let keyboard = student_keyboard(lesson.lesson_id);
+            if notify::send_with(bot, user_id, student.clone(), keyboard).await {
                 notify::send_materials(bot, user_id, &materials).await;
             }
         }
         let tutor = format!("Напоминание: {}, урок {when}{attached}", lesson.title);
-        if notify::send(bot, config.id, tutor).await {
+        let keyboard = tutor_keyboard(lesson.lesson_id);
+        if notify::send_with(bot, config.id, tutor, keyboard).await {
             notify::send_materials(bot, config.id, &materials).await;
         }
     }
     Ok(())
+}
+
+/// Кнопка под напоминанием ученику: сразу сказать репетитору, что не придёт.
+fn student_keyboard(lesson_id: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new([vec![button(
+        "Не смогу прийти",
+        Action::CantCome { lesson_id },
+    )]])
+}
+
+/// Кнопка под напоминанием репетитору: карточка урока.
+fn tutor_keyboard(lesson_id: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new([vec![button(
+        "Открыть урок",
+        Action::OpenLesson { lesson_id },
+    )]])
 }
 
 /// Какое напоминание отправить, если до урока осталось `left`: самое близкое к уроку
@@ -108,6 +128,7 @@ fn when_text(now: NaiveDateTime, start: NaiveDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teloxide::types::InlineKeyboardButtonKind;
 
     const REMINDERS: [u64; 3] = [5, 30, 1440];
 
@@ -168,6 +189,34 @@ mod tests {
         assert_eq!(
             when_text(dt("2026-10-31 17:00:00"), start),
             "вторник, 3.11 в 17:00"
+        );
+    }
+
+    /// Кнопки по рядам как пары (текст, callback data).
+    fn buttons(keyboard: InlineKeyboardMarkup) -> Vec<Vec<(String, String)>> {
+        keyboard
+            .inline_keyboard
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|b| match b.kind {
+                        InlineKeyboardButtonKind::CallbackData(data) => (b.text, data),
+                        _ => panic!("не callback-кнопка"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reminder_buttons() {
+        assert_eq!(
+            buttons(student_keyboard(42)),
+            vec![vec![("Не смогу прийти".to_string(), "nc:42".to_string())]]
+        );
+        assert_eq!(
+            buttons(tutor_keyboard(42)),
+            vec![vec![("Открыть урок".to_string(), "ls:42".to_string())]]
         );
     }
 }
