@@ -1,5 +1,6 @@
 use super::role::Role;
 use super::{flow, keyboards, lessons};
+use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
 use crate::invite::{self, InviteError};
@@ -7,14 +8,18 @@ use crate::models::{Student, User, Who};
 use crate::notify;
 use crate::schedule::week_start;
 use crate::text;
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use std::sync::Arc;
-use teloxide::{prelude::*, types::BotCommand, utils::command::BotCommands};
+use teloxide::{
+    prelude::*,
+    types::{BotCommand, InlineKeyboardMarkup},
+    utils::command::BotCommands,
+};
 
 #[derive(BotCommands, PartialEq, Clone)]
 #[command(rename_rule = "lowercase")]
 pub enum Command {
-    /// welcome screen
+    /// Начало работы
     Start(String),
     /// Помощь
     Help,
@@ -24,7 +29,7 @@ pub enum Command {
     AddGroup(String),
     /// Расписание на неделю
     Week,
-    /// Расписание на сегодня
+    /// Мои уроки: ученику ближайшие, репетитору на сегодня
     My,
     /// Добавить ученика: @username или id, опционально добавить имя
     AddStudent(String),
@@ -128,6 +133,33 @@ fn parse_student_ref(who: &str) -> Option<StudentRef<'_>> {
     }
 }
 
+/// Подсказка ученику: где его уроки. Также в ответ на обычное сообщение.
+pub(super) const STUDENT_HINT: &str = "Ваши ближайшие уроки и кнопка «Не смогу» — в /my";
+/// Подсказка незнакомцу: как попасть к репетитору.
+pub(super) const STRANGER_HINT: &str =
+    "Чтобы записаться к репетитору, попросите у него ссылку-приглашение";
+
+/// Ответ на `/start` без приглашения: подсказка, с чего начать, по роли.
+fn welcome(role: &Role, monday: NaiveDate) -> flow::Screen {
+    match role {
+        Role::Tutor => flow::Screen::new(
+            "Здравствуйте! Записать урок — «➕ Записать», расписание на неделю — «📅 Неделя». \
+             Все команды: /help",
+            InlineKeyboardMarkup::new([[
+                keyboards::button("➕ Записать", Action::AddLesson),
+                keyboards::button("📅 Неделя", Action::Week { monday }),
+            ]]),
+        ),
+        Role::Student(student) => flow::Screen::new(
+            format!("Здравствуйте, {}! {STUDENT_HINT}", student.name),
+            keyboards::none(),
+        ),
+        Role::Stranger => {
+            flow::Screen::new(format!("Здравствуйте! {STRANGER_HINT}"), keyboards::none())
+        }
+    }
+}
+
 pub async fn answer(
     bot: Bot,
     msg: Message,
@@ -164,13 +196,19 @@ pub async fn answer(
             bot.send_message(msg.chat.id, text).await?;
         }
         Command::Start(_) => {
-            if let Some(user) = &msg.from {
-                let mut result = String::new();
-                result.push_str("/help чтобы посмотреть команды");
-                result.push_str(" ");
-                result.push_str(user.username.as_deref().unwrap_or("no username"));
-                bot.send_message(msg.chat.id, result).await?;
-            }
+            let role = match &msg.from {
+                Some(user) => Role::of(&config, &db, user.id.0 as i64)
+                    .await
+                    .unwrap_or_else(|err| {
+                        log::error!("Не удалось найти ученика {}: {err:#}", user.id);
+                        Role::Stranger
+                    }),
+                None => Role::Stranger,
+            };
+            let screen = welcome(&role, week_start(config.now().date_naive()));
+            bot.send_message(msg.chat.id, screen.text)
+                .reply_markup(screen.keyboard)
+                .await?;
         }
         Command::Help => {
             let commands = if is_admin {
@@ -516,6 +554,62 @@ fn users_text(users: &[User]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    fn buttons(screen: &flow::Screen) -> Vec<(String, String)> {
+        screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(d) => (b.text.clone(), d.clone()),
+                other => panic!("unexpected button kind {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn welcome_by_role() {
+        let monday = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+
+        let tutor = welcome(&Role::Tutor, monday);
+        assert_eq!(
+            tutor.text,
+            "Здравствуйте! Записать урок — «➕ Записать», расписание на неделю — «📅 Неделя». Все команды: /help"
+        );
+        assert_eq!(tutor.keyboard.inline_keyboard.len(), 1);
+        assert_eq!(
+            buttons(&tutor),
+            [
+                ("➕ Записать".to_string(), "ad".to_string()),
+                ("📅 Неделя".to_string(), "wk:20261102".to_string())
+            ]
+        );
+
+        let student = welcome(
+            &Role::Student(Student {
+                id: 1,
+                user_id: 1001,
+                name: "Иван".to_string(),
+                note: None,
+                active: true,
+            }),
+            monday,
+        );
+        assert_eq!(
+            student.text,
+            "Здравствуйте, Иван! Ваши ближайшие уроки и кнопка «Не смогу» — в /my"
+        );
+        assert!(buttons(&student).is_empty());
+
+        let stranger = welcome(&Role::Stranger, monday);
+        assert_eq!(
+            stranger.text,
+            "Здравствуйте! Чтобы записаться к репетитору, попросите у него ссылку-приглашение"
+        );
+        assert!(buttons(&stranger).is_empty());
+    }
 
     #[test]
     fn parse_add_student_args() {
