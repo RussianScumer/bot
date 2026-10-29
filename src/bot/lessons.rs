@@ -76,19 +76,38 @@ pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<
             )]);
         }
     }
-    rows.push(vec![
-        button(
-            "« Пред. неделя",
-            Action::Week {
-                monday: monday - TimeDelta::weeks(1),
-            },
-        ),
-        button("След. неделя »", Action::Week { monday: next }),
-    ]);
+    rows.extend(week_nav(monday, week_start(config.now().date_naive())));
     Ok(Screen::new(
         lines.join("\n"),
         InlineKeyboardMarkup::new(rows),
     ))
+}
+
+/// Навигация под неделей: соседние недели, затем «Сегодня» (если показана
+/// не текущая неделя) и «➕ Записать».
+fn week_nav(monday: NaiveDate, current: NaiveDate) -> Vec<Vec<InlineKeyboardButton>> {
+    let mut actions = Vec::new();
+    if monday != current {
+        actions.push(button("Сегодня", Action::Week { monday: current }));
+    }
+    actions.push(button("➕ Записать", Action::AddLesson));
+    vec![
+        vec![
+            button(
+                "« Пред. неделя",
+                Action::Week {
+                    monday: monday - TimeDelta::weeks(1),
+                },
+            ),
+            button(
+                "След. неделя »",
+                Action::Week {
+                    monday: monday + TimeDelta::weeks(1),
+                },
+            ),
+        ],
+        actions,
+    ]
 }
 
 /// Уроки репетитора, оставшиеся на сегодня: идущий сейчас и ещё не начавшиеся.
@@ -394,4 +413,63 @@ pub(super) fn back_to_lesson(text: &str, lesson_id: i64) -> Screen {
 
 pub(super) fn lesson_gone() -> Screen {
     Screen::new("Урок не найден", none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// Кнопки по рядам как пары (текст, callback data).
+    fn rows(rows: Vec<Vec<InlineKeyboardButton>>) -> Vec<Vec<(String, String)>> {
+        rows.into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|b| match b.kind {
+                        InlineKeyboardButtonKind::CallbackData(data) => (b.text, data),
+                        other => panic!("не callback-кнопка: {other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn pairs(raw: &[&[(&str, &str)]]) -> Vec<Vec<(String, String)>> {
+        raw.iter()
+            .map(|row| {
+                row.iter()
+                    .map(|(t, d)| (t.to_string(), d.to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn week_nav_today_only_off_current_week() {
+        let current = day("2026-11-02");
+        assert_eq!(
+            rows(week_nav(current, current)),
+            pairs(&[
+                &[
+                    ("« Пред. неделя", "wk:20261026"),
+                    ("След. неделя »", "wk:20261109")
+                ],
+                &[("➕ Записать", "ad")],
+            ])
+        );
+        assert_eq!(
+            rows(week_nav(day("2026-11-16"), current)),
+            pairs(&[
+                &[
+                    ("« Пред. неделя", "wk:20261109"),
+                    ("След. неделя »", "wk:20261123")
+                ],
+                &[("Сегодня", "wk:20261102"), ("➕ Записать", "ad")],
+            ])
+        );
+    }
 }
