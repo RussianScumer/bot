@@ -222,7 +222,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
         rows.push(vec![button("👥 Состав", Action::GroupMembers { group_id })]);
     }
     // Ссылка принадлежит ученику или группе, поэтому тоже вне `locked`.
-    rows.push(vec![button("🔗 Ссылка на трансляцию", Action::StreamLink { lesson_id })]);
+    rows.push(vec![button(
+        "🔗 Ссылка на трансляцию",
+        Action::StreamLink { lesson_id },
+    )]);
     rows.push(vec![to_week(config, &lesson)]);
     Ok(Screen::new(
         lines.join("\n"),

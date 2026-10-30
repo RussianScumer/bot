@@ -1857,7 +1857,11 @@ mod tests {
         let urls: Vec<_> = upcoming.iter().map(|l| l.stream_url.as_deref()).collect();
         assert_eq!(urls, [Some(student_url), Some(group_url)]);
 
-        assert!(db.set_stream_url(Who::Student(ivan.id), None).await.unwrap());
+        assert!(
+            db.set_stream_url(Who::Student(ivan.id), None)
+                .await
+                .unwrap()
+        );
         assert_eq!(db.stream_url(Who::Student(ivan.id)).await.unwrap(), None);
         let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
         assert!(lesson.stream_url.is_none());
@@ -1969,9 +1973,14 @@ mod tests {
             db.draft(1, now + TimeDelta::minutes(30)).await.unwrap(),
             None
         );
-        db.start_draft(1, second, DraftKind::Materials, now + TimeDelta::minutes(30))
-            .await
-            .unwrap();
+        db.start_draft(
+            1,
+            second,
+            DraftKind::Materials,
+            now + TimeDelta::minutes(30),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             db.draft(1, now).await.unwrap(),
             Some((second, DraftKind::Materials))

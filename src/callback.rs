@@ -588,8 +588,12 @@ mod tests {
                 },
                 series_id: Some(i64::MIN),
             },
-            Action::StreamLink { lesson_id: i64::MIN },
-            Action::ClearStreamLink { lesson_id: i64::MIN },
+            Action::StreamLink {
+                lesson_id: i64::MIN,
+            },
+            Action::ClearStreamLink {
+                lesson_id: i64::MIN,
+            },
             Action::GroupMembers { group_id: i64::MIN },
             Action::ToggleMember {
                 group_id: i64::MIN,

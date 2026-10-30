@@ -59,9 +59,15 @@ pub async fn link_screen(
     );
     let mut rows = vec![vec![button("Готово", Action::MaterialsDone { lesson_id })]];
     if current.is_some() {
-        rows.push(vec![button("Удалить ссылку", Action::ClearStreamLink { lesson_id })]);
+        rows.push(vec![button(
+            "Удалить ссылку",
+            Action::ClearStreamLink { lesson_id },
+        )]);
     }
-    Ok(Screen::new(lines.join("\n"), InlineKeyboardMarkup::new(rows)))
+    Ok(Screen::new(
+        lines.join("\n"),
+        InlineKeyboardMarkup::new(rows),
+    ))
 }
 
 /// «Удалить ссылку».
