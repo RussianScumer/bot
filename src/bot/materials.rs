@@ -10,10 +10,11 @@ use super::flow::Screen;
 use super::keyboards::button;
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen, locked, now_utc};
 use super::role::Role;
+use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{MaterialKind, Student};
+use crate::models::{DraftKind, MaterialKind, Student};
 use crate::{notify, text};
 use anyhow::Result;
 use chrono::TimeDelta;
@@ -37,8 +38,13 @@ pub async fn attach_screen(
     if let Some(reason) = locked(config, &lesson) {
         return Ok(back_to_lesson(reason, lesson_id));
     }
-    db.start_draft(config.id, lesson_id, draft_expires(config))
-        .await?;
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Materials,
+        draft_expires(config),
+    )
+    .await?;
     let count = db.material_count(lesson_id).await?;
 
     let mut lines = Vec::new();
@@ -163,9 +169,12 @@ fn hint(role: &Role) -> &'static str {
 /// Сохраняет сообщение репетитора как материал урока из черновика.
 /// `None` — черновика нет, отвечать не нужно.
 async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen>> {
-    let Some(lesson_id) = db.draft(config.id, now_utc(config)).await? else {
+    let Some((lesson_id, kind)) = db.draft(config.id, now_utc(config)).await? else {
         return Ok(None);
     };
+    if kind == DraftKind::Link {
+        return stream::save(config, db, lesson_id, msg).await.map(Some);
+    }
     let Some(lesson) = db.lesson(lesson_id).await? else {
         db.end_draft(config.id).await?;
         return Ok(Some(lesson_gone()));
@@ -188,8 +197,13 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
         .add_material(lesson_id, kind, file_id, text, now_utc(config))
         .await?;
     // Пока репетитор присылает материалы, черновик не истекает.
-    db.start_draft(config.id, lesson_id, draft_expires(config))
-        .await?;
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Materials,
+        draft_expires(config),
+    )
+    .await?;
     Ok(Some(Screen::new(
         format!(
             "📎 Добавлено к уроку {}, {}. Всего: {count}",
@@ -233,7 +247,7 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(rows)
 }
 
-fn draft_expires(config: &Config) -> chrono::DateTime<chrono::Utc> {
+pub(super) fn draft_expires(config: &Config) -> chrono::DateTime<chrono::Utc> {
     now_utc(config) + TimeDelta::minutes(DRAFT_MINUTES)
 }
 

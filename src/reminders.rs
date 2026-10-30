@@ -6,6 +6,7 @@
 //! сводятся к одному, самому свежему.
 
 use crate::bot::keyboards::button;
+use crate::bot::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -66,13 +67,13 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
         // Каждому своё сообщение: недошедшее одному не мешает другому.
         let student = format!("Напоминание: урок {when}{attached}");
         for user_id in db.lesson_recipients(lesson.lesson_id).await? {
-            let keyboard = student_keyboard(lesson.lesson_id);
+            let keyboard = student_keyboard(lesson.lesson_id, lesson.stream_url.as_deref());
             if notify::send_with(bot, user_id, student.clone(), keyboard).await {
                 notify::send_materials(bot, user_id, &materials).await;
             }
         }
         let tutor = format!("Напоминание: {}, урок {when}{attached}", lesson.title);
-        let keyboard = tutor_keyboard(lesson.lesson_id);
+        let keyboard = tutor_keyboard(lesson.lesson_id, lesson.stream_url.as_deref());
         if notify::send_with(bot, config.id, tutor, keyboard).await {
             notify::send_materials(bot, config.id, &materials).await;
         }
@@ -80,20 +81,31 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Кнопка под напоминанием ученику: сразу сказать репетитору, что не придёт.
-fn student_keyboard(lesson_id: i64) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new([vec![button(
+const JOIN_LABEL: &str = "🎥 Подключиться";
+
+/// Кнопки под напоминанием ученику: сразу сказать репетитору, что не придёт,
+/// и (если ссылка задана) подключиться к трансляции.
+fn student_keyboard(lesson_id: i64, stream_url: Option<&str>) -> InlineKeyboardMarkup {
+    let mut rows = vec![vec![button(
         "Не смогу прийти",
         Action::CantCome { lesson_id },
-    )]])
+    )]];
+    rows.extend(join_row(stream_url));
+    InlineKeyboardMarkup::new(rows)
 }
 
-/// Кнопка под напоминанием репетитору: карточка урока.
-fn tutor_keyboard(lesson_id: i64) -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new([vec![button(
+/// Кнопки под напоминанием репетитору: карточка урока и ссылка на трансляцию.
+fn tutor_keyboard(lesson_id: i64, stream_url: Option<&str>) -> InlineKeyboardMarkup {
+    let mut rows = vec![vec![button(
         "Открыть урок",
         Action::OpenLesson { lesson_id },
-    )]])
+    )]];
+    rows.extend(join_row(stream_url));
+    InlineKeyboardMarkup::new(rows)
+}
+
+fn join_row(stream_url: Option<&str>) -> Option<Vec<teloxide::types::InlineKeyboardButton>> {
+    stream::join_button(stream_url?, JOIN_LABEL).map(|b| vec![b])
 }
 
 /// Какое напоминание отправить, если до урока осталось `left`: самое близкое к уроку
@@ -201,7 +213,8 @@ mod tests {
                 row.into_iter()
                     .map(|b| match b.kind {
                         InlineKeyboardButtonKind::CallbackData(data) => (b.text, data),
-                        _ => panic!("не callback-кнопка"),
+                        InlineKeyboardButtonKind::Url(url) => (b.text, url.to_string()),
+                        _ => panic!("не callback-кнопка и не ссылка"),
                     })
                     .collect()
             })
@@ -211,12 +224,29 @@ mod tests {
     #[test]
     fn reminder_buttons() {
         assert_eq!(
-            buttons(student_keyboard(42)),
+            buttons(student_keyboard(42, None)),
             vec![vec![("Не смогу прийти".to_string(), "nc:42".to_string())]]
         );
         assert_eq!(
-            buttons(tutor_keyboard(42)),
+            buttons(tutor_keyboard(42, None)),
             vec![vec![("Открыть урок".to_string(), "ls:42".to_string())]]
         );
+    }
+
+    #[test]
+    fn stream_link_adds_a_url_button() {
+        let join = vec![(
+            "🎥 Подключиться".to_string(),
+            "https://zoom.us/j/1".to_string(),
+        )];
+        let url = Some("https://zoom.us/j/1");
+        let student = buttons(student_keyboard(42, url));
+        assert_eq!(student.len(), 2);
+        assert_eq!(student[1], join);
+        let tutor = buttons(tutor_keyboard(42, url));
+        assert_eq!(tutor.len(), 2);
+        assert_eq!(tutor[1], join);
+        // Испорченная ссылка не ломает напоминание.
+        assert_eq!(buttons(student_keyboard(42, Some("мусор"))).len(), 1);
     }
 }

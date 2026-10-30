@@ -1,7 +1,7 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    Group, Invite, Lesson, LessonDetails, Material, MaterialKind, Student, UpcomingLesson, User,
-    Who,
+    DraftKind, Group, Invite, Lesson, LessonDetails, Material, MaterialKind, Student,
+    UpcomingLesson, User, Who,
 };
 use crate::schedule::Interval;
 use anyhow::{Context, Result};
@@ -339,7 +339,8 @@ impl Db {
             "SELECT l.id AS lesson_id, l.starts_at,
                     COALESCE(s.name, '👥 ' || g.name) AS title,
                     (SELECT MIN(r.minutes_before) FROM reminders_sent r
-                     WHERE r.lesson_id = l.id) AS sent_min
+                     WHERE r.lesson_id = l.id) AS sent_min,
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -363,7 +364,8 @@ impl Db {
     ) -> Result<Vec<LessonDetails>> {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -386,7 +388,8 @@ impl Db {
     ) -> Result<Vec<LessonDetails>> {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -408,7 +411,8 @@ impl Db {
     pub async fn lesson(&self, id: i64) -> Result<Option<LessonDetails>> {
         let lesson = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -460,7 +464,8 @@ impl Db {
     ) -> Result<Vec<LessonDetails>> {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
-                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -650,32 +655,66 @@ impl Db {
         &self,
         user_id: i64,
         lesson_id: i64,
+        kind: DraftKind,
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO material_drafts (user_id, lesson_id, expires_at) VALUES (?, ?, ?)
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at) VALUES (?, ?, ?, ?)
              ON CONFLICT(user_id) DO UPDATE
-             SET lesson_id = excluded.lesson_id, expires_at = excluded.expires_at",
+             SET lesson_id = excluded.lesson_id, kind = excluded.kind,
+                 expires_at = excluded.expires_at",
         )
         .bind(user_id)
         .bind(lesson_id)
+        .bind(kind)
         .bind(expires_at)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Урок, к которому прикрепляются сообщения пользователя; `None`, если черновика
-    /// нет или он истёк.
-    pub async fn draft(&self, user_id: i64, now: DateTime<Utc>) -> Result<Option<i64>> {
-        let lesson_id = sqlx::query_scalar(
-            "SELECT lesson_id FROM material_drafts WHERE user_id = ? AND expires_at > ?",
+    /// Урок и вид черновика пользователя; `None`, если черновика нет или он истёк.
+    pub async fn draft(
+        &self,
+        user_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<(i64, DraftKind)>> {
+        let draft = sqlx::query_as(
+            "SELECT lesson_id, kind FROM material_drafts WHERE user_id = ? AND expires_at > ?",
         )
         .bind(user_id)
         .bind(now)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(lesson_id)
+        Ok(draft)
+    }
+
+    /// Сохраняет ссылку на трансляцию ученика или группы, `None` стирает её.
+    /// Возвращает `false`, если такого ученика или группы нет.
+    pub async fn set_stream_url(&self, who: Who, url: Option<&str>) -> Result<bool> {
+        let (sql, id) = match who {
+            Who::Student(id) => ("UPDATE students SET stream_url = ? WHERE id = ?", id),
+            Who::Group(id) => ("UPDATE groups SET stream_url = ? WHERE id = ?", id),
+        };
+        let result = sqlx::query(sql)
+            .bind(url)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Ссылка на трансляцию ученика или группы.
+    pub async fn stream_url(&self, who: Who) -> Result<Option<String>> {
+        let (sql, id) = match who {
+            Who::Student(id) => ("SELECT stream_url FROM students WHERE id = ?", id),
+            Who::Group(id) => ("SELECT stream_url FROM groups WHERE id = ?", id),
+        };
+        let url: Option<Option<String>> = sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(url.flatten())
     }
 
     pub async fn end_draft(&self, user_id: i64) -> Result<()> {
@@ -1121,7 +1160,10 @@ mod tests {
         let m = db.materials(9).await.unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].text.as_deref(), Some("Повторить дроби"));
-        assert_eq!(db.draft(1, at(10, 11).start).await.unwrap(), Some(9));
+        assert_eq!(
+            db.draft(1, at(10, 11).start).await.unwrap(),
+            Some((9, DraftKind::Materials))
+        );
         let fk = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(&db.pool)
             .await
@@ -1739,6 +1781,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_url_of_student_and_group() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-stream-url-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let g = db.upsert_group("Пятый класс").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        let Booking::Added(own) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(shared) = db
+            .add_lessons(Who::Group(g.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+
+        assert_eq!(db.stream_url(Who::Student(ivan.id)).await.unwrap(), None);
+        let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
+        assert!(lesson.stream_url.is_none());
+
+        let (student_url, group_url) = ("https://example.com/ivan", "https://example.com/group");
+        assert!(
+            db.set_stream_url(Who::Student(ivan.id), Some(student_url))
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.set_stream_url(Who::Group(g.id), Some(group_url))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.set_stream_url(Who::Student(999), Some(student_url))
+                .await
+                .unwrap()
+        );
+        assert!(!db.set_stream_url(Who::Group(999), None).await.unwrap());
+        assert_eq!(
+            db.stream_url(Who::Student(ivan.id))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(student_url)
+        );
+        assert_eq!(
+            db.stream_url(Who::Group(g.id)).await.unwrap().as_deref(),
+            Some(group_url)
+        );
+
+        let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
+        assert_eq!(lesson.stream_url.as_deref(), Some(student_url));
+        let lesson = db.lesson(shared[0].id).await.unwrap().unwrap();
+        assert_eq!(lesson.stream_url.as_deref(), Some(group_url));
+        let mine = db
+            .student_lessons_from(ivan.id, at(0, 1).start)
+            .await
+            .unwrap();
+        let urls: Vec<_> = mine.iter().map(|l| l.stream_url.as_deref()).collect();
+        assert_eq!(urls, [Some(student_url), Some(group_url)]);
+        let upcoming = db
+            .upcoming_lessons(at(0, 1).start, at(13, 14).start)
+            .await
+            .unwrap();
+        let urls: Vec<_> = upcoming.iter().map(|l| l.stream_url.as_deref()).collect();
+        assert_eq!(urls, [Some(student_url), Some(group_url)]);
+
+        assert!(db.set_stream_url(Who::Student(ivan.id), None).await.unwrap());
+        assert_eq!(db.stream_url(Who::Student(ivan.id)).await.unwrap(), None);
+        let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
+        assert!(lesson.stream_url.is_none());
+    }
+
+    #[tokio::test]
     async fn invites_accept_once_and_expire() {
         use chrono::{TimeDelta, TimeZone};
 
@@ -1832,19 +1957,33 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap();
 
         // Черновик живёт до срока, новый заменяет прежний.
-        db.start_draft(1, first, now + TimeDelta::minutes(30))
+        db.start_draft(1, first, DraftKind::Materials, now + TimeDelta::minutes(30))
             .await
             .unwrap();
-        assert_eq!(db.draft(1, now).await.unwrap(), Some(first));
+        assert_eq!(
+            db.draft(1, now).await.unwrap(),
+            Some((first, DraftKind::Materials))
+        );
         assert_eq!(db.draft(2, now).await.unwrap(), None);
         assert_eq!(
             db.draft(1, now + TimeDelta::minutes(30)).await.unwrap(),
             None
         );
-        db.start_draft(1, second, now + TimeDelta::minutes(30))
+        db.start_draft(1, second, DraftKind::Materials, now + TimeDelta::minutes(30))
             .await
             .unwrap();
-        assert_eq!(db.draft(1, now).await.unwrap(), Some(second));
+        assert_eq!(
+            db.draft(1, now).await.unwrap(),
+            Some((second, DraftKind::Materials))
+        );
+        // Черновик ссылки заменяет черновик материалов.
+        db.start_draft(1, first, DraftKind::Link, now + TimeDelta::minutes(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.draft(1, now).await.unwrap(),
+            Some((first, DraftKind::Link))
+        );
         db.end_draft(1).await.unwrap();
         assert_eq!(db.draft(1, now).await.unwrap(), None);
 

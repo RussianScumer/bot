@@ -100,12 +100,16 @@ pub enum Action {
     CantCome { lesson_id: i64 },
     /// Материалы: следующие сообщения репетитора прикрепляются к уроку.
     AttachMaterials { lesson_id: i64 },
-    /// Материалы: закончить прикреплять, вернуться к карточке урока.
+    /// Материалы или ссылка: закончить любой черновик, вернуться к карточке урока.
     MaterialsDone { lesson_id: i64 },
     /// Материалы: удалить все материалы урока.
     ClearMaterials { lesson_id: i64 },
     /// Материалы: прислать их сейчас нажавшему (репетитору или ученику урока).
     ShowMaterials { lesson_id: i64 },
+    /// Ссылка на трансляцию: следующее сообщение репетитора станет ссылкой ученика или группы урока.
+    StreamLink { lesson_id: i64 },
+    /// Ссылка на трансляцию: удалить ссылку ученика или группы урока.
+    ClearStreamLink { lesson_id: i64 },
     /// Группа: состав с галочками.
     GroupMembers { group_id: i64 },
     /// Группа: добавить ученика или убрать его из группы.
@@ -256,6 +260,8 @@ impl fmt::Display for Action {
             Action::MaterialsDone { lesson_id } => write!(f, "mf:{lesson_id}"),
             Action::ClearMaterials { lesson_id } => write!(f, "mz:{lesson_id}"),
             Action::ShowMaterials { lesson_id } => write!(f, "mw:{lesson_id}"),
+            Action::StreamLink { lesson_id } => write!(f, "sl:{lesson_id}"),
+            Action::ClearStreamLink { lesson_id } => write!(f, "sx:{lesson_id}"),
             Action::GroupMembers { group_id } => write!(f, "gm:{group_id}"),
             Action::ToggleMember {
                 group_id,
@@ -354,6 +360,12 @@ impl FromStr for Action {
             ["mw", id] => Action::ShowMaterials {
                 lesson_id: number(id)?,
             },
+            ["sl", id] => Action::StreamLink {
+                lesson_id: number(id)?,
+            },
+            ["sx", id] => Action::ClearStreamLink {
+                lesson_id: number(id)?,
+            },
             ["gm", id] => Action::GroupMembers {
                 group_id: number(id)?,
             },
@@ -372,9 +384,9 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 24] = [
+const PREFIXES: [&str; 26] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "un", "wk",
-    "nc", "am", "mf", "mz", "mw", "gm", "tg", "x",
+    "nc", "am", "mf", "mz", "mw", "sl", "sx", "gm", "tg", "x",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -576,6 +588,8 @@ mod tests {
                 },
                 series_id: Some(i64::MIN),
             },
+            Action::StreamLink { lesson_id: i64::MIN },
+            Action::ClearStreamLink { lesson_id: i64::MIN },
             Action::GroupMembers { group_id: i64::MIN },
             Action::ToggleMember {
                 group_id: i64::MIN,

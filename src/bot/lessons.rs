@@ -8,6 +8,7 @@
 use super::flow::Screen;
 use super::groups;
 use super::keyboards::{button, none};
+use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -171,6 +172,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
         });
     }
 
+    if let Some(url) = &lesson.stream_url {
+        lines.push(format!("🔗 {url}"));
+    }
+
     let materials = db.material_count(lesson.id).await?;
     if materials > 0 {
         lines.push(format!("📎 Материалов: {materials}"));
@@ -216,6 +221,11 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     if let Some(group_id) = lesson.group_id {
         rows.push(vec![button("👥 Состав", Action::GroupMembers { group_id })]);
     }
+    // Ссылка принадлежит ученику или группе, поэтому тоже вне `locked`.
+    rows.push(vec![button(
+        "🔗 Ссылка на трансляцию",
+        Action::StreamLink { lesson_id },
+    )]);
     rows.push(vec![to_week(config, &lesson)]);
     Ok(Screen::new(
         lines.join("\n"),
@@ -311,7 +321,14 @@ pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Sc
     }
     let mut lines = vec!["Ваши уроки:".to_string()];
     let mut rows = Vec::new();
+    // Ссылки показанных уроков без повторов: у серии урока одна ссылка.
+    let mut links: Vec<(&str, &str)> = Vec::new();
     for lesson in lessons.iter().take(MY_LESSONS) {
+        if let Some(url) = lesson.stream_url.as_deref()
+            && !links.iter().any(|(known, _)| *known == url)
+        {
+            links.push((url, lesson.title.as_str()));
+        }
         let start = config.local(lesson.starts_at);
         lines.push(if lesson.group_id.is_some() {
             format!("{} {}", text::moment(start), lesson.title)
@@ -331,6 +348,15 @@ pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Sc
             ));
         }
         rows.push(row);
+    }
+    let single = links.len() == 1;
+    for (url, title) in links {
+        let label = if single {
+            "🎥 Подключиться".to_string()
+        } else {
+            format!("🎥 {title}")
+        };
+        rows.extend(stream::join_button(url, label).map(|b| vec![b]));
     }
     if lessons.len() > MY_LESSONS {
         lines.push(format!("и ещё {}", lessons.len() - MY_LESSONS));

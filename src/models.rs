@@ -64,6 +64,8 @@ pub struct UpcomingLesson {
     pub title: String,
     /// Самое близкое к уроку уже отправленное напоминание, в минутах до начала.
     pub sent_min: Option<i64>,
+    /// Ссылка на трансляцию ученика или группы урока.
+    pub stream_url: Option<String>,
 }
 
 /// Урок с подписью: для недели репетитора, карточки урока и `/my`.
@@ -75,15 +77,13 @@ pub struct LessonDetails {
     pub series_id: Option<i64>,
     pub status: LessonStatus,
     /// Ученик урока; `None` у группового.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "используется в следующих слайсах")
-    )]
     pub student_id: Option<i64>,
     /// Группа урока; `None` у урока ученика.
     pub group_id: Option<i64>,
     /// Имя ученика или `👥 <группа>` у группового урока.
     pub title: String,
+    /// Ссылка на трансляцию ученика или группы урока.
+    pub stream_url: Option<String>,
 }
 
 /// Приглашение по ссылке `t.me/<бот>?start=<token>`.
@@ -121,4 +121,12 @@ pub struct Material {
     pub file_id: Option<String>,
     /// Текст сообщения или подпись к файлу.
     pub text: Option<String>,
+}
+
+/// Чем станет следующее сообщение репетитора: материалом урока или ссылкой на трансляцию.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum DraftKind {
+    Materials,
+    Link,
 }

@@ -6,6 +6,7 @@ pub mod lessons;
 pub mod materials;
 pub mod reschedule;
 pub mod role;
+pub mod stream;
 
 use teloxide::{RequestError, dispatching::UpdateHandler, prelude::*};
 

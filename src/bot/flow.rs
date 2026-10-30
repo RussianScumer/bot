@@ -9,6 +9,7 @@ use super::lessons;
 use super::materials;
 use super::reschedule;
 use super::role::Role;
+use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::{Booking, Db, UtcInterval};
@@ -188,6 +189,8 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::ClearMaterials { lesson_id } => materials::clear(config, db, lesson_id).await,
         // Обрабатывается в `on_callback` без смены экрана.
         Action::ShowMaterials { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        Action::StreamLink { lesson_id } => stream::link_screen(config, db, lesson_id, None).await,
+        Action::ClearStreamLink { lesson_id } => stream::clear(config, db, lesson_id).await,
         Action::GroupMembers { group_id } => groups::members_screen(config, db, group_id).await,
         Action::ToggleMember {
             group_id,
