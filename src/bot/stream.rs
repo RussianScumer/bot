@@ -59,15 +59,9 @@ pub async fn link_screen(
     );
     let mut rows = vec![vec![button("Готово", Action::MaterialsDone { lesson_id })]];
     if current.is_some() {
-        rows.push(vec![button(
-            "Удалить ссылку",
-            Action::ClearStreamLink { lesson_id },
-        )]);
+        rows.push(vec![button("Удалить ссылку", Action::ClearStreamLink { lesson_id })]);
     }
-    Ok(Screen::new(
-        lines.join("\n"),
-        InlineKeyboardMarkup::new(rows),
-    ))
+    Ok(Screen::new(lines.join("\n"), InlineKeyboardMarkup::new(rows)))
 }
 
 /// «Удалить ссылку».
@@ -96,7 +90,10 @@ pub async fn save(config: &Config, db: &Db, lesson_id: i64, msg: &Message) -> Re
     let Some(url) = msg.text().and_then(parse_link) else {
         return Ok(Screen::new(
             "Это не ссылка. Пришлите ссылку, которая начинается с https://",
-            InlineKeyboardMarkup::new([vec![button("Готово", Action::MaterialsDone { lesson_id })]]),
+            InlineKeyboardMarkup::new([vec![button(
+                "Готово",
+                Action::MaterialsDone { lesson_id },
+            )]]),
         ));
     };
     if !db.set_stream_url(who, Some(url.as_str())).await? {
@@ -109,14 +106,16 @@ pub async fn save(config: &Config, db: &Db, lesson_id: i64, msg: &Message) -> Re
     Ok(card)
 }
 
-/// Ссылка из текста сообщения: http или https, без пробелов.
+/// Ссылка из текста сообщения: http или https, без пробелов, с доменом вида `a.b`.
+/// Telegram не принимает в кнопке `localhost`, IP-адреса и хосты без точки.
 fn parse_link(text: &str) -> Option<Url> {
     let text = text.trim();
     if text.chars().any(char::is_whitespace) {
         return None;
     }
     let url = Url::parse(text).ok()?;
-    matches!(url.scheme(), "http" | "https").then_some(url)
+    let web = matches!(url.scheme(), "http" | "https");
+    (web && url.domain().is_some_and(|d| d.contains('.'))).then_some(url)
 }
 
 /// Кнопка-ссылка. `None`, если сохранённая ссылка больше не разбирается:
@@ -138,6 +137,14 @@ mod tests {
         assert!(parse_link("ftp://example.com/file").is_none());
         assert!(parse_link("https://zoom.us/j/1 пароль 123").is_none());
         assert!(parse_link("").is_none());
+    }
+
+    #[test]
+    fn parse_link_rejects_hosts_telegram_cannot_open() {
+        assert!(parse_link("https://localhost/room").is_none());
+        assert!(parse_link("https://zoom").is_none());
+        assert!(parse_link("http://10.0.0.1/room").is_none());
+        assert!(parse_link("http://[::1]/room").is_none());
     }
 
     #[test]
