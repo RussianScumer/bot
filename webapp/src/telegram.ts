@@ -1,3 +1,5 @@
+import { onScopeDispose, readonly, ref, toValue, watchEffect } from 'vue'
+import type { MaybeRefOrGetter, Ref } from 'vue'
 import type { Router } from 'vue-router'
 
 type WebApp = Window['Telegram']['WebApp']
@@ -38,4 +40,66 @@ export function initTelegram(router: Router): void {
   }
   app.BackButton.onClick(goBack)
   router.afterEach((to) => (to.meta.root ? app.BackButton.hide() : app.BackButton.show()))
+}
+
+export function haptic(kind: 'success' | 'error'): void {
+  const app = tg()
+  if (app && app.isVersionAtLeast('6.1')) app.HapticFeedback.notificationOccurred(kind)
+}
+
+export function confirm(text: string): Promise<boolean> {
+  const app = tg()
+  if (app && app.isVersionAtLeast('6.2')) {
+    return new Promise((resolve) => app.showConfirm(text, (ok) => resolve(ok)))
+  }
+  return Promise.resolve(window.confirm(text))
+}
+
+export function close(): void {
+  tg()?.close()
+}
+
+// MainButton у Telegram один: при смене экрана setup нового идёт раньше dispose старого,
+// поэтому прячет кнопку только тот, кто ею владеет.
+let owner: symbol | null = null
+
+export function useMainButton(
+  text: MaybeRefOrGetter<string>,
+  onClick: () => unknown,
+  enabled: MaybeRefOrGetter<boolean> = true,
+): { busy: Readonly<Ref<boolean>> } {
+  const me = Symbol()
+  const busy = ref(false)
+  const app = tg()
+  if (!app) return { busy: readonly(busy) }
+
+  const handler = async () => {
+    if (busy.value || !toValue(enabled)) return
+    busy.value = true
+    app.MainButton.showProgress(false)
+    try {
+      await onClick()
+    } finally {
+      busy.value = false
+      if (owner === me) app.MainButton.hideProgress()
+    }
+  }
+  app.MainButton.onClick(handler)
+  owner = me
+  watchEffect(() => {
+    if (owner !== me) return
+    app.MainButton.setText(toValue(text))
+    if (toValue(enabled) && !busy.value) app.MainButton.enable()
+    else app.MainButton.disable()
+    app.MainButton.show()
+  })
+  onScopeDispose(() => {
+    app.MainButton.offClick(handler)
+    if (owner === me) {
+      owner = null
+      app.MainButton.hideProgress()
+      app.MainButton.hide()
+    }
+  })
+  return { busy: readonly(busy) }
 }

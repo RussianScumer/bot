@@ -1,5 +1,6 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import PlaceholderView from './views/PlaceholderView.vue'
+import { useSessionStore } from './stores/session'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -28,4 +29,15 @@ export const router = createRouter({
     { name: 'my', path: '/my', component: PlaceholderView, props: { title: 'Мои уроки' }, meta: { root: true } },
     { path: '/:pathMatch(.*)*', redirect: { name: 'home' } },
   ],
+})
+
+// Роль решает, куда пускать: ученик — только «Мои уроки», репетитор — всё, кроме них.
+router.beforeEach(async (to) => {
+  const me = await useSessionStore().load()
+  if (!me) return true // App.vue уже показывает ошибку
+  const root = me.role === 'tutor' ? 'week' : 'my'
+  if (to.name === 'home') return { name: root, replace: true }
+  if (me.role === 'student' && to.name !== 'my') return { name: 'my', replace: true }
+  if (me.role === 'tutor' && to.name === 'my') return { name: 'week', replace: true }
+  return true
 })
