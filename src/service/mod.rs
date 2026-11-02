@@ -1,0 +1,139 @@
+//! Логика, общая для бота и веб-приложения. Здесь нет экранов и кнопок: отказ
+//! возвращается как `Refusal`, а его `text()` — то, что показывает бот.
+
+pub mod booking;
+
+use crate::config::Config;
+use crate::db::{Db, UtcInterval};
+use crate::models::{Group, Student, Who};
+use crate::schedule::{Interval, busy_on, free_slots};
+use anyhow::Result;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
+
+/// Почему действие не выполнено. Это не сбой, а ответ пользователю.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Урока, ученика или группы нет (или они не его). Бот: экран «нет в списке». HTTP 404.
+    NotFound(&'static str),
+    /// Урок есть, но его нельзя менять: отменён, прошёл, уже перенесён. HTTP 409.
+    #[expect(dead_code, reason = "строится начиная с задачи 03 (service::lessons)")]
+    Locked(&'static str),
+    /// Запрос невозможен как есть: время прошло, серия длинная, перевод часов. HTTP 422.
+    Invalid(String),
+    /// Пока выбирали, время заняли. HTTP 409.
+    Changed,
+}
+
+impl Refusal {
+    /// Текст отказа, как его показывает бот.
+    pub fn text(&self) -> String {
+        match self {
+            Refusal::NotFound(text) | Refusal::Locked(text) => text.to_string(),
+            Refusal::Invalid(text) => text.clone(),
+            Refusal::Changed => "Пока вы выбирали, часть времени заняли".to_string(),
+        }
+    }
+}
+
+pub fn now_utc(config: &Config) -> DateTime<Utc> {
+    config.now().with_timezone(&Utc)
+}
+
+/// Свободные начала уроков длиной `lesson_minutes` в день `day` по местному времени репетитора.
+pub fn day_free_slots(
+    config: &Config,
+    lesson_minutes: u64,
+    day: NaiveDate,
+    busy: &[Interval<NaiveDateTime>],
+    now: NaiveDateTime,
+) -> Vec<NaiveTime> {
+    if day < now.date() {
+        return Vec::new();
+    }
+    let now = (day == now.date()).then(|| now.time());
+    free_slots(
+        config.day_start,
+        config.day_end,
+        config.step_minutes,
+        lesson_minutes,
+        &busy_on(day, config.day_end, busy),
+        now,
+    )
+}
+
+/// Занятые интервалы между местными `from` и `to`, в местном времени.
+async fn local_busy(
+    config: &Config,
+    db: &Db,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+) -> Result<Vec<Interval<NaiveDateTime>>> {
+    let busy = local_busy_lessons(config, db, from, to).await?;
+    Ok(busy.into_iter().map(|(_, time)| time).collect())
+}
+
+/// Как `local_busy`, но вместе с id уроков.
+pub async fn local_busy_lessons(
+    config: &Config,
+    db: &Db,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+) -> Result<Vec<(i64, Interval<NaiveDateTime>)>> {
+    // Границы местные, а база в UTC. Пояс сдвигает время меньше чем на сутки, поэтому
+    // запас в день с каждой стороны покрывает любой пояс, а лишние уроки ничему не мешают.
+    let busy = db
+        .busy_lessons(
+            from.and_utc() - TimeDelta::days(1),
+            to.and_utc() + TimeDelta::days(1),
+        )
+        .await?;
+    Ok(busy
+        .into_iter()
+        .map(|b| {
+            let time = Interval::new(config.local(b.time.start), config.local(b.time.end));
+            (b.lesson_id, time)
+        })
+        .collect())
+}
+
+/// Местный интервал в UTC; `None`, если такого местного времени не бывает.
+pub fn to_utc(config: &Config, local: Interval<NaiveDateTime>) -> Option<UtcInterval> {
+    let utc = |at: NaiveDateTime| {
+        let at = config.timezone.from_local_datetime(&at).earliest()?;
+        Some(at.with_timezone(&Utc))
+    };
+    Some(Interval::new(utc(local.start)?, utc(local.end)?))
+}
+
+/// Подпись группы, как у её уроков.
+pub fn group_title(name: &str) -> String {
+    format!("👥 {name}")
+}
+
+/// Кого записывают: активного ученика или группу.
+pub enum Target {
+    Student(Student),
+    Group(Group),
+}
+
+impl Target {
+    /// Подпись на экранах: имя ученика или `👥 <группа>`.
+    pub fn title(&self) -> String {
+        match self {
+            Target::Student(student) => student.name.clone(),
+            Target::Group(group) => group_title(&group.name),
+        }
+    }
+}
+
+/// Ученик, если он есть и активен, или группа, если она есть.
+pub async fn target(db: &Db, who: Who) -> Result<Option<Target>> {
+    Ok(match who {
+        Who::Student(id) => db
+            .student_by_id(id)
+            .await?
+            .filter(|s| s.active)
+            .map(Target::Student),
+        Who::Group(id) => db.group_by_id(id).await?.map(Target::Group),
+    })
+}

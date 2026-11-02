@@ -10,7 +10,7 @@
 //! остались на старом месте, потому что их новое время занято: ритм серии они уже
 //! не держат.
 
-use super::flow::{self, DAYS_AHEAD, Screen};
+use super::flow::{DAYS_AHEAD, Screen};
 use super::keyboards::{button, menu};
 use super::lessons::{back_to_lesson, lesson_gone, locked};
 use crate::callback::{Action, DayTime};
@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::db::{Db, LessonMove, Moving};
 use crate::models::LessonDetails;
 use crate::schedule::{Interval, Move, MoveCheck, check_moves, shift_lessons, week_start};
-use crate::{notify, text};
+use crate::{notify, service, text};
 use anyhow::Result;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
 use std::collections::{HashMap, HashSet};
@@ -507,7 +507,7 @@ async fn write(
             Some(LessonMove {
                 lesson_id: m.lesson_id,
                 from: old[&m.lesson_id],
-                to: flow::to_utc(config, m.to)?,
+                to: service::to_utc(config, m.to)?,
             })
         })
         .collect();
@@ -572,7 +572,7 @@ async fn prepare(
     // Нужны и новые места, и старые: урок, оставшийся на месте, тоже занимает время.
     let from = first.from.start.min(first.to.start);
     let to = last.from.end.max(last.to.end);
-    let busy = flow::local_busy_lessons(config, db, from, to).await?;
+    let busy = service::local_busy_lessons(config, db, from, to).await?;
     let check = check_moves(&moves, &busy);
     Ok(Ok((target, moves, check)))
 }
@@ -586,7 +586,7 @@ async fn others_busy(
     from: NaiveDateTime,
     to: NaiveDateTime,
 ) -> Result<Vec<Interval<NaiveDateTime>>> {
-    let mut busy = flow::local_busy_lessons(config, db, from, to).await?;
+    let mut busy = service::local_busy_lessons(config, db, from, to).await?;
     let moving = target.ids();
     busy.retain(|(id, _)| !moving.contains(id));
     Ok(busy.into_iter().map(|(_, time)| time).collect())
@@ -601,7 +601,7 @@ fn free_starts(
     now: NaiveDateTime,
 ) -> Vec<NaiveDateTime> {
     let current = target.start(config);
-    flow::day_free_slots(config, target.minutes(), day, busy, now)
+    service::day_free_slots(config, target.minutes(), day, busy, now)
         .into_iter()
         .map(|slot| day.and_time(slot))
         .filter(|&start| start != current)

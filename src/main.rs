@@ -21,6 +21,7 @@ mod notify;
 mod releases;
 mod reminders;
 mod schedule;
+mod service;
 mod text;
 
 #[tokio::main]

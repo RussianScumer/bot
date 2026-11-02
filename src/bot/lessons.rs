@@ -14,9 +14,10 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::models::{LessonDetails, LessonStatus, Student};
 use crate::schedule::week_start;
+pub(super) use crate::service::now_utc;
 use crate::{notify, text};
 use anyhow::Result;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, Utc};
+use chrono::{Datelike, NaiveDate, NaiveTime, TimeDelta};
 use teloxide::{
     prelude::*,
     types::{InlineKeyboardButton, InlineKeyboardMarkup},
@@ -31,7 +32,7 @@ pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<
     let from = monday.and_time(NaiveTime::MIN);
     let to = next.and_time(NaiveTime::MIN);
     // Границы местные, а база в UTC: берём с запасом в день с каждой стороны,
-    // как в `flow::local_busy`, и отсекаем лишнее по местной дате.
+    // как в `service::local_busy`, и отсекаем лишнее по местной дате.
     let lessons: Vec<_> = db
         .lessons_between(
             from.and_utc() - TimeDelta::days(1),
@@ -419,10 +420,6 @@ pub(super) fn locked(config: &Config, lesson: &LessonDetails) -> Option<&'static
     } else {
         None
     }
-}
-
-pub(super) fn now_utc(config: &Config) -> DateTime<Utc> {
-    config.now().with_timezone(&Utc)
 }
 
 /// «К неделе»: неделя, в которую попадает урок.

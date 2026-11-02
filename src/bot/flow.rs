@@ -12,12 +12,12 @@ use super::role::Role;
 use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
-use crate::db::{Booking, Db, UtcInterval};
-use crate::models::{Group, Student, Who};
-use crate::schedule::{Interval, SeriesCheck, busy_on, check_series, free_slots, weekly_series};
-use crate::{notify, text};
+use crate::db::Db;
+use crate::models::Who;
+use crate::service::{Refusal, Target, booking, group_title, target};
+use crate::text;
 use anyhow::Result;
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono::{NaiveDate, NaiveDateTime};
 use std::sync::Arc;
 use teloxide::{
     ApiError, RequestError,
@@ -272,22 +272,13 @@ pub async fn days_screen(config: &Config, db: &Db, who: Who) -> Result<Screen> {
         return Ok(gone(who));
     };
     let title = target.title();
-    let now = config.now().naive_local();
-    let today = now.date();
-    let days: Vec<NaiveDate> = today.iter_days().take(DAYS_AHEAD as usize).collect();
-    let busy = local_busy(
-        config,
-        db,
-        today.and_time(NaiveTime::MIN),
-        today.and_time(NaiveTime::MIN) + TimeDelta::days(DAYS_AHEAD as i64),
-    )
-    .await?;
+    let today = config.now().naive_local().date();
+    let days = booking::free_days(config, db, today, DAYS_AHEAD as u32).await?;
 
     let back = Some(Action::AddLesson);
     let buttons: Vec<_> = days
         .into_iter()
-        .filter(|&day| !day_free_slots(config, config.lesson_minutes, day, &busy, now).is_empty())
-        .map(|date| button(text::day_button(date), Action::PickDay { who, date }))
+        .map(|(date, _)| button(text::day_button(date), Action::PickDay { who, date }))
         .collect();
     if buttons.is_empty() {
         return Ok(Screen::notice(
@@ -309,22 +300,17 @@ async fn times_screen(config: &Config, db: &Db, who: Who, date: NaiveDate) -> Re
         return Ok(gone(who));
     };
     let title = target.title();
-    let now = config.now().naive_local();
-    let busy = local_busy(
-        config,
-        db,
-        date.and_time(NaiveTime::MIN),
-        date.and_time(NaiveTime::MIN) + TimeDelta::days(1),
-    )
-    .await?;
+    let starts = booking::free_days(config, db, date, 1)
+        .await?
+        .into_iter()
+        .next()
+        .map(|(_, starts)| starts)
+        .unwrap_or_default();
 
     let back = Some(Action::PickStudent { who });
-    let buttons: Vec<_> = day_free_slots(config, config.lesson_minutes, date, &busy, now)
+    let buttons: Vec<_> = starts
         .into_iter()
-        .map(|slot| {
-            let start = date.and_time(slot);
-            button(text::time(start), Action::PickTime { who, start })
-        })
+        .map(|start| button(text::time(start), Action::PickTime { who, start }))
         .collect();
     if buttons.is_empty() {
         return Ok(Screen::notice(
@@ -379,22 +365,19 @@ async fn confirm_screen(
     weeks: u32,
     warning: Option<&str>,
 ) -> Result<Screen> {
-    let (target, starts, check) = match prepare(config, db, who, start, weeks).await? {
+    let prepared = match booking::prepare(config, db, who, start, weeks).await? {
         Ok(prepared) => prepared,
-        Err(screen) => return Ok(screen),
+        Err(refusal) => return Ok(refused(who, start, refusal)),
     };
-    let title = target.title();
+    let title = prepared.target.title();
     let back = Some(Action::PickTime { who, start });
 
     let mut lines = Vec::new();
     if let Some(warning) = warning {
         lines.push(warning.to_string());
     }
-    lines.push(format!(
-        "{}: {}",
-        title,
-        text::lessons_summary(&starts, &[])
-    ));
+    lines.push(format!("{}: {}", title, prepared.summary()));
+    let (starts, check) = (&prepared.starts, &prepared.check);
 
     let mut buttons = Vec::new();
     if check.taken.is_empty() {
@@ -437,143 +420,36 @@ async fn save(
     weeks: u32,
     skip_taken: bool,
 ) -> Result<Screen> {
-    let (target, _, check) = match prepare(config, db, who, start, weeks).await? {
-        Ok(prepared) => prepared,
-        Err(screen) => return Ok(screen),
-    };
-    let changed = "Пока вы выбирали, часть времени заняли";
-    if check.free.is_empty() || (!check.taken.is_empty() && !skip_taken) {
-        return confirm_screen(config, db, who, start, weeks, Some(changed)).await;
-    }
-
-    let Some(lessons) = to_utc_lessons(config, &check.free) else {
-        let back = Some(Action::PickTime { who, start });
-        return Ok(Screen::notice(
-            "Такого времени нет из-за перевода часов",
-            back,
-        ));
-    };
-    match db.add_lessons(who, &lessons).await? {
-        Booking::Conflicts(_) => confirm_screen(config, db, who, start, weeks, Some(changed)).await,
-        Booking::Added(lessons) => {
-            let summary = text::lessons_summary(&check.free, &check.taken);
-            let title = target.title();
-            let one = check.free.len() == 1;
-            let group_id = match &target {
-                Target::Group(group) => Some(group.id),
-                Target::Student(_) => None,
-            };
-            let done = match target {
-                Target::Student(student) => {
-                    let notice = match one {
-                        true => format!("Вам назначен урок: {summary}"),
-                        false => format!("Вам назначены уроки: {summary}"),
-                    };
-                    let mut done = match one {
-                        true => format!("Урок добавлен. {title}: {summary}"),
-                        false => format!("Уроки добавлены. {title}: {summary}"),
-                    };
-                    if !notify::send(bot, student.user_id, notice).await {
-                        done.push_str("\nУченику сообщение не доставлено");
-                    }
-                    done
-                }
-                // В группе пока может никого не быть: участникам скажут, когда их добавят.
-                Target::Group(_) => match one {
-                    true => format!("Занятие добавлено. {title}: {summary}"),
-                    false => format!("Занятия добавлены. {title}: {summary}"),
-                },
-            };
-            // Группу репетитор наполняет сразу после создания её уроков.
-            let mut rows = Vec::new();
-            if let Some(group_id) = group_id {
-                rows.push(vec![button(
-                    "👥 Состав группы",
-                    Action::GroupMembers { group_id },
-                )]);
-            }
-            // Материалы удобно прикрепить сразу, к первому уроку серии; к остальным —
-            // из карточки урока.
-            if let Some(first) = lessons.first() {
-                rows.push(vec![button(
-                    "📎 Материалы к первому уроку",
-                    Action::AttachMaterials {
-                        lesson_id: first.id,
-                    },
-                )]);
-            }
-            let keyboard = InlineKeyboardMarkup::new(rows);
-            Ok(Screen::new(done, keyboard))
+    let booked = match booking::commit(bot, config, db, who, start, weeks, skip_taken).await? {
+        Ok(booked) => booked,
+        Err(Refusal::Changed) => {
+            let changed = Refusal::Changed.text();
+            return confirm_screen(config, db, who, start, weeks, Some(&changed)).await;
         }
-    }
-}
-
-/// Общие проверки подтверждения и сохранения: ученик на месте, время не прошло,
-/// серия допустимой длины. Возвращает ученика, все начала серии и их разбивку
-/// на свободные и занятые, а в `Err` — экран с отказом.
-async fn prepare(
-    config: &Config,
-    db: &Db,
-    who: Who,
-    start: NaiveDateTime,
-    weeks: u32,
-) -> Result<Result<(Target, Vec<NaiveDateTime>, SeriesCheck), Screen>> {
-    let Some(target) = target(db, who).await? else {
-        return Ok(Err(gone(who)));
+        Err(refusal) => return Ok(refused(who, start, refusal)),
     };
-    let back = Some(Action::PickTime { who, start });
-    if start < config.now().naive_local() {
-        return Ok(Err(Screen::notice("Это время уже прошло", back)));
+    // Группу репетитор наполняет сразу после создания её уроков.
+    let mut rows = Vec::new();
+    if let Target::Group(group) = &booked.target {
+        rows.push(vec![button(
+            "👥 Состав группы",
+            Action::GroupMembers { group_id: group.id },
+        )]);
     }
-    let starts: Vec<_> = match weekly_series(start, weeks) {
-        Ok(series) => series.collect(),
-        Err(err) => {
-            return Ok(Err(Screen::notice(
-                format!("Серия не длиннее {} недель", err.max),
-                back,
-            )));
-        }
-    };
-    let (Some(&first), Some(&last)) = (starts.first(), starts.last()) else {
-        return Ok(Err(Screen::notice("Нечего создавать", back)));
-    };
-    let lesson = config.lesson();
-    let busy = local_busy(config, db, first, last + lesson).await?;
-    let check = check_series(starts.iter().copied(), lesson, &busy);
-    Ok(Ok((target, starts, check)))
-}
-
-/// Кого записывают: активного ученика или группу.
-enum Target {
-    Student(Student),
-    Group(Group),
-}
-
-impl Target {
-    /// Подпись на экранах: имя ученика или `👥 <группа>`.
-    fn title(&self) -> String {
-        match self {
-            Target::Student(student) => student.name.clone(),
-            Target::Group(group) => group_title(&group.name),
-        }
+    // Материалы удобно прикрепить сразу, к первому уроку серии; к остальным —
+    // из карточки урока.
+    if let Some(first) = booked.lessons.first() {
+        rows.push(vec![button(
+            "📎 Материалы к первому уроку",
+            Action::AttachMaterials {
+                lesson_id: first.id,
+            },
+        )]);
     }
-}
-
-/// Ученик, если он есть и активен, или группа, если она есть.
-async fn target(db: &Db, who: Who) -> Result<Option<Target>> {
-    Ok(match who {
-        Who::Student(id) => db
-            .student_by_id(id)
-            .await?
-            .filter(|s| s.active)
-            .map(Target::Student),
-        Who::Group(id) => db.group_by_id(id).await?.map(Target::Group),
-    })
-}
-
-/// Подпись группы, как у её уроков.
-pub(super) fn group_title(name: &str) -> String {
-    format!("👥 {name}")
+    Ok(Screen::new(
+        booked.done_text(),
+        InlineKeyboardMarkup::new(rows),
+    ))
 }
 
 fn gone(who: Who) -> Screen {
@@ -584,86 +460,18 @@ fn gone(who: Who) -> Screen {
     Screen::notice(text, Some(Action::AddLesson))
 }
 
-/// Свободные начала уроков длиной `lesson_minutes` в день `day` по местному времени репетитора.
-pub(super) fn day_free_slots(
-    config: &Config,
-    lesson_minutes: u64,
-    day: NaiveDate,
-    busy: &[Interval<NaiveDateTime>],
-    now: NaiveDateTime,
-) -> Vec<NaiveTime> {
-    if day < now.date() {
-        return Vec::new();
+/// Экран отказа записи: «ученика/группы нет» ведёт к списку, остальное — к выбору времени.
+fn refused(who: Who, start: NaiveDateTime, refusal: Refusal) -> Screen {
+    match refusal {
+        Refusal::NotFound(text) => Screen::notice(text, Some(Action::AddLesson)),
+        other => Screen::notice(other.text(), Some(Action::PickTime { who, start })),
     }
-    let now = (day == now.date()).then(|| now.time());
-    free_slots(
-        config.day_start,
-        config.day_end,
-        config.step_minutes,
-        lesson_minutes,
-        &busy_on(day, config.day_end, busy),
-        now,
-    )
-}
-
-/// Занятые интервалы между местными `from` и `to`, в местном времени.
-async fn local_busy(
-    config: &Config,
-    db: &Db,
-    from: NaiveDateTime,
-    to: NaiveDateTime,
-) -> Result<Vec<Interval<NaiveDateTime>>> {
-    let busy = local_busy_lessons(config, db, from, to).await?;
-    Ok(busy.into_iter().map(|(_, time)| time).collect())
-}
-
-/// Как `local_busy`, но вместе с id уроков.
-pub(super) async fn local_busy_lessons(
-    config: &Config,
-    db: &Db,
-    from: NaiveDateTime,
-    to: NaiveDateTime,
-) -> Result<Vec<(i64, Interval<NaiveDateTime>)>> {
-    // Границы местные, а база в UTC. Пояс сдвигает время меньше чем на сутки, поэтому
-    // запас в день с каждой стороны покрывает любой пояс, а лишние уроки ничему не мешают.
-    let busy = db
-        .busy_lessons(
-            from.and_utc() - TimeDelta::days(1),
-            to.and_utc() + TimeDelta::days(1),
-        )
-        .await?;
-    Ok(busy
-        .into_iter()
-        .map(|b| {
-            let time = Interval::new(config.local(b.time.start), config.local(b.time.end));
-            (b.lesson_id, time)
-        })
-        .collect())
-}
-
-/// Местные начала уроков в интервалы UTC для базы, каждый урок отдельно: так урок
-/// серии остаётся в 17:00 по местному и после перевода часов. `None`, если какого-то
-/// времени не бывает (его съел перевод часов вперёд).
-fn to_utc_lessons(config: &Config, starts: &[NaiveDateTime]) -> Option<Vec<UtcInterval>> {
-    starts
-        .iter()
-        .map(|&start| to_utc(config, Interval::new(start, start + config.lesson())))
-        .collect()
-}
-
-/// Местный интервал в UTC; `None`, если такого местного времени не бывает.
-pub(super) fn to_utc(config: &Config, local: Interval<NaiveDateTime>) -> Option<UtcInterval> {
-    let utc = |at: NaiveDateTime| {
-        let at = config.timezone.from_local_datetime(&at).earliest()?;
-        Some(at.with_timezone(&Utc))
-    };
-    Some(Interval::new(utc(local.start)?, utc(local.end)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::User;
+    use crate::models::{Student, User};
     use teloxide::types::InlineKeyboardButtonKind;
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {

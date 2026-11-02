@@ -3,13 +3,14 @@
 //!
 //! Как и в `flow`, всё состояние лежит в `callback_data`.
 
-use super::flow::{Screen, group_title};
+use super::flow::Screen;
 use super::keyboards::{button, none};
 use super::lessons::now_utc;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
 use crate::schedule::week_start;
+use crate::service::group_title;
 use crate::{notify, text};
 use anyhow::Result;
 use chrono::{NaiveDate, NaiveDateTime};
