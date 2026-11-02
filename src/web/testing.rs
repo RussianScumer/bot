@@ -1,0 +1,128 @@
+//! Общая обвязка тестов API: состояние на временной базе, подпись initData, вызов роутера.
+use super::{AppState, auth};
+use crate::{config::Config, db::Db};
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use serde_json::{Value, json};
+use std::{path::PathBuf, sync::Arc};
+use teloxide::Bot;
+use tower::ServiceExt;
+
+pub const TOKEN: &str = "123456:test-token";
+pub const TUTOR_ID: i64 = 1;
+pub const FIRST_NAME: &str = "Анна";
+pub const LAST_NAME: &str = "Петрова";
+
+pub struct TestApp {
+    pub state: AppState,
+    pub router: Router,
+    db_path: PathBuf,
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.db_path);
+    }
+}
+
+pub fn config() -> Config {
+    Config {
+        id: TUTOR_ID,
+        digest_time: None,
+        timezone: chrono_tz::UTC,
+        reminders: Vec::new(),
+        day_start: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+        day_end: chrono::NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+        step_minutes: 60,
+        lesson_minutes: 60,
+        database_url: String::new(),
+        webapp_url: Some(url::Url::parse("https://app.example.ru").unwrap()),
+        http_addr: "0.0.0.0:8080".parse().unwrap(),
+        webapp_dir: std::env::temp_dir().join("bot-test-web-nodir"),
+    }
+}
+
+/// Состояние и роутер на свежей базе; `name` у каждого теста свой.
+pub async fn app(name: &str) -> TestApp {
+    let db_path =
+        std::env::temp_dir().join(format!("bot-test-webapi-{name}-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let db = Db::connect(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    let bot = Bot::new(TOKEN).set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+    let state = AppState {
+        config: Arc::new(config()),
+        db,
+        bot,
+    };
+    let router = super::router(state.clone());
+    TestApp {
+        state,
+        router,
+        db_path,
+    }
+}
+
+/// Поля в URL-кодировке плюс `hash`, посчитанный так же, как проверяет `auth::validate`.
+pub fn sign(fields: &[(&str, &str)], token: &str) -> String {
+    let mut sorted = fields.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let dcs = sorted
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let hash = hex::encode(hmac::Mac::finalize(auth::mac(token, &dcs)).into_bytes());
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in fields {
+        ser.append_pair(k, v);
+    }
+    ser.append_pair("hash", &hash);
+    ser.finish()
+}
+
+pub fn init_data(user_id: i64) -> String {
+    let user = json!({"id": user_id, "first_name": FIRST_NAME, "last_name": LAST_NAME}).to_string();
+    let now = chrono::Utc::now().timestamp().to_string();
+    sign(
+        &[
+            ("query_id", "AAHtest"),
+            ("user", &user),
+            ("auth_date", &now),
+        ],
+        TOKEN,
+    )
+}
+
+pub async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    user_id: Option<i64>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(id) = user_id {
+        request = request.header("authorization", format!("tma {}", init_data(id)));
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (parts.status, value)
+}

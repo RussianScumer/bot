@@ -1,6 +1,9 @@
 //! Веб-приложение: JSON API под /api и статика сборки webapp на остальных путях.
+pub mod auth;
 pub mod error;
 pub mod routes;
+#[cfg(test)]
+pub mod testing;
 
 use crate::{config::Config, db::Db};
 use axum::Router;
@@ -11,9 +14,7 @@ use tower_http::services::{ServeDir, ServeFile};
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
-    #[expect(dead_code, reason = "веб: эндпоинты задач 07–11")]
     pub db: Db,
-    #[expect(dead_code, reason = "веб: эндпоинты задач 07–11")]
     pub bot: Bot,
 }
 
