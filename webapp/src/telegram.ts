@@ -67,6 +67,13 @@ export function close(): void {
   tg()?.close()
 }
 
+// Внешние ссылки (трансляция) — через Telegram, иначе WebView может открыть их внутри приложения.
+export function openLink(url: string): void {
+  const app = tg()
+  if (app) app.openLink(url)
+  else window.open(url, '_blank', 'noopener')
+}
+
 // MainButton у Telegram один: при смене экрана setup нового идёт раньше dispose старого,
 // поэтому прячет кнопку только тот, кто ею владеет.
 let owner: symbol | null = null

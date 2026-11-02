@@ -1,0 +1,86 @@
+// Даты и время по-русски, как в боте (src/text.rs). Строки API — местное время репетитора,
+// поэтому здесь нет Date в местном поясе устройства: только разбор строк и UTC-арифметика.
+import type { DateStr, DateTimeStr } from './types'
+
+// Индекс — getUTCDay(): 0 = воскресенье.
+const SHORT = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб']
+const NAME = ['воскресенье', 'понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота']
+const EVERY = [
+  'каждое воскресенье', 'каждый понедельник', 'каждый вторник', 'каждую среду',
+  'каждый четверг', 'каждую пятницу', 'каждую субботу',
+]
+
+function utc(day: DateStr): Date {
+  const [y, m, d] = day.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, d))
+}
+
+function weekday(day: DateStr): number {
+  return utc(day).getUTCDay()
+}
+
+/** «2026-11-03T17:00:00» → «2026-11-03». */
+export function dayOf(at: DateTimeStr): DateStr {
+  return at.slice(0, 10)
+}
+
+export function addDays(day: DateStr, n: number): DateStr {
+  const d = utc(day)
+  d.setUTCDate(d.getUTCDate() + n)
+  return d.toISOString().slice(0, 10)
+}
+
+/** Понедельник недели, в которую попадает день. */
+export function mondayOf(day: DateStr): DateStr {
+  return addDays(day, -((weekday(day) + 6) % 7))
+}
+
+/** «пн», «вт», ... */
+export function weekdayShort(day: DateStr): string {
+  return SHORT[weekday(day)]
+}
+
+/** «понедельник», «вторник», ... */
+export function weekdayName(day: DateStr): string {
+  return NAME[weekday(day)]
+}
+
+/** «каждый вторник», «каждую среду», «каждое воскресенье». */
+export function everyWeekday(day: DateStr): string {
+  return EVERY[weekday(day)]
+}
+
+/** «3.11», «2.01»: день без нуля, месяц с нулём. */
+export function date(day: DateStr): string {
+  return `${Number(day.slice(8, 10))}.${day.slice(5, 7)}`
+}
+
+/** «вт 3.11». */
+export function dayButton(day: DateStr): string {
+  return `${weekdayShort(day)} ${date(day)}`
+}
+
+/** «17:00». */
+export function time(at: DateTimeStr): string {
+  return at.slice(11, 16)
+}
+
+/** «вт 3.11 17:00». */
+export function shortMoment(at: DateTimeStr): string {
+  return `${dayButton(dayOf(at))} ${time(at)}`
+}
+
+/** «вторник, 3.11 в 17:00». */
+export function moment(at: DateTimeStr): string {
+  const day = dayOf(at)
+  return `${weekdayName(day)}, ${date(day)} в ${time(at)}`
+}
+
+/** Число со словом в нужной форме: count(8, ['урок', 'урока', 'уроков']) → «8 уроков». */
+export function count(n: number, forms: [string, string, string]): string {
+  const form = n % 100 >= 11 && n % 100 <= 14 ? forms[2]
+    : n % 10 === 1 ? forms[0]
+    : n % 10 >= 2 && n % 10 <= 4 ? forms[1]
+    : forms[2]
+  return `${n} ${form}`
+}

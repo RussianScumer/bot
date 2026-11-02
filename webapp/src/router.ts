@@ -1,5 +1,7 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import PlaceholderView from './views/PlaceholderView.vue'
+import WeekView from './views/WeekView.vue'
+import LessonView from './views/LessonView.vue'
 import { useSessionStore } from './stores/session'
 
 declare module 'vue-router' {
@@ -16,11 +18,10 @@ export const router = createRouter({
     {
       name: 'week',
       path: '/week/:monday(\\d{4}-\\d{2}-\\d{2})?',
-      component: PlaceholderView,
-      props: { title: 'Неделя' },
+      component: WeekView,
       meta: { root: true },
     },
-    { name: 'lesson', path: '/lesson/:id(\\d+)', component: PlaceholderView, props: { title: 'Урок' } },
+    { name: 'lesson', path: '/lesson/:id(\\d+)', component: LessonView },
     { name: 'move', path: '/lesson/:id(\\d+)/move', component: PlaceholderView, props: { title: 'Перенос урока' } },
     { name: 'book', path: '/book', component: PlaceholderView, props: { title: 'Записать' } },
     { name: 'students', path: '/students', component: PlaceholderView, props: { title: 'Ученики' } },
