@@ -13,12 +13,12 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::models::{DraftKind, LessonDetails, Who};
 use crate::service::lessons::draft_expires;
+use crate::service::{Refusal, people};
 use anyhow::Result;
 use teloxide::{
     prelude::*,
     types::{InlineKeyboardButton, InlineKeyboardMarkup},
 };
-use url::Url;
 
 /// Чья ссылка: ученика или группы урока.
 fn who_of(lesson: &LessonDetails) -> Option<Who> {
@@ -78,7 +78,8 @@ pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
     let Some(who) = who_of(&lesson) else {
         return Ok(lesson_gone());
     };
-    db.set_stream_url(who, None).await?;
+    // Ученика или группы может уже не быть: экран ниже покажет урок как есть.
+    let _ = people::set_stream_url(db, who, None).await?;
     link_screen(config, db, lesson_id, Some("Ссылка удалена")).await
 }
 
@@ -93,18 +94,18 @@ pub async fn save(config: &Config, db: &Db, lesson_id: i64, msg: &Message) -> Re
         db.end_draft(config.id).await?;
         return Ok(lesson_gone());
     };
-    let Some(url) = msg.text().and_then(parse_link) else {
-        return Ok(Screen::new(
-            "Это не ссылка. Пришлите ссылку, которая начинается с https://",
-            InlineKeyboardMarkup::new([vec![button(
-                "Готово",
-                Action::MaterialsDone { lesson_id },
-            )]]),
-        ));
+    let again =
+        || InlineKeyboardMarkup::new([vec![button("Готово", Action::MaterialsDone { lesson_id })]]);
+    let Some(text) = msg.text() else {
+        return Ok(Screen::new(people::NOT_A_LINK, again()));
     };
-    if !db.set_stream_url(who, Some(url.as_str())).await? {
-        db.end_draft(config.id).await?;
-        return Ok(back_to_lesson("Ученик или группа не найдены", lesson_id));
+    match people::set_stream_url(db, who, Some(text)).await? {
+        Ok(_) => {}
+        Err(Refusal::NotFound(reason)) => {
+            db.end_draft(config.id).await?;
+            return Ok(back_to_lesson(reason, lesson_id));
+        }
+        Err(refusal) => return Ok(Screen::new(refusal.text(), again())),
     }
     db.end_draft(config.id).await?;
     let mut card = lesson_screen(config, db, lesson_id).await?;
@@ -112,46 +113,16 @@ pub async fn save(config: &Config, db: &Db, lesson_id: i64, msg: &Message) -> Re
     Ok(card)
 }
 
-/// Ссылка из текста сообщения: http или https, без пробелов, с доменом вида `a.b`.
-/// Telegram не принимает в кнопке `localhost`, IP-адреса и хосты без точки.
-fn parse_link(text: &str) -> Option<Url> {
-    let text = text.trim();
-    if text.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let url = Url::parse(text).ok()?;
-    let web = matches!(url.scheme(), "http" | "https");
-    (web && url.domain().is_some_and(|d| d.contains('.'))).then_some(url)
-}
-
 /// Кнопка-ссылка. `None`, если сохранённая ссылка больше не разбирается:
 /// плохая ссылка не должна ломать напоминание.
 pub fn join_button(url: &str, label: impl Into<String>) -> Option<InlineKeyboardButton> {
-    let url = parse_link(url)?;
+    let url = people::parse_link(url)?;
     Some(InlineKeyboardButton::url(label, url))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_link_accepts_http_and_https_only() {
-        assert!(parse_link("https://zoom.us/j/1").is_some());
-        assert!(parse_link("  http://example.com/room  ").is_some());
-        assert!(parse_link("zoom.us/j/1").is_none());
-        assert!(parse_link("ftp://example.com/file").is_none());
-        assert!(parse_link("https://zoom.us/j/1 пароль 123").is_none());
-        assert!(parse_link("").is_none());
-    }
-
-    #[test]
-    fn parse_link_rejects_hosts_telegram_cannot_open() {
-        assert!(parse_link("https://localhost/room").is_none());
-        assert!(parse_link("https://zoom").is_none());
-        assert!(parse_link("http://10.0.0.1/room").is_none());
-        assert!(parse_link("http://[::1]/room").is_none());
-    }
 
     #[test]
     fn join_button_skips_bad_link() {

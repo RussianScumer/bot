@@ -7,7 +7,7 @@ use crate::invite::{self, InviteError};
 use crate::models::{Student, User, Who};
 use crate::notify;
 use crate::schedule::week_start;
-use crate::text;
+use crate::service::people::{self, StudentRef, parse_student_ref};
 use chrono::{NaiveDate, Utc};
 use std::sync::Arc;
 use teloxide::{
@@ -76,13 +76,6 @@ impl Command {
     }
 }
 
-/// Кто ученик: по @username или по числовому Telegram id.
-#[derive(Debug, PartialEq)]
-pub enum StudentRef<'a> {
-    Username(&'a str),
-    Id(i64),
-}
-
 /// Разбирает аргументы `/addstudent <@username|id> [имя]`.
 /// Имя `None`, если его не указали: тогда берётся имя из Telegram.
 pub fn parse_add_student(args: &str) -> Result<(StudentRef<'_>, Option<&str>), &'static str> {
@@ -114,22 +107,6 @@ pub fn parse_add_group(args: &str) -> Result<&str, &'static str> {
         Err(USAGE)
     } else {
         Ok(name)
-    }
-}
-
-fn parse_student_ref(who: &str) -> Option<StudentRef<'_>> {
-    match who.strip_prefix('@') {
-        // В username Telegram бывают только латиница, цифры и «_».
-        Some(username)
-            if !username.is_empty()
-                && username
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
-        {
-            Some(StudentRef::Username(username))
-        }
-        Some(_) => None,
-        None => who.parse().ok().map(StudentRef::Id),
     }
 }
 
@@ -356,29 +333,12 @@ async fn add_student(bot: &Bot, db: &Db, args: &str, tutor: &str) -> String {
         Err(text) => return text,
     };
 
-    // Имя не указали: берём то, что пришло из Telegram.
-    let name = name
-        .map(str::to_string)
-        .unwrap_or_else(|| user.name.clone());
-
-    let student = match db.add_student(user.id, &name, None).await {
-        Ok(student) => student,
+    match people::add_user(bot, db, &user, name, tutor).await {
+        Ok(added) => added.done_text(),
         Err(err) => {
             log::error!("Не удалось добавить ученика {}: {err:#}", user.id);
-            return "Не удалось добавить ученика".to_string();
+            "Не удалось добавить ученика".to_string()
         }
-    };
-
-    // Ученик уже есть в users, значит писал боту, но мог его заблокировать:
-    // ученик при этом всё равно добавлен, просто сообщаем репетитору.
-    let notice = format!("Вас добавили к репетитору {tutor}");
-    if notify::send(bot, student.user_id, notice).await {
-        format!("Ученик добавлен: {}", student.name)
-    } else {
-        format!(
-            "Ученик добавлен: {}, но сообщение ему не доставлено",
-            student.name
-        )
     }
 }
 
@@ -389,29 +349,12 @@ async fn create_invite(bot: &Bot, config: &Config, db: &Db, args: &str) -> Strin
         Err(usage) => return usage.to_string(),
     };
 
-    // Имя бота для ссылки берём у Telegram: так ссылка не устареет при переименовании.
-    let me = match bot.get_me().await {
-        Ok(me) => me,
+    match people::create_invite(bot, config, db, name, note).await {
+        Ok(Ok(invite)) => invite.done_text(),
+        // parse_args уже отказал на пустое имя.
+        Ok(Err(refusal)) => refusal.text(),
         Err(err) => {
-            log::error!("Не удалось узнать имя бота: {err}");
-            return "Не удалось создать приглашение".to_string();
-        }
-    };
-
-    let now = config.now().with_timezone(&Utc);
-    let token = invite::new_token();
-    let created = db
-        .create_invite(&token, name, note, now, invite::expires_at(now))
-        .await;
-    match created {
-        Ok(created) => format!(
-            "Приглашение для ученика «{}» действует до {}. Перешлите ему ссылку:\n{}",
-            created.name,
-            text::moment(config.local(created.expires_at)),
-            invite::link(me.username(), &created.token)
-        ),
-        Err(err) => {
-            log::error!("Не удалось сохранить приглашение: {err:#}");
+            log::error!("{err:#}");
             "Не удалось создать приглашение".to_string()
         }
     }
@@ -499,23 +442,9 @@ async fn del_student(db: &Db, args: &str) -> String {
 
 /// Ищет пользователя среди тех, кто писал боту. В `Err` — готовый ответ репетитору.
 async fn find_user(db: &Db, who: &StudentRef<'_>) -> Result<User, String> {
-    let user = match who {
-        StudentRef::Username(username) => db.user_by_username(username).await,
-        StudentRef::Id(id) => db.user_by_id(*id).await,
-    };
-    match user {
-        Ok(Some(user)) => Ok(user),
-        // Боту нельзя написать первым: Telegram пускает только тех, кто сам открыл чат.
-        Ok(None) => {
-            let who = match who {
-                StudentRef::Username(username) => format!("@{username}"),
-                StudentRef::Id(id) => id.to_string(),
-            };
-            Err(format!(
-                "{who} ещё не писал боту. Попросите ученика открыть бота и нажать /start, \
-                 потом повторите команду"
-            ))
-        }
+    match people::find_user(db, who).await {
+        Ok(Ok(user)) => Ok(user),
+        Ok(Err(refusal)) => Err(refusal.text()),
         Err(err) => {
             log::error!("Не удалось найти пользователя: {err:#}");
             Err("Не удалось найти пользователя".to_string())

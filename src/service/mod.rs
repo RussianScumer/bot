@@ -4,6 +4,7 @@
 pub mod booking;
 pub mod lessons;
 pub mod moving;
+pub mod people;
 
 use crate::config::Config;
 use crate::db::{Db, UtcInterval};

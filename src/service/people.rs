@@ -1,0 +1,630 @@
+//! Ученики, приглашения, состав групп и ссылка на трансляцию: проверки, запись в базу
+//! и сообщения. Экранов здесь нет.
+
+use super::{Refusal, now_utc};
+use crate::config::Config;
+use crate::db::Db;
+use crate::models::{Group, Student, User, Who};
+use crate::{invite, notify, text};
+use anyhow::{Context, Result};
+use chrono::NaiveDateTime;
+use std::fmt;
+use teloxide::prelude::*;
+use url::Url;
+
+/// Группы нет: бот показывает экран «Группы нет в списке». HTTP 404.
+pub const GROUP_GONE: &str = "Группы нет в списке";
+/// Ученика нет или он не активен. HTTP 404.
+pub const STUDENT_GONE: &str = "Ученика нет в списке";
+/// Сообщение репетитора не разобралось как ссылка. HTTP 422.
+pub const NOT_A_LINK: &str = "Это не ссылка. Пришлите ссылку, которая начинается с https://";
+const BAD_USER: &str = "Укажите @username или числовой id";
+const NO_NAME: &str = "Укажите имя ученика";
+
+/// Кто ученик: по @username или по числовому Telegram id.
+#[derive(Debug, PartialEq)]
+pub enum StudentRef<'a> {
+    Username(&'a str),
+    Id(i64),
+}
+
+impl fmt::Display for StudentRef<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StudentRef::Username(username) => write!(f, "@{username}"),
+            StudentRef::Id(id) => write!(f, "{id}"),
+        }
+    }
+}
+
+/// Разбирает «@username» или числовой id.
+pub fn parse_student_ref(who: &str) -> Option<StudentRef<'_>> {
+    match who.strip_prefix('@') {
+        // В username Telegram бывают только латиница, цифры и «_».
+        Some(username)
+            if !username.is_empty()
+                && username
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            Some(StudentRef::Username(username))
+        }
+        Some(_) => None,
+        None => who.parse().ok().map(StudentRef::Id),
+    }
+}
+
+/// Добавленный ученик и дошло ли ему сообщение.
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub student: Student,
+    pub delivered: bool,
+}
+
+impl Added {
+    pub fn done_text(&self) -> String {
+        if self.delivered {
+            format!("Ученик добавлен: {}", self.student.name)
+        } else {
+            format!(
+                "Ученик добавлен: {}, но сообщение ему не доставлено",
+                self.student.name
+            )
+        }
+    }
+}
+
+/// Новое приглашение.
+#[derive(Debug, Clone)]
+pub struct NewInvite {
+    pub name: String,
+    pub link: String,
+    /// Местное время.
+    pub expires: NaiveDateTime,
+}
+
+impl NewInvite {
+    pub fn done_text(&self) -> String {
+        format!(
+            "Приглашение для ученика «{}» действует до {}. Перешлите ему ссылку:\n{}",
+            self.name,
+            text::moment(self.expires),
+            self.link
+        )
+    }
+}
+
+/// Состав группы после действия.
+#[derive(Debug, Clone)]
+pub struct Membership {
+    pub student: Student,
+    pub member: bool,
+    pub delivered: bool,
+}
+
+impl Membership {
+    pub fn note(&self) -> String {
+        let mut note = match self.member {
+            true => format!("Добавлен: {}", self.student.name),
+            false => format!("Убран: {}", self.student.name),
+        };
+        if !self.delivered {
+            note.push_str("\nУченику сообщение не доставлено");
+        }
+        note
+    }
+}
+
+/// Ссылка из текста сообщения: http или https, без пробелов, с доменом вида `a.b`.
+/// Telegram не принимает в кнопке `localhost`, IP-адреса и хосты без точки.
+pub fn parse_link(text: &str) -> Option<Url> {
+    let text = text.trim();
+    if text.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let url = Url::parse(text).ok()?;
+    let web = matches!(url.scheme(), "http" | "https");
+    (web && url.domain().is_some_and(|d| d.contains('.'))).then_some(url)
+}
+
+/// Ищет пользователя среди тех, кто писал боту.
+pub async fn find_user(db: &Db, who: &StudentRef<'_>) -> Result<Result<User, Refusal>> {
+    let user = match who {
+        StudentRef::Username(username) => db.user_by_username(username).await?,
+        StudentRef::Id(id) => db.user_by_id(*id).await?,
+    };
+    match user {
+        Some(user) => Ok(Ok(user)),
+        // Боту нельзя написать первым: Telegram пускает только тех, кто сам открыл чат.
+        None => Ok(Err(Refusal::Invalid(format!(
+            "{who} ещё не писал боту. Попросите ученика открыть бота и нажать /start, \
+             потом повторите команду"
+        )))),
+    }
+}
+
+/// Делает пользователя учеником и сообщает ему. Имя не указали: берём из Telegram.
+pub async fn add_user(
+    bot: &Bot,
+    db: &Db,
+    user: &User,
+    name: Option<&str>,
+    tutor: &str,
+) -> Result<Added> {
+    let name = name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| user.name.clone());
+    let student = db.add_student(user.id, &name, None).await?;
+
+    // Ученик уже есть в users, значит писал боту, но мог его заблокировать:
+    // ученик при этом всё равно добавлен, просто сообщаем репетитору.
+    let notice = format!("Вас добавили к репетитору {tutor}");
+    let delivered = notify::send(bot, student.user_id, notice).await;
+    Ok(Added { student, delivered })
+}
+
+/// Добавляет ученика по «@username» или числовому id.
+pub async fn add_student(
+    bot: &Bot,
+    db: &Db,
+    user: &str,
+    name: Option<&str>,
+    tutor: &str,
+) -> Result<Result<Added, Refusal>> {
+    let Some(who) = parse_student_ref(user.trim()) else {
+        return Ok(Err(Refusal::Invalid(BAD_USER.to_string())));
+    };
+    let user = match find_user(db, &who).await? {
+        Ok(user) => user,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    Ok(Ok(add_user(bot, db, &user, name, tutor).await?))
+}
+
+/// Убирает ученика по `students.id` (в отличие от `/delstudent`, где id пользователя Telegram).
+pub async fn remove_student(db: &Db, student_id: i64) -> Result<Result<Student, Refusal>> {
+    let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    };
+    if !db.deactivate_student(student.user_id).await? {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    }
+    Ok(Ok(student))
+}
+
+/// Создаёт приглашение со ссылкой.
+pub async fn create_invite(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    name: &str,
+    note: Option<&str>,
+) -> Result<Result<NewInvite, Refusal>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(Err(Refusal::Invalid(NO_NAME.to_string())));
+    }
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
+
+    // Имя бота для ссылки берём у Telegram: так ссылка не устареет при переименовании.
+    let me = bot.get_me().await.context("Не удалось узнать имя бота")?;
+
+    let now = now_utc(config);
+    let token = invite::new_token();
+    let created = db
+        .create_invite(&token, name, note, now, invite::expires_at(now))
+        .await
+        .context("Не удалось сохранить приглашение")?;
+    Ok(Ok(NewInvite {
+        name: created.name,
+        link: invite::link(me.username(), &created.token),
+        expires: config.local(created.expires_at),
+    }))
+}
+
+/// Кнопку могли подделать: группа и ученик проверяются заново.
+async fn checked(
+    db: &Db,
+    group_id: i64,
+    student_id: i64,
+) -> Result<Result<(Group, Student), Refusal>> {
+    let Some(group) = db.group_by_id(group_id).await? else {
+        return Ok(Err(Refusal::NotFound(GROUP_GONE)));
+    };
+    let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    };
+    Ok(Ok((group, student)))
+}
+
+/// Переключает участие и пишет ученику.
+async fn change(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    group: &Group,
+    student: Student,
+) -> Result<Membership> {
+    let member = db.toggle_member(group.id, student.id).await?;
+
+    let name = &group.name;
+    let message = if member {
+        let upcoming: Vec<_> = db
+            .student_lessons_from(student.id, now_utc(config))
+            .await?
+            .into_iter()
+            .filter(|l| l.group_id == Some(group.id))
+            .map(|l| (l.series_id, config.local(l.starts_at)))
+            .collect();
+        let summary = upcoming_summary(&upcoming);
+        if summary.is_empty() {
+            format!("Вас добавили в группу «{name}», ближайших занятий пока нет")
+        } else {
+            format!("Вас добавили в группу «{name}», ближайшие занятия: {summary}")
+        }
+    } else {
+        format!("Вас убрали из группы «{name}»")
+    };
+    let delivered = notify::send(bot, student.user_id, message).await;
+    Ok(Membership {
+        student,
+        member,
+        delivered,
+    })
+}
+
+/// Добавляет ученика в группу или убирает и пишет ему об этом.
+pub async fn toggle_member(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    group_id: i64,
+    student_id: i64,
+) -> Result<Result<Membership, Refusal>> {
+    let (group, student) = match checked(db, group_id, student_id).await? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    Ok(Ok(change(bot, config, db, &group, student).await?))
+}
+
+/// Ставит ученика в нужное состояние. Если он уже в нём, ничего не меняет и не пишет.
+pub async fn set_member(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    group_id: i64,
+    student_id: i64,
+    member: bool,
+) -> Result<Result<Membership, Refusal>> {
+    let (group, student) = match checked(db, group_id, student_id).await? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let current = db.group_member_ids(group.id).await?.contains(&student.id);
+    if current == member {
+        // PUT можно повторить, поэтому прежнее состояние ничего не отправляет.
+        return Ok(Ok(Membership {
+            student,
+            member,
+            delivered: true,
+        }));
+    }
+    Ok(Ok(change(bot, config, db, &group, student).await?))
+}
+
+/// Сохраняет или (при `None`) убирает ссылку на трансляцию. Возвращает сохранённую ссылку.
+pub async fn set_stream_url(
+    db: &Db,
+    who: Who,
+    url: Option<&str>,
+) -> Result<Result<Option<String>, Refusal>> {
+    let url = match url {
+        Some(text) => match parse_link(text) {
+            Some(url) => Some(url),
+            None => return Ok(Err(Refusal::Invalid(NOT_A_LINK.to_string()))),
+        },
+        None => None,
+    };
+    if !db
+        .set_stream_url(who, url.as_ref().map(Url::as_str))
+        .await?
+    {
+        return Ok(Err(Refusal::NotFound("Ученик или группа не найдены")));
+    }
+    Ok(Ok(url.map(String::from)))
+}
+
+/// Ближайшие занятия группы: «lessons_summary» на каждую серию и на каждое разовое, через «; ».
+/// У группы может быть несколько серий, а lessons_summary описывает одну.
+fn upcoming_summary(lessons: &[(Option<i64>, NaiveDateTime)]) -> String {
+    let mut groups: Vec<(Option<i64>, Vec<NaiveDateTime>)> = Vec::new();
+    for &(series, start) in lessons {
+        match groups
+            .iter_mut()
+            .find(|(s, _)| series.is_some() && *s == series)
+        {
+            Some((_, starts)) => starts.push(start),
+            None => groups.push((series, vec![start])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(_, starts)| text::lessons_summary(starts, &[]))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveTime;
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-people-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    fn config() -> Config {
+        Config {
+            id: 1,
+            digest_time: None,
+            timezone: chrono_tz::UTC,
+            reminders: Vec::new(),
+            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            database_url: String::new(),
+        }
+    }
+
+    /// Бот, который никуда не дозвонится: сообщение не доставляется сразу.
+    fn bot() -> Bot {
+        Bot::new("0:test").set_api_url(Url::parse("http://127.0.0.1:9/").unwrap())
+    }
+
+    async fn user(db: &Db, id: i64, username: Option<&str>, name: &str) {
+        db.upsert_user(&User {
+            id,
+            username: username.map(str::to_string),
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
+    }
+
+    fn dt(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    #[test]
+    fn upcoming_summary_per_series() {
+        let a = dt("2026-11-03 17:00");
+        let b = dt("2026-11-05 18:00");
+        let c = dt("2026-11-10 17:00");
+        let d = dt("2026-11-06 12:00");
+        assert_eq!(
+            upcoming_summary(&[(Some(1), a), (None, b), (None, d), (Some(1), c)]),
+            format!(
+                "{}; {}; {}",
+                text::lessons_summary(&[a, c], &[]),
+                text::moment(b),
+                text::moment(d)
+            )
+        );
+        assert_eq!(upcoming_summary(&[]), "");
+    }
+
+    #[test]
+    fn parse_link_accepts_http_and_https_only() {
+        assert!(parse_link("https://zoom.us/j/1").is_some());
+        assert!(parse_link("  http://example.com/room  ").is_some());
+        assert!(parse_link("zoom.us/j/1").is_none());
+        assert!(parse_link("ftp://example.com/file").is_none());
+        assert!(parse_link("https://zoom.us/j/1 пароль 123").is_none());
+        assert!(parse_link("").is_none());
+    }
+
+    #[test]
+    fn parse_link_rejects_hosts_telegram_cannot_open() {
+        assert!(parse_link("https://localhost/room").is_none());
+        assert!(parse_link("https://zoom").is_none());
+        assert!(parse_link("http://10.0.0.1/room").is_none());
+        assert!(parse_link("http://[::1]/room").is_none());
+    }
+
+    #[tokio::test]
+    async fn add_and_remove_student() {
+        let (db, path) = open("students").await;
+        let bot = bot();
+        user(&db, 1001, Some("ivan"), "Иван Петров").await;
+
+        assert_eq!(
+            add_student(&bot, &db, "@nobody", None, "Репетитор")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(
+                "@nobody ещё не писал боту. Попросите ученика открыть бота и нажать /start, \
+                 потом повторите команду"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            add_student(&bot, &db, "ivan", None, "Репетитор")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid("Укажите @username или числовой id".to_string())
+        );
+
+        let added = add_student(&bot, &db, "@ivan", None, "Репетитор")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(added.student.name, "Иван Петров");
+        assert!(!added.delivered);
+        assert_eq!(
+            added.done_text(),
+            "Ученик добавлен: Иван Петров, но сообщение ему не доставлено"
+        );
+
+        let again = add_student(&bot, &db, " 1001 ", Some("  Ваня "), "Репетитор")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.student.id, added.student.id);
+        assert_eq!(again.student.name, "Ваня");
+
+        let id = added.student.id;
+        let removed = remove_student(&db, id).await.unwrap().unwrap();
+        assert_eq!(removed.user_id, 1001);
+        for id in [id, id + 100] {
+            assert_eq!(
+                remove_student(&db, id).await.unwrap().unwrap_err(),
+                Refusal::NotFound("Ученика нет в списке")
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invite_needs_a_name() {
+        let (db, path) = open("invite").await;
+        let config = config();
+        let bot = bot();
+        assert_eq!(
+            create_invite(&bot, &config, &db, "  ", None)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid("Укажите имя ученика".to_string())
+        );
+        assert!(
+            create_invite(&bot, &config, &db, "Маша", Some("9 класс"))
+                .await
+                .is_err()
+        );
+        let expires = dt("2026-11-03 17:00");
+        let invite = NewInvite {
+            name: "Маша".into(),
+            link: "https://t.me/b?start=t".into(),
+            expires,
+        };
+        assert_eq!(
+            invite.done_text(),
+            format!(
+                "Приглашение для ученика «Маша» действует до {}. Перешлите ему ссылку:\n\
+                 https://t.me/b?start=t",
+                text::moment(expires)
+            )
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn membership_set_and_toggle() {
+        let (db, path) = open("members").await;
+        let config = config();
+        let bot = bot();
+        user(&db, 1001, None, "Иван").await;
+        let s = db.add_student(1001, "Иван", None).await.unwrap().id;
+        let g = db.upsert_group("Python").await.unwrap().id;
+
+        let m = set_member(&bot, &config, &db, g, s, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(m.member && !m.delivered);
+        assert_eq!(db.group_member_ids(g).await.unwrap(), [s]);
+
+        let m = set_member(&bot, &config, &db, g, s, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(m.member && m.delivered);
+        assert_eq!(db.group_member_ids(g).await.unwrap(), [s]);
+
+        let m = toggle_member(&bot, &config, &db, g, s)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!m.member && !m.delivered);
+        assert_eq!(m.note(), "Убран: Иван\nУченику сообщение не доставлено");
+        assert!(db.group_member_ids(g).await.unwrap().is_empty());
+
+        let m = set_member(&bot, &config, &db, g, s, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(m.delivered);
+
+        assert_eq!(
+            set_member(&bot, &config, &db, g + 100, s, true)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound("Группы нет в списке")
+        );
+
+        db.deactivate_student(1001).await.unwrap();
+        assert_eq!(
+            set_member(&bot, &config, &db, g, s, true)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound("Ученика нет в списке")
+        );
+        assert_eq!(
+            toggle_member(&bot, &config, &db, g, s)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound("Ученика нет в списке")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn stream_url_validates() {
+        let (db, path) = open("stream").await;
+        user(&db, 1001, None, "Иван").await;
+        let s = Who::Student(db.add_student(1001, "Иван", None).await.unwrap().id);
+
+        assert_eq!(
+            set_stream_url(&db, s, Some(" https://zoom.us/j/1 "))
+                .await
+                .unwrap(),
+            Ok(Some("https://zoom.us/j/1".to_string()))
+        );
+        assert_eq!(
+            db.stream_url(s).await.unwrap().as_deref(),
+            Some("https://zoom.us/j/1")
+        );
+        assert_eq!(
+            set_stream_url(&db, s, Some("zoom.us/j/1")).await.unwrap(),
+            Err(Refusal::Invalid(NOT_A_LINK.to_string()))
+        );
+        assert_eq!(
+            db.stream_url(s).await.unwrap().as_deref(),
+            Some("https://zoom.us/j/1")
+        );
+        assert_eq!(set_stream_url(&db, s, None).await.unwrap(), Ok(None));
+        assert_eq!(db.stream_url(s).await.unwrap(), None);
+        assert_eq!(
+            set_stream_url(&db, Who::Group(999), Some("https://zoom.us/j/1"))
+                .await
+                .unwrap(),
+            Err(Refusal::NotFound("Ученик или группа не найдены"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}

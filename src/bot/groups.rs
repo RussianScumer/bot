@@ -9,11 +9,9 @@ use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
 use crate::schedule::week_start;
-use crate::service::group_title;
-use crate::service::now_utc;
-use crate::{notify, text};
+use crate::service::{Refusal, group_title, people};
 use anyhow::Result;
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDate;
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 
 /// Состав группы с галочками: первый экран после «👥 Состав».
@@ -76,11 +74,10 @@ async fn checklist(
 }
 
 fn group_gone() -> Screen {
-    Screen::new("Группы нет в списке", none())
+    Screen::new(people::GROUP_GONE, none())
 }
 
 /// Добавляет ученика в группу или убирает, пишет ему об этом и снова показывает состав.
-/// Кнопку могли подделать: группа и ученик проверяются заново.
 pub(super) async fn toggle(
     bot: &Bot,
     config: &Config,
@@ -89,46 +86,12 @@ pub(super) async fn toggle(
     student_id: i64,
 ) -> Result<Screen> {
     let monday = this_monday(config);
-    let Some(group) = db.group_by_id(group_id).await? else {
-        return Ok(group_gone());
+    let note = match people::toggle_member(bot, config, db, group_id, student_id).await? {
+        Ok(membership) => membership.note(),
+        Err(Refusal::NotFound(people::GROUP_GONE)) => return Ok(group_gone()),
+        Err(refusal) => refusal.text(),
     };
-    let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
-        return checklist(
-            db,
-            group.id,
-            monday,
-            Some("Ученика нет в списке".to_string()),
-        )
-        .await;
-    };
-    let member = db.toggle_member(group.id, student.id).await?;
-
-    let name = &group.name;
-    let message = if member {
-        let upcoming: Vec<_> = db
-            .student_lessons_from(student.id, now_utc(config))
-            .await?
-            .into_iter()
-            .filter(|l| l.group_id == Some(group.id))
-            .map(|l| (l.series_id, config.local(l.starts_at)))
-            .collect();
-        let summary = upcoming_summary(&upcoming);
-        if summary.is_empty() {
-            format!("Вас добавили в группу «{name}», ближайших занятий пока нет")
-        } else {
-            format!("Вас добавили в группу «{name}», ближайшие занятия: {summary}")
-        }
-    } else {
-        format!("Вас убрали из группы «{name}»")
-    };
-    let mut note = match member {
-        true => format!("Добавлен: {}", student.name),
-        false => format!("Убран: {}", student.name),
-    };
-    if !notify::send(bot, student.user_id, message).await {
-        note.push_str("\nУченику сообщение не доставлено");
-    }
-    checklist(db, group.id, monday, Some(note)).await
+    checklist(db, group_id, monday, Some(note)).await
 }
 
 /// Имена активных участников по алфавиту: неактивные уроков не получают.
@@ -143,53 +106,11 @@ pub(super) async fn member_names(db: &Db, group_id: i64) -> Result<Vec<String>> 
         .collect())
 }
 
-/// Ближайшие занятия группы: «lessons_summary» на каждую серию и на каждое разовое, через «; ».
-/// У группы может быть несколько серий, а lessons_summary описывает одну.
-fn upcoming_summary(lessons: &[(Option<i64>, NaiveDateTime)]) -> String {
-    let mut groups: Vec<(Option<i64>, Vec<NaiveDateTime>)> = Vec::new();
-    for &(series, start) in lessons {
-        match groups
-            .iter_mut()
-            .find(|(s, _)| series.is_some() && *s == series)
-        {
-            Some((_, starts)) => starts.push(start),
-            None => groups.push((series, vec![start])),
-        }
-    }
-    groups
-        .iter()
-        .map(|(_, starts)| text::lessons_summary(starts, &[]))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::User;
     use teloxide::types::InlineKeyboardButtonKind;
-
-    fn dt(s: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
-    }
-
-    #[test]
-    fn upcoming_summary_per_series() {
-        let a = dt("2026-11-03 17:00");
-        let b = dt("2026-11-05 18:00");
-        let c = dt("2026-11-10 17:00");
-        let d = dt("2026-11-06 12:00");
-        assert_eq!(
-            upcoming_summary(&[(Some(1), a), (None, b), (None, d), (Some(1), c)]),
-            format!(
-                "{}; {}; {}",
-                text::lessons_summary(&[a, c], &[]),
-                text::moment(b),
-                text::moment(d)
-            )
-        );
-        assert_eq!(upcoming_summary(&[]), "");
-    }
 
     #[tokio::test]
     async fn checklist_marks_members() {
