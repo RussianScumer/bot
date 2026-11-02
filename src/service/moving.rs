@@ -518,7 +518,8 @@ mod tests {
     #[tokio::test]
     async fn free_days_ignores_own_time() {
         let (db, path) = open("days").await;
-        let config = config();
+        let mut config = config();
+        config.step_minutes = 30;
         let id = group_lessons(&db, "Python", tomorrow(10), 1).await[0];
         group_lessons(&db, "Java", tomorrow(12), 1).await;
         let date = tomorrow(10).date();
@@ -534,6 +535,12 @@ mod tests {
         assert!(!starts.contains(&tomorrow(12)));
         assert!(starts.contains(&tomorrow(9)));
         assert!(starts.contains(&tomorrow(11)));
+        // Старт, пересекающий прежнее время самого урока, свободен; чужой урок по-прежнему мешает.
+        let at = |h, m| tomorrow(h) + TimeDelta::minutes(m);
+        assert!(starts.contains(&at(9, 30)));
+        assert!(starts.contains(&at(10, 30)));
+        assert!(!starts.contains(&at(11, 30)));
+        assert!(!starts.contains(&at(12, 30)));
 
         let gone = free_days(&config, &db, id + 100, false, date, 1)
             .await
