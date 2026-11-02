@@ -7,7 +7,6 @@ use axum::{
 };
 use serde_json::json;
 
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задачи 07–11"))]
 #[derive(Debug)]
 pub enum ApiError {
     /// 400: запрос разобрать нельзя.

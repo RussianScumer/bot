@@ -1,0 +1,168 @@
+//! JSON-представления уроков и «кого записываем» для API.
+use crate::{
+    config::Config,
+    db::Db,
+    models::{LessonDetails, LessonStatus, Who},
+    service::locked,
+};
+use chrono::NaiveDateTime;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LessonDto {
+    pub id: i64,
+    pub start: NaiveDateTime,
+    pub end: NaiveDateTime,
+    pub title: String,
+    pub series_id: Option<i64>,
+    pub status: &'static str,
+    pub student_id: Option<i64>,
+    pub group_id: Option<i64>,
+    pub stream_url: Option<String>,
+    pub materials: i64,
+    pub locked: Option<&'static str>,
+}
+
+impl LessonDto {
+    pub fn new(config: &Config, lesson: &LessonDetails, materials: i64) -> Self {
+        LessonDto {
+            id: lesson.id,
+            start: config.local(lesson.starts_at),
+            end: config.local(lesson.ends_at),
+            title: lesson.title.clone(),
+            series_id: lesson.series_id,
+            status: match lesson.status {
+                LessonStatus::Active => "active",
+                LessonStatus::Cancelled => "cancelled",
+            },
+            student_id: lesson.student_id,
+            group_id: lesson.group_id,
+            stream_url: lesson.stream_url.clone(),
+            materials,
+            locked: locked(config, lesson),
+        }
+    }
+
+    pub async fn load(config: &Config, db: &Db, lesson: &LessonDetails) -> anyhow::Result<Self> {
+        let materials = db.material_count(lesson.id).await?;
+        Ok(Self::new(config, lesson, materials))
+    }
+
+    /// Порядок уроков сохраняется.
+    pub async fn load_all(
+        config: &Config,
+        db: &Db,
+        lessons: &[LessonDetails],
+    ) -> anyhow::Result<Vec<Self>> {
+        let mut out = Vec::with_capacity(lessons.len());
+        for lesson in lessons {
+            out.push(Self::load(config, db, lesson).await?);
+        }
+        Ok(out)
+    }
+}
+
+/// `{"kind": "student" | "group", "id": 5}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WhoDto {
+    Student { id: i64 },
+    Group { id: i64 },
+}
+
+impl From<WhoDto> for Who {
+    fn from(who: WhoDto) -> Self {
+        match who {
+            WhoDto::Student { id } => Who::Student(id),
+            WhoDto::Group { id } => Who::Group(id),
+        }
+    }
+}
+
+impl From<Who> for WhoDto {
+    fn from(who: Who) -> Self {
+        match who {
+            Who::Student(id) => WhoDto::Student { id },
+            Who::Group(id) => WhoDto::Group { id },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::testing;
+    use chrono::TimeDelta;
+    use serde_json::json;
+
+    fn fmt(config: &Config, at: chrono::DateTime<chrono::Utc>) -> String {
+        config.local(at).format("%Y-%m-%dT%H:%M:%S").to_string()
+    }
+
+    #[test]
+    fn lesson_dto_shape() {
+        let config = testing::config();
+        let start = (config.now() + TimeDelta::days(2))
+            .date_naive()
+            .and_hms_opt(10, 0, 0)
+            .unwrap()
+            .and_utc();
+        let lesson = LessonDetails {
+            id: 7,
+            starts_at: start,
+            ends_at: start + TimeDelta::hours(1),
+            series_id: Some(7),
+            status: LessonStatus::Active,
+            student_id: Some(3),
+            group_id: None,
+            title: "Иван".into(),
+            stream_url: Some("https://meet.example/x".into()),
+        };
+        let value = serde_json::to_value(LessonDto::new(&config, &lesson, 2)).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "id": 7,
+                "start": fmt(&config, start),
+                "end": fmt(&config, start + TimeDelta::hours(1)),
+                "title": "Иван",
+                "series_id": 7,
+                "status": "active",
+                "student_id": 3,
+                "group_id": null,
+                "stream_url": "https://meet.example/x",
+                "materials": 2,
+                "locked": null,
+            })
+        );
+
+        let cancelled = LessonDetails {
+            status: LessonStatus::Cancelled,
+            ..lesson.clone()
+        };
+        let value = serde_json::to_value(LessonDto::new(&config, &cancelled, 0)).unwrap();
+        assert_eq!(value["status"], "cancelled");
+        assert_eq!(value["locked"], "Урок отменён");
+
+        let past = LessonDetails {
+            starts_at: start - TimeDelta::days(5),
+            ends_at: start - TimeDelta::days(5) + TimeDelta::hours(1),
+            ..lesson
+        };
+        let value = serde_json::to_value(LessonDto::new(&config, &past, 0)).unwrap();
+        assert_eq!(value["locked"], "Урок уже прошёл");
+    }
+
+    #[test]
+    fn who_dto_json() {
+        let who: WhoDto = serde_json::from_value(json!({"kind": "group", "id": 5})).unwrap();
+        assert_eq!(who, WhoDto::Group { id: 5 });
+        assert_eq!(Who::from(who), Who::Group(5));
+        assert_eq!(
+            serde_json::to_value(WhoDto::from(Who::Student(3))).unwrap(),
+            json!({"kind": "student", "id": 3})
+        );
+        assert!(serde_json::from_value::<WhoDto>(json!({"kind": "teacher", "id": 1})).is_err());
+        assert!(serde_json::from_value::<WhoDto>(json!({"id": 1})).is_err());
+    }
+}

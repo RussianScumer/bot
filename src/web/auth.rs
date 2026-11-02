@@ -15,7 +15,6 @@ pub const EXPIRED: &str = "Сессия устарела. Откройте пр�
 pub const STRANGER: &str = "Вы пока не записаны к репетитору";
 #[cfg_attr(not(test), expect(dead_code, reason = "веб: задачи 08–11"))]
 pub const TUTOR_ONLY: &str = "Это доступно только репетитору";
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задачи 08–11"))]
 pub const STUDENT_ONLY: &str = "Это доступно только ученикам";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -147,7 +146,6 @@ impl FromRequestParts<AppState> for Tutor {
 }
 
 /// Только активный ученик.
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задачи 08–11"))]
 pub struct StudentCaller(pub Student);
 
 impl FromRequestParts<AppState> for StudentCaller {

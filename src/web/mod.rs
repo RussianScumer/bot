@@ -1,6 +1,8 @@
 //! Веб-приложение: JSON API под /api и статика сборки webapp на остальных путях.
 pub mod auth;
+pub mod dto;
 pub mod error;
+pub mod extract;
 pub mod routes;
 #[cfg(test)]
 pub mod testing;
