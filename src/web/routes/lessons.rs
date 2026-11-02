@@ -1,17 +1,17 @@
-//! Репетитор: неделя и карточка урока.
+//! Репетитор: неделя, карточка урока, перенос и отмена.
 use crate::{
-    schedule::week_start,
+    schedule::{Move, week_start},
     service::{self, Refusal},
     web::{
         AppState,
         auth::Tutor,
         dto::LessonDto,
         error::ApiError,
-        extract::{ApiPath, ApiQuery, near_date},
+        extract::{ApiJson, ApiPath, ApiQuery, near_date},
     },
 };
 use axum::{Json, extract::State};
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
@@ -62,6 +62,134 @@ pub async fn lesson(
     };
     let lesson = LessonDto::load(&state.config, &state.db, &lesson).await?;
     Ok(Json(Card { lesson, members }))
+}
+
+#[derive(Deserialize)]
+pub struct MoveCheckBody {
+    start: NaiveDateTime,
+    #[serde(default)]
+    whole_series: bool,
+}
+
+#[derive(Deserialize)]
+pub struct MoveBody {
+    start: NaiveDateTime,
+    #[serde(default)]
+    whole_series: bool,
+    #[serde(default)]
+    skip_taken: bool,
+}
+
+#[derive(Deserialize)]
+pub struct CancelBody {
+    #[serde(default)]
+    whole_series: bool,
+}
+
+#[derive(Serialize)]
+pub struct MoveDto {
+    lesson_id: i64,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+}
+
+impl From<&Move> for MoveDto {
+    fn from(m: &Move) -> Self {
+        MoveDto {
+            lesson_id: m.lesson_id,
+            from: m.from.start,
+            to: m.to.start,
+        }
+    }
+}
+
+fn moves(list: &[Move]) -> Vec<MoveDto> {
+    list.iter().map(MoveDto::from).collect()
+}
+
+#[derive(Serialize)]
+pub struct MoveChecked {
+    title: String,
+    whole_series: bool,
+    moves: Vec<MoveDto>,
+    free: Vec<MoveDto>,
+    taken: Vec<MoveDto>,
+    summary: String,
+}
+
+#[derive(Serialize)]
+pub struct Moved {
+    lesson_ids: Vec<i64>,
+    summary: String,
+    delivered: bool,
+}
+
+#[derive(Serialize)]
+pub struct CancelledDto {
+    cancelled: Vec<NaiveDateTime>,
+    summary: String,
+    delivered: bool,
+}
+
+pub async fn move_check(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<MoveCheckBody>,
+) -> Result<Json<MoveChecked>, ApiError> {
+    let today = state.config.now().date_naive();
+    near_date(today, body.start.date())?;
+    let prepared =
+        service::moving::prepare(&state.config, &state.db, id, body.whole_series, body.start)
+            .await??;
+    Ok(Json(MoveChecked {
+        title: prepared.target.lesson.title.clone(),
+        whole_series: prepared.target.whole_series,
+        moves: moves(&prepared.moves),
+        free: moves(&prepared.check.free),
+        taken: moves(&prepared.check.taken),
+        summary: prepared.summary(),
+    }))
+}
+
+pub async fn move_lesson(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<MoveBody>,
+) -> Result<Json<Moved>, ApiError> {
+    let today = state.config.now().date_naive();
+    near_date(today, body.start.date())?;
+    let moved = service::moving::commit(
+        &state.bot,
+        &state.config,
+        &state.db,
+        id,
+        body.whole_series,
+        body.start,
+        body.skip_taken,
+    )
+    .await??;
+    Ok(Json(Moved {
+        lesson_ids: moved.check.free.iter().map(|m| m.lesson_id).collect(),
+        summary: moved.summary,
+        delivered: moved.delivered,
+    }))
+}
+
+pub async fn cancel(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<CancelBody>,
+) -> Result<Json<CancelledDto>, ApiError> {
+    let c = service::lessons::cancel(&state.bot, &state.config, &state.db, id, body.whole_series)
+        .await??;
+    Ok(Json(CancelledDto {
+        cancelled: c.starts,
+        summary: c.summary,
+        delivered: c.delivered,
+    }))
 }
 
 #[cfg(test)]
@@ -248,5 +376,290 @@ mod tests {
             get(format!("/api/lessons/{own}"), Some(42)).await,
             (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
         );
+    }
+
+    const CHANGED: &str = "Пока вы выбирали, часть времени заняли";
+
+    async fn post(app: &testing::TestApp, uri: &str, body: Value) -> (StatusCode, Value) {
+        testing::call(&app.router, Method::POST, uri, Some(TUTOR_ID), Some(body)).await
+    }
+
+    async fn get_lesson(app: &testing::TestApp, id: i64) -> Value {
+        testing::call(
+            &app.router,
+            Method::GET,
+            &format!("/api/lessons/{id}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await
+        .1["lesson"]
+            .clone()
+    }
+
+    fn mv(id: i64, from: chrono::NaiveDateTime, to: chrono::NaiveDateTime) -> Value {
+        json!({"lesson_id": id, "from": iso(from), "to": iso(to)})
+    }
+
+    fn err(text: &str) -> Value {
+        json!({"error": text})
+    }
+
+    #[tokio::test]
+    async fn move_single() {
+        let app = testing::app("lessons-move-single").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let (t10, t11, t12) = (
+            tomorrow(config, 10),
+            tomorrow(config, 11),
+            tomorrow(config, 12),
+        );
+        let own = book(state, Who::Student(ivan.id), t10).await;
+        book(state, Who::Student(petr.id), t12).await;
+        let check = format!("/api/lessons/{own}/move/check");
+        let go = format!("/api/lessons/{own}/move");
+
+        let (status, body) = post(&app, &check, json!({"start": iso(t11)})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["title"], "Иван");
+        assert_eq!(body["whole_series"], false);
+        assert_eq!(body["moves"], json!([mv(own, t10, t11)]));
+        assert_eq!(body["free"], body["moves"]);
+        assert_eq!(body["taken"], json!([]));
+        assert!(!body["summary"].as_str().unwrap().is_empty());
+
+        let (_, body) = post(
+            &app,
+            &check,
+            json!({"start": iso(t11), "whole_series": true}),
+        )
+        .await;
+        assert_eq!(body["whole_series"], false);
+
+        let (_, body) = post(&app, &check, json!({"start": iso(t12)})).await;
+        assert_eq!(body["taken"], json!([mv(own, t10, t12)]));
+        assert_eq!(body["free"], json!([]));
+
+        let (status, body) = post(&app, &go, json!({"start": iso(t12)})).await;
+        assert_eq!((status, body), (StatusCode::CONFLICT, err(CHANGED)));
+
+        let (status, body) = post(&app, &go, json!({"start": iso(t11)})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_ids"], json!([own]));
+        assert!(!body["summary"].as_str().unwrap().is_empty());
+        assert_eq!(body["delivered"], false);
+        assert_eq!(get_lesson(&app, own).await["start"], iso(t11));
+
+        let (status, body) = post(&app, &go, json!({"start": iso(t11)})).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, err("Урок уже в это время"))
+        );
+
+        let past = tomorrow(config, 10) - TimeDelta::days(2);
+        let (status, body) = post(&app, &go, json!({"start": iso(past)})).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err("Это время уже прошло")
+            )
+        );
+
+        let missing = format!("/api/lessons/{}/move", own + 1000);
+        let (status, body) = post(&app, &missing, json!({"start": iso(t11)})).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+
+        let gone = book(state, Who::Student(ivan.id), tomorrow(config, 15)).await;
+        state.db.cancel_lesson(gone).await.unwrap();
+        let (status, body) = post(
+            &app,
+            &format!("/api/lessons/{gone}/move"),
+            json!({"start": iso(t11)}),
+        )
+        .await;
+        assert_eq!((status, body), (StatusCode::CONFLICT, err("Урок отменён")));
+    }
+
+    #[tokio::test]
+    async fn move_series() {
+        let app = testing::app("lessons-move-series").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let week = TimeDelta::days(7);
+        let (t14, t15) = (tomorrow(config, 14), tomorrow(config, 15));
+        let (status, created) = post(
+            &app,
+            "/api/bookings",
+            json!({"who": {"kind": "student", "id": ivan.id}, "start": iso(t14), "weeks": 3}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<i64> = created["lesson_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let [a, b, c] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        book(state, Who::Student(petr.id), t15 + week).await;
+
+        let body = json!({"start": iso(t15), "whole_series": true});
+        let (status, checked) =
+            post(&app, &format!("/api/lessons/{a}/move/check"), body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(checked["whole_series"], true);
+        assert_eq!(
+            checked["moves"],
+            json!([
+                mv(a, t14, t15),
+                mv(b, t14 + week, t15 + week),
+                mv(c, t14 + week * 2, t15 + week * 2)
+            ])
+        );
+        assert_eq!(checked["taken"], json!([mv(b, t14 + week, t15 + week)]));
+        assert_eq!(
+            checked["free"],
+            json!([mv(a, t14, t15), mv(c, t14 + week * 2, t15 + week * 2)])
+        );
+
+        let go = format!("/api/lessons/{a}/move");
+        let (status, body_err) = post(&app, &go, body.clone()).await;
+        assert_eq!((status, body_err), (StatusCode::CONFLICT, err(CHANGED)));
+        let mut skipping = body;
+        skipping["skip_taken"] = json!(true);
+        let (status, moved) = post(&app, &go, skipping).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(moved["lesson_ids"], json!([a, c]));
+        assert_eq!(moved["delivered"], false);
+    }
+
+    #[tokio::test]
+    async fn cancel_lesson_and_series() {
+        let app = testing::app("lessons-cancel").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let week = TimeDelta::days(7);
+        let t16 = tomorrow(config, 16);
+        let (_, created) = post(
+            &app,
+            "/api/bookings",
+            json!({"who": {"kind": "student", "id": ivan.id}, "start": iso(t16), "weeks": 3}),
+        )
+        .await;
+        let ids: Vec<i64> = created["lesson_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+        let [a, b, _c] = ids[..] else {
+            panic!("{ids:?}")
+        };
+
+        let (status, body) = post(
+            &app,
+            &format!("/api/lessons/{b}/cancel"),
+            json!({"whole_series": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["cancelled"],
+            json!([iso(t16 + week), iso(t16 + week * 2)])
+        );
+        assert!(!body["summary"].as_str().unwrap().is_empty());
+        assert_eq!(body["delivered"], false);
+        assert_eq!(get_lesson(&app, a).await["status"], "active");
+
+        let one = format!("/api/lessons/{a}/cancel");
+        let (status, body) = post(&app, &one, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["cancelled"], json!([iso(t16)]));
+        let (status, body) = post(&app, &one, json!({})).await;
+        assert_eq!((status, body), (StatusCode::CONFLICT, err("Урок отменён")));
+
+        let group = state.db.upsert_group("Python").await.unwrap();
+        let in_group = book(state, Who::Group(group.id), tomorrow(config, 18)).await;
+        let (status, body) =
+            post(&app, &format!("/api/lessons/{in_group}/cancel"), json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["delivered"], true);
+
+        let (status, body) = post(
+            &app,
+            &format!("/api/lessons/{}/cancel", a + 1000),
+            json!({}),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+    }
+
+    #[tokio::test]
+    async fn mutation_bad_body_and_roles() {
+        let app = testing::app("lessons-mutation-bad").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let t = tomorrow(config, 10);
+        let id = book(state, Who::Student(ivan.id), t).await;
+        let valid = json!({"start": iso(tomorrow(config, 11))});
+        let call = |uri: String, user: Option<i64>, body: Option<Value>| {
+            let router = app.router.clone();
+            async move { testing::call(&router, Method::POST, &uri, user, body).await }
+        };
+        for action in ["move/check", "move", "cancel"] {
+            let uri = format!("/api/lessons/{id}/{action}");
+            let (status, body) = call(uri.clone(), None, None).await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::UNAUTHORIZED, err(NO_AUTH)),
+                "{action}"
+            );
+            let (status, body) = call(uri.clone(), Some(42), Some(valid.clone())).await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                "{action}"
+            );
+            let (status, body) = call(uri.clone(), Some(TUTOR_ID), None).await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{action}"
+            );
+            let (status, body) = call(
+                format!("/api/lessons/abc/{action}"),
+                Some(TUTOR_ID),
+                Some(valid.clone()),
+            )
+            .await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{action}"
+            );
+            if action != "cancel" {
+                for start in [json!("bad"), json!(iso(t + TimeDelta::days(3661)))] {
+                    let (status, body) =
+                        call(uri.clone(), Some(TUTOR_ID), Some(json!({"start": start}))).await;
+                    assert_eq!(
+                        (status, body),
+                        (StatusCode::BAD_REQUEST, err(BAD)),
+                        "{action}"
+                    );
+                }
+            }
+        }
     }
 }

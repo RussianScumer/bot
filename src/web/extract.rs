@@ -1,7 +1,8 @@
 //! Извлечение параметров запроса с ответом об ошибке в JSON.
 use super::error::ApiError;
 use axum::{
-    extract::{FromRequestParts, Path, Query},
+    Json,
+    extract::{FromRequest, FromRequestParts, Path, Query, Request},
     http::request::Parts,
 };
 use chrono::NaiveDate;
@@ -41,6 +42,24 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         match Query::<T>::from_request_parts(parts, state).await {
             Ok(Query(value)) => Ok(ApiQuery(value)),
+            Err(_) => Err(ApiError::BadRequest(BAD_REQUEST.to_string())),
+        }
+    }
+}
+
+/// `Json<T>`, у которого любой отказ (нет `content-type`, битый JSON, не та форма) — JSON 400.
+pub struct ApiJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(ApiJson(value)),
             Err(_) => Err(ApiError::BadRequest(BAD_REQUEST.to_string())),
         }
     }

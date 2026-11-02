@@ -7,6 +7,7 @@ use axum::{
     routing::{get, post},
 };
 
+pub mod bookings;
 pub mod lessons;
 pub mod me;
 pub mod my;
@@ -25,6 +26,11 @@ pub fn api() -> Router<AppState> {
         .route("/lessons/{id}", get(lessons::lesson))
         .route("/slots", get(slots::free))
         .route("/lessons/{id}/move/slots", get(slots::move_free))
+        .route("/bookings/check", post(bookings::check))
+        .route("/bookings", post(bookings::create))
+        .route("/lessons/{id}/move/check", post(lessons::move_check))
+        .route("/lessons/{id}/move", post(lessons::move_lesson))
+        .route("/lessons/{id}/cancel", post(lessons::cancel))
         .fallback(not_found)
 }
 
