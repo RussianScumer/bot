@@ -1,11 +1,17 @@
 //! Общая обвязка тестов API: состояние на временной базе, подпись initData, вызов роутера.
 use super::{AppState, auth};
-use crate::{config::Config, db::Db};
+use crate::{
+    config::Config,
+    db::Db,
+    models::{Student, User, Who},
+    service,
+};
 use axum::{
     Router,
     body::Body,
     http::{Method, Request, StatusCode},
 };
+use chrono::NaiveDateTime;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use teloxide::Bot;
@@ -125,4 +131,40 @@ pub async fn call(
         serde_json::from_slice(&bytes).unwrap()
     };
     (parts.status, value)
+}
+
+pub async fn student(db: &Db, user_id: i64, name: &str) -> Student {
+    db.upsert_user(&User {
+        id: user_id,
+        username: None,
+        name: name.into(),
+    })
+    .await
+    .unwrap();
+    db.add_student(user_id, name, None).await.unwrap()
+}
+
+pub fn tomorrow(config: &Config, h: u32) -> NaiveDateTime {
+    config
+        .now()
+        .naive_local()
+        .date()
+        .succ_opt()
+        .unwrap()
+        .and_hms_opt(h, 0, 0)
+        .unwrap()
+}
+
+pub async fn book(state: &AppState, who: Who, start: NaiveDateTime) -> i64 {
+    service::booking::commit(&state.bot, &state.config, &state.db, who, start, 1, false)
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+        .id
+}
+
+pub fn iso(at: NaiveDateTime) -> String {
+    at.format("%Y-%m-%dT%H:%M:%S").to_string()
 }

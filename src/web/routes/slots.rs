@@ -1,0 +1,226 @@
+//! Репетитор: свободное время для записи и для переноса урока.
+use crate::{
+    config::Config,
+    service,
+    web::{
+        AppState,
+        auth::Tutor,
+        error::ApiError,
+        extract::{ApiPath, ApiQuery, BAD_REQUEST, near_date},
+    },
+};
+use axum::{Json, extract::State};
+use chrono::{NaiveDate, NaiveDateTime};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_DAYS: u32 = 14;
+pub const MAX_DAYS: u32 = 31;
+
+#[derive(Deserialize)]
+pub struct SlotsQuery {
+    from: Option<NaiveDate>,
+    days: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub struct MoveSlotsQuery {
+    #[serde(default)]
+    whole_series: bool,
+    from: Option<NaiveDate>,
+    days: Option<u32>,
+}
+
+#[derive(Serialize)]
+pub struct Day {
+    day: NaiveDate,
+    starts: Vec<NaiveDateTime>,
+}
+
+#[derive(Serialize)]
+pub struct Slots {
+    days: Vec<Day>,
+}
+
+fn slots(list: Vec<(NaiveDate, Vec<NaiveDateTime>)>) -> Slots {
+    Slots {
+        days: list
+            .into_iter()
+            .map(|(day, starts)| Day { day, starts })
+            .collect(),
+    }
+}
+
+fn range(
+    config: &Config,
+    from: Option<NaiveDate>,
+    days: Option<u32>,
+) -> Result<(NaiveDate, u32), ApiError> {
+    let today = config.now().date_naive();
+    let from = near_date(today, from.unwrap_or(today))?;
+    let days = days.unwrap_or(DEFAULT_DAYS);
+    if !(1..=MAX_DAYS).contains(&days) {
+        return Err(ApiError::BadRequest(BAD_REQUEST.to_string()));
+    }
+    Ok((from, days))
+}
+
+pub async fn free(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiQuery(query): ApiQuery<SlotsQuery>,
+) -> Result<Json<Slots>, ApiError> {
+    let (from, days) = range(&state.config, query.from, query.days)?;
+    let list = service::booking::free_days(&state.config, &state.db, from, days).await?;
+    Ok(Json(slots(list)))
+}
+
+pub async fn move_free(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiQuery(query): ApiQuery<MoveSlotsQuery>,
+) -> Result<Json<Slots>, ApiError> {
+    let (from, days) = range(&state.config, query.from, query.days)?;
+    let (_, list) =
+        service::moving::free_days(&state.config, &state.db, id, query.whole_series, from, days)
+            .await??;
+    Ok(Json(slots(list)))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        models::Who,
+        web::{
+            auth::{NO_AUTH, TUTOR_ONLY},
+            testing::{self, TUTOR_ID, book, iso, student, tomorrow},
+        },
+    };
+    use axum::http::{Method, StatusCode};
+    use chrono::TimeDelta;
+    use serde_json::{Value, json};
+
+    const BAD: &str = "Неверный запрос";
+
+    fn starts(body: &Value) -> Vec<String> {
+        body["days"][0]["starts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn booking_slots() {
+        let app = testing::app("slots-booking").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let day = tomorrow(config, 10).date();
+        let today = config.now().date_naive();
+        let router = &app.router;
+        let get = |uri: String, id| async move {
+            testing::call(router, Method::GET, &uri, id, None).await
+        };
+
+        let (status, body) = get(format!("/api/slots?from={day}&days=1"), Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["days"].as_array().unwrap().len(), 1);
+        assert_eq!(body["days"][0]["day"], day.to_string());
+        let expected: Vec<String> = [9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+            .iter()
+            .map(|h| iso(tomorrow(config, *h)))
+            .collect();
+        assert_eq!(starts(&body), expected);
+
+        let bad = (StatusCode::BAD_REQUEST, json!({"error": BAD}));
+        let far = today + TimeDelta::days(3661);
+        for query in [
+            "days=0".to_string(),
+            "days=32".into(),
+            "days=x".into(),
+            "from=bad".into(),
+            format!("from={far}"),
+        ] {
+            assert_eq!(
+                get(format!("/api/slots?{query}"), Some(TUTOR_ID)).await,
+                bad,
+                "{query}"
+            );
+        }
+        let (status, body) = get("/api/slots".into(), Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["days"].as_array().unwrap().len() <= 14);
+        assert_eq!(
+            get("/api/slots".into(), Some(42)).await,
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+    }
+
+    #[tokio::test]
+    async fn move_slots() {
+        let app = testing::app("slots-move").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+        let day = tomorrow(config, 10).date();
+        let router = &app.router;
+        let get = |uri: String, id| async move {
+            testing::call(router, Method::GET, &uri, id, None).await
+        };
+
+        let (status, body) = get(
+            format!("/api/lessons/{lesson}/move/slots?from={day}&days=1"),
+            Some(TUTOR_ID),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let found = starts(&body);
+        assert_eq!(found.len(), 10);
+        assert!(found.contains(&iso(tomorrow(config, 9))));
+        assert!(found.contains(&iso(tomorrow(config, 11))));
+        assert!(!found.contains(&iso(tomorrow(config, 10))));
+        assert!(!found.contains(&iso(tomorrow(config, 12))));
+
+        let (status, body) = get(
+            format!("/api/lessons/{lesson}/move/slots?whole_series=true&from={day}&days=1"),
+            Some(TUTOR_ID),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(starts(&body).len(), 10);
+
+        assert_eq!(
+            get(
+                format!("/api/lessons/{lesson}/move/slots?whole_series=maybe"),
+                Some(TUTOR_ID)
+            )
+            .await,
+            (StatusCode::BAD_REQUEST, json!({"error": BAD}))
+        );
+        assert_eq!(
+            get(
+                format!("/api/lessons/{}/move/slots", lesson + 1000),
+                Some(TUTOR_ID)
+            )
+            .await,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
+        );
+        assert_eq!(
+            get("/api/lessons/abc/move/slots".into(), Some(TUTOR_ID)).await,
+            (StatusCode::BAD_REQUEST, json!({"error": BAD}))
+        );
+        assert_eq!(
+            get(format!("/api/lessons/{lesson}/move/slots"), None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+        state.db.cancel_lesson(lesson).await.unwrap();
+        assert_eq!(
+            get(format!("/api/lessons/{lesson}/move/slots"), Some(TUTOR_ID)).await,
+            (StatusCode::CONFLICT, json!({"error": "Урок отменён"}))
+        );
+    }
+}

@@ -123,6 +123,40 @@ pub fn group_title(name: &str) -> String {
     format!("👥 {name}")
 }
 
+/// Активные уроки недели с понедельника `monday` по местной дате начала, по времени начала.
+pub async fn week_lessons(
+    config: &Config,
+    db: &Db,
+    monday: NaiveDate,
+) -> Result<Vec<LessonDetails>> {
+    let next = monday + TimeDelta::weeks(1);
+    let from = monday.and_time(NaiveTime::MIN);
+    let to = next.and_time(NaiveTime::MIN);
+    // Границы местные, а база в UTC: берём с запасом в день с каждой стороны,
+    // как в `service::local_busy`, и отсекаем лишнее по местной дате.
+    Ok(db
+        .lessons_between(
+            from.and_utc() - TimeDelta::days(1),
+            to.and_utc() + TimeDelta::days(1),
+        )
+        .await?
+        .into_iter()
+        .filter(|l| (monday..next).contains(&config.local(l.starts_at).date()))
+        .collect())
+}
+
+/// Имена активных участников группы по алфавиту: неактивные уроков не получают.
+pub async fn member_names(db: &Db, group_id: i64) -> Result<Vec<String>> {
+    let ids = db.group_member_ids(group_id).await?;
+    Ok(db
+        .active_students()
+        .await?
+        .into_iter()
+        .filter(|s| ids.contains(&s.id))
+        .map(|s| s.name)
+        .collect())
+}
+
 /// Кого записывают: активного ученика или группу.
 pub enum Target {
     Student(Student),

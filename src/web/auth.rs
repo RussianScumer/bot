@@ -13,7 +13,6 @@ pub const NO_AUTH: &str = "Откройте приложение из Telegram";
 pub const BAD_AUTH: &str = "Подпись Telegram не сошлась. Откройте приложение заново";
 pub const EXPIRED: &str = "Сессия устарела. Откройте приложение заново";
 pub const STRANGER: &str = "Вы пока не записаны к репетитору";
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задачи 08–11"))]
 pub const TUTOR_ONLY: &str = "Это доступно только репетитору";
 pub const STUDENT_ONLY: &str = "Это доступно только ученикам";
 
@@ -125,8 +124,8 @@ impl FromRequestParts<AppState> for Caller {
 }
 
 /// Только репетитор.
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задачи 08–11"))]
 pub struct Tutor {
+    #[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
     pub user: InitUser,
 }
 

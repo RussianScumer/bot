@@ -1,5 +1,5 @@
 //! Состав групп: список учеников с галочками, добавление и удаление участника
-//! с сообщением ученику, имена участников для карточки урока.
+//! с сообщением ученику.
 //!
 //! Как и в `flow`, всё состояние лежит в `callback_data`.
 
@@ -94,22 +94,11 @@ pub(super) async fn toggle(
     checklist(db, group_id, monday, Some(note)).await
 }
 
-/// Имена активных участников по алфавиту: неактивные уроков не получают.
-pub(super) async fn member_names(db: &Db, group_id: i64) -> Result<Vec<String>> {
-    let ids = db.group_member_ids(group_id).await?;
-    Ok(db
-        .active_students()
-        .await?
-        .into_iter()
-        .filter(|s| ids.contains(&s.id))
-        .map(|s| s.name)
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::User;
+    use crate::service::member_names;
     use teloxide::types::InlineKeyboardButtonKind;
 
     #[tokio::test]

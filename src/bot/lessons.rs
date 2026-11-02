@@ -6,7 +6,6 @@
 //! пролежать долго, и урок за это время могли отменить или он мог пройти.
 
 use super::flow::Screen;
-use super::groups;
 use super::keyboards::{button, none};
 use super::stream;
 use crate::callback::Action;
@@ -17,7 +16,7 @@ use crate::schedule::week_start;
 use crate::service::{self, Refusal, locked, now_utc};
 use crate::text;
 use anyhow::Result;
-use chrono::{Datelike, NaiveDate, NaiveTime, TimeDelta};
+use chrono::{Datelike, NaiveDate, TimeDelta};
 use teloxide::{
     prelude::*,
     types::{InlineKeyboardButton, InlineKeyboardMarkup},
@@ -29,19 +28,7 @@ const MY_LESSONS: usize = 10;
 /// Уроки недели, начинающейся с `monday`, по дням, и навигация по неделям.
 pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<Screen> {
     let next = monday + TimeDelta::weeks(1);
-    let from = monday.and_time(NaiveTime::MIN);
-    let to = next.and_time(NaiveTime::MIN);
-    // Границы местные, а база в UTC: берём с запасом в день с каждой стороны,
-    // как в `service::local_busy`, и отсекаем лишнее по местной дате.
-    let lessons: Vec<_> = db
-        .lessons_between(
-            from.and_utc() - TimeDelta::days(1),
-            to.and_utc() + TimeDelta::days(1),
-        )
-        .await?
-        .into_iter()
-        .filter(|l| (monday..next).contains(&config.local(l.starts_at).date()))
-        .collect();
+    let lessons = service::week_lessons(config, db, monday).await?;
 
     let mut lines = vec![format!(
         "Неделя {} – {}",
@@ -166,7 +153,7 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     ];
 
     if let Some(group_id) = lesson.group_id {
-        let names = groups::member_names(db, group_id).await?;
+        let names = service::member_names(db, group_id).await?;
         lines.push(match names.is_empty() {
             true => "Участников пока нет".to_string(),
             false => format!("Участники: {}", names.join(", ")),

@@ -7,8 +7,10 @@ use axum::{
     routing::{get, post},
 };
 
+pub mod lessons;
 pub mod me;
 pub mod my;
+pub mod slots;
 
 /// Ответ на неизвестный адрес API.
 pub const NOT_FOUND: &str = "Не найдено";
@@ -19,6 +21,10 @@ pub fn api() -> Router<AppState> {
         .route("/my", get(my::lessons))
         .route("/lessons/{id}/cant-come", post(my::cant_come))
         .route("/lessons/{id}/materials/send", post(my::send_materials))
+        .route("/week", get(lessons::week))
+        .route("/lessons/{id}", get(lessons::lesson))
+        .route("/slots", get(slots::free))
+        .route("/lessons/{id}/move/slots", get(slots::move_free))
         .fallback(not_found)
 }
 
