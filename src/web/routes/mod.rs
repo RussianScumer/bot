@@ -4,13 +4,14 @@ use super::error::ApiError;
 use crate::service::Refusal;
 use axum::{
     Router,
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 
 pub mod bookings;
 pub mod lessons;
 pub mod me;
 pub mod my;
+pub mod people;
 pub mod slots;
 
 /// Ответ на неизвестный адрес API.
@@ -31,6 +32,16 @@ pub fn api() -> Router<AppState> {
         .route("/lessons/{id}/move/check", post(lessons::move_check))
         .route("/lessons/{id}/move", post(lessons::move_lesson))
         .route("/lessons/{id}/cancel", post(lessons::cancel))
+        .route(
+            "/lessons/{id}/materials/start",
+            post(lessons::start_materials),
+        )
+        .route("/students", get(people::students).post(people::add_student))
+        .route("/students/{id}", delete(people::remove_student))
+        .route("/invites", post(people::create_invite))
+        .route("/groups", get(people::groups).post(people::add_group))
+        .route("/groups/{id}/members/{student}", put(people::set_member))
+        .route("/stream-url", put(people::set_stream_url))
         .fallback(not_found)
 }
 

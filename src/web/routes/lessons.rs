@@ -1,4 +1,4 @@
-//! Репетитор: неделя, карточка урока, перенос и отмена.
+//! Репетитор: неделя, карточка урока, перенос, отмена и материалы.
 use crate::{
     schedule::{Move, week_start},
     service::{self, Refusal},
@@ -10,7 +10,7 @@ use crate::{
         extract::{ApiJson, ApiPath, ApiQuery, near_date},
     },
 };
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,15 @@ pub struct Week {
 pub struct Card {
     lesson: LessonDto,
     members: Vec<String>,
+}
+
+pub async fn start_materials(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    service::lessons::start_materials(&state.config, &state.db, id).await??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn week(
@@ -199,7 +208,7 @@ mod tests {
         schedule::week_start,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, book, iso, student, tomorrow},
+            testing::{self, CHANGED, TUTOR_ID, book, iso, lesson_ids, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -378,8 +387,6 @@ mod tests {
         );
     }
 
-    const CHANGED: &str = "Пока вы выбирали, часть времени заняли";
-
     async fn post(app: &testing::TestApp, uri: &str, body: Value) -> (StatusCode, Value) {
         testing::call(&app.router, Method::POST, uri, Some(TUTOR_ID), Some(body)).await
     }
@@ -501,12 +508,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let ids: Vec<i64> = created["lesson_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_i64().unwrap())
-            .collect();
+        let ids = lesson_ids(&created);
         let [a, b, c] = ids[..] else {
             panic!("{ids:?}")
         };
@@ -555,12 +557,7 @@ mod tests {
             json!({"who": {"kind": "student", "id": ivan.id}, "start": iso(t16), "weeks": 3}),
         )
         .await;
-        let ids: Vec<i64> = created["lesson_ids"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_i64().unwrap())
-            .collect();
+        let ids = lesson_ids(&created);
         let [a, b, _c] = ids[..] else {
             panic!("{ids:?}")
         };
@@ -661,5 +658,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn materials_start() {
+        let app = testing::app("lessons-materials-start").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let router = &app.router;
+        let start = |id: String, user: Option<i64>| async move {
+            testing::call(
+                router,
+                Method::POST,
+                &format!("/api/lessons/{id}/materials/start"),
+                user,
+                None,
+            )
+            .await
+        };
+
+        assert_eq!(
+            start(id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            state.db.draft(TUTOR_ID, chrono::Utc::now()).await.unwrap(),
+            Some((id, crate::models::DraftKind::Materials))
+        );
+        assert_eq!(
+            start((id + 100).to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(
+            start("abc".into(), Some(TUTOR_ID)).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            start(id.to_string(), Some(42)).await,
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+        assert_eq!(
+            start(id.to_string(), None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+        state.db.cancel_lesson(id).await.unwrap();
+        assert_eq!(
+            start(id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::CONFLICT, err("Урок отменён"))
+        );
     }
 }

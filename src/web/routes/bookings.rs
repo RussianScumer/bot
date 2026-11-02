@@ -99,7 +99,7 @@ mod tests {
         models::Who,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, book, iso, student, tomorrow},
+            testing::{self, CHANGED, TUTOR_ID, book, iso, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -107,8 +107,6 @@ mod tests {
     use serde_json::{Value, json};
 
     const BAD: &str = "Неверный запрос";
-    const CHANGED: &str = "Пока вы выбирали, часть времени заняли";
-
     #[tokio::test]
     async fn book_student_and_group() {
         let app = testing::app("bookings-book").await;

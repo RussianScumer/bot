@@ -125,7 +125,6 @@ impl FromRequestParts<AppState> for Caller {
 
 /// Только репетитор.
 pub struct Tutor {
-    #[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
     pub user: InitUser,
 }
 

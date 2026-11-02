@@ -18,7 +18,6 @@ pub const GROUP_GONE: &str = "Группы нет в списке";
 pub const STUDENT_GONE: &str = "Ученика нет в списке";
 /// Сообщение репетитора не разобралось как ссылка. HTTP 422.
 pub const NOT_A_LINK: &str = "Это не ссылка. Пришлите ссылку, которая начинается с https://";
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 const BAD_USER: &str = "Укажите @username или числовой id";
 const NO_NAME: &str = "Укажите имя ученика";
 
@@ -167,7 +166,6 @@ pub async fn add_user(
 }
 
 /// Добавляет ученика по «@username» или числовому id.
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 pub async fn add_student(
     bot: &Bot,
     db: &Db,
@@ -186,7 +184,6 @@ pub async fn add_student(
 }
 
 /// Убирает ученика по `students.id` (в отличие от `/delstudent`, где id пользователя Telegram).
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 pub async fn remove_student(db: &Db, student_id: i64) -> Result<Result<Student, Refusal>> {
     let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
         return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
@@ -306,7 +303,6 @@ pub async fn toggle_member(
 }
 
 /// Ставит ученика в нужное состояние. Если он уже в нём, ничего не меняет и не пишет.
-#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 pub async fn set_member(
     bot: &Bot,
     config: &Config,

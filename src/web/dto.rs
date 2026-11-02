@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     db::Db,
-    models::{LessonDetails, LessonStatus, Who},
+    models::{Group, LessonDetails, LessonStatus, Student, Who},
     service::locked,
 };
 use chrono::NaiveDateTime;
@@ -59,6 +59,46 @@ impl LessonDto {
             out.push(Self::load(config, db, lesson).await?);
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StudentDto {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub note: Option<String>,
+    pub stream_url: Option<String>,
+}
+
+impl StudentDto {
+    pub async fn load(db: &Db, student: &Student) -> anyhow::Result<Self> {
+        Ok(StudentDto {
+            id: student.id,
+            user_id: student.user_id,
+            name: student.name.clone(),
+            note: student.note.clone(),
+            stream_url: db.stream_url(Who::Student(student.id)).await?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GroupDto {
+    pub id: i64,
+    pub name: String,
+    pub stream_url: Option<String>,
+    pub member_ids: Vec<i64>,
+}
+
+impl GroupDto {
+    pub async fn load(db: &Db, group: &Group) -> anyhow::Result<Self> {
+        Ok(GroupDto {
+            id: group.id,
+            name: group.name.clone(),
+            stream_url: db.stream_url(Who::Group(group.id)).await?,
+            member_ids: db.group_member_ids(group.id).await?,
+        })
     }
 }
 
@@ -164,5 +204,30 @@ mod tests {
         );
         assert!(serde_json::from_value::<WhoDto>(json!({"kind": "teacher", "id": 1})).is_err());
         assert!(serde_json::from_value::<WhoDto>(json!({"id": 1})).is_err());
+    }
+
+    #[tokio::test]
+    async fn people_dto_shape() {
+        let app = testing::app("dto-people").await;
+        let db = &app.state.db;
+        let student = testing::student(db, 5, "Иван").await;
+        db.set_stream_url(Who::Student(student.id), Some("https://zoom.us/j/1"))
+            .await
+            .unwrap();
+        let group = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(group.id, student.id).await.unwrap();
+
+        let value = serde_json::to_value(StudentDto::load(db, &student).await.unwrap()).unwrap();
+        assert_eq!(
+            value,
+            json!({"id": student.id, "user_id": 5, "name": "Иван", "note": null,
+                "stream_url": "https://zoom.us/j/1"})
+        );
+        let value = serde_json::to_value(GroupDto::load(db, &group).await.unwrap()).unwrap();
+        assert_eq!(
+            value,
+            json!({"id": group.id, "name": "Python", "stream_url": null,
+                "member_ids": [student.id]})
+        );
     }
 }

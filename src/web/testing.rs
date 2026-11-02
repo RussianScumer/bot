@@ -21,6 +21,8 @@ pub const TOKEN: &str = "123456:test-token";
 pub const TUTOR_ID: i64 = 1;
 pub const FIRST_NAME: &str = "Анна";
 pub const LAST_NAME: &str = "Петрова";
+pub const CHANGED: &str = "Пока вы выбирали, часть времени заняли";
+pub const BOT_USERNAME: &str = "tutor_test_bot";
 
 pub struct TestApp {
     pub state: AppState,
@@ -53,13 +55,18 @@ pub fn config() -> Config {
 
 /// Состояние и роутер на свежей базе; `name` у каждого теста свой.
 pub async fn app(name: &str) -> TestApp {
+    app_with_api(name, url::Url::parse("http://127.0.0.1:9/").unwrap()).await
+}
+
+/// То же, но Bot API по адресу `api`.
+pub async fn app_with_api(name: &str, api: url::Url) -> TestApp {
     let db_path =
         std::env::temp_dir().join(format!("bot-test-webapi-{name}-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let db = Db::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
-    let bot = Bot::new(TOKEN).set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+    let bot = Bot::new(TOKEN).set_api_url(api);
     let state = AppState {
         config: Arc::new(config()),
         db,
@@ -167,4 +174,37 @@ pub async fn book(state: &AppState, who: Who, start: NaiveDateTime) -> i64 {
 
 pub fn iso(at: NaiveDateTime) -> String {
     at.format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+pub fn lesson_ids(body: &Value) -> Vec<i64> {
+    body["lesson_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect()
+}
+
+/// Поддельный Bot API на 127.0.0.1: отвечает только на getMe, всё остальное — ошибка.
+pub async fn telegram_stub() -> url::Url {
+    async fn handler(uri: axum::http::Uri) -> axum::Json<Value> {
+        if uri.path().to_ascii_lowercase().ends_with("/getme") {
+            axum::Json(json!({"ok": true, "result": {
+                "id": 999,
+                "is_bot": true,
+                "first_name": "Бот",
+                "username": BOT_USERNAME,
+                "can_join_groups": false,
+                "can_read_all_group_messages": false,
+                "supports_inline_queries": false,
+            }}))
+        } else {
+            axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().fallback(handler);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url::Url::parse(&format!("http://{addr}/")).unwrap()
 }
