@@ -3,6 +3,9 @@ import PlaceholderView from './views/PlaceholderView.vue'
 import MyView from './views/MyView.vue'
 import WeekView from './views/WeekView.vue'
 import LessonView from './views/LessonView.vue'
+import StudentsView from './views/StudentsView.vue'
+import GroupsView from './views/GroupsView.vue'
+import GroupView from './views/GroupView.vue'
 import { useSessionStore } from './stores/session'
 
 declare module 'vue-router' {
@@ -25,9 +28,9 @@ export const router = createRouter({
     { name: 'lesson', path: '/lesson/:id(\\d+)', component: LessonView },
     { name: 'move', path: '/lesson/:id(\\d+)/move', component: PlaceholderView, props: { title: 'Перенос урока' } },
     { name: 'book', path: '/book', component: PlaceholderView, props: { title: 'Записать' } },
-    { name: 'students', path: '/students', component: PlaceholderView, props: { title: 'Ученики' } },
-    { name: 'groups', path: '/groups', component: PlaceholderView, props: { title: 'Группы' } },
-    { name: 'group', path: '/groups/:id(\\d+)', component: PlaceholderView, props: { title: 'Группа' } },
+    { name: 'students', path: '/students', component: StudentsView },
+    { name: 'groups', path: '/groups', component: GroupsView },
+    { name: 'group', path: '/groups/:id(\\d+)', component: GroupView },
     { name: 'my', path: '/my', component: MyView, meta: { root: true } },
     { path: '/:pathMatch(.*)*', redirect: { name: 'home' } },
   ],

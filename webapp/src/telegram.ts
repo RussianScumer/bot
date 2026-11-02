@@ -74,6 +74,13 @@ export function openLink(url: string): void {
   else window.open(url, '_blank', 'noopener')
 }
 
+// Ссылки t.me (например, окно «Переслать») — внутри Telegram, не в браузере.
+export function openTelegramLink(url: string): void {
+  const app = tg()
+  if (app) app.openTelegramLink(url)
+  else window.open(url, '_blank', 'noopener')
+}
+
 // MainButton у Telegram один: при смене экрана setup нового идёт раньше dispose старого,
 // поэтому прячет кнопку только тот, кто ею владеет.
 let owner: symbol | null = null
