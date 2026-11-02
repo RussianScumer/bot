@@ -69,55 +69,15 @@ pub async fn send_materials(
 #[cfg(test)]
 mod tests {
     use crate::{
-        config::Config,
-        db::Db,
-        models::{MaterialKind, Student, User, Who},
-        service::{self, now_utc},
+        models::{MaterialKind, Who},
+        service::now_utc,
         web::{
-            AppState,
             auth::{NO_AUTH, STRANGER, STUDENT_ONLY},
-            testing::{self, TUTOR_ID},
+            testing::{self, TUTOR_ID, book, iso, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
-    use chrono::NaiveDateTime;
     use serde_json::json;
-
-    async fn student(db: &Db, user_id: i64, name: &str) -> Student {
-        db.upsert_user(&User {
-            id: user_id,
-            username: None,
-            name: name.into(),
-        })
-        .await
-        .unwrap();
-        db.add_student(user_id, name, None).await.unwrap()
-    }
-
-    fn tomorrow(config: &Config, h: u32) -> NaiveDateTime {
-        config
-            .now()
-            .naive_local()
-            .date()
-            .succ_opt()
-            .unwrap()
-            .and_hms_opt(h, 0, 0)
-            .unwrap()
-    }
-
-    async fn book(state: &AppState, who: Who, start: NaiveDateTime) -> i64 {
-        service::booking::commit(&state.bot, &state.config, &state.db, who, start, 1, false)
-            .await
-            .unwrap()
-            .ok()
-            .unwrap()
-            .lessons[0]
-            .id
-    }
-
-    fn iso(at: NaiveDateTime) -> String {
-        at.format("%Y-%m-%dT%H:%M:%S").to_string()
-    }
 
     #[tokio::test]
     async fn my_lists_own_and_group_lessons() {

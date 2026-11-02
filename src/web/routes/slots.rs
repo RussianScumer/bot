@@ -151,7 +151,24 @@ mod tests {
         }
         let (status, body) = get("/api/slots".into(), Some(TUTOR_ID)).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body["days"].as_array().unwrap().len() <= 14);
+        let listed: Vec<String> = body["days"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["day"].as_str().unwrap().to_string())
+            .collect();
+        let last = today + TimeDelta::days(13);
+        assert!(
+            listed
+                .iter()
+                .all(|d| d.as_str() <= last.to_string().as_str())
+        );
+        assert!(listed.contains(&day.to_string()));
+        assert!(
+            listed
+                .iter()
+                .any(|d| d.as_str() > (today + TimeDelta::days(7)).to_string().as_str())
+        );
         assert_eq!(
             get("/api/slots".into(), Some(42)).await,
             (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))

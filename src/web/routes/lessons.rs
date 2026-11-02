@@ -175,6 +175,12 @@ mod tests {
             get("/api/week?start=bad".into(), None).await,
             (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
         );
+        for uri in ["/api/lessons/abc", "/api/lessons/abc/move/slots"] {
+            assert_eq!(
+                get(uri.into(), None).await,
+                (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+            );
+        }
         assert_eq!(
             get("/api/week".into(), Some(42)).await,
             (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
