@@ -23,6 +23,7 @@ mod reminders;
 mod schedule;
 mod service;
 mod text;
+mod web;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -44,6 +45,15 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(reminders::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(digest::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(releases::announce(bot.clone(), config.clone(), db.clone()));
+    if config.webapp_url.is_some() {
+        tokio::spawn(web::serve(web::AppState {
+            config: config.clone(),
+            db: db.clone(),
+            bot: bot.clone(),
+        }));
+    } else {
+        log::info!("WEBAPP_URL не задан, веб-приложение выключено");
+    }
 
     Dispatcher::builder(bot, bot::schema())
         .dependencies(dptree::deps![config, db])

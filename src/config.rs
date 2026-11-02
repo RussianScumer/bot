@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{TimeDelta, prelude::*};
 use chrono_tz::Tz;
-use std::{env, str::FromStr};
+use std::{env, net::SocketAddr, path::PathBuf, str::FromStr};
+use url::Url;
 
 pub struct Config {
     pub id: i64,
@@ -15,6 +16,12 @@ pub struct Config {
     pub step_minutes: u64,
     pub lesson_minutes: u64,
     pub database_url: String,
+    /// Адрес веб-приложения (https); `None` — веб-сервер и кнопки выключены.
+    pub webapp_url: Option<Url>,
+    /// Где слушает HTTP-сервер веб-приложения.
+    pub http_addr: SocketAddr,
+    /// Папка со сборкой веб-приложения.
+    pub webapp_dir: PathBuf,
 }
 
 impl Config {
@@ -76,6 +83,17 @@ impl Config {
             },
             database_url: read_optional("DATABASE_URL")?
                 .unwrap_or_else(|| "sqlite://bot.db".to_string()),
+            webapp_url: read_optional("WEBAPP_URL")?
+                .map(|value| parse_webapp_url(&value))
+                .transpose()?,
+            http_addr: parse_or(
+                "HTTP_ADDR",
+                SocketAddr::from(([0, 0, 0, 0], 8080)),
+                "адресом вида 0.0.0.0:8080",
+            )?,
+            webapp_dir: read_optional("WEBAPP_DIR")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/app/webapp")),
         })
     }
 
@@ -124,6 +142,15 @@ fn read_optional(name: &str) -> Result<Option<String>> {
     }
 }
 
+/// Адрес веб-приложения: только https, иначе Telegram его не откроет.
+fn parse_webapp_url(value: &str) -> Result<Url> {
+    let url: Url = parse_value("WEBAPP_URL", value, "адресом вида https://app.example.ru")?;
+    if url.scheme() != "https" {
+        bail!("WEBAPP_URL должен начинаться с https://, а получено «{value}»");
+    }
+    Ok(url)
+}
+
 fn read_required(name: &str) -> Result<String> {
     read_optional(name)?.with_context(|| format!("переменная окружения {name} не задана"))
 }
@@ -158,5 +185,13 @@ mod tests {
         assert_eq!(parse_minutes_list("30,,5"), None);
         assert_eq!(parse_minutes_list("30,0"), None);
         assert_eq!(parse_minutes_list("полчаса"), None);
+    }
+
+    #[test]
+    fn webapp_url_must_be_https() {
+        let url = parse_webapp_url("https://app.vasiavoron.ru").unwrap();
+        assert_eq!(url.as_str(), "https://app.vasiavoron.ru/");
+        assert!(parse_webapp_url("http://app.vasiavoron.ru").is_err());
+        assert!(parse_webapp_url("app.vasiavoron.ru").is_err());
     }
 }

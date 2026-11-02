@@ -361,6 +361,9 @@ mod tests {
             step_minutes: 60,
             lesson_minutes: 60,
             database_url: String::new(),
+            webapp_url: None,
+            http_addr: "0.0.0.0:8080".parse().unwrap(),
+            webapp_dir: std::path::PathBuf::new(),
         }
     }
 
