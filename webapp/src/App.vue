@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import ErrorScreen from './components/ErrorScreen.vue'
+import { watch } from 'vue'
 import { useSessionStore } from './stores/session'
+import { suppressBackButton } from './telegram'
 
 const session = useSessionStore()
+watch(() => session.fatal, (fatal) => suppressBackButton(!!fatal), { immediate: true })
 </script>
 
 <template>

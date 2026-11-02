@@ -39,7 +39,15 @@ export function initTelegram(router: Router): void {
     else router.replace({ name: 'home' })
   }
   app.BackButton.onClick(goBack)
-  router.afterEach((to) => (to.meta.root ? app.BackButton.hide() : app.BackButton.show()))
+  router.afterEach((to) => (to.meta.root || backSuppressed ? app.BackButton.hide() : app.BackButton.show()))
+}
+
+// На экране фатальной ошибки BackButton скрыт и не показывается при навигации.
+let backSuppressed = false
+
+export function suppressBackButton(on: boolean): void {
+  backSuppressed = on
+  if (on) tg()?.BackButton.hide()
 }
 
 export function haptic(kind: 'success' | 'error'): void {
@@ -73,12 +81,18 @@ export function useMainButton(
   const app = tg()
   if (!app) return { busy: readonly(busy) }
 
+  // Telegram игнорирует промис обработчика, поэтому ошибки onClick ловим здесь;
+  // экраны сами показывают свои ошибки внутри onClick.
   const handler = async () => {
+    if (owner !== me) return
     if (busy.value || !toValue(enabled)) return
     busy.value = true
     app.MainButton.showProgress(false)
     try {
       await onClick()
+    } catch (e) {
+      console.error(e)
+      haptic('error')
     } finally {
       busy.value = false
       if (owner === me) app.MainButton.hideProgress()
