@@ -130,7 +130,7 @@ pub async fn cant_come(
     } else {
         format!("{} не сможет прийти: {moment}", student.name)
     };
-    // Та же кнопка, что строит `crate::bot::keyboards::button`; она часть уведомления.
+    // Та же кнопка, что у бота (keyboards::button); она часть уведомления.
     let keyboard = InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback(
         "Открыть урок",
         Action::OpenLesson { lesson_id }.to_string(),

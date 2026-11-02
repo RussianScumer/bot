@@ -18,6 +18,7 @@ pub const GROUP_GONE: &str = "Группы нет в списке";
 pub const STUDENT_GONE: &str = "Ученика нет в списке";
 /// Сообщение репетитора не разобралось как ссылка. HTTP 422.
 pub const NOT_A_LINK: &str = "Это не ссылка. Пришлите ссылку, которая начинается с https://";
+#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 const BAD_USER: &str = "Укажите @username или числовой id";
 const NO_NAME: &str = "Укажите имя ученика";
 
@@ -166,6 +167,7 @@ pub async fn add_user(
 }
 
 /// Добавляет ученика по «@username» или числовому id.
+#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 pub async fn add_student(
     bot: &Bot,
     db: &Db,
@@ -184,6 +186,7 @@ pub async fn add_student(
 }
 
 /// Убирает ученика по `students.id` (в отличие от `/delstudent`, где id пользователя Telegram).
+#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 pub async fn remove_student(db: &Db, student_id: i64) -> Result<Result<Student, Refusal>> {
     let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
         return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
@@ -206,10 +209,22 @@ pub async fn create_invite(
     if name.is_empty() {
         return Ok(Err(Refusal::Invalid(NO_NAME.to_string())));
     }
-    let note = note.map(str::trim).filter(|n| !n.is_empty());
-
     // Имя бота для ссылки берём у Telegram: так ссылка не устареет при переименовании.
     let me = bot.get_me().await.context("Не удалось узнать имя бота")?;
+    Ok(Ok(
+        store_invite(config, db, me.username(), name, note).await?
+    ))
+}
+
+/// Часть `create_invite` после `get_me`: запись и ссылка. Имя уже обрезано и не пусто.
+async fn store_invite(
+    config: &Config,
+    db: &Db,
+    bot_username: &str,
+    name: &str,
+    note: Option<&str>,
+) -> Result<NewInvite> {
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
 
     let now = now_utc(config);
     let token = invite::new_token();
@@ -217,11 +232,11 @@ pub async fn create_invite(
         .create_invite(&token, name, note, now, invite::expires_at(now))
         .await
         .context("Не удалось сохранить приглашение")?;
-    Ok(Ok(NewInvite {
+    Ok(NewInvite {
         name: created.name,
-        link: invite::link(me.username(), &created.token),
+        link: invite::link(bot_username, &created.token),
         expires: config.local(created.expires_at),
-    }))
+    })
 }
 
 /// Кнопку могли подделать: группа и ученик проверяются заново.
@@ -291,6 +306,7 @@ pub async fn toggle_member(
 }
 
 /// Ставит ученика в нужное состояние. Если он уже в нём, ничего не меняет и не пишет.
+#[cfg_attr(not(test), expect(dead_code, reason = "веб: задача 11-api-people"))]
 pub async fn set_member(
     bot: &Bot,
     config: &Config,
@@ -513,6 +529,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        let stored = store_invite(&config, &db, "b", "Маша", Some("  9 класс "))
+            .await
+            .unwrap();
+        assert_eq!(stored.name, "Маша");
+        assert!(stored.link.starts_with("https://t.me/b?start="));
+        let hour = chrono::Duration::hours(1);
+        assert!(stored.expires > config.local(now_utc(&config)) + hour);
         let expires = dt("2026-11-03 17:00");
         let invite = NewInvite {
             name: "Маша".into(),
