@@ -2,6 +2,7 @@
 //! возвращается как `Refusal`, а его `text()` — то, что показывает бот.
 
 pub mod booking;
+pub mod lessons;
 pub mod moving;
 
 use crate::config::Config;

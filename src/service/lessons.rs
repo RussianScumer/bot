@@ -1,0 +1,463 @@
+//! Отмена урока, «не смогу прийти» и материалы: проверки, запись в базу и уведомления.
+//! Экранов здесь нет.
+
+use super::{Refusal, locked, now_utc};
+use crate::callback::Action;
+use crate::config::Config;
+use crate::db::Db;
+use crate::models::{DraftKind, LessonDetails, Student};
+use crate::{notify, text};
+use anyhow::Result;
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use teloxide::{
+    prelude::*,
+    types::{InlineKeyboardButton, InlineKeyboardMarkup},
+};
+
+/// Сколько ждать следующего материала: забытый черновик не должен навсегда
+/// перехватывать сообщения репетитора.
+const DRAFT_MINUTES: i64 = 30;
+
+/// Ответ нажавшему: текст и дошло ли сообщение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reply {
+    pub message: &'static str,
+    pub delivered: bool,
+}
+
+/// Что отменено.
+#[derive(Debug, Clone)]
+pub struct Cancelled {
+    /// Выбранный урок, как он был до отмены.
+    pub lesson: LessonDetails,
+    /// Местные начала отменённых уроков, по порядку.
+    pub starts: Vec<NaiveDateTime>,
+    /// `text::lessons_summary(&starts, &[])`.
+    pub summary: String,
+    pub delivered: bool,
+}
+
+impl Cancelled {
+    /// Текст репетитору, как его показывает бот.
+    pub fn done_text(&self) -> String {
+        let done = match self.starts.len() {
+            1 => "Урок отменён",
+            _ => "Уроки отменены",
+        };
+        let mut done = format!("{done}. {}: {}", self.lesson.title, self.summary);
+        if !self.delivered {
+            done.push_str("\nУченику сообщение не доставлено");
+        }
+        done
+    }
+}
+
+pub fn draft_expires(config: &Config) -> DateTime<Utc> {
+    now_utc(config) + TimeDelta::minutes(DRAFT_MINUTES)
+}
+
+/// Отменяет урок или все следующие уроки серии и уведомляет учеников урока.
+pub async fn cancel(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    whole_series: bool,
+) -> Result<Result<Cancelled, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    // Серия отменяется с выбранного урока: прошедшие уроки уже были, их не трогаем.
+    // У разового урока серии нет, и `whole_series` (его мог подделать клиент) не важен.
+    let starts = match lesson.series_id {
+        Some(series_id) if whole_series => db.cancel_series(series_id, lesson.starts_at).await?,
+        _ if db.cancel_lesson(lesson.id).await? => vec![lesson.starts_at],
+        _ => Vec::new(),
+    };
+    if starts.is_empty() {
+        // Урок успели отменить между проверкой и запросом.
+        return Ok(Err(Refusal::Locked("Урок уже отменён")));
+    }
+
+    let starts: Vec<_> = starts.into_iter().map(|at| config.local(at)).collect();
+    let summary = text::lessons_summary(&starts, &[]);
+    let notice = match starts.len() {
+        1 => format!("Урок отменён: {summary}"),
+        _ => format!("Уроки отменены: {summary}"),
+    };
+    let recipients = db.lesson_recipients(lesson.id).await?;
+    let delivered = notify::send_all(bot, &recipients, &notice).await;
+    Ok(Ok(Cancelled {
+        lesson,
+        starts,
+        summary,
+        delivered,
+    }))
+}
+
+/// «Не смогу прийти» от ученика: репетитор получает сообщение с кнопкой карточки
+/// урока, а отменять или переносить решает сам.
+pub async fn cant_come(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    lesson_id: i64,
+) -> Result<Result<Reply, Refusal>> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    if !db
+        .lesson_recipients(lesson_id)
+        .await?
+        .contains(&student.user_id)
+    {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if locked(config, &lesson).is_some() {
+        return Ok(Err(Refusal::Locked("Этот урок уже прошёл или отменён")));
+    }
+    let moment = text::moment(config.local(lesson.starts_at));
+    let text = if lesson.group_id.is_some() {
+        format!(
+            "{} ({}) не сможет прийти: {moment}",
+            student.name, lesson.title
+        )
+    } else {
+        format!("{} не сможет прийти: {moment}", student.name)
+    };
+    // Та же кнопка, что строит `crate::bot::keyboards::button`; она часть уведомления.
+    let keyboard = InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback(
+        "Открыть урок",
+        Action::OpenLesson { lesson_id }.to_string(),
+    )]]);
+    Ok(Ok(
+        if notify::send_with(bot, config.id, text, keyboard).await {
+            Reply {
+                message: "Репетитор получил сообщение",
+                delivered: true,
+            }
+        } else {
+            Reply {
+                message: "Не удалось передать сообщение, напишите репетитору сами",
+                delivered: false,
+            }
+        },
+    ))
+}
+
+/// Присылает материалы урока репетитору или ученику урока (`student`).
+pub async fn send_materials(
+    bot: &Bot,
+    db: &Db,
+    user_id: i64,
+    student: Option<&Student>,
+    lesson_id: i64,
+) -> Result<Result<Reply, Refusal>> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    if db.lesson(lesson_id).await?.is_none() {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    if let Some(student) = student
+        && !db
+            .lesson_recipients(lesson_id)
+            .await?
+            .contains(&student.user_id)
+    {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    let materials = db.materials(lesson_id).await?;
+    if materials.is_empty() {
+        return Ok(Err(Refusal::NotFound("Материалов нет")));
+    }
+    Ok(Ok(
+        if notify::send_materials(bot, user_id, &materials).await {
+            Reply {
+                message: "Материалы отправлены",
+                delivered: true,
+            }
+        } else {
+            Reply {
+                message: "Не все материалы удалось отправить",
+                delivered: false,
+            }
+        },
+    ))
+}
+
+/// Начинает черновик материалов: следующие сообщения репетитора пойдут к этому уроку.
+pub async fn start_materials(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+) -> Result<Result<LessonDetails, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Materials,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(lesson))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{MaterialKind, User, Who};
+    use crate::service::booking;
+    use chrono::NaiveTime;
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-lessons-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    fn config() -> Config {
+        Config {
+            id: 1,
+            digest_time: None,
+            timezone: chrono_tz::UTC,
+            reminders: Vec::new(),
+            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            database_url: String::new(),
+        }
+    }
+
+    /// Бот, который никуда не дозвонится: сообщение не доставляется сразу.
+    fn bot() -> Bot {
+        Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap())
+    }
+
+    fn tomorrow(h: u32) -> NaiveDateTime {
+        config()
+            .now()
+            .naive_local()
+            .date()
+            .succ_opt()
+            .unwrap()
+            .and_hms_opt(h, 0, 0)
+            .unwrap()
+    }
+
+    async fn student(db: &Db, id: i64, name: &str) -> Student {
+        db.upsert_user(&User {
+            id,
+            username: None,
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(id, name, None).await.unwrap()
+    }
+
+    /// Урок ученика: его id.
+    async fn lesson_of(db: &Db, student: &Student, start: NaiveDateTime) -> i64 {
+        booking::commit(
+            &bot(),
+            &config(),
+            db,
+            Who::Student(student.id),
+            start,
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+            .id
+    }
+
+    #[tokio::test]
+    async fn cancel_like_the_bot() {
+        let (db, path) = open("cancel").await;
+        let (config, bot) = (config(), bot());
+        let group = db.upsert_group("Python").await.unwrap();
+        let ids: Vec<i64> = booking::commit(
+            &bot,
+            &config,
+            &db,
+            Who::Group(group.id),
+            tomorrow(10),
+            3,
+            false,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons
+        .iter()
+        .map(|l| l.id)
+        .collect();
+        let (a, b) = (ids[0], ids[1]);
+
+        let missing = cancel(&bot, &config, &db, a + 100, false).await.unwrap();
+        assert_eq!(missing.err(), Some(Refusal::NotFound("Урок не найден")));
+
+        let one = cancel(&bot, &config, &db, a, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(one.starts, vec![tomorrow(10)]);
+        assert!(one.delivered);
+        assert!(one.done_text().starts_with("Урок отменён. 👥 "));
+
+        let again = cancel(&bot, &config, &db, a, false).await.unwrap();
+        assert_eq!(again.err(), Some(Refusal::Locked("Урок отменён")));
+
+        let rest = cancel(&bot, &config, &db, b, true)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(rest.starts.len(), 2);
+        assert!(rest.done_text().starts_with("Уроки отменены. "));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn cancel_reports_undelivered() {
+        let (db, path) = open("undelivered").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        let cancelled = cancel(&bot, &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(!cancelled.delivered);
+        assert!(
+            cancelled
+                .done_text()
+                .ends_with("\nУченику сообщение не доставлено")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn cant_come_checks_like_the_bot() {
+        let (db, path) = open("cant-come").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let other = student(&db, 2, "Пётр").await;
+        let own = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let foreign = lesson_of(&db, &other, tomorrow(13)).await;
+
+        let stranger = cant_come(&bot, &config, &db, &ivan, foreign).await.unwrap();
+        assert_eq!(stranger.err(), Some(Refusal::NotFound("Урок не найден")));
+
+        let sent = cant_come(&bot, &config, &db, &ivan, own)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            sent,
+            Reply {
+                message: "Не удалось передать сообщение, напишите репетитору сами",
+                delivered: false,
+            }
+        );
+
+        cancel(&bot, &config, &db, own, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let late = cant_come(&bot, &config, &db, &ivan, own).await.unwrap();
+        assert_eq!(
+            late.err(),
+            Some(Refusal::Locked("Этот урок уже прошёл или отменён"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn materials_send_and_start() {
+        let (db, path) = open("materials").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let other = student(&db, 2, "Пётр").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let gone = Some(Refusal::NotFound("Урок не найден"));
+
+        let missing = send_materials(&bot, &db, 1, Some(&ivan), id + 100)
+            .await
+            .unwrap();
+        assert_eq!(missing.err(), gone);
+        let foreign = send_materials(&bot, &db, 2, Some(&other), id)
+            .await
+            .unwrap();
+        assert_eq!(foreign.err(), gone);
+        let empty = send_materials(&bot, &db, 1, Some(&ivan), id).await.unwrap();
+        assert_eq!(empty.err(), Some(Refusal::NotFound("Материалов нет")));
+
+        let started = start_materials(&config, &db, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(started.id, id);
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((id, DraftKind::Materials))
+        );
+
+        db.add_material(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        let sent = send_materials(&bot, &db, 1, Some(&ivan), id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            sent,
+            Reply {
+                message: "Не все материалы удалось отправить",
+                delivered: false,
+            }
+        );
+
+        let missing = start_materials(&config, &db, id + 100).await.unwrap();
+        assert_eq!(missing.err(), gone);
+        cancel(&bot, &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let late = start_materials(&config, &db, id).await.unwrap();
+        assert_eq!(late.err(), Some(Refusal::Locked("Урок отменён")));
+        let _ = std::fs::remove_file(&path);
+    }
+}

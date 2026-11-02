@@ -82,13 +82,13 @@ pub async fn on_callback(
         // Материалы приходят новыми сообщениями, а нажатое остаётся как было.
         (Role::Tutor, Action::ShowMaterials { lesson_id }) => {
             let reply = materials::show(&bot, &db, config.id, None, lesson_id).await;
-            answer(&bot, &q, Some(reply_or_log(reply, action))).await;
+            answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
         }
         (Role::Student(student), Action::ShowMaterials { lesson_id }) => {
             let user_id = student.user_id;
             let reply = materials::show(&bot, &db, user_id, Some(&student), lesson_id).await;
-            answer(&bot, &q, Some(reply_or_log(reply, action))).await;
+            answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
         }
         (Role::Tutor, action) => {
@@ -108,7 +108,7 @@ pub async fn on_callback(
         }
         (Role::Student(student), Action::CantCome { lesson_id }) => {
             let reply = lessons::cant_come(&bot, &config, &db, &student, lesson_id).await;
-            answer(&bot, &q, Some(reply_or_log(reply, action))).await;
+            answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
         }
         (Role::Student(_) | Role::Stranger, action) => {
@@ -120,10 +120,10 @@ pub async fn on_callback(
 }
 
 /// Ответ на нажатие ученика или ошибка, которая логируется и заменяется общим ответом.
-fn reply_or_log(reply: Result<&'static str>, action: Action) -> &'static str {
+fn reply_or_log(reply: Result<String>, action: Action) -> String {
     reply.unwrap_or_else(|err| {
         log::error!("Не удалось обработать нажатие {action}: {err:#}");
-        "Что-то пошло не так, попробуйте ещё раз"
+        "Что-то пошло не так, попробуйте ещё раз".to_string()
     })
 }
 

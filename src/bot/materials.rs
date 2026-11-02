@@ -8,22 +8,18 @@
 use super::commands::{STRANGER_HINT, STUDENT_HINT};
 use super::flow::Screen;
 use super::keyboards::button;
-use super::lessons::{back_to_lesson, lesson_gone, lesson_screen, locked, now_utc};
+use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
 use super::role::Role;
 use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{DraftKind, MaterialKind, Student};
-use crate::{notify, text};
+use crate::service::{Refusal, lessons, locked, now_utc};
+use crate::text;
 use anyhow::Result;
-use chrono::TimeDelta;
 use std::sync::Arc;
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
-
-/// Сколько ждать следующего материала: забытый черновик не должен навсегда
-/// перехватывать сообщения репетитора.
-const DRAFT_MINUTES: i64 = 30;
 
 /// Экран прикрепления: следующие сообщения репетитора пойдут к этому уроку.
 pub async fn attach_screen(
@@ -32,19 +28,11 @@ pub async fn attach_screen(
     lesson_id: i64,
     notice: Option<&str>,
 ) -> Result<Screen> {
-    let Some(lesson) = db.lesson(lesson_id).await? else {
-        return Ok(lesson_gone());
+    let lesson = match lessons::start_materials(config, db, lesson_id).await? {
+        Ok(lesson) => lesson,
+        Err(Refusal::NotFound(_)) => return Ok(lesson_gone()),
+        Err(refusal) => return Ok(back_to_lesson(&refusal.text(), lesson_id)),
     };
-    if let Some(reason) = locked(config, &lesson) {
-        return Ok(back_to_lesson(reason, lesson_id));
-    }
-    db.start_draft(
-        config.id,
-        lesson_id,
-        DraftKind::Materials,
-        draft_expires(config),
-    )
-    .await?;
     let count = db.material_count(lesson_id).await?;
 
     let mut lines = Vec::new();
@@ -92,28 +80,13 @@ pub async fn show(
     user_id: i64,
     student: Option<&Student>,
     lesson_id: i64,
-) -> Result<&'static str> {
-    // Чужой урок для ученика выглядит так же, как несуществующий.
-    if db.lesson(lesson_id).await?.is_none() {
-        return Ok("Урок не найден");
-    }
-    if let Some(student) = student
-        && !db
-            .lesson_recipients(lesson_id)
-            .await?
-            .contains(&student.user_id)
-    {
-        return Ok("Урок не найден");
-    }
-    let materials = db.materials(lesson_id).await?;
-    if materials.is_empty() {
-        return Ok("Материалов нет");
-    }
-    Ok(if notify::send_materials(bot, user_id, &materials).await {
-        "Материалы отправлены"
-    } else {
-        "Не все материалы удалось отправить"
-    })
+) -> Result<String> {
+    Ok(
+        match lessons::send_materials(bot, db, user_id, student, lesson_id).await? {
+            Ok(reply) => reply.message.to_string(),
+            Err(refusal) => refusal.text(),
+        },
+    )
 }
 
 /// Сообщение без команды. Если репетитор прикрепляет материалы, сохраняет его
@@ -201,7 +174,7 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
         config.id,
         lesson_id,
         DraftKind::Materials,
-        draft_expires(config),
+        lessons::draft_expires(config),
     )
     .await?;
     Ok(Some(Screen::new(
@@ -245,10 +218,6 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
         ]);
     }
     InlineKeyboardMarkup::new(rows)
-}
-
-pub(super) fn draft_expires(config: &Config) -> chrono::DateTime<chrono::Utc> {
-    now_utc(config) + TimeDelta::minutes(DRAFT_MINUTES)
 }
 
 #[cfg(test)]

@@ -14,8 +14,8 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::models::{LessonDetails, Student};
 use crate::schedule::week_start;
-pub(super) use crate::service::{locked, now_utc};
-use crate::{notify, text};
+use crate::service::{self, Refusal, locked, now_utc};
+use crate::text;
 use anyhow::Result;
 use chrono::{Datelike, NaiveDate, NaiveTime, TimeDelta};
 use teloxide::{
@@ -280,37 +280,16 @@ pub async fn cancel(
     lesson_id: i64,
     whole_series: bool,
 ) -> Result<Screen> {
-    let Some(lesson) = db.lesson(lesson_id).await? else {
-        return Ok(lesson_gone());
-    };
-    if let Some(reason) = locked(config, &lesson) {
-        return Ok(back_to_lesson(reason, lesson_id));
-    }
-    // Серия отменяется с выбранного урока: прошедшие уроки уже были, их не трогаем.
-    // У разового урока серии нет, и `whole_series` (его мог подделать клиент) не важен.
-    let starts = match lesson.series_id {
-        Some(series_id) if whole_series => db.cancel_series(series_id, lesson.starts_at).await?,
-        _ if db.cancel_lesson(lesson.id).await? => vec![lesson.starts_at],
-        _ => Vec::new(),
-    };
-    if starts.is_empty() {
-        // Урок успели отменить между проверкой и запросом.
-        return Ok(back_to_lesson("Урок уже отменён", lesson_id));
-    }
-
-    let starts: Vec<_> = starts.into_iter().map(|at| config.local(at)).collect();
-    let summary = text::lessons_summary(&starts, &[]);
-    let (done, notice) = match starts.len() {
-        1 => ("Урок отменён", format!("Урок отменён: {summary}")),
-        _ => ("Уроки отменены", format!("Уроки отменены: {summary}")),
-    };
-    let mut done = format!("{done}. {}: {summary}", lesson.title);
-    let recipients = db.lesson_recipients(lesson.id).await?;
-    if !notify::send_all(bot, &recipients, &notice).await {
-        done.push_str("\nУченику сообщение не доставлено");
-    }
-    let keyboard = InlineKeyboardMarkup::new([vec![to_week(config, &lesson)]]);
-    Ok(Screen::new(done, keyboard))
+    Ok(
+        match service::lessons::cancel(bot, config, db, lesson_id, whole_series).await? {
+            Ok(cancelled) => Screen::new(
+                cancelled.done_text(),
+                InlineKeyboardMarkup::new([vec![to_week(config, &cancelled.lesson)]]),
+            ),
+            Err(Refusal::NotFound(_)) => lesson_gone(),
+            Err(refusal) => back_to_lesson(&refusal.text(), lesson_id),
+        },
+    )
 }
 
 /// Будущие уроки ученика, под каждым кнопка «не смогу прийти», а если к уроку
@@ -376,39 +355,13 @@ pub async fn cant_come(
     db: &Db,
     student: &Student,
     lesson_id: i64,
-) -> Result<&'static str> {
-    // Чужой урок для ученика выглядит так же, как несуществующий.
-    if !db
-        .lesson_recipients(lesson_id)
-        .await?
-        .contains(&student.user_id)
-    {
-        return Ok("Урок не найден");
-    }
-    let Some(lesson) = db.lesson(lesson_id).await? else {
-        return Ok("Урок не найден");
-    };
-    if locked(config, &lesson).is_some() {
-        return Ok("Этот урок уже прошёл или отменён");
-    }
-    let moment = text::moment(config.local(lesson.starts_at));
-    let text = if lesson.group_id.is_some() {
-        format!(
-            "{} ({}) не сможет прийти: {moment}",
-            student.name, lesson.title
-        )
-    } else {
-        format!("{} не сможет прийти: {moment}", student.name)
-    };
-    let keyboard = InlineKeyboardMarkup::new([vec![button(
-        "Открыть урок",
-        Action::OpenLesson { lesson_id },
-    )]]);
-    Ok(if notify::send_with(bot, config.id, text, keyboard).await {
-        "Репетитор получил сообщение"
-    } else {
-        "Не удалось передать сообщение, напишите репетитору сами"
-    })
+) -> Result<String> {
+    Ok(
+        match service::lessons::cant_come(bot, config, db, student, lesson_id).await? {
+            Ok(reply) => reply.message.to_string(),
+            Err(refusal) => refusal.text(),
+        },
+    )
 }
 
 /// «К неделе»: неделя, в которую попадает урок.

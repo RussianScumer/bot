@@ -8,11 +8,11 @@
 use super::flow::Screen;
 use super::keyboards::button;
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
-use super::materials::draft_expires;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
 use crate::models::{DraftKind, LessonDetails, Who};
+use crate::service::lessons::draft_expires;
 use anyhow::Result;
 use teloxide::{
     prelude::*,
