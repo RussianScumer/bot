@@ -12,9 +12,10 @@ use chrono::{NaiveDate, Utc};
 use std::sync::Arc;
 use teloxide::{
     prelude::*,
-    types::{BotCommand, InlineKeyboardMarkup},
+    types::{BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo},
     utils::command::BotCommands,
 };
+use url::Url;
 
 #[derive(BotCommands, PartialEq, Clone)]
 #[command(rename_rule = "lowercase")]
@@ -116,6 +117,20 @@ pub(super) const STUDENT_HINT: &str = "Ваши ближайшие уроки и
 pub(super) const STRANGER_HINT: &str =
     "Чтобы записаться к репетитору, попросите у него ссылку-приглашение";
 
+/// Кнопка, открывающая веб-приложение.
+const OPEN_WEBAPP: &str = "Открыть приложение";
+
+/// Добавляет под экраном кнопку веб-приложения, если оно включено и уместно.
+fn with_webapp(mut screen: flow::Screen, url: Option<&Url>) -> flow::Screen {
+    if let Some(url) = url {
+        screen.keyboard = screen.keyboard.append_row([InlineKeyboardButton::web_app(
+            OPEN_WEBAPP,
+            WebAppInfo { url: url.clone() },
+        )]);
+    }
+    screen
+}
+
 /// Ответ на `/start` без приглашения: подсказка, с чего начать, по роли.
 fn welcome(role: &Role, monday: NaiveDate) -> flow::Screen {
     match role {
@@ -182,7 +197,15 @@ pub async fn answer(
                     }),
                 None => Role::Stranger,
             };
-            let screen = welcome(&role, week_start(config.now().date_naive()));
+            // Кнопка приложения — только в личке и только тем, кому есть что в нём открыть.
+            let webapp = config
+                .webapp_url
+                .as_ref()
+                .filter(|_| msg.chat.is_private() && !matches!(role, Role::Stranger));
+            let screen = with_webapp(
+                welcome(&role, week_start(config.now().date_naive())),
+                webapp,
+            );
             bot.send_message(msg.chat.id, screen.text)
                 .reply_markup(screen.keyboard)
                 .await?;
@@ -294,6 +317,7 @@ async fn add_group(config: &Config, db: &Db, args: &str) -> flow::Screen {
 /// Выполняет /my: уроки ученика, репетитору — оставшиеся на сегодня.
 async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
     let failed = || flow::Screen::new("Не удалось получить уроки на сегодня", keyboards::none());
+    let webapp = config.webapp_url.as_ref().filter(|_| msg.chat.is_private());
     let Some(user) = &msg.from else {
         return failed();
     };
@@ -307,6 +331,7 @@ async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
     match role {
         Role::Student(student) => lessons::my_screen(config, db, &student)
             .await
+            .map(|screen| with_webapp(screen, webapp))
             .unwrap_or_else(|err| {
                 log::error!("Не удалось получить уроки ученика {}: {err:#}", student.id);
                 failed()
@@ -496,6 +521,34 @@ mod tests {
                 other => panic!("unexpected button kind {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn webapp_button_is_appended_only_with_url() {
+        let monday = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let url = Url::parse("https://app.example.ru").unwrap();
+
+        assert_eq!(
+            with_webapp(welcome(&Role::Tutor, monday), None).keyboard,
+            welcome(&Role::Tutor, monday).keyboard
+        );
+
+        let tutor = with_webapp(welcome(&Role::Tutor, monday), Some(&url));
+        let rows = &tutor.keyboard.inline_keyboard;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0],
+            welcome(&Role::Tutor, monday).keyboard.inline_keyboard[0]
+        );
+        assert_eq!(rows[1].len(), 1);
+        assert_eq!(rows[1][0].text, "Открыть приложение");
+        assert_eq!(
+            rows[1][0].kind,
+            InlineKeyboardButtonKind::WebApp(WebAppInfo { url: url.clone() })
+        );
+
+        let empty = with_webapp(flow::Screen::new("x", keyboards::none()), Some(&url));
+        assert_eq!(empty.keyboard.inline_keyboard.len(), 1);
     }
 
     #[test]

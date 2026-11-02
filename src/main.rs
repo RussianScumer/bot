@@ -6,7 +6,7 @@ use pretty_env_logger;
 use std::sync::Arc;
 use teloxide::{
     prelude::*,
-    types::{BotCommandScope, Recipient},
+    types::{BotCommandScope, MenuButton, Recipient, WebAppInfo},
     utils::command::BotCommands,
 };
 use tokio;
@@ -65,13 +65,25 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Всем показываем только общие команды, репетитору в личном чате — все.
+/// Всем показываем только общие команды, репетитору в личном чате — все и кнопка веб-приложения.
 async fn set_command_menus(bot: &Bot, config: &Config) -> ResponseResult<()> {
     bot.set_my_commands(Command::public_commands()).await?;
     bot.set_my_commands(Command::bot_commands())
         .scope(BotCommandScope::Chat {
             chat_id: Recipient::Id(ChatId(config.id)),
         })
+        .await?;
+    // Кнопка меню в чате репетитора открывает веб-приложение; без WEBAPP_URL — обычное меню.
+    let menu_button = match &config.webapp_url {
+        Some(url) => MenuButton::WebApp {
+            text: "Приложение".to_string(),
+            web_app: WebAppInfo { url: url.clone() },
+        },
+        None => MenuButton::Default,
+    };
+    bot.set_chat_menu_button()
+        .chat_id(ChatId(config.id))
+        .menu_button(menu_button)
         .await?;
     Ok(())
 }
