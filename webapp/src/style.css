@@ -1,0 +1,31 @@
+html,
+body {
+  margin: 0;
+}
+
+body {
+  background: var(--tg-theme-bg-color, #ffffff);
+  color: var(--tg-theme-text-color, #000000);
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  min-height: var(--tg-viewport-stable-height, 100vh);
+}
+
+:root[data-scheme='dark'] body {
+  background: var(--tg-theme-bg-color, #1c1c1d);
+  color: var(--tg-theme-text-color, #ffffff);
+}
+
+a {
+  color: var(--tg-theme-link-color, #2481cc);
+}
+
+button {
+  background: var(--tg-theme-button-color, #2481cc);
+  color: var(--tg-theme-button-text-color, #ffffff);
+  border: none;
+  border-radius: 8px;
+}
+
+.hint {
+  color: var(--tg-theme-hint-color, #999999);
+}
