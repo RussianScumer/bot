@@ -2,10 +2,11 @@
 //! возвращается как `Refusal`, а его `text()` — то, что показывает бот.
 
 pub mod booking;
+pub mod moving;
 
 use crate::config::Config;
 use crate::db::{Db, UtcInterval};
-use crate::models::{Group, Student, Who};
+use crate::models::{Group, LessonDetails, LessonStatus, Student, Who};
 use crate::schedule::{Interval, busy_on, free_slots};
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
@@ -16,7 +17,6 @@ pub enum Refusal {
     /// Урока, ученика или группы нет (или они не его). Бот: экран «нет в списке». HTTP 404.
     NotFound(&'static str),
     /// Урок есть, но его нельзя менять: отменён, прошёл, уже перенесён. HTTP 409.
-    #[expect(dead_code, reason = "строится начиная с задачи 03 (service::lessons)")]
     Locked(&'static str),
     /// Запрос невозможен как есть: время прошло, серия длинная, перевод часов. HTTP 422.
     Invalid(String),
@@ -37,6 +37,17 @@ impl Refusal {
 
 pub fn now_utc(config: &Config) -> DateTime<Utc> {
     config.now().with_timezone(&Utc)
+}
+
+/// Почему урок нельзя отменить или перенести; `None` — можно.
+pub fn locked(config: &Config, lesson: &LessonDetails) -> Option<&'static str> {
+    if lesson.status == LessonStatus::Cancelled {
+        Some("Урок отменён")
+    } else if lesson.starts_at <= now_utc(config) {
+        Some("Урок уже прошёл")
+    } else {
+        None
+    }
 }
 
 /// Свободные начала уроков длиной `lesson_minutes` в день `day` по местному времени репетитора.

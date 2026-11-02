@@ -12,9 +12,9 @@ use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{LessonDetails, LessonStatus, Student};
+use crate::models::{LessonDetails, Student};
 use crate::schedule::week_start;
-pub(super) use crate::service::now_utc;
+pub(super) use crate::service::{locked, now_utc};
 use crate::{notify, text};
 use anyhow::Result;
 use chrono::{Datelike, NaiveDate, NaiveTime, TimeDelta};
@@ -409,17 +409,6 @@ pub async fn cant_come(
     } else {
         "Не удалось передать сообщение, напишите репетитору сами"
     })
-}
-
-/// Почему урок нельзя отменить или перенести; `None` — можно.
-pub(super) fn locked(config: &Config, lesson: &LessonDetails) -> Option<&'static str> {
-    if lesson.status == LessonStatus::Cancelled {
-        Some("Урок отменён")
-    } else if lesson.starts_at <= now_utc(config) {
-        Some("Урок уже прошёл")
-    } else {
-        None
-    }
 }
 
 /// «К неделе»: неделя, в которую попадает урок.
