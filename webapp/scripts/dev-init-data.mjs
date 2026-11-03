@@ -1,8 +1,8 @@
 // Signs a Telegram WebApp initData with the bot token from ../.env so the webapp can be
-// opened in a plain browser under `npm run dev`. Writes VITE_DEV_INIT_DATA to
+// opened in a plain browser under `pnpm dev`. Writes VITE_DEV_INIT_DATA to
 // .env.development.local (git-ignored). The server accepts it for 24 hours.
 //
-// Usage: npm run dev:auth [-- <telegram id> [name]]   (default id: ADMIN_ID, i.e. the tutor)
+// Usage: pnpm dev:auth [<telegram id> [name]]   (default id: ADMIN_ID, i.e. the tutor)
 import { createHmac } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -38,4 +38,4 @@ const hash = createHmac('sha256', secret).update(checkString).digest('hex')
 const initData = new URLSearchParams({ ...fields, hash }).toString()
 
 writeFileSync(join(webapp, '.env.development.local'), `VITE_DEV_INIT_DATA=${initData}\n`)
-console.log(`Signed initData for id ${id} (${name}), valid 24 h. Restart \`npm run dev\` to pick it up.`)
+console.log(`Signed initData for id ${id} (${name}), valid 24 h. Restart \`pnpm dev\` to pick it up.`)

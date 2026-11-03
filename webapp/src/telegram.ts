@@ -17,7 +17,7 @@ export function inTelegram(): boolean {
 }
 
 // Подпись запуска для заголовка Authorization; вне Telegram пусто.
-// В `npm run dev` вне Telegram берётся подпись из VITE_DEV_INIT_DATA (npm run dev:auth).
+// В `pnpm dev` вне Telegram берётся подпись из VITE_DEV_INIT_DATA (pnpm dev:auth).
 export function initData(): string {
   const real = tg()?.initData
   if (real) return real
