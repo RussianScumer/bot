@@ -55,6 +55,11 @@ export function date(day: DateStr): string {
   return `${Number(day.slice(8, 10))}.${day.slice(5, 7)}`
 }
 
+/** «3.11, 10.11»: даты через запятую, как text::dates в боте. */
+export function dates(items: DateTimeStr[]): string {
+  return items.map((at) => date(dayOf(at))).join(', ')
+}
+
 /** «вт 3.11». */
 export function dayButton(day: DateStr): string {
   return `${weekdayShort(day)} ${date(day)}`

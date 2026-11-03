@@ -9,6 +9,11 @@ function tg(): WebApp | undefined {
   return window.Telegram?.WebApp
 }
 
+// Вне Telegram MainButton нет, и экраны показывают свою кнопку.
+export function inTelegram(): boolean {
+  return tg() !== undefined
+}
+
 // Подпись запуска для заголовка Authorization; вне Telegram пусто.
 export function initData(): string {
   return tg()?.initData ?? ''
