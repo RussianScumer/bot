@@ -23,24 +23,26 @@ function pickTime(s: DateTimeStr): void {
 
 <template>
   <div v-if="slots.days.length" class="slots">
-    <div class="row">
+    <div class="d-flex flex-wrap gap-2 my-2">
       <button
         v-for="d in slots.days"
         :key="d.day"
         type="button"
-        :class="{ selected: d.day === day }"
+        class="btn btn-outline-primary"
+        :class="{ active: d.day === day }"
         :aria-pressed="d.day === day"
         @click="pickDay(d.day)"
       >
         {{ dayButton(d.day) }}
       </button>
     </div>
-    <div v-if="starts.length" class="row">
+    <div v-if="starts.length" class="d-flex flex-wrap gap-2 my-2">
       <button
         v-for="s in starts"
         :key="s"
         type="button"
-        :class="{ selected: s === modelValue }"
+        class="btn btn-outline-primary"
+        :class="{ active: s === modelValue }"
         :aria-pressed="s === modelValue"
         @click="pickTime(s)"
       >
@@ -51,23 +53,10 @@ function pickTime(s: DateTimeStr): void {
 </template>
 
 <style scoped>
-.row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 8px 0;
-}
-button {
-  padding: 10px 14px;
-  font: inherit;
-  background: var(--tg-theme-secondary-bg-color, #f0f0f0);
-  color: var(--tg-theme-text-color, inherit);
-}
-button.selected {
-  background: var(--tg-theme-button-color, #2481cc);
-  color: var(--tg-theme-button-text-color, #ffffff);
-}
-button:disabled {
-  opacity: 0.5;
+/* Пикер стоит внутри fieldset, который отключается на время запроса; выбранная кнопка
+   должна остаться залитой (у Bootstrap fieldset:disabled .btn идёт после .btn.active). */
+fieldset:disabled .btn.active {
+  --bs-btn-disabled-color: var(--bs-btn-active-color);
+  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
 }
 </style>

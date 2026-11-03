@@ -168,28 +168,29 @@ const telegram = inTelegram()
 </script>
 
 <template>
-  <main class="book">
-    <h1>Записать</h1>
-    <p v-if="done && note" class="note" :class="note.ok ? 'hint' : 'error'">{{ note.text }}</p>
+  <main class="book container py-3">
+    <h1 class="h4 mb-3">Записать</h1>
+    <p v-if="done && note" class="note mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
 
-    <fieldset v-if="!done" :disabled="committing">
-      <h2>Кого записать?</h2>
-      <p v-if="!(students && groups) && !peopleError" class="hint">Загрузка…</p>
+    <fieldset v-if="!done" class="border-0 p-0 m-0" :disabled="committing">
+      <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Кого записать?</h2>
+      <p v-if="!(students && groups) && !peopleError" class="text-body-secondary mb-2">Загрузка…</p>
       <template v-if="peopleError">
-        <p class="error">{{ peopleError }}</p>
-        <button type="button" @click="loadPeople">Повторить</button>
+        <p class="alert alert-danger mb-2">{{ peopleError }}</p>
+        <button type="button" class="btn btn-outline-danger btn-sm" @click="loadPeople">Повторить</button>
       </template>
       <template v-if="students && groups">
         <template v-if="people.length === 0">
-          <p class="hint">Учеников пока нет</p>
-          <RouterLink :to="{ name: 'students' }">Добавить ученика</RouterLink>
+          <p class="text-body-secondary mb-2">Учеников пока нет</p>
+          <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary">Добавить ученика</RouterLink>
         </template>
-        <div v-else class="row">
+        <div v-else class="d-flex flex-wrap gap-2 my-2">
           <button
             v-for="p in people"
             :key="p.who.kind + p.who.id"
             type="button"
-            :class="{ selected: isWho(p) }"
+            class="btn btn-outline-primary"
+            :class="{ active: isWho(p) }"
             :aria-pressed="isWho(p)"
             @click="pickWho(p)"
           >
@@ -199,14 +200,14 @@ const telegram = inTelegram()
       </template>
 
       <template v-if="who">
-        <h2>Когда?</h2>
-        <p v-if="!slots && !slotsError" class="hint">Загрузка…</p>
+        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Когда?</h2>
+        <p v-if="!slots && !slotsError" class="text-body-secondary mb-2">Загрузка…</p>
         <template v-if="slotsError">
-          <p class="error">{{ slotsError }}</p>
-          <button type="button" @click="loadSlots">Повторить</button>
+          <p class="alert alert-danger mb-2">{{ slotsError }}</p>
+          <button type="button" class="btn btn-outline-danger btn-sm" @click="loadSlots">Повторить</button>
         </template>
         <template v-if="slots">
-          <p v-if="slots.days.length === 0" class="hint">
+          <p v-if="slots.days.length === 0" class="text-body-secondary mb-2">
             {{ whoLabel }}: в ближайшие {{ DAYS_AHEAD }} дней свободного времени нет
           </p>
           <SlotPicker v-else v-model="start" :slots="slots" />
@@ -214,13 +215,14 @@ const telegram = inTelegram()
       </template>
 
       <template v-if="who && start">
-        <h2>Повторять?</h2>
-        <div class="row">
+        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Повторять?</h2>
+        <div class="d-flex flex-wrap gap-2 my-2">
           <button
             v-for="w in REPEATS"
             :key="w"
             type="button"
-            :class="{ selected: weeks === w }"
+            class="btn btn-outline-primary"
+            :class="{ active: weeks === w }"
             :aria-pressed="weeks === w"
             @click="weeks = w"
           >
@@ -231,21 +233,21 @@ const telegram = inTelegram()
     </fieldset>
 
     <template v-if="!done">
-      <p v-if="note && !note.ok" class="note error">{{ note.text }}</p>
-      <p v-if="checking" class="hint">Проверяю…</p>
+      <p v-if="note && !note.ok" class="note text-danger-emphasis mb-2">{{ note.text }}</p>
+      <p v-if="checking" class="text-body-secondary mb-2">Проверяю…</p>
       <template v-if="checkError">
-        <p class="error">{{ checkError }}</p>
-        <button type="button" @click="runCheck">Повторить</button>
+        <p class="alert alert-danger mb-2">{{ checkError }}</p>
+        <button type="button" class="btn btn-outline-danger btn-sm" @click="runCheck">Повторить</button>
       </template>
-      <section v-if="checked" class="confirm">
-        <p v-for="line in lines" :key="line">{{ line }}</p>
+      <section v-if="checked" class="confirm card card-body gap-1 mt-3">
+        <p v-for="line in lines" :key="line" class="mb-0">{{ line }}</p>
       </section>
     </template>
 
     <button
       v-if="!telegram && (done || checked)"
       type="button"
-      class="main"
+      class="btn btn-primary w-100 mt-3"
       :disabled="!mainEnabled"
       @click="onMain"
     >
@@ -255,47 +257,16 @@ const telegram = inTelegram()
 </template>
 
 <style scoped>
-main {
-  padding: 16px;
-}
 fieldset {
-  border: none;
-  padding: 0;
-  margin: 0;
   min-width: 0;
-}
-.row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 8px 0;
-}
-button {
-  padding: 10px 14px;
-  font: inherit;
-}
-.row button {
-  background: var(--tg-theme-secondary-bg-color, #f0f0f0);
-  color: var(--tg-theme-text-color, inherit);
-}
-.row button.selected {
-  background: var(--tg-theme-button-color, #2481cc);
-  color: var(--tg-theme-button-text-color, #ffffff);
-}
-button:disabled {
-  opacity: 0.5;
-}
-.error {
-  color: var(--tg-theme-destructive-text-color, #d14e4e);
 }
 .note {
   white-space: pre-line;
 }
-.main {
-  width: 100%;
-  margin-top: 12px;
-}
-p {
-  margin: 6px 0;
+/* Пока идёт запрос, fieldset отключён; выбранная кнопка должна остаться залитой
+   (у Bootstrap fieldset:disabled .btn идёт после .btn.active и перебивает его). */
+fieldset:disabled .btn.active {
+  --bs-btn-disabled-color: var(--bs-btn-active-color);
+  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
 }
 </style>

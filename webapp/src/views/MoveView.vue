@@ -179,40 +179,40 @@ const telegram = inTelegram()
 </script>
 
 <template>
-  <main class="move">
-    <h1>Перенос урока</h1>
-    <p v-if="!lesson && !lessonError" class="hint">Загрузка…</p>
+  <main class="move container py-3">
+    <h1 class="h4 mb-3">Перенос урока</h1>
+    <p v-if="!lesson && !lessonError" class="text-body-secondary mb-2">Загрузка…</p>
     <template v-if="lessonError">
-      <p class="error">{{ lessonError }}</p>
-      <button type="button" @click="loadLesson">Повторить</button>
+      <p class="alert alert-danger mb-2">{{ lessonError }}</p>
+      <button type="button" class="btn btn-outline-danger btn-sm" @click="loadLesson">Повторить</button>
     </template>
-    <p v-if="lesson">{{ lesson.title }}, {{ moment(lesson.start) }}</p>
-    <p v-if="lesson && locked" class="hint">{{ locked }}</p>
-    <p v-if="done && note" class="note" :class="note.ok ? 'hint' : 'error'">{{ note.text }}</p>
+    <p v-if="lesson" class="mb-2">{{ lesson.title }}, {{ moment(lesson.start) }}</p>
+    <p v-if="lesson && locked" class="text-body-secondary mb-2">{{ locked }}</p>
+    <p v-if="done && note" class="note mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
 
-    <fieldset v-if="lesson && !locked && !done" :disabled="committing">
+    <fieldset v-if="lesson && !locked && !done" class="border-0 p-0 m-0" :disabled="committing">
       <template v-if="lesson.series_id !== null">
-        <h2>Какие уроки перенести?</h2>
-        <div class="row">
-          <button type="button" :class="{ selected: wholeSeries === false }" :aria-pressed="wholeSeries === false" @click="wholeSeries = false">
+        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Какие уроки перенести?</h2>
+        <div class="d-flex flex-wrap gap-2 my-2">
+          <button type="button" class="btn btn-outline-primary" :class="{ active: wholeSeries === false }" :aria-pressed="wholeSeries === false" @click="wholeSeries = false">
             Только этот
           </button>
-          <button type="button" :class="{ selected: wholeSeries === true }" :aria-pressed="wholeSeries === true" @click="wholeSeries = true">
+          <button type="button" class="btn btn-outline-primary" :class="{ active: wholeSeries === true }" :aria-pressed="wholeSeries === true" @click="wholeSeries = true">
             Этот и следующие
           </button>
         </div>
       </template>
 
       <template v-if="wholeSeries !== null">
-        <h2>Когда?</h2>
-        <p v-if="wholeSeries" class="hint">Следующие уроки серии сдвинутся так же.</p>
-        <p v-if="!slots && !slotsError" class="hint">Загрузка…</p>
+        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Когда?</h2>
+        <p v-if="wholeSeries" class="text-body-secondary mb-2">Следующие уроки серии сдвинутся так же.</p>
+        <p v-if="!slots && !slotsError" class="text-body-secondary mb-2">Загрузка…</p>
         <template v-if="slotsError">
-          <p class="error">{{ slotsError }}</p>
-          <button type="button" @click="loadSlots">Повторить</button>
+          <p class="alert alert-danger mb-2">{{ slotsError }}</p>
+          <button type="button" class="btn btn-outline-danger btn-sm" @click="loadSlots">Повторить</button>
         </template>
         <template v-if="slots">
-          <p v-if="slots.days.length === 0" class="hint">
+          <p v-if="slots.days.length === 0" class="text-body-secondary mb-2">
             {{ lesson.title }}: в ближайшие {{ DAYS_AHEAD }} дней свободного времени нет
           </p>
           <SlotPicker v-else :key="String(wholeSeries)" v-model="start" :slots="slots" />
@@ -221,21 +221,21 @@ const telegram = inTelegram()
     </fieldset>
 
     <template v-if="lesson && !locked && !done">
-      <p v-if="note && !note.ok" class="note error">{{ note.text }}</p>
-      <p v-if="checking" class="hint">Проверяю…</p>
+      <p v-if="note && !note.ok" class="note text-danger-emphasis mb-2">{{ note.text }}</p>
+      <p v-if="checking" class="text-body-secondary mb-2">Проверяю…</p>
       <template v-if="checkError">
-        <p class="error">{{ checkError }}</p>
-        <button type="button" @click="runCheck">Повторить</button>
+        <p class="alert alert-danger mb-2">{{ checkError }}</p>
+        <button type="button" class="btn btn-outline-danger btn-sm" @click="runCheck">Повторить</button>
       </template>
-      <section v-if="checked" class="confirm">
-        <p v-for="line in lines" :key="line">{{ line }}</p>
+      <section v-if="checked" class="confirm card card-body gap-1 mt-3">
+        <p v-for="line in lines" :key="line" class="mb-0">{{ line }}</p>
       </section>
     </template>
 
     <button
       v-if="!telegram && (leaving || checked)"
       type="button"
-      class="main"
+      class="btn btn-primary w-100 mt-3"
       :disabled="!mainEnabled"
       @click="onMain"
     >
@@ -245,47 +245,16 @@ const telegram = inTelegram()
 </template>
 
 <style scoped>
-main {
-  padding: 16px;
-}
 fieldset {
-  border: none;
-  padding: 0;
-  margin: 0;
   min-width: 0;
-}
-.row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 8px 0;
-}
-button {
-  padding: 10px 14px;
-  font: inherit;
-}
-.row button {
-  background: var(--tg-theme-secondary-bg-color, #f0f0f0);
-  color: var(--tg-theme-text-color, inherit);
-}
-.row button.selected {
-  background: var(--tg-theme-button-color, #2481cc);
-  color: var(--tg-theme-button-text-color, #ffffff);
-}
-button:disabled {
-  opacity: 0.5;
-}
-.error {
-  color: var(--tg-theme-destructive-text-color, #d14e4e);
 }
 .note {
   white-space: pre-line;
 }
-.main {
-  width: 100%;
-  margin-top: 12px;
-}
-p {
-  margin: 6px 0;
+/* Пока идёт запрос, fieldset отключён; выбранная кнопка должна остаться залитой
+   (у Bootstrap fieldset:disabled .btn идёт после .btn.active и перебивает его). */
+fieldset:disabled .btn.active {
+  --bs-btn-disabled-color: var(--bs-btn-active-color);
+  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
 }
 </style>

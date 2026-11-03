@@ -79,8 +79,3 @@ body {
   --bs-btn-disabled-bg: transparent;
   --bs-btn-disabled-border-color: var(--tg-theme-destructive-text-color, #dc3545);
 }
-
-/* Временный псевдоним: убирается в слайсе 2 (задача 3), когда класса hint не останется. */
-.hint {
-  color: var(--bs-secondary-color);
-}
