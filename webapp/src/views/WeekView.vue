@@ -97,11 +97,6 @@ function go(monday?: DateStr): void {
 </template>
 
 <style scoped>
-/* Строки-ссылки цветом текста, а не цветом подсказки (Bootstrap по умолчанию берёт --bs-secondary-color). */
-.list-group {
-  --bs-list-group-action-color: var(--bs-body-color);
-  --bs-list-group-action-hover-color: var(--bs-body-color);
-}
 h2.today {
   color: var(--bs-link-color);
 }

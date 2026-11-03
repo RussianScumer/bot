@@ -251,10 +251,4 @@ fieldset {
 .note {
   white-space: pre-line;
 }
-/* Пока идёт запрос, fieldset отключён; выбранная кнопка должна остаться залитой
-   (у Bootstrap fieldset:disabled .btn идёт после .btn.active и перебивает его). */
-fieldset:disabled .btn.active {
-  --bs-btn-disabled-color: var(--bs-btn-active-color);
-  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
-}
 </style>

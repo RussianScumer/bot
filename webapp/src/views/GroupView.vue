@@ -97,10 +97,4 @@ async function toggle(s: Student): Promise<void> {
 .note {
   white-space: pre-line;
 }
-/* Пока идёт запрос, все кнопки disabled; выбранная должна остаться залитой
-   (у Bootstrap .btn:disabled идёт после .btn.active и перебивает его). */
-.btn.active:disabled {
-  --bs-btn-disabled-color: var(--bs-btn-active-color);
-  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
-}
 </style>

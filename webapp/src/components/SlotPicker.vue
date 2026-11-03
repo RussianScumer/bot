@@ -51,12 +51,3 @@ function pickTime(s: DateTimeStr): void {
     </div>
   </div>
 </template>
-
-<style scoped>
-/* Пикер стоит внутри fieldset, который отключается на время запроса; выбранная кнопка
-   должна остаться залитой (у Bootstrap fieldset:disabled .btn идёт после .btn.active). */
-fieldset:disabled .btn.active {
-  --bs-btn-disabled-color: var(--bs-btn-active-color);
-  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
-}
-</style>

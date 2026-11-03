@@ -78,11 +78,3 @@ async function create(): Promise<void> {
     <p v-if="formError" class="text-danger-emphasis mt-2 mb-0">{{ formError }}</p>
   </main>
 </template>
-
-<style scoped>
-/* Строки-ссылки цветом текста, а не цветом подсказки (Bootstrap по умолчанию берёт --bs-secondary-color). */
-.list-group {
-  --bs-list-group-action-color: var(--bs-body-color);
-  --bs-list-group-action-hover-color: var(--bs-body-color);
-}
-</style>

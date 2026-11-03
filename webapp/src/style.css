@@ -79,3 +79,17 @@ body {
   --bs-btn-disabled-bg: transparent;
   --bs-btn-disabled-border-color: var(--tg-theme-destructive-text-color, #dc3545);
 }
+
+/* Выбранный переключатель остаётся залитым, пока форма занята
+   (у Bootstrap :disabled идёт после .btn.active и перебивает его). */
+.btn.active:disabled,
+fieldset:disabled .btn.active {
+  --bs-btn-disabled-color: var(--bs-btn-active-color);
+  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
+}
+
+/* Строки-ссылки цветом текста, а не цветом подсказки. */
+.list-group {
+  --bs-list-group-action-color: var(--bs-body-color);
+  --bs-list-group-action-hover-color: var(--bs-body-color);
+}
