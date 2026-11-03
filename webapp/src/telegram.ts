@@ -24,14 +24,14 @@ export function initData(): string {
   return import.meta.env.DEV ? (import.meta.env.VITE_DEV_INIT_DATA ?? '') : ''
 }
 
-// Переносит themeParams в CSS-переменные --tg-theme-* и выставляет схему.
+// Переносит themeParams в CSS-переменные --tg-theme-* и выставляет схему Bootstrap (data-bs-theme).
 function applyTheme(app: WebApp): void {
   for (const [key, value] of Object.entries(app.themeParams)) {
     if (typeof value === 'string') {
       document.documentElement.style.setProperty('--tg-theme-' + key.replaceAll('_', '-'), value)
     }
   }
-  document.documentElement.dataset.scheme = app.colorScheme
+  document.documentElement.dataset.bsTheme = app.colorScheme
 }
 
 export function initTelegram(router: Router): void {

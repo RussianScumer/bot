@@ -1,31 +1,86 @@
-html,
-body {
-  margin: 0;
+/* Мост Bootstrap → Telegram: единственное место, где читаются --tg-theme-*.
+   Запасные значения — штатные значения Bootstrap 5.3: вне Telegram страница выглядит как обычный Bootstrap.
+   Подключается после bootstrap.min.css (main.ts), поэтому при равной специфичности побеждает. */
+
+:root,
+[data-bs-theme='light'] {
+  --bs-body-bg: var(--tg-theme-bg-color, #fff);
+  --bs-body-color: var(--tg-theme-text-color, #212529);
+  --bs-secondary-color: var(--tg-theme-hint-color, rgba(33, 37, 41, 0.75));
+  --bs-secondary-bg: var(--tg-theme-secondary-bg-color, #e9ecef);
+  --bs-tertiary-bg: var(--tg-theme-secondary-bg-color, #f8f9fa);
+  --bs-border-color: var(--tg-theme-section-separator-color, #dee2e6);
+  --bs-link-color: var(--tg-theme-link-color, #0d6efd);
+  --bs-link-hover-color: var(--tg-theme-link-color, #0a58ca);
+  --bs-danger-text-emphasis: var(--tg-theme-destructive-text-color, #58151c);
+}
+
+/* Должен идти после блока выше: :root совпадает с <html> и в тёмной схеме. */
+[data-bs-theme='dark'] {
+  --bs-body-bg: var(--tg-theme-bg-color, #212529);
+  --bs-body-color: var(--tg-theme-text-color, #dee2e6);
+  --bs-secondary-color: var(--tg-theme-hint-color, rgba(222, 226, 230, 0.75));
+  --bs-secondary-bg: var(--tg-theme-secondary-bg-color, #343a40);
+  --bs-tertiary-bg: var(--tg-theme-secondary-bg-color, #2b3035);
+  --bs-border-color: var(--tg-theme-section-separator-color, #495057);
+  --bs-link-color: var(--tg-theme-link-color, #6ea8fe);
+  --bs-link-hover-color: var(--tg-theme-link-color, #8bb9fe);
+  --bs-danger-text-emphasis: var(--tg-theme-destructive-text-color, #ea868f);
 }
 
 body {
-  background: var(--tg-theme-bg-color, #ffffff);
-  color: var(--tg-theme-text-color, #000000);
-  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   min-height: var(--tg-viewport-stable-height, 100vh);
 }
 
-:root[data-scheme='dark'] body {
-  background: var(--tg-theme-bg-color, #1c1c1d);
-  color: var(--tg-theme-text-color, #ffffff);
+.btn-primary {
+  --bs-btn-color: var(--tg-theme-button-text-color, #fff);
+  --bs-btn-bg: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-border-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-hover-color: var(--tg-theme-button-text-color, #fff);
+  --bs-btn-hover-bg: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-hover-border-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-focus-shadow-rgb: 36, 129, 204;
+  --bs-btn-active-color: var(--tg-theme-button-text-color, #fff);
+  --bs-btn-active-bg: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-active-border-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-disabled-color: var(--tg-theme-button-text-color, #fff);
+  --bs-btn-disabled-bg: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-disabled-border-color: var(--tg-theme-button-color, #2481cc);
 }
 
-a {
-  color: var(--tg-theme-link-color, #2481cc);
+/* Наведение у контурных кнопок не заливает: на тач-экране hover залипает после нажатия,
+   и невыбранный переключатель выглядел бы выбранным (.active). */
+.btn-outline-primary {
+  --bs-btn-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-border-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-hover-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-hover-bg: transparent;
+  --bs-btn-hover-border-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-focus-shadow-rgb: 36, 129, 204;
+  --bs-btn-active-color: var(--tg-theme-button-text-color, #fff);
+  --bs-btn-active-bg: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-active-border-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-disabled-color: var(--tg-theme-button-color, #2481cc);
+  --bs-btn-disabled-bg: transparent;
+  --bs-btn-disabled-border-color: var(--tg-theme-button-color, #2481cc);
 }
 
-button {
-  background: var(--tg-theme-button-color, #2481cc);
-  color: var(--tg-theme-button-text-color, #ffffff);
-  border: none;
-  border-radius: 8px;
+.btn-outline-danger {
+  --bs-btn-color: var(--tg-theme-destructive-text-color, #dc3545);
+  --bs-btn-border-color: var(--tg-theme-destructive-text-color, #dc3545);
+  --bs-btn-hover-color: var(--tg-theme-destructive-text-color, #dc3545);
+  --bs-btn-hover-bg: transparent;
+  --bs-btn-hover-border-color: var(--tg-theme-destructive-text-color, #dc3545);
+  --bs-btn-focus-shadow-rgb: 220, 53, 69;
+  --bs-btn-active-color: #fff;
+  --bs-btn-active-bg: var(--tg-theme-destructive-text-color, #dc3545);
+  --bs-btn-active-border-color: var(--tg-theme-destructive-text-color, #dc3545);
+  --bs-btn-disabled-color: var(--tg-theme-destructive-text-color, #dc3545);
+  --bs-btn-disabled-bg: transparent;
+  --bs-btn-disabled-border-color: var(--tg-theme-destructive-text-color, #dc3545);
 }
 
+/* Временный псевдоним: убирается в слайсе 2 (задача 3), когда класса hint не останется. */
 .hint {
-  color: var(--tg-theme-hint-color, #999999);
+  color: var(--bs-secondary-color);
 }

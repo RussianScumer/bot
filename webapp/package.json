@@ -3,7 +3,9 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "engines": { "node": ">=22.12.0" },
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "packageManager": "pnpm@10.28.1",
   "scripts": {
     "dev": "vite",
@@ -12,16 +14,17 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "bootstrap": "^5.3.8",
+    "pinia": "^3.0.4",
     "vue": "^3.5.44",
-    "vue-router": "^4.6.4",
-    "pinia": "^3.0.4"
+    "vue-router": "^4.6.4"
   },
   "devDependencies": {
-    "vite": "^8.3.5",
+    "@types/telegram-web-app": "^10.1.0",
     "@vitejs/plugin-vue": "^6.0.10",
-    "typescript": "~5.9.3",
-    "vue-tsc": "^3.3.14",
     "@vue/tsconfig": "^0.9.1",
-    "@types/telegram-web-app": "^10.1.0"
+    "typescript": "~5.9.3",
+    "vite": "^8.3.5",
+    "vue-tsc": "^3.3.14"
   }
 }
