@@ -53,7 +53,8 @@ const lesson = computed(() => card.value?.lesson ?? null)
       <p v-if="lesson.materials > 0">📎 Материалов: {{ lesson.materials }}</p>
       <p v-if="lesson.locked" class="locked">{{ lesson.locked }}</p>
       <section class="actions">
-        <!-- Действия с уроком добавит задача 19 (отмена, перенос, материалы, ссылка). -->
+        <!-- Остальные действия (отмена, материалы, ссылка) добавит задача 19. -->
+        <RouterLink v-if="lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }">Перенести</RouterLink>
       </section>
       <nav>
         <RouterLink v-if="lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }">
@@ -86,7 +87,8 @@ p {
 .error {
   color: var(--tg-theme-destructive-text-color, #d14e4e);
 }
-nav {
+nav,
+.actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;

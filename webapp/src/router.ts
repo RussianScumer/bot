@@ -3,6 +3,7 @@ import PlaceholderView from './views/PlaceholderView.vue'
 import MyView from './views/MyView.vue'
 import WeekView from './views/WeekView.vue'
 import LessonView from './views/LessonView.vue'
+import MoveView from './views/MoveView.vue'
 import BookView from './views/BookView.vue'
 import StudentsView from './views/StudentsView.vue'
 import GroupsView from './views/GroupsView.vue'
@@ -27,7 +28,7 @@ export const router = createRouter({
       meta: { root: true },
     },
     { name: 'lesson', path: '/lesson/:id(\\d+)', component: LessonView },
-    { name: 'move', path: '/lesson/:id(\\d+)/move', component: PlaceholderView, props: { title: 'Перенос урока' } },
+    { name: 'move', path: '/lesson/:id(\\d+)/move', component: MoveView },
     { name: 'book', path: '/book', component: BookView },
     { name: 'students', path: '/students', component: StudentsView },
     { name: 'groups', path: '/groups', component: GroupsView },
