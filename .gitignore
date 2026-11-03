@@ -4,3 +4,4 @@ bot.db*
 data/
 /webapp/node_modules/
 /webapp/dist/
+/webapp/.env*.local

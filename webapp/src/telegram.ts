@@ -5,8 +5,10 @@ import type { Router } from 'vue-router'
 type WebApp = Window['Telegram']['WebApp']
 
 // Скрипт Telegram может не загрузиться (офлайн, блокировка), поэтому весь доступ идёт через tg().
+// В обычном браузере скрипт тоже создаёт WebApp, но с пустым initData: это не Telegram.
 function tg(): WebApp | undefined {
-  return window.Telegram?.WebApp
+  const app = window.Telegram?.WebApp
+  return app?.initData ? app : undefined
 }
 
 // Вне Telegram MainButton нет, и экраны показывают свою кнопку.
@@ -15,8 +17,11 @@ export function inTelegram(): boolean {
 }
 
 // Подпись запуска для заголовка Authorization; вне Telegram пусто.
+// В `npm run dev` вне Telegram берётся подпись из VITE_DEV_INIT_DATA (npm run dev:auth).
 export function initData(): string {
-  return tg()?.initData ?? ''
+  const real = tg()?.initData
+  if (real) return real
+  return import.meta.env.DEV ? (import.meta.env.VITE_DEV_INIT_DATA ?? '') : ''
 }
 
 // Переносит themeParams в CSS-переменные --tg-theme-* и выставляет схему.
