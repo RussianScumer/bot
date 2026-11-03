@@ -8,29 +8,15 @@ const inTelegram = initData() !== ''
 </script>
 
 <template>
-  <main class="error-screen">
-    <p>{{ text }}</p>
-    <button type="button" @click="reload()">Повторить</button>
-    <button v-if="inTelegram" type="button" @click="close()">Закрыть</button>
+  <main class="error-screen container d-flex flex-column align-items-center justify-content-center gap-3 py-3 text-center">
+    <p class="mb-0">{{ text }}</p>
+    <button type="button" class="btn btn-primary" @click="reload()">Повторить</button>
+    <button v-if="inTelegram" type="button" class="btn btn-outline-secondary" @click="close()">Закрыть</button>
   </main>
 </template>
 
 <style scoped>
 .error-screen {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
   min-height: var(--tg-viewport-stable-height, 100vh);
-  box-sizing: border-box;
-  padding: 24px;
-  text-align: center;
-  color: var(--tg-theme-text-color, inherit);
-}
-
-button {
-  padding: 10px 20px;
-  font: inherit;
 }
 </style>

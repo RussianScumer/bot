@@ -10,13 +10,6 @@ watch(() => session.fatal, (fatal) => suppressBackButton(!!fatal), { immediate: 
 
 <template>
   <ErrorScreen v-if="session.fatal" :text="session.fatal" />
-  <p v-else-if="!session.me" class="hint loading">Загрузка…</p>
+  <p v-else-if="!session.me" class="text-body-secondary text-center p-4">Загрузка…</p>
   <RouterView v-else />
 </template>
-
-<style scoped>
-.loading {
-  padding: 24px;
-  text-align: center;
-}
-</style>

@@ -59,62 +59,29 @@ function join(l: Lesson): void {
 </script>
 
 <template>
-  <main class="my">
-    <h1>Мои уроки</h1>
-    <p v-if="lessons === null && error === null" class="hint">Загрузка…</p>
+  <main class="my container py-3">
+    <h1 class="h4 mb-3">Мои уроки</h1>
+    <p v-if="lessons === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">
-      <p class="error">{{ error }}</p>
-      <button @click="load">Повторить</button>
+      <p class="alert alert-danger mb-2">{{ error }}</p>
+      <button class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
-    <p v-if="lessons !== null && lessons.length === 0" class="hint">Ближайших уроков нет</p>
-    <ul v-if="lessons !== null && lessons.length > 0" class="lessons">
-      <li v-for="l in lessons" :key="l.id">
-        <p class="when">{{ line(l) }}</p>
-        <div class="actions">
-          <button v-if="l.locked === null" :disabled="pending !== null" @click="cantCome(l)">
+    <p v-if="lessons !== null && lessons.length === 0" class="text-body-secondary">Ближайших уроков нет</p>
+    <ul v-if="lessons !== null && lessons.length > 0" class="list-group">
+      <li v-for="l in lessons" :key="l.id" class="list-group-item">
+        <p class="mb-0">{{ line(l) }}</p>
+        <div class="d-flex flex-wrap gap-2 mt-2">
+          <button v-if="l.locked === null" class="btn btn-outline-danger btn-sm" :disabled="pending !== null" @click="cantCome(l)">
             Не смогу прийти
           </button>
-          <button v-if="l.materials > 0" :disabled="pending !== null" @click="sendMaterials(l)">
+          <button v-if="l.materials > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendMaterials(l)">
             📎 Материалы
           </button>
-          <button v-if="l.stream_url" @click="join(l)">🎥 Подключиться</button>
+          <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)">🎥 Подключиться</button>
         </div>
-        <p v-if="l.locked" class="hint">{{ l.locked }}</p>
-        <p v-if="notes[l.id]" :class="notes[l.id].ok ? 'hint' : 'error'">{{ notes[l.id].text }}</p>
+        <p v-if="l.locked" class="text-body-secondary mt-2 mb-0">{{ l.locked }}</p>
+        <p v-if="notes[l.id]" class="mt-2 mb-0" :class="notes[l.id].ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ notes[l.id].text }}</p>
       </li>
     </ul>
   </main>
 </template>
-
-<style scoped>
-main {
-  padding: 16px;
-}
-ul {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-li {
-  padding: 10px 0;
-  border-bottom: 1px solid var(--tg-theme-section-separator-color, #e0e0e0);
-}
-p {
-  margin: 6px 0;
-}
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-button {
-  padding: 10px 14px;
-  font: inherit;
-}
-button:disabled {
-  opacity: 0.5;
-}
-.error {
-  color: var(--tg-theme-destructive-text-color, #d14e4e);
-}
-</style>

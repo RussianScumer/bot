@@ -52,76 +52,57 @@ function go(monday?: DateStr): void {
 </script>
 
 <template>
-  <main class="week">
+  <main class="week container py-3">
     <template v-if="week">
-      <h1>Неделя {{ date(week.monday) }} – {{ date(addDays(week.monday, 6)) }}</h1>
-      <p v-if="week.lessons.length === 0" class="hint">Уроков нет</p>
+      <h1 class="h4 mb-3">Неделя {{ date(week.monday) }} – {{ date(addDays(week.monday, 6)) }}</h1>
+      <p v-if="week.lessons.length === 0" class="text-body-secondary">Уроков нет</p>
       <section v-for="d in days" :key="d.day">
-        <h2 :class="{ today: d.day === week.today }">
+        <h2 class="h6 text-uppercase mt-4 mb-2" :class="{ today: d.day === week.today, 'text-body-secondary': d.day !== week.today }">
           {{ dayButton(d.day) }}<template v-if="d.day === week.today"> · сегодня</template>
         </h2>
-        <RouterLink
-          v-for="l in d.lessons"
-          :key="l.id"
-          :to="{ name: 'lesson', params: { id: l.id } }"
-          class="lesson"
-          :class="{ past: l.locked !== null }"
-        >
-          {{ time(l.start) }} {{ l.title }}<template v-if="l.series_id !== null"> ↻</template>
-        </RouterLink>
+        <div class="list-group">
+          <RouterLink
+            v-for="l in d.lessons"
+            :key="l.id"
+            :to="{ name: 'lesson', params: { id: l.id } }"
+            class="list-group-item list-group-item-action"
+            :class="{ 'text-body-secondary': l.locked !== null }"
+          >
+            {{ time(l.start) }} {{ l.title }}<template v-if="l.series_id !== null"> ↻</template>
+          </RouterLink>
+        </div>
       </section>
-      <nav>
-        <button type="button" @click="go(addDays(week.monday, -7))">« Пред. неделя</button>
-        <button type="button" @click="go(addDays(week.monday, 7))">След. неделя »</button>
+      <nav class="d-flex flex-wrap gap-2 mt-3">
+        <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, -7))">« Пред. неделя</button>
+        <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, 7))">След. неделя »</button>
       </nav>
-      <nav>
-        <button v-if="!isCurrent" type="button" @click="go()">Сегодня</button>
-        <RouterLink :to="{ name: 'book' }">➕ Записать</RouterLink>
+      <nav class="d-flex flex-wrap gap-2 mt-3">
+        <button v-if="!isCurrent" type="button" class="btn btn-outline-secondary" @click="go()">Сегодня</button>
+        <RouterLink :to="{ name: 'book' }" class="btn btn-primary">➕ Записать</RouterLink>
       </nav>
-      <nav>
-        <RouterLink :to="{ name: 'students' }">👥 Ученики</RouterLink>
-        <RouterLink :to="{ name: 'groups' }">Группы</RouterLink>
+      <nav class="d-flex flex-wrap gap-2 mt-3">
+        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary">👥 Ученики</RouterLink>
+        <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary">Группы</RouterLink>
       </nav>
     </template>
-    <p v-else-if="!error" class="hint">Загрузка…</p>
+    <p v-else-if="!error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
-      <p class="error">{{ error }}</p>
-      <nav>
-        <button type="button" @click="load()">Повторить</button>
-        <button v-if="!week" type="button" @click="go()">Сегодня</button>
+      <p class="alert alert-danger mb-2">{{ error }}</p>
+      <nav class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-outline-danger btn-sm" @click="load()">Повторить</button>
+        <button v-if="!week" type="button" class="btn btn-outline-secondary btn-sm" @click="go()">Сегодня</button>
       </nav>
     </template>
   </main>
 </template>
 
 <style scoped>
-.week {
-  padding: 16px;
-}
-.lesson {
-  display: block;
-  padding: 10px 0;
-  color: var(--tg-theme-text-color);
-  text-decoration: none;
-  border-bottom: 1px solid var(--tg-theme-section-separator-color, #e0e0e0);
-}
-.past {
-  opacity: 0.5;
+/* Строки-ссылки цветом текста, а не цветом подсказки (Bootstrap по умолчанию берёт --bs-secondary-color). */
+.list-group {
+  --bs-list-group-action-color: var(--bs-body-color);
+  --bs-list-group-action-hover-color: var(--bs-body-color);
 }
 h2.today {
-  color: var(--tg-theme-accent-text-color, var(--tg-theme-link-color, #2481cc));
-}
-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
-}
-nav button {
-  padding: 10px 14px;
-  font: inherit;
-}
-.error {
-  color: var(--tg-theme-destructive-text-color, #d14e4e);
+  color: var(--bs-link-color);
 }
 </style>
