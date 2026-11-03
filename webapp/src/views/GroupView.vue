@@ -64,26 +64,26 @@ async function toggle(s: Student): Promise<void> {
 </script>
 
 <template>
-  <main class="group">
-    <p v-if="!group && !error" class="hint">Загрузка…</p>
+  <main class="group container py-3">
+    <p v-if="!group && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
-      <p class="error">{{ error }}</p>
-      <button type="button" @click="load">Повторить</button>
+      <p class="alert alert-danger mb-2">{{ error }}</p>
+      <button type="button" class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
     <template v-if="group">
-      <h1>👥 {{ group.name }}: состав группы</h1>
+      <h1 class="h4 mb-3">👥 {{ group.name }}: состав группы</h1>
       <template v-if="students.length === 0">
-        <p class="hint">Учеников пока нет</p>
-        <RouterLink :to="{ name: 'students' }">👥 Ученики</RouterLink>
+        <p class="text-body-secondary">Учеников пока нет</p>
+        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary">👥 Ученики</RouterLink>
       </template>
-      <p v-else class="hint">Нажмите на ученика, чтобы добавить или убрать</p>
-      <p v-if="note" :class="note.ok ? 'hint' : 'error'" class="note">{{ note.text }}</p>
-      <ul class="list">
+      <p v-else class="text-body-secondary">Нажмите на ученика, чтобы добавить или убрать</p>
+      <p v-if="note" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'" class="note">{{ note.text }}</p>
+      <ul class="list-unstyled d-flex flex-wrap gap-2 my-2">
         <li v-for="s in students" :key="s.id">
           <button
             type="button"
-            class="member"
-            :class="{ on: isMember(s) }"
+            class="btn btn-outline-primary"
+            :class="{ active: isMember(s) }"
             :disabled="pending !== null"
             @click="toggle(s)"
           >{{ isMember(s) ? '✅ ' : '' }}{{ s.name }}</button>
@@ -94,32 +94,13 @@ async function toggle(s: Student): Promise<void> {
 </template>
 
 <style scoped>
-main {
-  padding: 16px;
-}
-ul {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-.member {
-  width: 100%;
-  text-align: left;
-  padding: 12px 14px;
-  font: inherit;
-  margin: 4px 0;
-}
-.member:not(.on) {
-  background: var(--tg-theme-secondary-bg-color, #f0f0f0);
-  color: var(--tg-theme-text-color);
-}
-button:disabled {
-  opacity: 0.5;
-}
 .note {
   white-space: pre-line;
 }
-.error {
-  color: var(--tg-theme-destructive-text-color, #d14e4e);
+/* Пока идёт запрос, все кнопки disabled; выбранная должна остаться залитой
+   (у Bootstrap .btn:disabled идёт после .btn.active и перебивает его). */
+.btn.active:disabled {
+  --bs-btn-disabled-color: var(--bs-btn-active-color);
+  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
 }
 </style>

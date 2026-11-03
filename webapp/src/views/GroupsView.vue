@@ -50,75 +50,39 @@ async function create(): Promise<void> {
 </script>
 
 <template>
-  <main class="groups">
-    <h1>Группы</h1>
-    <p v-if="!groups && !error" class="hint">Загрузка…</p>
+  <main class="groups container py-3">
+    <h1 class="h4 mb-3">Группы</h1>
+    <p v-if="!groups && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
-      <p class="error">{{ error }}</p>
-      <button type="button" @click="load">Повторить</button>
+      <p class="alert alert-danger mb-2">{{ error }}</p>
+      <button type="button" class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
-    <p v-if="groups && groups.length === 0" class="hint">Групп пока нет</p>
-    <ul v-else-if="groups" class="list">
-      <li v-for="g in groups" :key="g.id">
-        <RouterLink :to="{ name: 'group', params: { id: g.id } }" class="row">
-          <span>👥 {{ g.name }}</span>
-          <span class="hint">{{ members(g) }}</span>
-        </RouterLink>
-      </li>
-    </ul>
+    <p v-if="groups && groups.length === 0" class="text-body-secondary">Групп пока нет</p>
+    <div v-else-if="groups" class="list-group">
+      <RouterLink
+        v-for="g in groups"
+        :key="g.id"
+        :to="{ name: 'group', params: { id: g.id } }"
+        class="list-group-item list-group-item-action d-flex justify-content-between gap-2"
+      >
+        <span>👥 {{ g.name }}</span>
+        <span class="text-body-secondary">{{ members(g) }}</span>
+      </RouterLink>
+    </div>
 
-    <h2>Новая группа</h2>
-    <form @submit.prevent="create">
-      <input v-model="newName" placeholder="Название">
-      <button type="submit" :disabled="busy || !newName.trim()">Создать</button>
+    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Новая группа</h2>
+    <form class="input-group" @submit.prevent="create">
+      <input class="form-control" v-model="newName" placeholder="Название">
+      <button type="submit" class="btn btn-primary" :disabled="busy || !newName.trim()">Создать</button>
     </form>
-    <p v-if="formError" class="error">{{ formError }}</p>
+    <p v-if="formError" class="text-danger-emphasis mt-2 mb-0">{{ formError }}</p>
   </main>
 </template>
 
 <style scoped>
-main {
-  padding: 16px;
-}
-ul {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-li {
-  border-bottom: 1px solid var(--tg-theme-section-separator-color, #e0e0e0);
-}
-.row {
-  display: flex;
-  justify-content: space-between;
-  padding: 10px 0;
-  color: var(--tg-theme-text-color);
-  text-decoration: none;
-}
-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-input {
-  font: inherit;
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--tg-theme-section-separator-color, #ccc);
-  background: var(--tg-theme-secondary-bg-color, transparent);
-  color: inherit;
-}
-button {
-  padding: 10px 14px;
-  font: inherit;
-}
-button:disabled {
-  opacity: 0.5;
-}
-.error {
-  color: var(--tg-theme-destructive-text-color, #d14e4e);
-}
-p {
-  margin: 6px 0;
+/* Строки-ссылки цветом текста, а не цветом подсказки (Bootstrap по умолчанию берёт --bs-secondary-color). */
+.list-group {
+  --bs-list-group-action-color: var(--bs-body-color);
+  --bs-list-group-action-hover-color: var(--bs-body-color);
 }
 </style>

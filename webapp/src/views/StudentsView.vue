@@ -118,101 +118,49 @@ function share(): void {
 </script>
 
 <template>
-  <main class="students">
-    <h1>Ученики</h1>
-    <p v-if="!students && !error" class="hint">Загрузка…</p>
+  <main class="students container py-3">
+    <h1 class="h4 mb-3">Ученики</h1>
+    <p v-if="!students && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
-      <p class="error">{{ error }}</p>
-      <button type="button" @click="load">Повторить</button>
+      <p class="alert alert-danger mb-2">{{ error }}</p>
+      <button type="button" class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
-    <p v-if="listNote" :class="listNote.ok ? 'hint' : 'error'">{{ listNote.text }}</p>
-    <p v-if="students && students.length === 0" class="hint">Учеников пока нет</p>
-    <ul v-else-if="students" class="list">
-      <li v-for="s in students" :key="s.id">
+    <p v-if="listNote" class="mb-2" :class="listNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ listNote.text }}</p>
+    <p v-if="students && students.length === 0" class="text-body-secondary">Учеников пока нет</p>
+    <ul v-else-if="students" class="list-group">
+      <li v-for="s in students" :key="s.id" class="list-group-item d-flex justify-content-between align-items-center gap-2">
         <div>
           <div>{{ s.name }}</div>
-          <div class="hint">{{ s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
+          <div class="text-body-secondary">{{ s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
         </div>
-        <button type="button" :disabled="busy" @click="remove(s)">Убрать</button>
+        <button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="remove(s)">Убрать</button>
       </li>
     </ul>
 
-    <h2>Добавить ученика</h2>
-    <form @submit.prevent="add">
-      <input v-model="user" placeholder="@username или id" autocomplete="off">
-      <input v-model="name" placeholder="Имя (необязательно)">
-      <button type="submit" :disabled="busy || !user.trim()">Добавить</button>
+    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Добавить ученика</h2>
+    <form class="vstack gap-2" @submit.prevent="add">
+      <input class="form-control" v-model="user" placeholder="@username или id" autocomplete="off">
+      <input class="form-control" v-model="name" placeholder="Имя (необязательно)">
+      <button type="submit" class="btn btn-primary" :disabled="busy || !user.trim()">Добавить</button>
     </form>
-    <p class="hint">Ученик должен сначала написать боту /start. Если не писал — отправьте приглашение.</p>
-    <p v-if="addNote" :class="addNote.ok ? 'hint' : 'error'">{{ addNote.text }}</p>
+    <p class="text-body-secondary mt-2 mb-2">Ученик должен сначала написать боту /start. Если не писал — отправьте приглашение.</p>
+    <p v-if="addNote" class="mb-0" :class="addNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ addNote.text }}</p>
 
-    <h2>Приглашение</h2>
-    <form @submit.prevent="createInvite">
-      <input v-model="inviteName" placeholder="Имя ученика">
-      <input v-model="inviteNoteText" placeholder="Заметка (необязательно)">
-      <button type="submit" :disabled="busy || !inviteName.trim()">Создать ссылку</button>
+    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Приглашение</h2>
+    <form class="vstack gap-2" @submit.prevent="createInvite">
+      <input class="form-control" v-model="inviteName" placeholder="Имя ученика">
+      <input class="form-control" v-model="inviteNoteText" placeholder="Заметка (необязательно)">
+      <button type="submit" class="btn btn-primary" :disabled="busy || !inviteName.trim()">Создать ссылку</button>
     </form>
-    <p v-if="inviteNote && !inviteNote.ok" class="error">{{ inviteNote.text }}</p>
-    <div v-if="invite" class="invite">
-      <p>Приглашение для ученика «{{ invite.name }}» действует до {{ moment(invite.expires) }}. Перешлите ему ссылку:</p>
-      <input class="link" readonly :value="invite.link" @focus="selectAll">
-      <div class="actions">
-        <button type="button" @click="copy">Скопировать</button>
-        <button type="button" @click="share">Переслать</button>
+    <p v-if="inviteNote && !inviteNote.ok" class="text-danger-emphasis mt-2 mb-0">{{ inviteNote.text }}</p>
+    <div v-if="invite" class="invite mt-3">
+      <p class="mb-2">Приглашение для ученика «{{ invite.name }}» действует до {{ moment(invite.expires) }}. Перешлите ему ссылку:</p>
+      <div class="input-group">
+        <input class="form-control" readonly :value="invite.link" @focus="selectAll">
+        <button type="button" class="btn btn-outline-secondary" @click="copy">Скопировать</button>
+        <button type="button" class="btn btn-outline-secondary" @click="share">Переслать</button>
       </div>
-      <p v-if="copyNote" :class="copyNote.ok ? 'hint' : 'error'">{{ copyNote.text }}</p>
+      <p v-if="copyNote" class="mt-2 mb-0" :class="copyNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ copyNote.text }}</p>
     </div>
   </main>
 </template>
-
-<style scoped>
-main {
-  padding: 16px;
-}
-ul {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-li {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--tg-theme-section-separator-color, #e0e0e0);
-}
-form {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-input {
-  font: inherit;
-  padding: 10px;
-  border-radius: 8px;
-  border: 1px solid var(--tg-theme-section-separator-color, #ccc);
-  background: var(--tg-theme-secondary-bg-color, transparent);
-  color: inherit;
-}
-.link {
-  width: 100%;
-  box-sizing: border-box;
-}
-button {
-  padding: 10px 14px;
-  font: inherit;
-}
-button:disabled {
-  opacity: 0.5;
-}
-.actions {
-  display: flex;
-  gap: 8px;
-}
-.error {
-  color: var(--tg-theme-destructive-text-color, #d14e4e);
-}
-p {
-  margin: 6px 0;
-}
-</style>
