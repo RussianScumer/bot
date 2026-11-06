@@ -26,14 +26,27 @@ pub struct SlotsQuery {
 pub struct MoveSlotsQuery {
     #[serde(default)]
     whole_series: bool,
+    /// Отдать ещё и занятые начала, с которыми возможен обмен.
+    #[serde(default)]
+    busy: bool,
     from: Option<NaiveDate>,
     days: Option<u32>,
+}
+
+#[derive(Serialize)]
+pub struct BusyStart {
+    start: NaiveDateTime,
+    lesson_id: i64,
+    /// Имя ученика, чей урок стоит на этом времени.
+    title: String,
 }
 
 #[derive(Serialize)]
 pub struct Day {
     day: NaiveDate,
     starts: Vec<NaiveDateTime>,
+    /// Начала, занятые чужим уроком, с которым можно поменяться. Пусто, если флаг не просили.
+    busy: Vec<BusyStart>,
 }
 
 #[derive(Serialize)]
@@ -45,7 +58,11 @@ fn slots(list: Vec<(NaiveDate, Vec<NaiveDateTime>)>) -> Slots {
     Slots {
         days: list
             .into_iter()
-            .map(|(day, starts)| Day { day, starts })
+            .map(|(day, starts)| Day {
+                day,
+                starts,
+                busy: Vec::new(),
+            })
             .collect(),
     }
 }
@@ -81,10 +98,40 @@ pub async fn move_free(
     ApiQuery(query): ApiQuery<MoveSlotsQuery>,
 ) -> Result<Json<Slots>, ApiError> {
     let (from, days) = range(&state.config, query.from, query.days)?;
-    let (_, list) =
-        service::moving::free_days(&state.config, &state.db, id, query.whole_series, from, days)
-            .await??;
-    Ok(Json(slots(list)))
+    if query.busy {
+        let (_, list) =
+            service::swapping::days(&state.config, &state.db, id, query.whole_series, from, days)
+                .await??;
+        Ok(Json(Slots {
+            days: list
+                .into_iter()
+                .map(|d| Day {
+                    day: d.day,
+                    starts: d.free,
+                    busy: d
+                        .swaps
+                        .into_iter()
+                        .map(|(start, other)| BusyStart {
+                            start,
+                            lesson_id: other.id,
+                            title: other.title,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        }))
+    } else {
+        let (_, list) = service::moving::free_days(
+            &state.config,
+            &state.db,
+            id,
+            query.whole_series,
+            from,
+            days,
+        )
+        .await??;
+        Ok(Json(slots(list)))
+    }
 }
 
 #[cfg(test)]
@@ -239,5 +286,71 @@ mod tests {
             get(format!("/api/lessons/{lesson}/move/slots"), Some(TUTOR_ID)).await,
             (StatusCode::CONFLICT, json!({"error": "Урок отменён"}))
         );
+    }
+
+    #[tokio::test]
+    async fn move_slots_busy_flag() {
+        let app = testing::app("slots-move-busy").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let other = book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+        let day = tomorrow(config, 10).date();
+        let router = &app.router;
+        let get = |uri: String| async move {
+            testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await
+        };
+
+        let (status, plain) = get(format!(
+            "/api/lessons/{lesson}/move/slots?from={day}&days=1"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(plain["days"][0]["busy"], json!([]));
+
+        let (status, body) = get(format!(
+            "/api/lessons/{lesson}/move/slots?busy=true&from={day}&days=1"
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Свободная половина не изменилась: своё время и занятое чужое не предлагаются.
+        assert_eq!(starts(&body), starts(&plain));
+        assert!(!starts(&body).contains(&iso(tomorrow(config, 10))));
+        assert!(!starts(&body).contains(&iso(tomorrow(config, 12))));
+        assert_eq!(
+            body["days"][0]["busy"],
+            json!([{ "start": iso(tomorrow(config, 12)), "lesson_id": other, "title": "Пётр" }])
+        );
+
+        // Бронирование видит только пустой добавочный список.
+        let (_, booking) = get(format!("/api/slots?from={day}&days=1")).await;
+        assert!(
+            booking["days"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["busy"] == json!([]))
+        );
+
+        // Групповой урок время блокирует, но в обмен не предлагается.
+        let app = testing::app("slots-move-busy-group").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let own = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        book(state, Who::Group(group.id), tomorrow(config, 12)).await;
+        let day = tomorrow(config, 10).date();
+        let (status, body) = testing::call(
+            &app.router,
+            Method::GET,
+            &format!("/api/lessons/{own}/move/slots?busy=true&from={day}&days=1"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["days"][0]["busy"], json!([]));
+        assert!(!starts(&body).contains(&iso(tomorrow(config, 12))));
     }
 }

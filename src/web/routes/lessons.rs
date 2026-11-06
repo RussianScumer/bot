@@ -2,6 +2,7 @@
 use crate::{
     schedule::{Move, week_start},
     service::{self, Refusal},
+    text,
     web::{
         AppState,
         auth::Tutor,
@@ -95,6 +96,53 @@ pub struct CancelBody {
     whole_series: bool,
 }
 
+#[derive(Deserialize)]
+pub struct SwapBody {
+    start: NaiveDateTime,
+}
+
+#[derive(Serialize)]
+pub struct SwapWith {
+    lesson_id: i64,
+    title: String,
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+}
+
+#[derive(Serialize)]
+pub struct SwapChecked {
+    title: String,
+    /// Две ноги обмена: выбранный урок первым.
+    moves: Vec<MoveDto>,
+    /// Урок, чьё время занимают.
+    with: SwapWith,
+    /// id уроков, которые обмен выведет из серии (пусто, если оба разовые).
+    /// Список, а не флаг: приложение должно назвать ученика, у которого серия рвётся,
+    /// а у урока B оно других полей не просит.
+    leaves_series: Vec<i64>,
+    summary: String,
+}
+
+#[derive(Serialize)]
+pub struct Swapped {
+    lesson_ids: Vec<i64>,
+    summary: String,
+    delivered: bool,
+}
+
+/// Строка подтверждения: те же части и в том же порядке, что собирает `swapping::commit`
+/// в `Swap::summary`; тест `swap_moves_both_lessons` пинит их равенство.
+fn swap_summary(pair: &service::swapping::Pair) -> String {
+    let [a, b] = &pair.moves;
+    format!(
+        "{}: {}; {}: {}",
+        pair.lesson.title,
+        text::lesson_move(a.from.start, a.to.start),
+        pair.other.title,
+        text::lesson_move(b.from.start, b.to.start),
+    )
+}
+
 #[derive(Serialize)]
 pub struct MoveDto {
     lesson_id: i64,
@@ -183,6 +231,52 @@ pub async fn move_lesson(
         lesson_ids: moved.check.free.iter().map(|m| m.lesson_id).collect(),
         summary: moved.summary,
         delivered: moved.delivered,
+    }))
+}
+
+pub async fn swap_check(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<SwapBody>,
+) -> Result<Json<SwapChecked>, ApiError> {
+    let today = state.config.now().date_naive();
+    near_date(today, body.start.date())?;
+    let pair = service::swapping::prepare(&state.config, &state.db, id, body.start).await??;
+    Ok(Json(SwapChecked {
+        title: pair.lesson.title.clone(),
+        moves: moves(&pair.moves),
+        with: SwapWith {
+            lesson_id: pair.other.id,
+            title: pair.other.title.clone(),
+            from: pair.moves[1].from.start,
+            to: pair.moves[1].to.start,
+        },
+        leaves_series: pair
+            .moves
+            .iter()
+            .zip([&pair.lesson, &pair.other])
+            .filter(|(_, leg)| leg.series_id.is_some())
+            .map(|(m, _)| m.lesson_id)
+            .collect(),
+        summary: swap_summary(&pair),
+    }))
+}
+
+pub async fn swap(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<SwapBody>,
+) -> Result<Json<Swapped>, ApiError> {
+    let today = state.config.now().date_naive();
+    near_date(today, body.start.date())?;
+    let swap =
+        service::swapping::commit(&state.bot, &state.config, &state.db, id, body.start).await??;
+    Ok(Json(Swapped {
+        lesson_ids: swap.pair.moves.iter().map(|m| m.lesson_id).collect(),
+        summary: swap.summary,
+        delivered: swap.delivered,
     }))
 }
 
@@ -542,6 +636,183 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(moved["lesson_ids"], json!([a, c]));
         assert_eq!(moved["delivered"], false);
+    }
+
+    #[tokio::test]
+    async fn swap_moves_both_lessons() {
+        let app = testing::app("lessons-swap").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let (t10, t12) = (tomorrow(config, 10), tomorrow(config, 12));
+        let ivan_lesson = book(state, Who::Student(ivan.id), t10).await;
+        let petr_lesson = book(state, Who::Student(petr.id), t12).await;
+
+        let check = format!("/api/lessons/{ivan_lesson}/swap/check");
+        let go = format!("/api/lessons/{ivan_lesson}/swap");
+        let (status, body) = post(&app, &check, json!({"start": iso(t12)})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["title"], "Иван");
+        assert_eq!(
+            body["moves"],
+            json!([mv(ivan_lesson, t10, t12), mv(petr_lesson, t12, t10),])
+        );
+        assert_eq!(
+            body["with"],
+            json!({
+                "lesson_id": petr_lesson,
+                "title": "Пётр",
+                "from": iso(t12),
+                "to": iso(t10),
+            })
+        );
+        assert_eq!(body["leaves_series"], json!([]));
+        assert!(!body["summary"].as_str().unwrap().is_empty());
+
+        let (status, done) = post(&app, &go, json!({"start": iso(t12)})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(done["lesson_ids"], json!([ivan_lesson, petr_lesson]));
+        assert_eq!(done["delivered"], false);
+        // Пин против расхождения: сводка коммита равна сводке проверки.
+        assert_eq!(done["summary"], body["summary"]);
+
+        let a = get_lesson(&app, ivan_lesson).await;
+        let b = get_lesson(&app, petr_lesson).await;
+        assert_eq!(a["start"], iso(t12));
+        assert_eq!(a["end"], iso(tomorrow(config, 13)));
+        assert_eq!(b["start"], iso(t10));
+        assert_eq!(b["end"], iso(tomorrow(config, 11)));
+    }
+
+    #[tokio::test]
+    async fn swap_refusals() {
+        let app = testing::app("lessons-swap-refusals").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        let (t10, t12, t14, t18, t20) = (
+            tomorrow(config, 10),
+            tomorrow(config, 12),
+            tomorrow(config, 14),
+            tomorrow(config, 18),
+            tomorrow(config, 20),
+        );
+        let a = book(state, Who::Student(ivan.id), t10).await;
+        book(state, Who::Student(ivan.id), t12).await;
+        book(state, Who::Group(group.id), t14).await;
+        let gone = book(state, Who::Student(ivan.id), t18).await;
+        state.db.cancel_lesson(gone).await.unwrap();
+        let b = book(state, Who::Student(petr.id), t20).await;
+
+        let check = format!("/api/lessons/{a}/swap/check");
+        let go = format!("/api/lessons/{a}/swap");
+        let at = |start: chrono::NaiveDateTime| json!({"start": iso(start)});
+        let cases = [
+            (
+                format!("/api/lessons/{}/swap/check", a + 1000),
+                at(t12),
+                StatusCode::NOT_FOUND,
+                "Урок не найден",
+            ),
+            (
+                check.clone(),
+                at(t18),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Это время свободно, меняться не с чем",
+            ),
+            (
+                check.clone(),
+                at(t12),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Это уроки одного ученика",
+            ),
+            (
+                check.clone(),
+                at(t14),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Групповые уроки в обмене не участвуют",
+            ),
+            (
+                format!("/api/lessons/{gone}/swap/check"),
+                json!({"start": iso(t20)}),
+                StatusCode::CONFLICT,
+                "Урок отменён",
+            ),
+            (
+                check.clone(),
+                json!({"start": iso(t10 - TimeDelta::days(2))}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Это время уже прошло",
+            ),
+        ];
+        for (uri, body, status, text) in cases {
+            assert_eq!(post(&app, &uri, body).await, (status, err(text)), "{uri}");
+        }
+
+        // Успешный обмен, затем повтор того же запроса: урок уже стоит на выбранном
+        // времени — правило 2 срабатывает раньше поиска арендатора.
+        let (status, done) = post(&app, &go, json!({"start": iso(t20)})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(done["lesson_ids"], json!([a, b]));
+        assert_eq!(
+            post(&app, &go, json!({"start": iso(t20)})).await,
+            (StatusCode::CONFLICT, err("Урок уже в это время"))
+        );
+
+        for (user, status, text) in [
+            (Some(42), StatusCode::FORBIDDEN, TUTOR_ONLY),
+            (None, StatusCode::UNAUTHORIZED, NO_AUTH),
+        ] {
+            for uri in [&check, &go] {
+                assert_eq!(
+                    testing::call(
+                        &app.router,
+                        Method::POST,
+                        uri,
+                        user,
+                        Some(json!({"start": iso(t12)})),
+                    )
+                    .await,
+                    (status, err(text)),
+                    "{uri}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn swap_whole_series_lesson_leaves_series() {
+        let app = testing::app("lessons-swap-series").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let (t14, t15) = (tomorrow(config, 14), tomorrow(config, 15));
+        let (status, created) = post(
+            &app,
+            "/api/bookings",
+            json!({"who": {"kind": "student", "id": ivan.id}, "start": iso(t14), "weeks": 3}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ids = lesson_ids(&created);
+        let [a, next, _c] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        let solo = book(state, Who::Student(petr.id), t15).await;
+
+        let body = json!({"start": iso(t15)});
+        let (status, checked) =
+            post(&app, &format!("/api/lessons/{a}/swap/check"), body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        // Из серии выйдет только выбранное срабатывание: разовый урок B не в списке.
+        assert_eq!(checked["leaves_series"], json!([a]));
+
+        let (status, _) = post(&app, &format!("/api/lessons/{a}/swap"), body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(get_lesson(&app, a).await["series_id"], Value::Null);
+        assert_eq!(get_lesson(&app, solo).await["series_id"], Value::Null);
+        assert_eq!(get_lesson(&app, next).await["series_id"], a);
     }
 
     #[tokio::test]
