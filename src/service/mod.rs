@@ -5,11 +5,12 @@ pub mod booking;
 pub mod lessons;
 pub mod moving;
 pub mod people;
+pub mod swapping;
 
 use crate::config::Config;
 use crate::db::{Db, UtcInterval};
 use crate::models::{Group, LessonDetails, LessonStatus, Student, Who};
-use crate::schedule::{Interval, busy_on, free_slots};
+use crate::schedule::{self, Interval, busy_on};
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
 
@@ -52,6 +53,30 @@ pub fn locked(config: &Config, lesson: &LessonDetails) -> Option<&'static str> {
     }
 }
 
+/// Свободные и занятые начала уроков длиной `lesson_minutes` в день `day`.
+/// Занятая половина — кандидаты, пересекающиеся с `busy`: на их времени стоит
+/// чужой урок и возможен обмен.
+pub(crate) fn day_slots_split(
+    config: &Config,
+    lesson_minutes: u64,
+    day: NaiveDate,
+    busy: &[Interval<NaiveDateTime>],
+    now: NaiveDateTime,
+) -> (Vec<NaiveTime>, Vec<Interval<NaiveTime>>) {
+    if day < now.date() {
+        return (Vec::new(), Vec::new());
+    }
+    let now = (day == now.date()).then(|| now.time());
+    schedule::slots_split(
+        config.day_start,
+        config.day_end,
+        config.step_minutes,
+        lesson_minutes,
+        &busy_on(day, config.day_end, busy),
+        now,
+    )
+}
+
 /// Свободные начала уроков длиной `lesson_minutes` в день `day` по местному времени репетитора.
 pub fn day_free_slots(
     config: &Config,
@@ -60,18 +85,7 @@ pub fn day_free_slots(
     busy: &[Interval<NaiveDateTime>],
     now: NaiveDateTime,
 ) -> Vec<NaiveTime> {
-    if day < now.date() {
-        return Vec::new();
-    }
-    let now = (day == now.date()).then(|| now.time());
-    free_slots(
-        config.day_start,
-        config.day_end,
-        config.step_minutes,
-        lesson_minutes,
-        &busy_on(day, config.day_end, busy),
-        now,
-    )
+    day_slots_split(config, lesson_minutes, day, busy, now).0
 }
 
 /// Занятые интервалы между местными `from` и `to`, в местном времени.

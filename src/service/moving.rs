@@ -319,7 +319,7 @@ async fn others_busy(
 }
 
 /// Свободные начала в день `day` для выбранного урока, кроме его текущего времени.
-fn free_starts(
+pub(crate) fn free_starts(
     config: &Config,
     target: &Target,
     day: NaiveDate,
