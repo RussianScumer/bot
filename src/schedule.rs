@@ -41,9 +41,43 @@ pub fn day_slots(day_start: NaiveTime, day_end: NaiveTime, step_minutes: u64) ->
     slots
 }
 
-/// Начала уроков длиной `lesson_minutes`, которые можно предложить на день.
-/// Кандидаты идут с шагом `step_minutes`; урок должен закончиться до `day_end`,
-/// не пересекаться с `busy` и не начинаться раньше `now` (None — день не сегодня).
+/// Кандидаты в начала уроков длиной `lesson_minutes`, разделённые на свободные и занятые.
+/// Кандидаты идут с шагом `step_minutes` от `day_start`; урок должен закончиться до `day_end`
+/// и не начинаться раньше `now` (None — день не сегодня). Свободная половина — начала
+/// кандидатов, не пересекающихся с `busy`; занятая — интервалы остальных кандидатов,
+/// каждый один раз, даже если кандидат пересекается с несколькими `busy`.
+/// Обе половины вместе — полный список кандидатов: свободный и занятый списки не могут разойтись.
+pub fn slots_split(
+    day_start: NaiveTime,
+    day_end: NaiveTime,
+    step_minutes: u64,
+    lesson_minutes: u64,
+    busy: &[Interval],
+    now: Option<NaiveTime>,
+) -> (Vec<NaiveTime>, Vec<Interval>) {
+    let (Some(step), Some(lesson)) = (minutes(step_minutes), minutes(lesson_minutes)) else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let (taken, free): (Vec<_>, Vec<_>) =
+        // Кандидаты с шагом от начала дня, пока не перевалили за полночь.
+        iter::successors(Some(day_start), |&start| {
+            let (next, wrapped) = start.overflowing_add_signed(step);
+            (wrapped == 0).then_some(next)
+        })
+        // Первый не поместившийся урок обрывает перебор: дальше кандидаты только позже.
+        .map_while(|start| {
+            let (end, wrapped) = start.overflowing_add_signed(lesson);
+            (wrapped == 0 && end <= day_end).then(|| Interval::new(start, end))
+        })
+        .filter(|lesson| now.is_none_or(|now| lesson.start >= now))
+        .partition(|lesson| busy.iter().any(|b| lesson.overlaps(b)));
+
+    (free.into_iter().map(|l| l.start).collect(), taken)
+}
+
+/// Начала уроков длиной `lesson_minutes`, которые можно предложить на день, —
+/// свободная половина `slots_split`.
 pub fn free_slots(
     day_start: NaiveTime,
     day_end: NaiveTime,
@@ -52,24 +86,7 @@ pub fn free_slots(
     busy: &[Interval],
     now: Option<NaiveTime>,
 ) -> Vec<NaiveTime> {
-    let (Some(step), Some(lesson)) = (minutes(step_minutes), minutes(lesson_minutes)) else {
-        return Vec::new();
-    };
-
-    // Кандидаты с шагом от начала дня, пока не перевалили за полночь.
-    iter::successors(Some(day_start), |&start| {
-        let (next, wrapped) = start.overflowing_add_signed(step);
-        (wrapped == 0).then_some(next)
-    })
-    // Первый не поместившийся урок обрывает перебор: дальше кандидаты только позже.
-    .map_while(|start| {
-        let (end, wrapped) = start.overflowing_add_signed(lesson);
-        (wrapped == 0 && end <= day_end).then(|| Interval::new(start, end))
-    })
-    .filter(|lesson| now.is_none_or(|now| lesson.start >= now))
-    .filter(|lesson| !busy.iter().any(|b| lesson.overlaps(b)))
-    .map(|lesson| lesson.start)
-    .collect()
+    slots_split(day_start, day_end, step_minutes, lesson_minutes, busy, now).0
 }
 
 /// Части занятых интервалов, попавшие в день `day` до `day_end`, в виде времени дня
@@ -401,6 +418,82 @@ mod tests {
         let free = free_slots(t("15:00"), t("19:00"), 30, 60, &others, None);
         assert!(free.contains(&t("16:30")));
         assert_eq!(free, ts(&["15:00", "15:30", "16:00", "16:30", "17:00"]));
+    }
+
+    #[test]
+    fn slots_split_free_half_matches_free_slots() {
+        let busy = [span("10:00", "11:00"), span("12:30", "13:15")];
+        let (free, taken) = slots_split(t("09:00"), t("15:00"), 60, 60, &busy, None);
+        assert_eq!(free, ts(&["09:00", "11:00", "14:00"]));
+        // Делегирование: свободная половина — ровно то, что возвращает free_slots.
+        assert_eq!(
+            free,
+            free_slots(t("09:00"), t("15:00"), 60, 60, &busy, None)
+        );
+        // 13:00–14:00 задевает занятое 12:30–13:15, а 14:00–15:00 влезает ровно к концу дня.
+        assert_eq!(
+            taken,
+            vec![
+                span("10:00", "11:00"),
+                span("12:00", "13:00"),
+                span("13:00", "14:00")
+            ]
+        );
+    }
+
+    #[test]
+    fn taken_candidate_appears_once_over_two_busy() {
+        // Кандидат 10:00–11:00 пересекается с обоими занятыми интервалами, но попадает
+        // в занятую половину ровно один раз.
+        let busy = [span("10:00", "10:30"), span("10:45", "11:00")];
+        let (free, taken) = slots_split(t("09:00"), t("12:00"), 60, 60, &busy, None);
+        assert_eq!(free, ts(&["09:00", "11:00"]));
+        assert_eq!(taken, vec![span("10:00", "11:00")]);
+    }
+
+    #[test]
+    fn slots_split_halves_partition_all_candidates() {
+        // Обе половины вместе — полный список кандидатов, обе по хронологии.
+        let busy = [span("10:00", "10:30")];
+        let (free, taken) = slots_split(t("09:00"), t("12:00"), 30, 60, &busy, None);
+        // 10:30–11:30 только касается занятого 10:00–10:30 — не пересекается.
+        assert_eq!(free, ts(&["09:00", "10:30", "11:00"]));
+        assert_eq!(taken, vec![span("09:30", "10:30"), span("10:00", "11:00")]);
+    }
+
+    #[test]
+    fn slots_split_hides_past_candidates_in_both_halves() {
+        let busy = [span("11:00", "12:00")];
+        // Кандидаты 09:00 и 10:00 убраны из обеих половин.
+        let (free, taken) = slots_split(t("09:00"), t("13:00"), 60, 60, &busy, Some(t("10:15")));
+        assert_eq!(free, ts(&["12:00"]));
+        assert_eq!(taken, vec![span("11:00", "12:00")]);
+
+        // Кандидат, начинающийся ровно сейчас, остаётся и в занятой половине.
+        let (free, taken) = slots_split(t("09:00"), t("13:00"), 60, 60, &busy, Some(t("11:00")));
+        assert_eq!(free, ts(&["12:00"]));
+        assert_eq!(taken, vec![span("11:00", "12:00")]);
+    }
+
+    #[test]
+    fn slots_split_clamps_taken_half_to_day_end() {
+        // Кандидат 11:00–12:00 пересёкся бы с занятым, но не влезает до конца дня.
+        let busy = [span("11:00", "12:00")];
+        let (free, taken) = slots_split(t("09:00"), t("11:30"), 60, 60, &busy, None);
+        assert_eq!(free, ts(&["09:00", "10:00"]));
+        assert!(taken.is_empty());
+    }
+
+    #[test]
+    fn slots_split_zero_step_gives_empty_halves() {
+        assert_eq!(
+            slots_split(t("09:00"), t("21:00"), 0, 60, &[], None),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            slots_split(t("09:00"), t("21:00"), 60, 0, &[], None),
+            (Vec::new(), Vec::new())
+        );
     }
 
     /// Дата и время из строки "ГГГГ-ММ-ДД ЧЧ:ММ".
