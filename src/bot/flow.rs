@@ -180,6 +180,12 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
             start,
             skip_taken,
         } => reschedule::save(bot, config, db, lesson_id, whole_series, start, skip_taken).await,
+        Action::SwapConfirm { lesson_id, start } => {
+            reschedule::swap_confirm_screen(config, db, lesson_id, start, None).await
+        }
+        Action::DoSwap { lesson_id, start } => {
+            reschedule::swap_save(bot, config, db, lesson_id, start).await
+        }
         // Кнопка ученика: у репетитора её быть не должно.
         Action::CantCome { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
         Action::AttachMaterials { lesson_id } => {

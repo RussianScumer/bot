@@ -83,6 +83,16 @@ pub enum Action {
         start: NaiveDateTime,
         skip_taken: bool,
     },
+    /// Обмен: выбрано время чужого урока, экран подтверждения обмена.
+    SwapConfirm {
+        lesson_id: i64,
+        start: NaiveDateTime,
+    },
+    /// Поменяться местами с уроком, который стоит на `start`.
+    DoSwap {
+        lesson_id: i64,
+        start: NaiveDateTime,
+    },
     /// Вернуть урок на прежнее время `back_to`; кнопка действует до `until`.
     ///
     /// `series_id` — серия, из которой урок вышел, когда его переносили отдельно:
@@ -241,6 +251,12 @@ impl fmt::Display for Action {
                 start.format(DATE_TIME),
                 u8::from(skip_taken)
             ),
+            Action::SwapConfirm { lesson_id, start } => {
+                write!(f, "sc:{lesson_id}:{}", start.format(DATE_TIME))
+            }
+            Action::DoSwap { lesson_id, start } => {
+                write!(f, "sw:{lesson_id}:{}", start.format(DATE_TIME))
+            }
             Action::Week { monday } => write!(f, "wk:{}", monday.format(DATE)),
             Action::UndoMove {
                 lesson_id,
@@ -333,6 +349,14 @@ impl FromStr for Action {
                 start: moment(start)?,
                 skip_taken: flag(skip)?,
             },
+            ["sc", id, start] => Action::SwapConfirm {
+                lesson_id: number(id)?,
+                start: moment(start)?,
+            },
+            ["sw", id, start] => Action::DoSwap {
+                lesson_id: number(id)?,
+                start: moment(start)?,
+            },
             ["wk", monday] => Action::Week {
                 monday: day(monday)?,
             },
@@ -384,9 +408,9 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 26] = [
-    "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "un", "wk",
-    "nc", "am", "mf", "mz", "mw", "sl", "sx", "gm", "tg", "x",
+const PREFIXES: [&str; 28] = [
+    "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "sc", "sw",
+    "un", "wk", "nc", "am", "mf", "mz", "mw", "sl", "sx", "gm", "tg", "x",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -569,6 +593,14 @@ mod tests {
                 start,
                 skip_taken: true,
             },
+            Action::SwapConfirm {
+                lesson_id: i64::MIN,
+                start,
+            },
+            Action::DoSwap {
+                lesson_id: i64::MIN,
+                start,
+            },
             Action::UndoMove {
                 lesson_id: 7,
                 back_to: start,
@@ -631,6 +663,21 @@ mod tests {
             }
             .to_string(),
             "st:g12"
+        );
+        assert_eq!(
+            Action::SwapConfirm {
+                lesson_id: 42,
+                start: dt("2026-11-03 17:00")
+            }
+            .to_string(),
+            "sc:42:202611031700"
+        );
+        assert_eq!(
+            "sw:42:202611031700".parse::<Action>(),
+            Ok(Action::DoSwap {
+                lesson_id: 42,
+                start: dt("2026-11-03 17:00")
+            })
         );
     }
 

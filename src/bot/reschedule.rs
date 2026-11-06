@@ -11,7 +11,7 @@ use crate::callback::{Action, DayTime};
 use crate::config::Config;
 use crate::db::{Db, Moving};
 use crate::schedule::week_start;
-use crate::service::{Refusal, moving};
+use crate::service::{Refusal, moving, swapping};
 use crate::{notify, text};
 use anyhow::Result;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
@@ -55,7 +55,7 @@ pub async fn start_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<Sc
     ))
 }
 
-/// Ближайшие дни, куда выбранный урок можно перенести.
+/// Ближайшие дни, куда выбранный урок можно перенести или с чем его поменять.
 pub async fn days_screen(
     config: &Config,
     db: &Db,
@@ -63,7 +63,7 @@ pub async fn days_screen(
     whole_series: bool,
 ) -> Result<Screen> {
     let now = config.now().naive_local();
-    let (target, days) = match moving::free_days(
+    let (target, days) = match swapping::days(
         config,
         db,
         lesson_id,
@@ -80,15 +80,17 @@ pub async fn days_screen(
         Some(_) => Action::MoveLesson { lesson_id },
         None => Action::OpenLesson { lesson_id },
     });
+    // День предложен и когда в нём есть лишь время для обмена: список `days`
+    // уже отсекает дни, где пусты обе половины.
     let buttons: Vec<_> = days
         .into_iter()
-        .map(|(date, _)| {
+        .map(|slots| {
             button(
-                text::day_button(date),
+                text::day_button(slots.day),
                 Action::MovePickTime {
                     lesson_id,
                     whole_series,
-                    date,
+                    date: slots.day,
                 },
             )
         })
@@ -114,7 +116,8 @@ pub async fn days_screen(
     Ok(Screen::new(question, menu(buttons, 3, back)))
 }
 
-/// Свободное время в выбранный день.
+/// Время в выбранный день: свободные начала и начала чужих уроков, с которыми
+/// можно поменяться.
 pub async fn times_screen(
     config: &Config,
     db: &Db,
@@ -122,27 +125,44 @@ pub async fn times_screen(
     whole_series: bool,
     date: NaiveDate,
 ) -> Result<Screen> {
-    let (target, days) =
-        match moving::free_days(config, db, lesson_id, whole_series, date, 1).await? {
-            Ok(found) => found,
-            Err(refusal) => return Ok(refused(lesson_id, None, refusal)),
-        };
+    let (target, days) = match swapping::days(config, db, lesson_id, whole_series, date, 1).await? {
+        Ok(found) => found,
+        Err(refusal) => return Ok(refused(lesson_id, None, refusal)),
+    };
     let back = Some(Action::MovePickDay {
         lesson_id,
         whole_series,
     });
-    let buttons: Vec<_> = days
+    // Обе половины одного дня в одном хронологическом списке: свободные начала —
+    // кнопки переноса, занятые — кнопки обмена с фамилией второго ученика.
+    // При `whole_series` обменов нет, и список совпадает с прежним.
+    let mut slots: Vec<_> = days
         .into_iter()
-        .flat_map(|(_, starts)| starts)
-        .map(|start| {
-            button(
+        .flat_map(|day| {
+            let free = day.free.into_iter().map(|start| (start, None));
+            let swaps = day
+                .swaps
+                .into_iter()
+                .map(|(start, other)| (start, Some(other)));
+            free.chain(swaps)
+        })
+        .collect();
+    slots.sort_by_key(|(start, _)| *start);
+    let buttons: Vec<_> = slots
+        .into_iter()
+        .map(|(start, other)| match other {
+            None => button(
                 text::time(start),
                 Action::MoveConfirm {
                     lesson_id,
                     whole_series,
                     start,
                 },
-            )
+            ),
+            Some(other) => button(
+                format!("{} ⇄ {}", text::time(start), other.title),
+                Action::SwapConfirm { lesson_id, start },
+            ),
         })
         .collect();
     if buttons.is_empty() {
@@ -217,6 +237,55 @@ pub async fn confirm_screen(
     Ok(Screen::new(lines.join("\n"), menu(buttons, 1, back)))
 }
 
+/// Экран подтверждения обмена: оба урока и их новые времена. `warning` — почему он
+/// показан снова вместо сохранения.
+pub async fn swap_confirm_screen(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    start: NaiveDateTime,
+    warning: Option<&str>,
+) -> Result<Screen> {
+    let pair = match swapping::prepare(config, db, lesson_id, start).await? {
+        Ok(pair) => pair,
+        Err(refusal) => {
+            let back = pick_time(lesson_id, false, start);
+            return Ok(refused(lesson_id, back, refusal));
+        }
+    };
+    // Обмен никогда не двигает серию, поэтому возврат — к выбору времени.
+    let back = pick_time(lesson_id, false, start);
+
+    let mut lines = Vec::new();
+    if let Some(warning) = warning {
+        lines.push(warning.to_string());
+    }
+    lines.push("Меняются местами:".to_string());
+    let [a_move, b_move] = pair.moves;
+    lines.push(format!(
+        "{}: {}",
+        pair.lesson.title,
+        text::lesson_move(a_move.from.start, a_move.to.start)
+    ));
+    lines.push(format!(
+        "{}: {}",
+        pair.other.title,
+        text::lesson_move(b_move.from.start, b_move.to.start)
+    ));
+    match (pair.lesson.series_id, pair.other.series_id) {
+        (Some(_), Some(_)) => lines.push("Оба урока выйдут из своих серий.".to_string()),
+        (Some(_), None) => lines.push(format!("{} выйдет из серии.", pair.lesson.title)),
+        (None, Some(_)) => lines.push(format!("{} выйдет из серии.", pair.other.title)),
+        (None, None) => {}
+    }
+    lines.push("Поменяться местами?".to_string());
+    let buttons = vec![button(
+        "Поменяться местами",
+        Action::DoSwap { lesson_id, start },
+    )];
+    Ok(Screen::new(lines.join("\n"), menu(buttons, 1, back)))
+}
+
 /// Переносит уроки через `service::moving::commit` и показывает итог с кнопкой отмены.
 pub async fn save(
     bot: &Bot,
@@ -261,6 +330,34 @@ pub async fn save(
     Ok(Screen::new(
         moved.done_text(),
         done_keyboard(first.lesson_id, first.to.start, Some(undo)),
+    ))
+}
+
+/// Меняет уроки местами и показывает итог. Отмены кнопкой нет: повторный обмен
+/// теми же уроками возвращает всё как было.
+pub async fn swap_save(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    start: NaiveDateTime,
+) -> Result<Screen> {
+    let swap = match swapping::commit(bot, config, db, lesson_id, start).await? {
+        Ok(swap) => swap,
+        Err(Refusal::Changed) => {
+            let changed = Refusal::Changed.text();
+            return swap_confirm_screen(config, db, lesson_id, start, Some(&changed)).await;
+        }
+        Err(refusal) => {
+            let back = pick_time(lesson_id, false, start);
+            return Ok(refused(lesson_id, back, refusal));
+        }
+    };
+    // Новое начало выбранного урока — `moves[0]`: `Pair` собирает A первым.
+    let new_start = swap.pair.moves[0].to.start;
+    Ok(Screen::new(
+        swap.done_text(),
+        done_keyboard(lesson_id, new_start, None),
     ))
 }
 
@@ -400,10 +497,96 @@ fn pick_time(lesson_id: i64, whole_series: bool, start: NaiveDateTime) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{Student, User, Who};
+    use crate::service::booking;
     use chrono::NaiveTime;
+    use teloxide::types::InlineKeyboardButtonKind;
 
     fn dt(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-reschedule-{name}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    fn config() -> Config {
+        Config {
+            id: 1,
+            digest_time: None,
+            timezone: chrono_tz::UTC,
+            reminders: Vec::new(),
+            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            database_url: String::new(),
+            webapp_url: None,
+            http_addr: "0.0.0.0:8080".parse().unwrap(),
+            webapp_dir: std::path::PathBuf::new(),
+        }
+    }
+
+    /// Бот, который никуда не дозвонится: сообщение не доставляется сразу.
+    fn bot() -> Bot {
+        Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap())
+    }
+
+    fn tomorrow(h: u32) -> NaiveDateTime {
+        config()
+            .now()
+            .naive_local()
+            .date()
+            .succ_opt()
+            .unwrap()
+            .and_hms_opt(h, 0, 0)
+            .unwrap()
+    }
+
+    async fn student(db: &Db, id: i64, name: &str) -> Student {
+        db.upsert_user(&User {
+            id,
+            username: None,
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(id, name, None).await.unwrap()
+    }
+
+    /// Уроки ученика или группы, начиная с `start`; id созданных уроков по порядку.
+    async fn book(db: &Db, who: Who, start: NaiveDateTime, weeks: u32) -> Vec<i64> {
+        booking::commit(&bot(), &config(), db, who, start, weeks, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap()
+            .lessons
+            .iter()
+            .map(|l| l.id)
+            .collect()
+    }
+
+    /// Все кнопки экрана как `(текст, callback_data)`.
+    fn buttons(screen: &Screen) -> Vec<(String, String)> {
+        screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => (b.text.clone(), data.clone()),
+                other => panic!("не кнопка с данными: {other:?}"),
+            })
+            .collect()
     }
 
     /// Срок «ДД ЧЧ:ММ».
@@ -434,5 +617,230 @@ mod tests {
         assert!(!undo_open(dt("2026-11-04 00:04"), until("04 00:03")));
         // И через границу месяца.
         assert!(undo_open(dt("2026-11-30 23:58"), until("01 00:03")));
+    }
+
+    #[tokio::test]
+    async fn times_screen_lists_free_and_swap_times_in_order() {
+        let (db, path) = open("times").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let ivan_lesson = book(&db, Who::Student(ivan.id), tomorrow(10), 1).await[0];
+        book(&db, Who::Student(petr.id), tomorrow(12), 1).await;
+
+        let screen = times_screen(&config, &db, ivan_lesson, false, tomorrow(10).date())
+            .await
+            .unwrap();
+        // Только кнопки времени, в том порядке, в котором они стоят в клавиатуре.
+        let times: Vec<_> = buttons(&screen)
+            .into_iter()
+            .filter(|(_, data)| data.starts_with("mc:") || data.starts_with("sc:"))
+            .collect();
+        let texts: Vec<_> = times.iter().map(|(text, _)| text.as_str()).collect();
+        // Своё время не предлагается, занятое — с фамилией второго ученика.
+        assert_eq!(
+            texts,
+            [
+                "09:00",
+                "11:00",
+                "12:00 ⇄ Пётр",
+                "13:00",
+                "14:00",
+                "15:00",
+                "16:00",
+                "17:00",
+                "18:00",
+                "19:00",
+                "20:00",
+            ]
+        );
+        let (swap_text, swap_data) = &times[2];
+        assert_eq!(swap_text, "12:00 ⇄ Пётр");
+        assert_eq!(
+            swap_data,
+            &format!("sc:{ivan_lesson}:{}", tomorrow(12).format("%Y%m%d%H%M"))
+        );
+        for (text, data) in &times {
+            if !data.starts_with("sc:") {
+                assert!(data.starts_with("mc:"), "{text}: не кнопка переноса");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn times_screen_of_a_series_has_no_swap_buttons() {
+        let (db, path) = open("series").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let ivan_lesson = book(&db, Who::Student(ivan.id), tomorrow(10), 2).await[0];
+        book(&db, Who::Student(petr.id), tomorrow(12), 1).await;
+
+        let screen = times_screen(&config, &db, ivan_lesson, true, tomorrow(10).date())
+            .await
+            .unwrap();
+        let times = buttons(&screen);
+        assert!(times.iter().any(|(_, data)| data.starts_with("mc:"))); // перенос остался;
+        assert!(!times.iter().any(|(text, _)| text.contains('⇄')));
+        assert!(!times.iter().any(|(_, data)| data.starts_with("sc:")));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn days_screen_offers_a_day_with_only_swap_time() {
+        let (db, path) = open("day-swap").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let fedya = student(&db, 3, "Федя").await;
+        // Завтра свободных окон не осталось: все сетки заняты, кроме 12:00,
+        // где стоит урок Петра — с ним и можно поменяться.
+        for hour in 9..21 {
+            if hour == 12 {
+                continue;
+            }
+            book(&db, Who::Student(fedya.id), tomorrow(hour), 1).await;
+        }
+        book(&db, Who::Student(petr.id), tomorrow(12), 1).await;
+        let a_day = tomorrow(10).date() + TimeDelta::days(2);
+        let ivan_lesson = book(
+            &db,
+            Who::Student(ivan.id),
+            a_day.and_hms_opt(10, 0, 0).unwrap(),
+            1,
+        )
+        .await[0];
+
+        let screen = days_screen(&config, &db, ivan_lesson, false).await.unwrap();
+        let want = (
+            text::day_button(tomorrow(10).date()),
+            Action::MovePickTime {
+                lesson_id: ivan_lesson,
+                whole_series: false,
+                date: tomorrow(10).date(),
+            }
+            .to_string(),
+        );
+        assert!(
+            buttons(&screen).contains(&want),
+            "день только с обменом не предлагается"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn swap_confirm_screen_shows_both_legs_and_series_warning() {
+        let (db, path) = open("confirm").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let ivan_lesson = book(&db, Who::Student(ivan.id), tomorrow(10), 2).await[0];
+        book(&db, Who::Student(petr.id), tomorrow(12), 1).await;
+
+        let screen = swap_confirm_screen(&config, &db, ivan_lesson, tomorrow(12), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            screen.text,
+            [
+                "Меняются местами:",
+                &format!("Иван: {}", text::lesson_move(tomorrow(10), tomorrow(12))),
+                &format!("Пётр: {}", text::lesson_move(tomorrow(12), tomorrow(10))),
+                "Иван выйдет из серии.",
+                "Поменяться местами?",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            buttons(&screen),
+            [
+                (
+                    "Поменяться местами".to_string(),
+                    Action::DoSwap {
+                        lesson_id: ivan_lesson,
+                        start: tomorrow(12),
+                    }
+                    .to_string(),
+                ),
+                (
+                    "« Назад".to_string(),
+                    Action::MovePickTime {
+                        lesson_id: ivan_lesson,
+                        whole_series: false,
+                        date: tomorrow(12).date(),
+                    }
+                    .to_string(),
+                ),
+                ("Выйти".to_string(), "x".to_string()),
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn swap_save_exchanges_both_and_says_so() {
+        let (db, path) = open("save").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let ivan_lesson = book(&db, Who::Student(ivan.id), tomorrow(10), 1).await[0];
+        let petr_lesson = book(&db, Who::Student(petr.id), tomorrow(12), 1).await[0];
+
+        let screen = swap_save(&bot(), &config, &db, ivan_lesson, tomorrow(12))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.lesson(ivan_lesson).await.unwrap().unwrap().starts_at,
+            tomorrow(12).and_utc()
+        );
+        assert_eq!(
+            db.lesson(petr_lesson).await.unwrap().unwrap().starts_at,
+            tomorrow(10).and_utc()
+        );
+        assert!(screen.text.starts_with("Уроки поменялись местами."));
+        // Бот никуда не дозвонился, и экран это честно говорит.
+        assert!(screen.text.ends_with("Ученику сообщение не доставлено"));
+        let buttons = buttons(&screen);
+        assert!(buttons.iter().any(|(text, _)| text == "Открыть урок"));
+        assert!(buttons.iter().any(|(text, _)| text == "« К неделе"));
+        assert!(
+            !buttons.iter().any(|(_, data)| data.starts_with("un:")),
+            "у обмена не должно быть кнопки отмены"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn swap_save_refuses_a_stale_pair() {
+        let (db, path) = open("stale").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let ivan_lesson = book(&db, Who::Student(ivan.id), tomorrow(10), 1).await[0];
+        let petr_lesson = book(&db, Who::Student(petr.id), tomorrow(12), 1).await[0];
+        swap_save(&bot(), &config, &db, ivan_lesson, tomorrow(12))
+            .await
+            .unwrap();
+
+        // Повторное нажатие той же кнопки: урок уже стоит на выбранном времени.
+        let again = swap_save(&bot(), &config, &db, ivan_lesson, tomorrow(12))
+            .await
+            .unwrap();
+        assert_eq!(again.text, "Урок уже в это время");
+        assert_eq!(
+            db.lesson(ivan_lesson).await.unwrap().unwrap().starts_at,
+            tomorrow(12).and_utc()
+        );
+        assert_eq!(
+            db.lesson(petr_lesson).await.unwrap().unwrap().starts_at,
+            tomorrow(10).and_utc()
+        );
+        // А на свободное время обмена нет вовсе.
+        let free = swap_save(&bot(), &config, &db, ivan_lesson, tomorrow(14))
+            .await
+            .unwrap();
+        assert_eq!(free.text, "Это время свободно, меняться не с чем");
+        let _ = std::fs::remove_file(&path);
     }
 }
