@@ -780,6 +780,8 @@ mod tests {
             rejected("mv:7:202611031700"),
             ParseActionError::WrongFieldCount
         );
+        assert_eq!(rejected("sw:1"), ParseActionError::WrongFieldCount);
+        assert_eq!(rejected("sc:1:2:3"), ParseActionError::WrongFieldCount);
     }
 
     #[test]

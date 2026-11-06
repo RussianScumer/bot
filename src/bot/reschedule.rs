@@ -688,14 +688,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn days_screen_offers_a_day_with_only_swap_time() {
+    async fn days_screen_offers_a_day_with_only_swap_times() {
         let (db, path) = open("day-swap").await;
         let config = config();
         let ivan = student(&db, 1, "Иван").await;
         let petr = student(&db, 2, "Пётр").await;
         let fedya = student(&db, 3, "Федя").await;
-        // Завтра свободных окон не осталось: все сетки заняты, кроме 12:00,
-        // где стоит урок Петра — с ним и можно поменяться.
+        // Завтра свободных окон не осталось: уроки Феди занимают все часы, кроме
+        // полудня, где стоит Пётр. Занято всё, поэтому меняться можно с любым из
+        // этих уроков — день предлагается не свободным временем, а одними обменами.
         for hour in 9..21 {
             if hour == 12 {
                 continue;
@@ -725,6 +726,25 @@ mod tests {
         assert!(
             buttons(&screen).contains(&want),
             "день только с обменом не предлагается"
+        );
+        // Предпосылка: в этом дне нет ни одного свободного окна — экран времени
+        // состоит из одних кнопок обмена (`sc:`), переносить (`mc:`) некуда.
+        let time_screen = times_screen(&config, &db, ivan_lesson, false, tomorrow(10).date())
+            .await
+            .unwrap();
+        let times: Vec<_> = buttons(&time_screen)
+            .into_iter()
+            .filter(|(_, data)| data.starts_with("mc:") || data.starts_with("sc:"))
+            .collect();
+        assert!(
+            !times.iter().any(|(_, data)| data.starts_with("mc:")),
+            "в дне осталось свободное время"
+        );
+        assert!(
+            times
+                .iter()
+                .any(|(text, data)| text == "12:00 ⇄ Пётр" && data.starts_with("sc:")),
+            "обмен с уроком Петра не предлагается"
         );
         let _ = std::fs::remove_file(&path);
     }

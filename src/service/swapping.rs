@@ -746,4 +746,51 @@ mod tests {
         assert_eq!(ours, free_days);
         let _ = std::fs::remove_file(&path);
     }
+
+    /// Свободная половина `days` при `whole_series = false` обязана совпадать с
+    /// `moving::free_days` поэлементно: обмены добавляются к списку, но не
+    /// сдвигают ни одного свободного старта.
+    #[tokio::test]
+    async fn days_free_half_matches_moving_free_days() {
+        let (db, path) = open("parity").await;
+        let mut config = config();
+        // Шаг 30, как в `moving::free_days_ignores_own_time`: выбранный урок
+        // 10:00–11:00, чужой 12:00–13:00. Кандидат 11:30 пересекает Петра, но
+        // начинается раньше него — выпадает из обеих половин; 10:30 пересекает
+        // сам выбранный урок и обязан остаться свободным.
+        config.step_minutes = 30;
+        let masha = student(&db, 1, "Маша").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let a = book(&db, Who::Student(masha.id), tomorrow(10)).await;
+        let b = book(&db, Who::Student(petr.id), tomorrow(12)).await;
+        let today = config.now().naive_local().date();
+
+        let (_, list) = days(&config, &db, a, false, today, 14)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(!list.is_empty());
+        let (_, free_days) = moving::free_days(&config, &db, a, false, today, 14)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let ours: Vec<_> = list.iter().map(|d| (d.day, d.free.clone())).collect();
+        assert_eq!(ours, free_days);
+        // Список не вырождается в обычную выдачу свободных дней: обмены на дне
+        // выбранного урока есть, иначе сравнение выше нечего было бы охранять.
+        let day = tomorrow(10).date();
+        let slots = list.iter().find(|d| d.day == day).unwrap();
+        let swaps: Vec<_> = slots.swaps.iter().map(|(s, o)| (*s, o.id)).collect();
+        assert_eq!(
+            swaps,
+            [
+                (tomorrow(12), b),
+                (tomorrow(12) + TimeDelta::minutes(30), b)
+            ],
+            "ожидались обмены с Петром на 12:00 и 12:30"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
