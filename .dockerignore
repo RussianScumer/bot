@@ -5,3 +5,5 @@ target
 bot.db*
 data
 *.md
+webapp/node_modules
+webapp/dist

@@ -12,6 +12,22 @@ COPY src ./src
 COPY migrations ./migrations
 RUN touch src/main.rs && cargo build --release
 
+# Сборка веб-приложения
+FROM node:22-bookworm-slim AS webapp
+WORKDIR /build
+
+# pnpm той версии, что зафиксирована в package.json (packageManager)
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable pnpm
+
+# Кэш зависимостей: ставим их отдельно от исходников
+COPY webapp/package.json webapp/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY webapp/index.html webapp/tsconfig.json webapp/vite.config.ts ./
+COPY webapp/src ./src
+RUN pnpm build && chmod -R a+rX dist
+
 # Запуск
 FROM debian:bookworm-slim
 RUN apt-get update \
@@ -22,6 +38,7 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=builder /build/target/release/bot /app/bot
+COPY --from=webapp /build/dist /app/webapp
 
 USER bot
 ENV DATABASE_URL=sqlite:///data/bot.db \

@@ -24,6 +24,36 @@ Settings come from environment variables (see `src/config.rs`):
 | `WORK_START` / `WORK_END` | no | `09:00` / `21:00` |
 | `STEP_MINUTES` / `LESSON_MINUTES` | no | `60` / `60` |
 | `RUST_LOG` | no | `info` in the image |
+| `WEBAPP_URL` | no | — (web app off; must start with `https://`) |
+| `HTTP_ADDR` | no | `0.0.0.0:8080` |
+| `WEBAPP_DIR` | no | `/app/webapp` |
+
+## Web app
+
+The image builds the Vue app in `webapp/` in a Node stage (`pnpm build`) and puts the result in
+`/app/webapp`. The bot serves it from `WEBAPP_DIR` next to the JSON API under `/api`, on
+`HTTP_ADDR`. The web server starts only when `WEBAPP_URL` is set, and the tutor's chat menu button
+(«Приложение») then opens the Mini App at that URL.
+
+`docker-compose.yml` publishes the port on the loopback interface only
+(`127.0.0.1:8080:8080`), so the app answers on the VPS itself and is not reachable from the
+internet directly.
+
+Production TLS: a Cloudflare proxied (orange-cloud) A record `app` points `app.vasiavoron.ru` at
+the VPS, and Caddy on the VPS terminates HTTPS with an automatic Let's Encrypt certificate:
+
+```
+app.vasiavoron.ru {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+- Cloudflare SSL/TLS encryption mode: **Full (strict)**.
+- The VPS must accept inbound 80 and 443; the HTTP-01 challenge works through the Cloudflare proxy.
+- `~/bot/.env` on the server gets `WEBAPP_URL=https://app.vasiavoron.ru`. A non-`https` value stops
+  the bot at startup.
+- Once, after this change, the server needs the updated compose file:
+  `scp docker-compose.yml user@host:~/bot/`, then on the server `cd ~/bot && docker compose up -d`.
 
 ## Local build
 
