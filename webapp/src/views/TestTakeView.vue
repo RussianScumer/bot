@@ -1,0 +1,190 @@
+<script setup lang="ts">
+import { computed, ref, shallowRef, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { SurveyComponent } from 'survey-vue3-ui'
+import type { SurveyModel } from 'survey-core'
+import { api, downloadUpload, errorText, uploadTestFile } from '../api'
+import { haptic } from '../telegram'
+import { scoreText } from '../format'
+import { makeSurvey } from '../survey'
+import type { AssignmentDetail, Submission } from '../types'
+
+const route = useRoute()
+const id = computed(() => Number(route.params.assignmentId))
+
+const detail = ref<AssignmentDetail | null>(null)
+const error = ref<string | null>(null)
+const note = ref<string | null>(null)
+const submitting = ref(false)
+// Идёт прохождение (новая попытка) или показ результата.
+const taking = ref(false)
+// shallowRef: модель SurveyJS — класс, глубокое разворачивание ref ломает её тип.
+const runner = shallowRef<SurveyModel | null>(null)
+const result = shallowRef<SurveyModel | null>(null)
+
+const submission = computed<Submission | null>(() => detail.value?.submission ?? null)
+const canRetake = computed(() =>
+  detail.value !== null
+  && detail.value.assignment.allow_retakes
+  && submission.value !== null
+  && submission.value.status !== 'reviewed',
+)
+
+let seq = 0
+
+async function load(): Promise<void> {
+  const my = ++seq
+  error.value = null
+  note.value = null
+  try {
+    const d = await api.assignment(id.value)
+    if (my !== seq) return
+    detail.value = d
+    if (d.submission === null) startTaking()
+    else showResult(d.submission)
+  } catch (err) {
+    if (my === seq) error.value = errorText(err)
+  }
+}
+
+watch(id, () => {
+  detail.value = null
+  runner.value = null
+  result.value = null
+  load()
+}, { immediate: true })
+
+/** Модель прохождения: загрузка файлов на сервер и сдача по «Завершить». */
+function startTaking(data?: Record<string, unknown>): void {
+  if (!detail.value) return
+  const survey = makeSurvey(detail.value.json)
+  survey.showCompletedPage = false
+  if (data) survey.data = data
+  survey.onUploadFiles.add((_, options) => {
+    void (async () => {
+      const uploaded: { file: File; content: string }[] = []
+      const errors: string[] = []
+      for (const file of options.files) {
+        try {
+          const { url } = await uploadTestFile(id.value, options.question.name, file)
+          uploaded.push({ file, content: url })
+        } catch (err) {
+          errors.push(`${file.name}: ${errorText(err)}`)
+        }
+      }
+      if (errors.length > 0) options.callback([], errors)
+      else options.callback(uploaded)
+    })()
+  })
+  survey.onComplete.add((sender) => {
+    void submit(sender.data)
+  })
+  runner.value = survey
+  result.value = null
+  taking.value = true
+}
+
+async function submit(data: Record<string, unknown>): Promise<void> {
+  if (submitting.value) return
+  submitting.value = true
+  note.value = null
+  try {
+    const saved = await api.submitTest(id.value, data)
+    haptic('success')
+    if (detail.value) detail.value.submission = saved
+    showResult(saved)
+  } catch (err) {
+    note.value = errorText(err)
+    haptic('error')
+    // Возвращаем ответы ученику: можно поправить и сдать снова.
+    startTaking(data)
+  } finally {
+    submitting.value = false
+  }
+}
+
+/** Модель результата: только чтение, файлы скачиваются с подписью. */
+function showResult(saved: Submission): void {
+  if (!detail.value) return
+  const survey = makeSurvey(detail.value.json)
+  survey.mode = 'display'
+  survey.data = saved.answers
+  survey.onDownloadFile.add((_, options) => {
+    void (async () => {
+      const match = typeof options.content === 'string'
+        ? options.content.match(/\/api\/uploads\/(\d+)/)
+        : null
+      if (!match) {
+        options.callback('error', 'Файл недоступен')
+        return
+      }
+      try {
+        const blob = await downloadUpload(Number(match[1]))
+        const base64 = await blobToBase64(blob)
+        options.callback('success', base64)
+      } catch (err) {
+        options.callback('error', errorText(err))
+      }
+    })()
+  })
+  result.value = survey
+  runner.value = null
+  taking.value = false
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '')
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(blob)
+  })
+}
+
+function retake(): void {
+  note.value = null
+  startTaking()
+}
+</script>
+
+<template>
+  <main class="test-take container py-3">
+    <template v-if="detail">
+      <h1 class="h4 mb-3">{{ detail.assignment.title }}</h1>
+
+      <!-- Прохождение -->
+      <template v-if="taking && runner">
+        <SurveyComponent :survey="runner" />
+        <p v-if="submitting" class="text-body-secondary mt-2">Отправка ответов…</p>
+      </template>
+
+      <!-- Результат -->
+      <template v-else-if="result && submission">
+        <div class="alert alert-info">
+          <p v-if="scoreText(submission.auto_score, submission.auto_total)" class="mb-1">
+            Вопросы с выбором: <span class="fw-semibold">{{ scoreText(submission.auto_score, submission.auto_total) }}</span>
+          </p>
+          <p v-if="submission.status === 'submitted'" class="mb-0">
+            Текстовые ответы ждут проверки репетитора.
+          </p>
+          <template v-else>
+            <p class="mb-1">Оценка: <span class="fw-semibold">{{ submission.grade }}</span></p>
+            <p v-if="submission.comment" class="mb-0" style="white-space: pre-wrap">{{ submission.comment }}</p>
+          </template>
+        </div>
+        <SurveyComponent :survey="result" />
+        <nav class="d-flex flex-wrap gap-2 mt-3">
+          <button v-if="canRetake" class="btn btn-primary" @click="retake">Пройти ещё раз</button>
+          <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary">« Мои тесты</RouterLink>
+        </nav>
+      </template>
+
+      <p v-if="note" class="text-danger-emphasis mt-2">{{ note }}</p>
+    </template>
+    <p v-else-if="!error" class="text-body-secondary">Загрузка…</p>
+    <template v-if="error">
+      <p class="alert alert-danger mb-2">{{ error }}</p>
+      <button class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
+    </template>
+  </main>
+</template>

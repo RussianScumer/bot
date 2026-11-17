@@ -1,6 +1,6 @@
 // Даты и время по-русски, как в боте (src/text.rs). Строки API — местное время репетитора,
 // поэтому здесь нет Date в местном поясе устройства: только разбор строк и UTC-арифметика.
-import type { DateStr, DateTimeStr } from './types'
+import type { DateStr, DateTimeStr, SubmissionStatus } from './types'
 
 // Индекс — getUTCDay(): 0 = воскресенье.
 const SHORT = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб']
@@ -88,4 +88,27 @@ export function count(n: number, forms: [string, string, string]): string {
     : n % 10 >= 2 && n % 10 <= 4 ? forms[1]
     : forms[2]
   return `${n} ${form}`
+}
+
+/** Подпись статуса назначения теста по-русски. */
+export function statusLabel(status: SubmissionStatus): string {
+  switch (status) {
+    case 'assigned': return 'Назначен'
+    case 'submitted': return 'Сдан'
+    case 'reviewed': return 'Проверен'
+  }
+}
+
+/** Класс бейджа Bootstrap для статуса назначения. */
+export function statusBadge(status: SubmissionStatus): string {
+  switch (status) {
+    case 'assigned': return 'text-bg-secondary'
+    case 'submitted': return 'text-bg-info'
+    case 'reviewed': return 'text-bg-success'
+  }
+}
+
+/** «2 из 2» или пустая строка, если автопроверки не было. */
+export function scoreText(score: number | null, total: number | null): string {
+  return score === null || total === null ? '' : `${score} из ${total}`
 }

@@ -43,6 +43,8 @@ export interface Lesson {
   homework: number
   /** число работ: репетитору всего, ученику его собственных */
   works: number
+  /** число назначенных тестов: репетитору всех к уроку, ученику своих */
+  tests: number
   /** почему урок нельзя менять, или null */
   locked: string | null
 }
@@ -180,4 +182,146 @@ export interface Membership {
 
 export interface StreamUrl {
   url: string | null
+}
+
+// Тесты (зеркало src/web/routes/tests.rs).
+
+export type SubmissionStatus = 'assigned' | 'submitted' | 'reviewed'
+
+/** Тест в списке библиотеки. */
+export interface TestListItem {
+  id: number
+  title: string
+  questions: number
+  assignments: number
+  allow_retakes: boolean
+  created_at: DateTimeStr
+}
+
+/** Полный тест для конструктора: SurveyJS JSON и ключ правильных ответов. */
+export interface TestFull {
+  id: number
+  title: string
+  json: SurveyJson
+  answers: Record<string, string | string[]>
+  allow_retakes: boolean
+  created_at: DateTimeStr
+}
+
+export interface TestBody {
+  title: string
+  json: SurveyJson
+  answers: Record<string, string | string[]>
+  allow_retakes: boolean
+}
+
+/** Назначение теста ученику со статусом последней сдачи. */
+export interface Assignment {
+  id: number
+  test_id: number
+  title: string
+  student_id: number
+  student_name: string
+  lesson_id: number | null
+  lesson_start: DateTimeStr | null
+  allow_retakes: boolean
+  status: SubmissionStatus
+  auto_score: number | null
+  auto_total: number | null
+  grade: string | null
+  created_at: DateTimeStr
+  submitted_at: DateTimeStr | null
+}
+
+/** Сдача: данные SurveyJS, автопроверка и оценка репетитора. */
+export interface Submission {
+  id: number
+  answers: Record<string, unknown>
+  auto_score: number | null
+  auto_total: number | null
+  grade: string | null
+  comment: string | null
+  status: 'submitted' | 'reviewed'
+  submitted_at: DateTimeStr
+  reviewed_at: DateTimeStr | null
+}
+
+export interface TestUpload {
+  id: number
+  question: string
+  filename: string
+  mime: string
+  size: number
+  url: string
+}
+
+/** Детали назначения: ученику без правильных ответов. */
+export interface AssignmentDetail {
+  assignment: Assignment
+  json: SurveyJson
+  /** правильные ответы, только репетитору */
+  answers?: Record<string, string | string[]>
+  submission: Submission | null
+  uploads: TestUpload[]
+}
+
+export interface AssignBody {
+  who: Who
+  lesson_id?: number | null
+  student_ids?: number[]
+}
+
+export interface Assigned {
+  assignment_ids: number[]
+  delivered: boolean
+}
+
+export interface ReviewBody {
+  grade: string
+  comment?: string | null
+}
+
+export interface Uploaded {
+  id: number
+  url: string
+}
+
+export interface MyTests {
+  tests: Assignment[]
+}
+
+export interface TestResults {
+  title: string
+  assignments: Assignment[]
+}
+
+export interface LessonTests {
+  title: string
+  start: DateTimeStr
+  tests: Assignment[]
+}
+
+export interface TargetLessons {
+  lessons: Lesson[]
+}
+
+// SurveyJS JSON, который собирает конструктор (src/service/tests.rs проверяет форму).
+
+export interface SurveyChoice {
+  value: string
+  text: string
+}
+
+export interface SurveyElement {
+  type: 'radiogroup' | 'checkbox' | 'comment' | 'file'
+  name: string
+  title: string
+  isRequired?: boolean
+  choices?: SurveyChoice[]
+  allowMultiple?: boolean
+  allowImagesPreview?: boolean
+}
+
+export interface SurveyJson {
+  pages: { name: string; elements: SurveyElement[] }[]
 }

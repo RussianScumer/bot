@@ -1,9 +1,11 @@
 // Единственное место, где приложение ходит на сервер.
 import { initData } from './telegram'
 import type {
-  AddedStudent, Booked, BookingCheck, BookingChecked, BookingRequest, Cancelled, DateStr,
-  Group, Invite, LessonCard, Me, Membership, Message, MoveCheck, MoveChecked, Moved,
-  MoveRequest, MyLessons, NewInvite, NewStudent, Slots, Student, StreamUrl, Week, Who,
+  AddedStudent, AssignBody, Assigned, AssignmentDetail, Booked, BookingCheck, BookingChecked,
+  BookingRequest, Cancelled, DateStr, Group, Invite, LessonCard, LessonTests, Me, Membership,
+  Message, MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewStudent,
+  ReviewBody, Slots, Student, StreamUrl, Submission, TargetLessons, TestBody, TestFull,
+  TestListItem, TestResults, Uploaded, Week, Who,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -132,4 +134,96 @@ export const api = {
     request<Membership>('PUT', `/groups/${groupId}/members/${studentId}`, { member }),
   setStreamUrl: (who: Who, url: string | null) =>
     request<StreamUrl>('PUT', '/stream-url', { who, url }),
+
+  // репетитор: тесты
+  tests: () => request<TestListItem[]>('GET', '/tests'),
+  test: (id: number) => request<TestFull>('GET', `/tests/${id}`),
+  createTest: (body: TestBody) => request<TestFull>('POST', '/tests', body),
+  updateTest: (id: number, body: TestBody) => request<void>('PUT', `/tests/${id}`, body),
+  deleteTest: (id: number) => request<void>('DELETE', `/tests/${id}`),
+  assignTest: (id: number, body: AssignBody) =>
+    request<Assigned>('POST', `/tests/${id}/assign`, body),
+  testResults: (id: number) => request<TestResults>('GET', `/tests/${id}/results`),
+  reviewAssignment: (id: number, body: ReviewBody) =>
+    request<Submission>('POST', `/assignments/${id}/review`, body),
+  unassign: (id: number) => request<void>('DELETE', `/assignments/${id}`),
+  /** Уроки ученика или группы для выбора при назначении. */
+  targetLessons: (who: Who) =>
+    request<TargetLessons>('GET', '/lessons', undefined, { kind: who.kind, id: who.id }),
+
+  // общее: назначения и файлы
+  assignment: (id: number) => request<AssignmentDetail>('GET', `/assignments/${id}`),
+  lessonTests: (lessonId: number) => request<LessonTests>('GET', `/lessons/${lessonId}/tests`),
+
+  // ученик: тесты
+  myTests: () => request<MyTests>('GET', '/my/tests'),
+  submitTest: (id: number, answers: Record<string, unknown>) =>
+    request<Submission>('POST', `/assignments/${id}/submit`, { answers }),
+}
+
+/** Заголовок подписи для запросов с телом не-JSON (загрузка файлов). */
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {}
+  const data = initData()
+  if (data) headers.Authorization = `tma ${data}`
+  return headers
+}
+
+/** Текст ошибки из ответа сервера, как в request. */
+async function responseError(res: Response): Promise<ApiError> {
+  let message = SERVER_ERROR
+  try {
+    const json: unknown = await res.json()
+    if (json && typeof json === 'object' && 'error' in json && typeof json.error === 'string') {
+      message = json.error
+    }
+  } catch {
+    // не JSON — остаётся общий текст
+  }
+  const err = new ApiError(res.status, message)
+  if (res.status === 401 || res.status === 403) onAuthFailure(err)
+  return err
+}
+
+/** Ученик: загрузка файла ответа (multipart), возвращает id и ссылку. */
+export async function uploadTestFile(
+  assignmentId: number,
+  question: string,
+  file: File,
+): Promise<Uploaded> {
+  const form = new FormData()
+  form.append('question', question)
+  form.append('file', file)
+  let res: Response
+  try {
+    res = await fetch(`/api/assignments/${assignmentId}/upload`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: form,
+    })
+  } catch {
+    throw new ApiError(0, NETWORK_ERROR)
+  }
+  if (!res.ok) throw await responseError(res)
+  return (await res.json()) as Uploaded
+}
+
+/** Скачивание файла с подписью: ссылка без заголовка не откроется. */
+export async function downloadUpload(id: number): Promise<Blob> {
+  let res: Response
+  try {
+    res = await fetch(`/api/uploads/${id}`, { headers: authHeaders() })
+  } catch {
+    throw new ApiError(0, NETWORK_ERROR)
+  }
+  if (!res.ok) throw await responseError(res)
+  return await res.blob()
+}
+
+/** Открывает файл ответа в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
+export async function openUpload(id: number): Promise<void> {
+  const blob = await downloadUpload(id)
+  const url = URL.createObjectURL(blob)
+  window.open(url, '_blank', 'noopener')
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }

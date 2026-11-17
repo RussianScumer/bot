@@ -8,6 +8,14 @@ import BookView from './views/BookView.vue'
 import StudentsView from './views/StudentsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import GroupView from './views/GroupView.vue'
+import TestsView from './views/TestsView.vue'
+import TestAssignView from './views/TestAssignView.vue'
+import TestResultsView from './views/TestResultsView.vue'
+import LessonTestsView from './views/LessonTestsView.vue'
+import MyTestsView from './views/MyTestsView.vue'
+// Экраны с SurveyJS — отдельными кусками: библиотека тяжёлая, нужна не всем.
+const TestBuilderView = () => import('./views/TestBuilderView.vue')
+const TestTakeView = () => import('./views/TestTakeView.vue')
 import { useSessionStore } from './stores/session'
 
 declare module 'vue-router' {
@@ -28,23 +36,36 @@ export const router = createRouter({
       meta: { root: true },
     },
     { name: 'lesson', path: '/lesson/:id(\\d+)', component: LessonView },
+    { name: 'lesson-tests', path: '/lesson/:id(\\d+)/tests', component: LessonTestsView },
     { name: 'move', path: '/lesson/:id(\\d+)/move', component: MoveView },
     { name: 'book', path: '/book', component: BookView },
     { name: 'students', path: '/students', component: StudentsView },
     { name: 'groups', path: '/groups', component: GroupsView },
     { name: 'group', path: '/groups/:id(\\d+)', component: GroupView },
+    { name: 'tests', path: '/tests', component: TestsView, meta: { root: true } },
+    { name: 'test-new', path: '/tests/new', component: TestBuilderView },
+    { name: 'test-edit', path: '/tests/:id(\\d+)/edit', component: TestBuilderView },
+    { name: 'test-assign', path: '/tests/:id(\\d+)/assign', component: TestAssignView },
+    { name: 'test-results', path: '/tests/:id(\\d+)/results', component: TestResultsView },
     { name: 'my', path: '/my', component: MyView, meta: { root: true } },
+    { name: 'my-tests', path: '/my/tests', component: MyTestsView },
+    { name: 'test-take', path: '/test/:assignmentId(\\d+)', component: TestTakeView },
     { path: '/:pathMatch(.*)*', redirect: { name: 'home' } },
   ],
 })
 
-// Роль решает, куда пускать: ученик — только «Мои уроки», репетитор — всё, кроме них.
+// Куда пускать ученика: «Мои уроки», его тесты и сдача теста, тесты урока.
+const STUDENT_ROUTES = ['my', 'my-tests', 'test-take', 'lesson-tests']
+// Экраны только ученика: репетитору там делать нечего.
+const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
+
+// Роль решает, куда пускать: ученик — только своё, репетитор — всё, кроме ученицкого.
 router.beforeEach(async (to) => {
   const me = await useSessionStore().load()
   if (!me) return true // App.vue уже показывает ошибку
   const root = me.role === 'tutor' ? 'week' : 'my'
   if (to.name === 'home') return { name: root, replace: true }
-  if (me.role === 'student' && to.name !== 'my') return { name: 'my', replace: true }
-  if (me.role === 'tutor' && to.name === 'my') return { name: 'week', replace: true }
+  if (me.role === 'student' && !STUDENT_ROUTES.includes(String(to.name))) return { name: 'my', replace: true }
+  if (me.role === 'tutor' && STUDENT_ONLY.includes(String(to.name))) return { name: 'week', replace: true }
   return true
 })

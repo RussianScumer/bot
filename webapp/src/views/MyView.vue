@@ -93,6 +93,9 @@ function join(l: Lesson): void {
 <template>
   <main class="my container py-3">
     <h1 class="h4 mb-3">Мои уроки</h1>
+    <nav class="mb-3">
+      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary btn-sm">🧪 Мои тесты</RouterLink>
+    </nav>
     <p v-if="lessons === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">
       <p class="alert alert-danger mb-2">{{ error }}</p>

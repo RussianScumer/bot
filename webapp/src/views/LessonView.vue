@@ -95,6 +95,7 @@ function showWorks(): Promise<void> {
       <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2">📝 Задание: {{ lesson.homework }}</p>
       <!-- Работы сохраняются и у отменённого урока -->
       <p v-if="lesson.works > 0" class="mb-2">📥 Работы: {{ lesson.works }}</p>
+      <p v-if="lesson.tests > 0" class="mb-2">🧪 Тесты: {{ lesson.tests }}</p>
       <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
       <section class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
@@ -106,6 +107,12 @@ function showWorks(): Promise<void> {
           <button v-if="lesson.homework > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showHomework">Показать ДЗ</button>
           <button v-if="lesson.homework > 0" class="btn btn-outline-danger" :disabled="pending" @click="clearHomework">Очистить</button>
           <button v-if="lesson.works > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showWorks">📥 Работы: {{ lesson.works }}</button>
+        </section>
+        <section class="d-flex flex-wrap gap-2 mt-3">
+          <RouterLink :to="{ name: 'lesson-tests', params: { id: lesson.id } }" class="btn btn-outline-secondary">
+            🧪 Тесты<template v-if="lesson.tests > 0">: {{ lesson.tests }}</template>
+          </RouterLink>
+          <RouterLink :to="{ name: 'tests', query: { lesson: lesson.id } }" class="btn btn-outline-secondary">Назначить тест</RouterLink>
         </section>
       </template>
       <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
