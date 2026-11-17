@@ -2,6 +2,7 @@
 //! возвращается как `Refusal`, а его `text()` — то, что показывает бот.
 
 pub mod booking;
+pub mod homework;
 pub mod lessons;
 pub mod moving;
 pub mod people;
