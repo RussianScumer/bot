@@ -42,15 +42,19 @@ watch(
 const lesson = computed(() => card.value?.lesson ?? null)
 
 // Один запрос за раз; ответ сервера (или ошибка) показывается под блоком ДЗ.
+// Ответ про прежний урок не показываем: seq меняется при переходе (load).
 async function run(call: () => Promise<Message | void>, after?: () => void): Promise<void> {
   if (pending.value) return
   pending.value = true
+  const my = seq
   try {
     const reply = await call()
-    if (reply) note.value = { text: reply.message, ok: true }
-    after?.()
+    if (my === seq) {
+      if (reply) note.value = { text: reply.message, ok: true }
+      after?.()
+    }
   } catch (err) {
-    note.value = { text: errorText(err), ok: false }
+    if (my === seq) note.value = { text: errorText(err), ok: false }
   } finally {
     pending.value = false
   }

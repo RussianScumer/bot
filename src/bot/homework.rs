@@ -118,6 +118,14 @@ pub async fn student_menu(
     let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok(lesson_gone());
     };
+    // Чужой урок для ученика выглядит как несуществующий.
+    if !db
+        .lesson_recipients(lesson_id)
+        .await?
+        .contains(&student.user_id)
+    {
+        return Ok(lesson_gone());
+    }
     if db.homework_count(lesson_id).await? == 0 {
         return Ok(Screen::new("Задания нет", none()));
     }
@@ -581,6 +589,48 @@ mod tests {
                 ("Сдать работу".to_string(), format!("hb:{id}")),
                 ("Мои работы".to_string(), format!("hr:{id}")),
             ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_menu_hides_foreign_lesson() {
+        let (db, path) = open("student-menu-foreign").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let other = student(&db, 2, "Пётр").await;
+        let foreign = lesson_of(&db, &other, tomorrow(13)).await;
+        db.add_homework(
+            foreign,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        // Чужой урок выглядит как несуществующий: ни названия, ни кнопок.
+        let screen = student_menu(&config, &db, &ivan, foreign).await.unwrap();
+        assert_eq!(screen.text, "Урок не найден");
+        assert!(buttons(&screen).is_empty());
+
+        // Свой урок по-прежнему показывает меню.
+        let own = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_homework(
+            own,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 2"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        let screen = student_menu(&config, &db, &ivan, own).await.unwrap();
+        assert!(screen.text.contains("Ваши уроки: /my"));
+        assert_eq!(
+            buttons(&screen),
+            [("Сдать работу".to_string(), format!("hb:{own}"))]
         );
         let _ = std::fs::remove_file(&path);
     }
