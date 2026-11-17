@@ -35,9 +35,31 @@ function applyTheme(app: WebApp): void {
 }
 
 export function initTelegram(router: Router): void {
+  // BackButton следит за навигацией, даже если скрипт Telegram ещё грузится.
+  router.afterEach((to) => {
+    const app = tg()
+    if (!app) return
+    if (to.meta.root || backSuppressed) app.BackButton.hide()
+    else app.BackButton.show()
+  })
   const app = tg()
-  if (!app) return // в обычном браузере приложение тоже работает
+  if (app) {
+    setup(app, router)
+    return
+  }
+  // Скрипт подключён async и страницу не задерживает. Вне Telegram он не нужен;
+  // при запуске из Telegram (tgWebAppData в адресе) настраиваемся после его загрузки.
+  if (!/tgWebAppData=/.test(location.href)) return
+  document
+    .querySelector('script[src*="telegram-web-app"]')
+    ?.addEventListener('load', () => {
+      const loaded = tg()
+      if (loaded) setup(loaded, router)
+    })
+}
 
+/// Настройка Mini App: готовность, размер, тема и кнопка «назад».
+function setup(app: WebApp, router: Router): void {
   app.ready()
   app.expand()
   applyTheme(app)
@@ -49,7 +71,6 @@ export function initTelegram(router: Router): void {
     else router.replace({ name: 'home' })
   }
   app.BackButton.onClick(goBack)
-  router.afterEach((to) => (to.meta.root || backSuppressed ? app.BackButton.hide() : app.BackButton.show()))
 }
 
 // На экране фатальной ошибки BackButton скрыт и не показывается при навигации.
