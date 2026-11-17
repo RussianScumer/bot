@@ -7,6 +7,7 @@ pub mod lessons;
 pub mod moving;
 pub mod people;
 pub mod swapping;
+pub mod tests;
 
 use crate::config::Config;
 use crate::db::{Db, UtcInterval};

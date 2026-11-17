@@ -42,6 +42,7 @@ COPY --from=webapp /build/dist /app/webapp
 
 USER bot
 ENV DATABASE_URL=sqlite:///data/bot.db \
+    UPLOADS_DIR=/data/uploads \
     RUST_LOG=info
 VOLUME /data
 CMD ["/app/bot"]

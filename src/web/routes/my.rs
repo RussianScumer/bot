@@ -191,6 +191,7 @@ mod tests {
                 "materials": 1,
                 "homework": 0,
                 "works": 0,
+                "tests": 0,
                 "locked": null,
             })
         );

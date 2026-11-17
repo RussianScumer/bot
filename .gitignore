@@ -2,6 +2,7 @@
 .env
 bot.db*
 data/
+uploads/
 /webapp/node_modules/
 /webapp/dist/
 /webapp/.env*.local

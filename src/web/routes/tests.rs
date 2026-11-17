@@ -1,0 +1,1284 @@
+//! Тесты: библиотека и назначения репетитора, сдачи и файлы ученика.
+use crate::{
+    bot::role::Role,
+    models::{AssignmentInfo, SubmissionStatus, Test, TestSubmission, TestUpload, Who},
+    service::{self, Refusal, now_utc},
+    storage,
+    web::{
+        AppState,
+        auth::{self, Caller, StudentCaller, Tutor},
+        dto::{LessonDto, WhoDto},
+        error::ApiError,
+        extract::{ApiJson, ApiPath, ApiQuery},
+    },
+};
+use axum::{
+    Json,
+    body::Body,
+    extract::{DefaultBodyLimit, Multipart, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use chrono::NaiveDateTime;
+use serde::Serialize;
+use serde_json::Value;
+use tokio_util::io::ReaderStream;
+
+/// Тест в списке библиотеки: без JSON, зато со счётчиками.
+#[derive(Serialize)]
+pub struct TestListItem {
+    id: i64,
+    title: String,
+    questions: i64,
+    assignments: i64,
+    allow_retakes: bool,
+    created_at: NaiveDateTime,
+}
+
+/// Полный тест для конструктора.
+#[derive(Serialize)]
+pub struct TestFull {
+    id: i64,
+    title: String,
+    json: Value,
+    answers: Value,
+    allow_retakes: bool,
+    created_at: NaiveDateTime,
+}
+
+impl TestFull {
+    fn new(config: &crate::config::Config, test: &Test) -> Result<Self, ApiError> {
+        Ok(TestFull {
+            id: test.id,
+            title: test.title.clone(),
+            json: serde_json::from_str(&test.json)?,
+            answers: serde_json::from_str(&test.answers)?,
+            allow_retakes: test.allow_retakes,
+            created_at: config.local(test.created_at),
+        })
+    }
+}
+
+/// Назначение в списках: статус и итог последней сдачи.
+#[derive(Serialize)]
+pub struct AssignmentDto {
+    id: i64,
+    test_id: i64,
+    title: String,
+    student_id: i64,
+    student_name: String,
+    lesson_id: Option<i64>,
+    lesson_start: Option<NaiveDateTime>,
+    allow_retakes: bool,
+    /// assigned | submitted | reviewed
+    status: &'static str,
+    auto_score: Option<i64>,
+    auto_total: Option<i64>,
+    grade: Option<String>,
+    created_at: NaiveDateTime,
+    submitted_at: Option<NaiveDateTime>,
+}
+
+impl AssignmentDto {
+    fn new(config: &crate::config::Config, info: &AssignmentInfo) -> Self {
+        AssignmentDto {
+            id: info.id,
+            test_id: info.test_id,
+            title: info.title.clone(),
+            student_id: info.student_id,
+            student_name: info.student_name.clone(),
+            lesson_id: info.lesson_id,
+            lesson_start: info.lesson_start.map(|at| config.local(at)),
+            allow_retakes: info.allow_retakes,
+            status: match info.status {
+                None => "assigned",
+                Some(SubmissionStatus::Submitted) => "submitted",
+                Some(SubmissionStatus::Reviewed) => "reviewed",
+            },
+            auto_score: info.auto_score,
+            auto_total: info.auto_total,
+            grade: info.grade.clone(),
+            created_at: config.local(info.created_at),
+            submitted_at: info.submitted_at.map(|at| config.local(at)),
+        }
+    }
+}
+
+/// Сдача: данные SurveyJS, автопроверка и оценка.
+#[derive(Serialize)]
+pub struct SubmissionDto {
+    id: i64,
+    answers: Value,
+    auto_score: Option<i64>,
+    auto_total: Option<i64>,
+    grade: Option<String>,
+    comment: Option<String>,
+    status: &'static str,
+    submitted_at: NaiveDateTime,
+    reviewed_at: Option<NaiveDateTime>,
+}
+
+impl SubmissionDto {
+    fn new(config: &crate::config::Config, submission: &TestSubmission) -> Result<Self, ApiError> {
+        Ok(SubmissionDto {
+            id: submission.id,
+            answers: serde_json::from_str(&submission.answers)?,
+            auto_score: submission.auto_score,
+            auto_total: submission.auto_total,
+            grade: submission.grade.clone(),
+            comment: submission.comment.clone(),
+            status: match submission.status {
+                SubmissionStatus::Submitted => "submitted",
+                SubmissionStatus::Reviewed => "reviewed",
+            },
+            submitted_at: config.local(submission.submitted_at),
+            reviewed_at: submission.reviewed_at.map(|at| config.local(at)),
+        })
+    }
+}
+
+/// Загруженный файл ответа.
+#[derive(Serialize)]
+pub struct UploadDto {
+    id: i64,
+    question: String,
+    filename: String,
+    mime: String,
+    size: i64,
+    url: String,
+}
+
+impl From<&TestUpload> for UploadDto {
+    fn from(upload: &TestUpload) -> Self {
+        UploadDto {
+            id: upload.id,
+            question: upload.question.clone(),
+            filename: upload.filename.clone(),
+            mime: upload.mime.clone(),
+            size: upload.size,
+            url: format!("/api/uploads/{}", upload.id),
+        }
+    }
+}
+
+/// Детали назначения: снимок опроса, сдача и файлы.
+/// Правильные ответы (`answers`) получает только репетитор.
+#[derive(Serialize)]
+pub struct AssignmentDetail {
+    assignment: AssignmentDto,
+    json: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answers: Option<Value>,
+    submission: Option<SubmissionDto>,
+    uploads: Vec<UploadDto>,
+}
+
+#[derive(Serialize)]
+pub struct MyTests {
+    tests: Vec<AssignmentDto>,
+}
+
+#[derive(Serialize)]
+pub struct Results {
+    title: String,
+    assignments: Vec<AssignmentDto>,
+}
+
+#[derive(Serialize)]
+pub struct LessonTests {
+    /// Подпись и начало урока: экрану не нужен отдельный запрос урока.
+    title: String,
+    start: NaiveDateTime,
+    tests: Vec<AssignmentDto>,
+}
+
+#[derive(Serialize)]
+pub struct AssignResult {
+    assignment_ids: Vec<i64>,
+    delivered: bool,
+}
+
+#[derive(Serialize)]
+pub struct UploadResult {
+    id: i64,
+    url: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct TestBody {
+    title: String,
+    json: Value,
+    answers: Value,
+    #[serde(default)]
+    allow_retakes: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub struct AssignBody {
+    who: WhoDto,
+    #[serde(default)]
+    lesson_id: Option<i64>,
+    /// Для группы: явный выбор участников; нет — все активные.
+    #[serde(default)]
+    student_ids: Option<Vec<i64>>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SubmitBody {
+    answers: Value,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ReviewBody {
+    grade: String,
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct WhoQuery {
+    kind: String,
+    id: i64,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+) -> Result<Json<Vec<TestListItem>>, ApiError> {
+    let mut out = Vec::new();
+    for test in state.db.tests().await? {
+        let json: Value = serde_json::from_str(&test.json)?;
+        out.push(TestListItem {
+            id: test.id,
+            title: test.title,
+            questions: service::tests::question_count(&json),
+            assignments: state.db.test_assignment_count(test.id).await?,
+            allow_retakes: test.allow_retakes,
+            created_at: state.config.local(test.created_at),
+        });
+    }
+    Ok(Json(out))
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiJson(body): ApiJson<TestBody>,
+) -> Result<(StatusCode, Json<TestFull>), ApiError> {
+    let test = service::tests::create(
+        &state.config,
+        &state.db,
+        &body.title,
+        &body.json,
+        &body.answers,
+        body.allow_retakes,
+    )
+    .await??;
+    Ok((
+        StatusCode::CREATED,
+        Json(TestFull::new(&state.config, &test)?),
+    ))
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<TestFull>, ApiError> {
+    let Some(test) = state.db.test_by_id(id).await? else {
+        return Err(Refusal::NotFound("Тест не найден").into());
+    };
+    Ok(Json(TestFull::new(&state.config, &test)?))
+}
+
+pub async fn update(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<TestBody>,
+) -> Result<StatusCode, ApiError> {
+    service::tests::update(
+        &state.db,
+        id,
+        &body.title,
+        &body.json,
+        &body.answers,
+        body.allow_retakes,
+    )
+    .await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    service::tests::delete(&state.db, id).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn assign(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<AssignBody>,
+) -> Result<Json<AssignResult>, ApiError> {
+    let assigned = service::tests::assign(
+        &state.bot,
+        &state.config,
+        &state.db,
+        id,
+        body.who.into(),
+        body.lesson_id,
+        body.student_ids,
+    )
+    .await??;
+    Ok(Json(AssignResult {
+        assignment_ids: assigned.assignments.iter().map(|a| a.id).collect(),
+        delivered: assigned.delivered,
+    }))
+}
+
+pub async fn results(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<Results>, ApiError> {
+    let Some(test) = state.db.test_by_id(id).await? else {
+        return Err(Refusal::NotFound("Тест не найден").into());
+    };
+    let infos = state.db.assignments_for_test(id).await?;
+    Ok(Json(Results {
+        title: test.title,
+        assignments: infos
+            .iter()
+            .map(|info| AssignmentDto::new(&state.config, info))
+            .collect(),
+    }))
+}
+
+/// Детали назначения: репетитору с правильными ответами, ученику только свои.
+pub async fn assignment(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<AssignmentDetail>, ApiError> {
+    let student = match &caller.role {
+        Role::Tutor => None,
+        Role::Student(student) => Some(student),
+        Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
+    };
+    let Some(assignment) = state.db.assignment(id).await? else {
+        return Err(Refusal::NotFound("Тест не найден").into());
+    };
+    if let Some(student) = student
+        && assignment.student_id != student.id
+    {
+        return Err(Refusal::NotFound("Тест не найден").into());
+    }
+    let infos = state.db.assignments_for_test(assignment.test_id).await?;
+    let info = infos
+        .iter()
+        .find(|info| info.id == id)
+        .expect("назначение есть в списке своего теста");
+    let submission = state.db.latest_submission(id).await?;
+    let uploads = state.db.uploads_for_assignment(id).await?;
+    Ok(Json(AssignmentDetail {
+        assignment: AssignmentDto::new(&state.config, info),
+        json: serde_json::from_str(&assignment.json)?,
+        answers: match student {
+            None => Some(serde_json::from_str(&assignment.answers)?),
+            Some(_) => None,
+        },
+        submission: submission
+            .as_ref()
+            .map(|s| SubmissionDto::new(&state.config, s))
+            .transpose()?,
+        uploads: uploads.iter().map(UploadDto::from).collect(),
+    }))
+}
+
+pub async fn review(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<ReviewBody>,
+) -> Result<Json<SubmissionDto>, ApiError> {
+    let submission = service::tests::review(
+        &state.bot,
+        &state.config,
+        &state.db,
+        id,
+        &body.grade,
+        body.comment.as_deref(),
+    )
+    .await??;
+    Ok(Json(SubmissionDto::new(&state.config, &submission)?))
+}
+
+pub async fn unassign(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    service::tests::unassign(&state.config, &state.db, id).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn my_tests(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+) -> Result<Json<MyTests>, ApiError> {
+    let infos = state.db.assignments_for_student(student.id).await?;
+    Ok(Json(MyTests {
+        tests: infos
+            .iter()
+            .map(|info| AssignmentDto::new(&state.config, info))
+            .collect(),
+    }))
+}
+
+pub async fn submit(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<SubmitBody>,
+) -> Result<Json<SubmissionDto>, ApiError> {
+    let submission =
+        service::tests::submit(&state.config, &state.db, &student, id, body.answers).await??;
+    Ok(Json(SubmissionDto::new(&state.config, &submission)?))
+}
+
+/// Загрузка файла ответа: multipart с полями `question` и `file`.
+pub async fn upload(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+    ApiPath(id): ApiPath<i64>,
+    mut multipart: Multipart,
+) -> Result<Json<UploadResult>, ApiError> {
+    let bad = || ApiError::BadRequest("Неверный запрос".into());
+    let mut question = None;
+    let mut file = None;
+    while let Some(field) = multipart.next_field().await.map_err(|_| bad())? {
+        match field.name() {
+            Some("question") => {
+                question = Some(field.text().await.map_err(|_| bad())?);
+            }
+            Some("file") => {
+                let filename = field.file_name().unwrap_or("файл").to_string();
+                let mime = field.content_type().unwrap_or("").to_string();
+                let bytes = field.bytes().await.map_err(|_| bad())?;
+                file = Some((filename, mime, bytes));
+            }
+            _ => {}
+        }
+    }
+    let (Some(question), Some((filename, mime, bytes))) = (question, file) else {
+        return Err(bad());
+    };
+    let upload = service::tests::upload(
+        &state.config,
+        &state.db,
+        &student,
+        id,
+        &question,
+        &filename,
+        &mime,
+        &bytes,
+    )
+    .await??;
+    Ok(Json(UploadResult {
+        id: upload.id,
+        url: format!("/api/uploads/{}", upload.id),
+    }))
+}
+
+/// Отдача файла: репетитору или ученику-владельцу, потоком с диска.
+pub async fn download(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Response, ApiError> {
+    let Some(upload) = state.db.upload(id).await? else {
+        return Err(Refusal::NotFound("Файл не найден").into());
+    };
+    if let Role::Student(student) = &caller.role {
+        let owns = state
+            .db
+            .assignment(upload.assignment_id)
+            .await?
+            .is_some_and(|a| a.student_id == student.id);
+        if !owns {
+            return Err(Refusal::NotFound("Файл не найден").into());
+        }
+    }
+    let path = storage::path(&state.config.uploads_dir, &upload.path);
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| Refusal::NotFound("Файл не найден"))?;
+    let stream = ReaderStream::new(file);
+    let mut response = Body::from_stream(stream).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, upload.mime.parse().unwrap_or(header::HeaderValue::from_static("application/octet-stream")));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        storage::content_disposition(&upload.filename)
+            .parse()
+            .unwrap_or(header::HeaderValue::from_static("attachment")),
+    );
+    headers.insert(header::CONTENT_LENGTH, upload.size.into());
+    Ok(response)
+}
+
+/// Тесты урока: репетитору все назначения, ученику только свои.
+pub async fn lesson_tests(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<LessonTests>, ApiError> {
+    let Some(lesson) = state.db.lesson(id).await? else {
+        return Err(Refusal::NotFound("Урок не найден").into());
+    };
+    let student = match &caller.role {
+        Role::Tutor => None,
+        Role::Student(student) => Some(student.id),
+        Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
+    };
+    let infos = state.db.assignments_for_lesson(id, student).await?;
+    Ok(Json(LessonTests {
+        title: lesson.title,
+        start: state.config.local(lesson.starts_at),
+        tests: infos
+            .iter()
+            .map(|info| AssignmentDto::new(&state.config, info))
+            .collect(),
+    }))
+}
+
+/// Уроки ученика или группы для выбора при назначении теста:
+/// активные, начиная с 30 дней назад.
+pub async fn target_lessons(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiQuery(query): ApiQuery<WhoQuery>,
+) -> Result<Json<TargetLessons>, ApiError> {
+    let who = match query.kind.as_str() {
+        "student" => Who::Student(query.id),
+        "group" => Who::Group(query.id),
+        _ => return Err(ApiError::BadRequest("Неверный запрос".into())),
+    };
+    let from = now_utc(&state.config) - chrono::TimeDelta::days(30);
+    let lessons = state.db.target_lessons_from(who, from).await?;
+    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons, None).await?;
+    Ok(Json(TargetLessons { lessons }))
+}
+
+#[derive(Serialize)]
+pub struct TargetLessons {
+    lessons: Vec<LessonDto>,
+}
+
+/// Лимит тела загрузки: файл до 20 МБ плюс поля multipart.
+pub fn upload_limit() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(storage::MAX_SIZE + 1024 * 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        models::Who,
+        storage,
+        web::{
+            auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
+            testing::{self, TUTOR_ID, book, multipart_body, student, tomorrow},
+        },
+    };
+    use axum::http::{Method, StatusCode};
+    use serde_json::{Value, json};
+
+    /// Тест из трёх вопросов: одиночный, множественный, текст с файлом.
+    fn survey() -> Value {
+        json!({
+            "pages": [{"name": "page1", "elements": [
+                {"type": "radiogroup", "name": "q1", "title": "Столица?", "isRequired": true,
+                 "choices": [{"value": "a", "text": "Париж"}, {"value": "b", "text": "Лондон"}]},
+                {"type": "checkbox", "name": "q2", "title": "Чётные?", "isRequired": true,
+                 "choices": [{"value": "a", "text": "2"}, {"value": "b", "text": "3"},
+                             {"value": "c", "text": "4"}]},
+                {"type": "comment", "name": "q3", "title": "Решение", "isRequired": true},
+                {"type": "file", "name": "q3_file", "title": "Файл"}
+            ]}]
+        })
+    }
+
+    fn key() -> Value {
+        json!({"q1": "a", "q2": ["a", "c"]})
+    }
+
+    fn data() -> Value {
+        json!({"q1": "a", "q2": ["c", "a"], "q3": "Моё решение"})
+    }
+
+    fn test_body() -> Value {
+        json!({"title": "Контрольная", "json": survey(), "answers": key()})
+    }
+
+    async fn create_test(app: &testing::TestApp) -> i64 {
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            "/api/tests",
+            Some(TUTOR_ID),
+            Some(test_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        body["id"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn library_crud() {
+        let app = testing::app("tests-crud").await;
+        let router = &app.router;
+        let id = create_test(&app).await;
+
+        // Список со счётчиками.
+        let (status, body) =
+            testing::call(router, Method::GET, "/api/tests", Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body[0]["id"], id);
+        assert_eq!(body[0]["title"], "Контрольная");
+        assert_eq!(body[0]["questions"], 3);
+        assert_eq!(body[0]["assignments"], 0);
+        assert_eq!(body[0]["allow_retakes"], false);
+
+        // Полный тест для конструктора.
+        let (status, body) =
+            testing::call(router, Method::GET, &format!("/api/tests/{id}"), Some(TUTOR_ID), None)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["json"], survey());
+        assert_eq!(body["answers"], key());
+
+        // Обновление.
+        let mut changed = test_body();
+        changed["title"] = json!("Контрольная 2");
+        changed["allow_retakes"] = json!(true);
+        let (status, _) = testing::call(
+            router,
+            Method::PUT,
+            &format!("/api/tests/{id}"),
+            Some(TUTOR_ID),
+            Some(changed),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) =
+            testing::call(router, Method::GET, &format!("/api/tests/{id}"), Some(TUTOR_ID), None)
+                .await;
+        assert_eq!(body["title"], "Контрольная 2");
+        assert_eq!(body["allow_retakes"], true);
+
+        // Удаление.
+        let (status, _) = testing::call(
+            router,
+            Method::DELETE,
+            &format!("/api/tests/{id}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, body) =
+            testing::call(router, Method::GET, &format!("/api/tests/{id}"), Some(TUTOR_ID), None)
+                .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn library_validation_and_roles() {
+        let app = testing::app("tests-validation").await;
+        let router = &app.router;
+        let bad = (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": "Добавьте хотя бы один вопрос"}),
+        );
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                "/api/tests",
+                Some(TUTOR_ID),
+                Some(json!({"title": "Пустой", "json": {"pages": []}, "answers": {}}))
+            )
+            .await,
+            bad
+        );
+        // Нет правильного ответа.
+        let mut no_key = test_body();
+        no_key["answers"] = json!({"q1": "a"});
+        let (status, _) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(no_key)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Пустое название.
+        let mut no_title = test_body();
+        no_title["title"] = json!("  ");
+        let (status, _) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(no_title)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Битое тело.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            "/api/tests",
+            Some(TUTOR_ID),
+            Some(json!({"title": "x"})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::BAD_REQUEST, json!({"error": "Неверный запрос"}))
+        );
+
+        // Роли: ученику и постороннему библиотека закрыта.
+        student(&app.state.db, 42, "Иван").await;
+        let (status, body) =
+            testing::call(router, Method::GET, "/api/tests", Some(42), None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+        let (status, body) =
+            testing::call(router, Method::GET, "/api/tests", Some(777), None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+        let (status, body) = testing::call(router, Method::GET, "/api/tests", None, None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+    }
+
+    #[tokio::test]
+    async fn assign_expands_group_and_keeps_snapshot() {
+        let app = testing::app("tests-assign").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let lesson = book(state, Who::Group(group.id), tomorrow(config, 10)).await;
+        let id = create_test(&app).await;
+
+        // Группа с уроком: по строке на участника.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "group", "id": group.id}, "lesson_id": lesson})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ids = body["assignment_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(body["delivered"], false); // dev-бот недостижим
+
+        // Результаты: у обоих «assigned», урок виден.
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/tests/{id}/results"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["title"], "Контрольная");
+        let rows = body["assignments"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], "assigned");
+        assert_eq!(rows[0]["lesson_id"], lesson);
+        assert_eq!(rows[0]["lesson_start"], testing::iso(tomorrow(config, 10)));
+        let names: Vec<&str> = rows.iter().map(|r| r["student_name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["Иван", "Пётр"]);
+
+        // Правка библиотеки не меняет снимок назначения.
+        let mut changed = test_body();
+        changed["title"] = json!("Другая контрольная");
+        changed["json"]["pages"][0]["elements"][0]["title"] = json!("Другой вопрос");
+        testing::call(
+            router,
+            Method::PUT,
+            &format!("/api/tests/{id}"),
+            Some(TUTOR_ID),
+            Some(changed),
+        )
+        .await;
+        let assignment_id = ids[0].as_i64().unwrap();
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{assignment_id}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["json"], survey());
+        assert_eq!(body["answers"], key());
+        assert_eq!(body["assignment"]["title"], "Другая контрольная");
+
+        // Ученику правильные ответы не видны, чужое назначение — 404.
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{assignment_id}"),
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("answers").is_none());
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{assignment_id}"),
+            Some(43),
+            None,
+        )
+        .await;
+        // Второе назначение принадлежит Петру, первое — Ивану.
+        let second = ids[1].as_i64().unwrap();
+        let (status2, _) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{second}"),
+            Some(43),
+            None,
+        )
+        .await;
+        assert_eq!(status2, StatusCode::OK);
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
+        );
+
+        // Удаление теста с назначениями запрещено.
+        let (status, body) = testing::call(
+            router,
+            Method::DELETE,
+            &format!("/api/tests/{id}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест назначен ученикам"}))
+        );
+
+        // Чужой урок при назначении — отказ.
+        let own_lesson = book(state, Who::Student(ivan.id), tomorrow(config, 12)).await;
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "group", "id": group.id}, "lesson_id": own_lesson})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn submit_review_flow() {
+        let app = testing::app("tests-submit").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let _petr = student(&state.db, 43, "Пётр").await;
+        let id = create_test(&app).await;
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let submit_uri = format!("/api/assignments/{assignment}/submit");
+
+        // Обязательные вопросы: 422.
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &submit_uri,
+            Some(42),
+            Some(json!({"answers": {"q1": "a"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Верная сдача: 2 из 2, статус submitted.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &submit_uri,
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auto_score"], 2);
+        assert_eq!(body["auto_total"], 2);
+        assert_eq!(body["status"], "submitted");
+
+        // Повторная сдача без пересдач: 409.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &submit_uri,
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест уже сдан"}))
+        );
+
+        // «Мои тесты» ученика показывают статус и итог.
+        let (status, body) =
+            testing::call(router, Method::GET, "/api/my/tests", Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tests"][0]["status"], "submitted");
+        assert_eq!(body["tests"][0]["auto_score"], 2);
+        assert_eq!(body["tests"][0]["title"], "Контрольная");
+
+        // Проверка репетитором.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "5", "comment": "Отлично"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "reviewed");
+        assert_eq!(body["grade"], "5");
+        let (_, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{assignment}"),
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(body["submission"]["comment"], "Отлично");
+        assert_eq!(body["assignment"]["status"], "reviewed");
+
+        // Снять назначение со сдачей нельзя.
+        let (status, body) = testing::call(
+            router,
+            Method::DELETE,
+            &format!("/api/assignments/{assignment}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест уже сдан"}))
+        );
+
+        // Роли: сдавать может только ученик-владелец.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &submit_uri,
+            Some(TUTOR_ID),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}))
+        );
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &submit_uri,
+            Some(43),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
+        );
+        let _ = config;
+    }
+
+    #[tokio::test]
+    async fn retakes_until_reviewed() {
+        let app = testing::app("tests-retakes").await;
+        let state = &app.state;
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let mut body = test_body();
+        body["allow_retakes"] = json!(true);
+        let (status, body) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_i64().unwrap();
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let submit_uri = format!("/api/assignments/{assignment}/submit");
+        let wrong = json!({"answers": {"q1": "b", "q2": ["a"], "q3": "Решение"}});
+        let (status, body) =
+            testing::call(router, Method::POST, &submit_uri, Some(42), Some(wrong.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auto_score"], 0);
+        // Пересдача разрешена.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &submit_uri,
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auto_score"], 2);
+        // После проверки пересдача закрыта.
+        testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "4"})),
+        )
+        .await;
+        let (status, body) =
+            testing::call(router, Method::POST, &submit_uri, Some(42), Some(wrong)).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест уже проверен"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_and_download_permissions() {
+        let app = testing::app("tests-upload").await;
+        let state = &app.state;
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let _petr = student(&state.db, 43, "Пётр").await;
+        let id = create_test(&app).await;
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let uri = format!("/api/assignments/{assignment}/upload");
+        let (content_type, body_bytes) = multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf-data");
+
+        // Загрузка владельцем.
+        let (status, _, bytes) =
+            testing::call_raw(router, Method::POST, &uri, Some(42), Some(&content_type), body_bytes.clone())
+                .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        let upload: Value = serde_json::from_slice(&bytes).unwrap();
+        let upload_id = upload["id"].as_i64().unwrap();
+        assert_eq!(upload["url"], format!("/api/uploads/{upload_id}"));
+
+        // Отдача: владельцу и репетитору, чужому — 404.
+        let (status, headers, bytes) = testing::call_raw(
+            router,
+            Method::GET,
+            &format!("/api/uploads/{upload_id}"),
+            Some(42),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"pdf-data");
+        assert_eq!(headers["content-type"], "application/pdf");
+        assert!(headers["content-disposition"].to_str().unwrap().contains("filename*=UTF-8''"));
+        let (status, _, _) = testing::call_raw(
+            router,
+            Method::GET,
+            &format!("/api/uploads/{upload_id}"),
+            Some(TUTOR_ID),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = testing::call_raw(
+            router,
+            Method::GET,
+            &format!("/api/uploads/{upload_id}"),
+            Some(43),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({"error": "Файл не найден"}));
+
+        // Запрещённый тип и неизвестный вопрос.
+        let (content_type, exe) = multipart_body("q3_file", "virus.exe", "application/x-msdownload", b"x");
+        let (status, _, bytes) =
+            testing::call_raw(router, Method::POST, &uri, Some(42), Some(&content_type), exe).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error": storage::BAD_TYPE})
+        );
+        let (content_type, wrong_q) = multipart_body("q1", "a.pdf", "application/pdf", b"x");
+        let (status, _, _) =
+            testing::call_raw(router, Method::POST, &uri, Some(42), Some(&content_type), wrong_q).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        // Чужой ученик не загрузит.
+        let (content_type, foreign) = multipart_body("q3_file", "a.pdf", "application/pdf", b"x");
+        let (status, _, _) =
+            testing::call_raw(router, Method::POST, &uri, Some(43), Some(&content_type), foreign).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Файл виден в деталях назначения и переживает сдачу.
+        let mut answers = data();
+        answers["q3_file"] = json!([{"content": upload["url"], "name": "ответ.pdf"}]);
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/submit"),
+            Some(42),
+            Some(json!({"answers": answers})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{assignment}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(body["uploads"][0]["filename"], "ответ.pdf");
+        assert_eq!(body["submission"]["answers"]["q3_file"][0]["content"], upload["url"]);
+    }
+
+    #[tokio::test]
+    async fn lesson_tests_and_counters() {
+        let app = testing::app("tests-lesson").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let lesson = book(state, Who::Group(group.id), tomorrow(config, 10)).await;
+        let id = create_test(&app).await;
+        testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "group", "id": group.id}, "lesson_id": lesson})),
+        )
+        .await;
+
+        // Счётчик в карточке урока: репетитору все, ученику свои.
+        let (_, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/lessons/{lesson}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(body["lesson"]["tests"], 2);
+        let (_, body) =
+            testing::call(router, Method::GET, "/api/my", Some(42), None).await;
+        assert_eq!(body["lessons"][0]["tests"], 1);
+
+        // Тесты урока: репетитору оба назначения, ученику своё.
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/lessons/{lesson}/tests"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tests"].as_array().unwrap().len(), 2);
+        let (_, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/lessons/{lesson}/tests"),
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(body["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tests"][0]["student_name"], "Иван");
+
+        // Уроки цели для назначения: у группы есть урок, у Ивана лично нет.
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/lessons?kind=group&id={}", group.id),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lessons"].as_array().unwrap().len(), 1);
+        let (_, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/lessons?kind=student&id={}", ivan.id),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(body["lessons"].as_array().unwrap().len(), 0);
+        let (status, _) = testing::call(
+            router,
+            Method::GET,
+            "/api/lessons?kind=alien&id=1",
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+}

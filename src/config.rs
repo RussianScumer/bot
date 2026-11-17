@@ -22,6 +22,8 @@ pub struct Config {
     pub http_addr: SocketAddr,
     /// Папка со сборкой веб-приложения.
     pub webapp_dir: PathBuf,
+    /// Папка для загруженных файлов (ответы на тесты, материалы).
+    pub uploads_dir: PathBuf,
 }
 
 impl Config {
@@ -94,6 +96,9 @@ impl Config {
             webapp_dir: read_optional("WEBAPP_DIR")?
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/app/webapp")),
+            uploads_dir: read_optional("UPLOADS_DIR")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("uploads")),
         })
     }
 

@@ -153,3 +153,94 @@ pub enum DraftKind {
     Homework,
     Submission,
 }
+
+/// Тест из библиотеки репетитора: SurveyJS JSON и правильные ответы отдельно.
+#[derive(Debug, Clone, FromRow)]
+pub struct Test {
+    pub id: i64,
+    pub title: String,
+    /// SurveyJS JSON, который собирает конструктор.
+    pub json: String,
+    /// Правильные ответы для автопроверки: {"q1": "value", "q2": ["a", "b"]}.
+    pub answers: String,
+    /// Разрешены ли повторные сдачи до проверки.
+    pub allow_retakes: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Назначение теста ученику: снимок json+answers на момент назначения.
+#[derive(Debug, Clone, FromRow)]
+pub struct TestAssignment {
+    pub id: i64,
+    pub test_id: i64,
+    pub student_id: i64,
+    /// Урок, к которому привязан тест; `None` — без урока.
+    pub lesson_id: Option<i64>,
+    pub json: String,
+    pub answers: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Состояние сдачи теста.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum SubmissionStatus {
+    Submitted,
+    Reviewed,
+}
+
+/// Сдача теста: данные SurveyJS, автопроверка и оценка репетитора.
+#[derive(Debug, Clone, FromRow)]
+pub struct TestSubmission {
+    pub id: i64,
+    pub assignment_id: i64,
+    /// JSON данных SurveyJS.
+    pub answers: String,
+    /// Верные ответы на вопросы с выбором; `None`, если таких вопросов нет.
+    pub auto_score: Option<i64>,
+    pub auto_total: Option<i64>,
+    pub grade: Option<String>,
+    pub comment: Option<String>,
+    pub status: SubmissionStatus,
+    pub submitted_at: DateTime<Utc>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+}
+
+/// Файл, загруженный учеником при ответе на вопрос теста.
+#[derive(Debug, Clone, FromRow)]
+pub struct TestUpload {
+    pub id: i64,
+    pub assignment_id: i64,
+    /// Имя вопроса SurveyJS.
+    pub question: String,
+    /// Исходное имя файла.
+    pub filename: String,
+    pub mime: String,
+    pub size: i64,
+    /// Случайное имя файла на диске.
+    pub path: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Назначение с названием теста, именем ученика и последней сдачей:
+/// для списков результатов репетитора и «моих тестов» ученика.
+#[derive(Debug, Clone, FromRow)]
+pub struct AssignmentInfo {
+    pub id: i64,
+    pub test_id: i64,
+    pub student_id: i64,
+    pub lesson_id: Option<i64>,
+    /// Название библиотечного теста.
+    pub title: String,
+    pub student_name: String,
+    pub allow_retakes: bool,
+    /// Начало привязанного урока; `None` без урока.
+    pub lesson_start: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    /// Статус последней сдачи; `None`, если сдачи ещё не было.
+    pub status: Option<SubmissionStatus>,
+    pub auto_score: Option<i64>,
+    pub auto_total: Option<i64>,
+    pub grade: Option<String>,
+    pub submitted_at: Option<DateTime<Utc>>,
+}

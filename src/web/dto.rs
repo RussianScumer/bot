@@ -23,6 +23,8 @@ pub struct LessonDto {
     pub homework: i64,
     /// Работы: репетитору всего, ученику его собственных.
     pub works: i64,
+    /// Назначенные тесты: репетитору все к уроку, ученику его.
+    pub tests: i64,
     pub locked: Option<&'static str>,
 }
 
@@ -33,6 +35,7 @@ impl LessonDto {
         materials: i64,
         homework: i64,
         works: i64,
+        tests: i64,
     ) -> Self {
         LessonDto {
             id: lesson.id,
@@ -50,6 +53,7 @@ impl LessonDto {
             materials,
             homework,
             works,
+            tests,
             locked: locked(config, lesson),
         }
     }
@@ -66,7 +70,11 @@ impl LessonDto {
             Some(s) => db.student_work_count(lesson.id, s.id).await?,
             None => db.work_count(lesson.id).await?,
         };
-        Ok(Self::new(config, lesson, materials, homework, works))
+        let tests = match student {
+            Some(s) => db.student_lesson_test_count(lesson.id, s.id).await?,
+            None => db.lesson_test_count(lesson.id).await?,
+        };
+        Ok(Self::new(config, lesson, materials, homework, works, tests))
     }
 
     /// Порядок уроков сохраняется.
@@ -180,7 +188,7 @@ mod tests {
             title: "Иван".into(),
             stream_url: Some("https://meet.example/x".into()),
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &lesson, 2, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(&config, &lesson, 2, 0, 0, 0)).unwrap();
         assert_eq!(
             value,
             json!({
@@ -196,6 +204,7 @@ mod tests {
                 "materials": 2,
                 "homework": 0,
                 "works": 0,
+                "tests": 0,
                 "locked": null,
             })
         );
@@ -204,7 +213,7 @@ mod tests {
             status: LessonStatus::Cancelled,
             ..lesson.clone()
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &cancelled, 0, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(&config, &cancelled, 0, 0, 0, 0)).unwrap();
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["locked"], "Урок отменён");
 
@@ -213,7 +222,7 @@ mod tests {
             ends_at: start - TimeDelta::days(5) + TimeDelta::hours(1),
             ..lesson
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &past, 0, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(&config, &past, 0, 0, 0, 0)).unwrap();
         assert_eq!(value["locked"], "Урок уже прошёл");
     }
 

@@ -50,6 +50,7 @@ pub fn config() -> Config {
         webapp_url: Some(url::Url::parse("https://app.example.ru").unwrap()),
         http_addr: "0.0.0.0:8080".parse().unwrap(),
         webapp_dir: std::env::temp_dir().join("bot-test-web-nodir"),
+        uploads_dir: std::env::temp_dir().join("bot-test-uploads"),
     }
 }
 
@@ -118,26 +119,65 @@ pub async fn call(
     user_id: Option<i64>,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let mut request = Request::builder().method(method).uri(uri);
-    if let Some(id) = user_id {
-        request = request.header("authorization", format!("tma {}", init_data(id)));
-    }
-    let request = match body {
-        Some(body) => request
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string())),
-        None => request.body(Body::empty()),
-    }
-    .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    let (parts, body) = response.into_parts();
-    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let (status, _, bytes) = call_raw(
+        app,
+        method,
+        uri,
+        user_id,
+        body.as_ref().map(|_| "application/json"),
+        body.map(|b| b.to_string().into_bytes()).unwrap_or_default(),
+    )
+    .await;
     let value = if bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&bytes).unwrap()
     };
-    (parts.status, value)
+    (status, value)
+}
+
+/// Запрос с произвольным телом: multipart-загрузки и отдача файлов.
+pub async fn call_raw(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    user_id: Option<i64>,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(id) = user_id {
+        request = request.header("authorization", format!("tma {}", init_data(id)));
+    }
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
+    let request = request.body(Body::from(body)).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    (parts.status, parts.headers, bytes)
+}
+
+/// Тело multipart с полями `question` и `file` — как шлёт загрузку webapp.
+pub fn multipart_body(question: &str, filename: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let boundary = "----bot-test-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"question\"\r\n\r\n{question}\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 pub async fn student(db: &Db, user_id: i64, name: &str) -> Student {

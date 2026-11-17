@@ -22,6 +22,7 @@ mod releases;
 mod reminders;
 mod schedule;
 mod service;
+mod storage;
 mod text;
 mod web;
 
@@ -34,7 +35,15 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Arc::new(Config::from_env()?);
     let db = Db::connect(&config.database_url).await?;
-    let bot = Bot::from_env();
+    // Свой адрес Bot API (TELOXIDE_API_URL): локальная разработка без Telegram
+    // (webapp/scripts/dev-bot-api.mjs) или свой сервер Bot API.
+    let bot = match std::env::var("TELOXIDE_API_URL") {
+        Ok(url) => Bot::from_env().set_api_url(
+            url.parse()
+                .map_err(|_| anyhow::anyhow!("TELOXIDE_API_URL должен быть адресом вида http://127.0.0.1:8081"))?,
+        ),
+        Err(_) => Bot::from_env(),
+    };
 
     // Меню команд не критично для работы, поэтому ошибку только логируем.
     // Например, "chat not found", если репетитор ещё не писал боту.

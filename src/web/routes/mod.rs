@@ -13,6 +13,7 @@ pub mod me;
 pub mod my;
 pub mod people;
 pub mod slots;
+pub mod tests;
 
 /// Ответ на неизвестный адрес API.
 pub const NOT_FOUND: &str = "Не найдено";
@@ -56,6 +57,27 @@ pub fn api() -> Router<AppState> {
         .route("/groups", get(people::groups).post(people::add_group))
         .route("/groups/{id}/members/{student}", put(people::set_member))
         .route("/stream-url", put(people::set_stream_url))
+        .route("/tests", get(tests::list).post(tests::create))
+        .route(
+            "/tests/{id}",
+            get(tests::get).put(tests::update).delete(tests::delete),
+        )
+        .route("/tests/{id}/assign", post(tests::assign))
+        .route("/tests/{id}/results", get(tests::results))
+        .route(
+            "/assignments/{id}",
+            get(tests::assignment).delete(tests::unassign),
+        )
+        .route("/assignments/{id}/review", post(tests::review))
+        .route("/assignments/{id}/submit", post(tests::submit))
+        .route(
+            "/assignments/{id}/upload",
+            post(tests::upload).layer(tests::upload_limit()),
+        )
+        .route("/uploads/{id}", get(tests::download))
+        .route("/my/tests", get(tests::my_tests))
+        .route("/lessons/{id}/tests", get(tests::lesson_tests))
+        .route("/lessons", get(tests::target_lessons))
         .fallback(not_found)
 }
 

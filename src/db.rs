@@ -1,7 +1,7 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    DraftKind, Group, Invite, Lesson, LessonDetails, Material, MaterialKind, Student,
-    UpcomingLesson, User, Who, Work,
+    AssignmentInfo, DraftKind, Group, Invite, Lesson, LessonDetails, Material, MaterialKind,
+    Student, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, Who, Work,
 };
 use crate::schedule::Interval;
 use anyhow::{Context, Result};
@@ -51,6 +51,42 @@ pub enum Moving {
     /// Какой-то урок уже не там, где был: его перенесли или отменили, например
     /// повторным нажатием «перенести». Ничего не перенесено.
     Stale,
+}
+
+/// Назначения с названием теста, именем ученика и последней сдачей.
+/// Последняя сдача — с наибольшим id: повторные сдачи идут по возрастанию.
+/// Условие — литерал внутри кода, данные только через `?`.
+macro_rules! assignment_info_sql {
+    ($tail:literal) => {
+        concat!(
+            "SELECT a.id, a.test_id, a.student_id, a.lesson_id, t.title, s.name AS student_name,
+                    t.allow_retakes, l.starts_at AS lesson_start, a.created_at,
+                    sub.status, sub.auto_score, sub.auto_total, sub.grade, sub.submitted_at
+             FROM test_assignments a
+             JOIN tests t ON t.id = a.test_id
+             JOIN students s ON s.id = a.student_id
+             LEFT JOIN lessons l ON l.id = a.lesson_id
+             LEFT JOIN test_submissions sub ON sub.id = (
+                 SELECT MAX(id) FROM test_submissions WHERE assignment_id = a.id) ",
+            $tail
+        )
+    };
+}
+
+macro_rules! target_lessons_sql {
+    ($condition:literal) => {
+        concat!(
+            "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
+                    l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url
+             FROM lessons l
+             LEFT JOIN students s ON s.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status = 'active' AND ? <= l.starts_at AND ",
+            $condition,
+            " ORDER BY l.starts_at"
+        )
+    };
 }
 
 #[derive(Clone)]
@@ -943,6 +979,376 @@ impl Db {
         .await?;
         Ok(ids)
     }
+
+    /// Создаёт тест в библиотеке.
+    pub async fn create_test(
+        &self,
+        title: &str,
+        json: &str,
+        answers: &str,
+        allow_retakes: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Test> {
+        let test = sqlx::query_as::<_, Test>(
+            "INSERT INTO tests (title, json, answers, allow_retakes, created_at)
+             VALUES (?, ?, ?, ?, ?)
+             RETURNING id, title, json, answers, allow_retakes, created_at",
+        )
+        .bind(title)
+        .bind(json)
+        .bind(answers)
+        .bind(allow_retakes)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(test)
+    }
+
+    /// Все тесты библиотеки, новые сверху.
+    pub async fn tests(&self) -> Result<Vec<Test>> {
+        let tests = sqlx::query_as::<_, Test>(
+            "SELECT id, title, json, answers, allow_retakes, created_at FROM tests ORDER BY id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(tests)
+    }
+
+    pub async fn test_by_id(&self, id: i64) -> Result<Option<Test>> {
+        let test = sqlx::query_as::<_, Test>(
+            "SELECT id, title, json, answers, allow_retakes, created_at FROM tests WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(test)
+    }
+
+    /// Обновляет библиотечный тест; назначения хранят свои снимки и не меняются.
+    /// Возвращает `false`, если теста нет.
+    pub async fn update_test(
+        &self,
+        id: i64,
+        title: &str,
+        json: &str,
+        answers: &str,
+        allow_retakes: bool,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE tests SET title = ?, json = ?, answers = ?, allow_retakes = ? WHERE id = ?",
+        )
+        .bind(title)
+        .bind(json)
+        .bind(answers)
+        .bind(allow_retakes)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Удаляет тест; сервис сначала проверяет, что назначений нет.
+    pub async fn delete_test(&self, id: i64) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM tests WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn test_assignment_count(&self, test_id: i64) -> Result<i64> {
+        let count =
+            sqlx::query_scalar("SELECT COUNT(*) FROM test_assignments WHERE test_id = ?")
+                .bind(test_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    /// Назначает тест ученикам: по строке на ученика со снимком json+answers.
+    /// Все строки в одной транзакции: группа раскрывается целиком или никак.
+    pub async fn assign_test(
+        &self,
+        test_id: i64,
+        student_ids: &[i64],
+        lesson_id: Option<i64>,
+        json: &str,
+        answers: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<TestAssignment>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut assignments = Vec::with_capacity(student_ids.len());
+        for &student_id in student_ids {
+            let assignment = sqlx::query_as::<_, TestAssignment>(
+                "INSERT INTO test_assignments (test_id, student_id, lesson_id, json, answers, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)
+                 RETURNING id, test_id, student_id, lesson_id, json, answers, created_at",
+            )
+            .bind(test_id)
+            .bind(student_id)
+            .bind(lesson_id)
+            .bind(json)
+            .bind(answers)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            assignments.push(assignment);
+        }
+        tx.commit().await?;
+        Ok(assignments)
+    }
+
+    pub async fn assignment(&self, id: i64) -> Result<Option<TestAssignment>> {
+        let assignment = sqlx::query_as::<_, TestAssignment>(
+            "SELECT id, test_id, student_id, lesson_id, json, answers, created_at
+             FROM test_assignments WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(assignment)
+    }
+
+    /// Назначения теста с последней сдачей каждого ученика, по порядку назначения.
+    pub async fn assignments_for_test(&self, test_id: i64) -> Result<Vec<AssignmentInfo>> {
+        assignment_infos(&self.pool, "a.test_id = ?", test_id).await
+    }
+
+    /// Назначения ученика, новые сверху.
+    pub async fn assignments_for_student(&self, student_id: i64) -> Result<Vec<AssignmentInfo>> {
+        let rows = sqlx::query_as::<_, AssignmentInfo>(assignment_info_sql!(
+            "WHERE a.student_id = ? ORDER BY a.id DESC"
+        ))
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Назначения к уроку: все или только одного ученика.
+    pub async fn assignments_for_lesson(
+        &self,
+        lesson_id: i64,
+        student_id: Option<i64>,
+    ) -> Result<Vec<AssignmentInfo>> {
+        let rows = match student_id {
+            Some(id) => {
+                sqlx::query_as::<_, AssignmentInfo>(assignment_info_sql!(
+                    "WHERE a.lesson_id = ? AND a.student_id = ? ORDER BY a.id"
+                ))
+                .bind(lesson_id)
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => assignment_infos(&self.pool, "a.lesson_id = ?", lesson_id).await?,
+        };
+        Ok(rows)
+    }
+
+    /// Удаляет назначение вместе с загрузками и сдачами (сервис сначала
+    /// проверяет, что сдач нет; загрузки могли остаться без сдачи).
+    pub async fn delete_assignment(&self, id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM test_uploads WHERE assignment_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM test_submissions WHERE assignment_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query("DELETE FROM test_assignments WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Последняя сдача назначения (при повторных сдачах считается она).
+    pub async fn latest_submission(&self, assignment_id: i64) -> Result<Option<TestSubmission>> {
+        let submission = sqlx::query_as::<_, TestSubmission>(
+            "SELECT id, assignment_id, answers, auto_score, auto_total, grade, comment,
+                    status, submitted_at, reviewed_at
+             FROM test_submissions WHERE assignment_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(assignment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(submission)
+    }
+
+    pub async fn submission_count(&self, assignment_id: i64) -> Result<i64> {
+        let count =
+            sqlx::query_scalar("SELECT COUNT(*) FROM test_submissions WHERE assignment_id = ?")
+                .bind(assignment_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    /// Записывает сдачу со статусом `submitted`.
+    pub async fn add_submission(
+        &self,
+        assignment_id: i64,
+        answers: &str,
+        auto_score: Option<i64>,
+        auto_total: Option<i64>,
+        now: DateTime<Utc>,
+    ) -> Result<TestSubmission> {
+        let submission = sqlx::query_as::<_, TestSubmission>(
+            "INSERT INTO test_submissions
+                 (assignment_id, answers, auto_score, auto_total, status, submitted_at)
+             VALUES (?, ?, ?, ?, 'submitted', ?)
+             RETURNING id, assignment_id, answers, auto_score, auto_total, grade, comment,
+                       status, submitted_at, reviewed_at",
+        )
+        .bind(assignment_id)
+        .bind(answers)
+        .bind(auto_score)
+        .bind(auto_total)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(submission)
+    }
+
+    /// Проверка репетитора: оценка и комментарий, статус `reviewed`.
+    /// Возвращает `false`, если сдачи нет.
+    pub async fn review_submission(
+        &self,
+        id: i64,
+        grade: &str,
+        comment: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE test_submissions
+             SET grade = ?, comment = ?, status = 'reviewed', reviewed_at = ? WHERE id = ?",
+        )
+        .bind(grade)
+        .bind(comment)
+        .bind(now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Записывает загруженный файл ответа.
+    pub async fn add_upload(
+        &self,
+        assignment_id: i64,
+        question: &str,
+        filename: &str,
+        mime: &str,
+        size: i64,
+        path: &str,
+        now: DateTime<Utc>,
+    ) -> Result<TestUpload> {
+        let upload = sqlx::query_as::<_, TestUpload>(
+            "INSERT INTO test_uploads (assignment_id, question, filename, mime, size, path, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             RETURNING id, assignment_id, question, filename, mime, size, path, created_at",
+        )
+        .bind(assignment_id)
+        .bind(question)
+        .bind(filename)
+        .bind(mime)
+        .bind(size)
+        .bind(path)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(upload)
+    }
+
+    pub async fn upload(&self, id: i64) -> Result<Option<TestUpload>> {
+        let upload = sqlx::query_as::<_, TestUpload>(
+            "SELECT id, assignment_id, question, filename, mime, size, path, created_at
+             FROM test_uploads WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(upload)
+    }
+
+    /// Файлы назначения в порядке загрузки.
+    pub async fn uploads_for_assignment(&self, assignment_id: i64) -> Result<Vec<TestUpload>> {
+        let uploads = sqlx::query_as::<_, TestUpload>(
+            "SELECT id, assignment_id, question, filename, mime, size, path, created_at
+             FROM test_uploads WHERE assignment_id = ? ORDER BY id",
+        )
+        .bind(assignment_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(uploads)
+    }
+
+    /// Сколько тестов назначено к уроку (всем ученикам).
+    pub async fn lesson_test_count(&self, lesson_id: i64) -> Result<i64> {
+        let count =
+            sqlx::query_scalar("SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ?")
+                .bind(lesson_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    /// Сколько тестов назначено к уроку одному ученику.
+    pub async fn student_lesson_test_count(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+    ) -> Result<i64> {
+        let count = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ? AND student_id = ?",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
+    /// Активные уроки ученика или группы, начинающиеся не раньше `from`:
+    /// для выбора урока при назначении теста.
+    pub async fn target_lessons_from(
+        &self,
+        who: Who,
+        from: DateTime<Utc>,
+    ) -> Result<Vec<LessonDetails>> {
+        let sql = match who {
+            Who::Student(_) => target_lessons_sql!("l.student_id = ?"),
+            Who::Group(_) => target_lessons_sql!("l.group_id = ?"),
+        };
+        let id = match who {
+            Who::Student(id) | Who::Group(id) => id,
+        };
+        let lessons = sqlx::query_as::<_, LessonDetails>(sql)
+            .bind(from)
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(lessons)
+    }
+}
+
+async fn assignment_infos(
+    pool: &SqlitePool,
+    condition: &str,
+    id: i64,
+) -> Result<Vec<AssignmentInfo>> {
+    // Условие — внутренний литерал («a.test_id = ?» или «a.lesson_id = ?»),
+    // данные только через `?`, поэтому динамическая строка безопасна.
+    let sql = format!("{} WHERE {condition} ORDER BY a.id", assignment_info_sql!(""));
+    let rows = sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows)
 }
 
 /// `Db::add_student` для любого executor: и пула, и открытой транзакции.
@@ -1020,6 +1426,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::SubmissionStatus;
 
     fn user(id: i64, username: Option<&str>, name: &str) -> User {
         User {
@@ -2481,6 +2888,173 @@ mod tests {
         // После перезапуска отметка сохраняется.
         let db = Db::connect(&url).await.unwrap();
         assert!(!db.mark_release("2026-10-28").await.unwrap());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Свежая база для тестов библиотеки тестов.
+    async fn test_db(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-tests-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    async fn pupil(db: &Db, id: i64, name: &str) -> Student {
+        db.upsert_user(&user(id, None, name)).await.unwrap();
+        db.add_student(id, name, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn tests_crud_and_snapshots() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("crud").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let ivan = pupil(&db, 1, "Иван").await;
+
+        let test = db
+            .create_test("Тест 1", "{\"v\":1}", "{\"q1\":\"a\"}", false, now)
+            .await
+            .unwrap();
+        assert_eq!(test.title, "Тест 1");
+        assert!(!test.allow_retakes);
+        assert_eq!(db.tests().await.unwrap().len(), 1);
+        assert_eq!(db.test_assignment_count(test.id).await.unwrap(), 0);
+
+        // Назначение со снимком: правка библиотеки его не меняет.
+        let assignments = db
+            .assign_test(test.id, &[ivan.id], None, &test.json, &test.answers, now)
+            .await
+            .unwrap();
+        assert_eq!(assignments.len(), 1);
+        let assignment = assignments[0].clone();
+        assert_eq!(assignment.student_id, ivan.id);
+        assert_eq!(assignment.lesson_id, None);
+        assert!(
+            db.update_test(test.id, "Тест 2", "{\"v\":2}", "{\"q1\":\"b\"}", true)
+                .await
+                .unwrap()
+        );
+        let stored = db.assignment(assignment.id).await.unwrap().unwrap();
+        assert_eq!(stored.json, "{\"v\":1}");
+        assert_eq!(stored.answers, "{\"q1\":\"a\"}");
+        let info = db.assignments_for_test(test.id).await.unwrap();
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].title, "Тест 2");
+        assert_eq!(info[0].student_name, "Иван");
+        assert!(info[0].allow_retakes);
+        assert_eq!(info[0].status, None);
+        assert_eq!(db.test_assignment_count(test.id).await.unwrap(), 1);
+
+        // Сдачи: последняя считается, проверка меняет статус.
+        assert_eq!(db.submission_count(assignment.id).await.unwrap(), 0);
+        assert!(db.latest_submission(assignment.id).await.unwrap().is_none());
+        let first = db
+            .add_submission(assignment.id, "{\"q1\":\"a\"}", Some(1), Some(1), now)
+            .await
+            .unwrap();
+        assert_eq!(first.status, SubmissionStatus::Submitted);
+        let second = db
+            .add_submission(assignment.id, "{\"q1\":\"b\"}", Some(0), Some(1), now)
+            .await
+            .unwrap();
+        let latest = db.latest_submission(assignment.id).await.unwrap().unwrap();
+        assert_eq!(latest.id, second.id);
+        assert_eq!(db.submission_count(assignment.id).await.unwrap(), 2);
+        let info = db.assignments_for_student(ivan.id).await.unwrap();
+        assert_eq!(info[0].status, Some(SubmissionStatus::Submitted));
+        assert_eq!(info[0].auto_score, Some(0));
+        assert!(
+            db.review_submission(second.id, "5", Some("Молодец"), now)
+                .await
+                .unwrap()
+        );
+        let latest = db.latest_submission(assignment.id).await.unwrap().unwrap();
+        assert_eq!(latest.status, SubmissionStatus::Reviewed);
+        assert_eq!(latest.grade.as_deref(), Some("5"));
+        assert_eq!(latest.comment.as_deref(), Some("Молодец"));
+        assert!(latest.reviewed_at.is_some());
+        assert!(!db.review_submission(second.id + 100, "5", None, now).await.unwrap());
+
+        // Файлы ответов.
+        let upload = db
+            .add_upload(assignment.id, "q2_file", "ответ.pdf", "application/pdf", 10, "abc", now)
+            .await
+            .unwrap();
+        assert_eq!(db.upload(upload.id).await.unwrap().unwrap().filename, "ответ.pdf");
+        assert_eq!(db.uploads_for_assignment(assignment.id).await.unwrap().len(), 1);
+
+        // Удаление: назначения и сдачи убираются явно, библиотечный тест отдельно.
+        assert!(db.delete_assignment(assignment.id).await.unwrap());
+        assert!(db.assignment(assignment.id).await.unwrap().is_none());
+        assert!(db.delete_test(test.id).await.unwrap());
+        assert!(!db.delete_test(test.id).await.unwrap());
+        assert!(db.test_by_id(test.id).await.unwrap().is_none());
+        assert!(!db.update_test(test.id, "x", "{}", "{}", false).await.unwrap());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn assignments_per_lesson_and_student() {
+        use chrono::{SubsecRound, TimeDelta};
+        let (db, path) = test_db("lesson").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let ivan = pupil(&db, 1, "Иван").await;
+        let petr = pupil(&db, 2, "Пётр").await;
+        let group = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(group.id, ivan.id).await.unwrap();
+        db.toggle_member(group.id, petr.id).await.unwrap();
+        let start = now + TimeDelta::days(1);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Group(group.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let test = db.create_test("Тест", "{}", "{}", false, now).await.unwrap();
+
+        // Группа раскрылась в две строки, у каждой свой снимок и сдача.
+        let assignments = db
+            .assign_test(test.id, &[ivan.id, petr.id], Some(lesson_id), "{}", "{}", now)
+            .await
+            .unwrap();
+        assert_eq!(assignments.len(), 2);
+        db.add_submission(assignments[0].id, "{}", None, None, now)
+            .await
+            .unwrap();
+        assert_eq!(db.lesson_test_count(lesson_id).await.unwrap(), 2);
+        assert_eq!(db.student_lesson_test_count(lesson_id, ivan.id).await.unwrap(), 1);
+        let all = db.assignments_for_lesson(lesson_id, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].lesson_start, Some(start));
+        assert_eq!(all[0].status, Some(SubmissionStatus::Submitted));
+        assert_eq!(all[1].status, None);
+        let own = db.assignments_for_lesson(lesson_id, Some(petr.id)).await.unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].student_name, "Пётр");
+
+        // Уроки цели для выбора при назначении.
+        let target = db
+            .target_lessons_from(Who::Group(group.id), now)
+            .await
+            .unwrap();
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0].id, lesson_id);
+        assert!(
+            db.target_lessons_from(Who::Student(ivan.id), now)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

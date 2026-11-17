@@ -393,6 +393,7 @@ mod tests {
                 "materials": 0,
                 "homework": 0,
                 "works": 0,
+                "tests": 0,
                 "locked": null,
             })
         );
@@ -488,6 +489,7 @@ mod tests {
                 "materials": 0,
                 "homework": 0,
                 "works": 0,
+                "tests": 0,
                 "locked": null,
             })
         );

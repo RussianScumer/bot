@@ -83,6 +83,7 @@ mod tests {
             webapp_url: Some(url::Url::parse("https://app.example.ru").unwrap()),
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: dir.clone(),
+            uploads_dir: dir.join("uploads"),
         };
         let bot = Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
         let state = AppState {
