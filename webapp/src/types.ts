@@ -39,6 +39,10 @@ export interface Lesson {
   stream_url: string | null
   /** число материалов */
   materials: number
+  /** число заданий ДЗ */
+  homework: number
+  /** число работ: репетитору всего, ученику его собственных */
+  works: number
   /** почему урок нельзя менять, или null */
   locked: string | null
 }

@@ -3,14 +3,17 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
 import { dayOf, mondayOf, moment, time } from '../format'
-import { openLink } from '../telegram'
-import type { LessonCard } from '../types'
+import { confirm, openLink } from '../telegram'
+import type { LessonCard, Message } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
 
 const card = ref<LessonCard | null>(null)
 const error = ref<string | null>(null)
+// Последний ответ блока ДЗ и признак выполняющегося запроса
+const note = ref<{ text: string; ok: boolean } | null>(null)
+const pending = ref(false)
 
 // Номер запроса: ответ про прежний урок не перекрывает новый.
 let seq = 0
@@ -30,12 +33,46 @@ watch(
   id,
   () => {
     card.value = null
+    note.value = null
     load()
   },
   { immediate: true },
 )
 
 const lesson = computed(() => card.value?.lesson ?? null)
+
+// Один запрос за раз; ответ сервера (или ошибка) показывается под блоком ДЗ.
+async function run(call: () => Promise<Message | void>, after?: () => void): Promise<void> {
+  if (pending.value) return
+  pending.value = true
+  try {
+    const reply = await call()
+    if (reply) note.value = { text: reply.message, ok: true }
+    after?.()
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    pending.value = false
+  }
+}
+
+function startHomework(): Promise<void> {
+  return run(() => api.startHomework(id.value), () => {
+    note.value = { text: 'Пришлите задание боту в чат, затем нажмите «Готово» в чате', ok: true }
+  })
+}
+
+function showHomework(): Promise<void> {
+  return run(() => api.sendHomework(id.value))
+}
+
+async function clearHomework(): Promise<void> {
+  if (await confirm('Удалить задание к этому уроку?')) await run(() => api.clearHomework(id.value), load)
+}
+
+function showWorks(): Promise<void> {
+  return run(() => api.sendWorks(id.value))
+}
 </script>
 
 <template>
@@ -51,11 +88,23 @@ const lesson = computed(() => card.value?.lesson ?? null)
         🔗 <a :href="lesson.stream_url" @click.prevent="openLink(lesson.stream_url)">{{ lesson.stream_url }}</a>
       </p>
       <p v-if="lesson.materials > 0" class="mb-2">📎 Материалов: {{ lesson.materials }}</p>
+      <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2">📝 Задание: {{ lesson.homework }}</p>
+      <!-- Работы сохраняются и у отменённого урока -->
+      <p v-if="lesson.works > 0" class="mb-2">📥 Работы: {{ lesson.works }}</p>
       <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
       <section class="d-flex flex-wrap gap-2 mt-3">
-        <!-- Остальные действия (отмена, материалы, ссылка) добавит задача 19. -->
         <RouterLink v-if="lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
       </section>
+      <!-- ДЗ доступно любому неотменённому уроку, включая прошедшие -->
+      <template v-if="lesson.status !== 'cancelled'">
+        <section class="d-flex flex-wrap gap-2 mt-3">
+          <button class="btn btn-outline-secondary" :disabled="pending" @click="startHomework">Добавить ДЗ</button>
+          <button v-if="lesson.homework > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showHomework">Показать ДЗ</button>
+          <button v-if="lesson.homework > 0" class="btn btn-outline-danger" :disabled="pending" @click="clearHomework">Очистить</button>
+          <button v-if="lesson.works > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showWorks">📥 Работы: {{ lesson.works }}</button>
+        </section>
+      </template>
+      <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">
           👥 Состав

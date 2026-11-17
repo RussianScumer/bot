@@ -84,6 +84,18 @@ export const api = {
   /** Ученику и репетитору: бот пришлёт материалы в чат. */
   sendMaterials: (lessonId: number) =>
     request<Message>('POST', `/lessons/${lessonId}/materials/send`),
+  /** Ученику и репетитору: бот пришлёт задание в чат. */
+  sendHomework: (lessonId: number) =>
+    request<Message>('POST', `/lessons/${lessonId}/homework/send`),
+  /** Ученик: начать сдачу (черновик), файлы шлются боту в чат. */
+  submitHomework: (lessonId: number) =>
+    request<void>('POST', `/lessons/${lessonId}/homework/submit`),
+  /** Ученик: конец сдачи, репетитор получит уведомление. */
+  finishHomework: (lessonId: number) =>
+    request<Message>('POST', `/lessons/${lessonId}/homework/finish`),
+  /** Ученику его работы, репетитору все. */
+  sendWorks: (lessonId: number) =>
+    request<Message>('POST', `/lessons/${lessonId}/homework/works/send`),
 
   // репетитор: уроки
   week: (start?: DateStr) => request<Week>('GET', '/week', undefined, { start }),
@@ -104,6 +116,10 @@ export const api = {
     request<Cancelled>('POST', `/lessons/${lessonId}/cancel`, { whole_series: wholeSeries }),
   startMaterials: (lessonId: number) =>
     request<void>('POST', `/lessons/${lessonId}/materials/start`),
+  startHomework: (lessonId: number) =>
+    request<void>('POST', `/lessons/${lessonId}/homework/start`),
+  clearHomework: (lessonId: number) =>
+    request<void>('POST', `/lessons/${lessonId}/homework/clear`),
 
   // репетитор: люди
   students: () => request<Student[]>('GET', '/students'),

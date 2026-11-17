@@ -11,6 +11,8 @@ const error = ref<string | null>(null)
 const pending = ref<number | null>(null)
 // Последний ответ по каждому уроку
 const notes = ref<Record<number, { text: string; ok: boolean }>>({})
+// Идёт ли сдача ДЗ по каждому уроку (файлы шлются боту в чат)
+const submitting = ref<Record<number, boolean>>({})
 
 async function load(): Promise<void> {
   error.value = null
@@ -53,6 +55,36 @@ function sendMaterials(l: Lesson): Promise<void> {
   return run(l.id, () => api.sendMaterials(l.id))
 }
 
+function sendHomework(l: Lesson): Promise<void> {
+  return run(l.id, () => api.sendHomework(l.id))
+}
+
+function sendWorks(l: Lesson): Promise<void> {
+  return run(l.id, () => api.sendWorks(l.id))
+}
+
+// Сдача ДЗ: сервер открывает черновик, файлы ученик шлёт боту в чат.
+async function submitHomework(l: Lesson): Promise<void> {
+  if (pending.value !== null) return
+  pending.value = l.id
+  try {
+    await api.submitHomework(l.id)
+    notes.value[l.id] = { text: 'Пришлите файлы боту в чат, затем нажмите «Готово»', ok: true }
+    submitting.value[l.id] = true
+    haptic('success')
+  } catch (err) {
+    notes.value[l.id] = { text: errorText(err), ok: false }
+    haptic('error')
+  } finally {
+    pending.value = null
+  }
+}
+
+async function finishHomework(l: Lesson): Promise<void> {
+  await run(l.id, () => api.finishHomework(l.id))
+  submitting.value[l.id] = false
+}
+
 function join(l: Lesson): void {
   if (l.stream_url) openLink(l.stream_url)
 }
@@ -76,6 +108,18 @@ function join(l: Lesson): void {
           </button>
           <button v-if="l.materials > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendMaterials(l)">
             📎 Материалы
+          </button>
+          <button v-if="l.homework > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendHomework(l)">
+            📝 ДЗ
+          </button>
+          <button v-if="l.homework > 0 && l.status !== 'cancelled' && !submitting[l.id]" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="submitHomework(l)">
+            Сдать ДЗ
+          </button>
+          <button v-if="submitting[l.id]" class="btn btn-primary btn-sm" :disabled="pending !== null" @click="finishHomework(l)">
+            Готово
+          </button>
+          <button v-if="l.works > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendWorks(l)">
+            Мои работы
           </button>
           <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)">🎥 Подключиться</button>
         </div>
