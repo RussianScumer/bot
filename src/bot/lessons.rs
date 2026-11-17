@@ -11,7 +11,7 @@ use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{LessonDetails, Student};
+use crate::models::{LessonDetails, LessonStatus, Student};
 use crate::schedule::week_start;
 use crate::service::{self, Refusal, locked, now_utc};
 use crate::text;
@@ -168,6 +168,14 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     if materials > 0 {
         lines.push(format!("📎 Материалов: {materials}"));
     }
+    let homework = db.homework_count(lesson.id).await?;
+    if homework > 0 {
+        lines.push(format!("📝 Задание: {homework}"));
+    }
+    let works = db.work_count(lesson.id).await?;
+    if works > 0 {
+        lines.push(format!("📥 Работы: {works}"));
+    }
 
     let mut rows = Vec::new();
     let lesson_id = lesson.id;
@@ -180,12 +188,29 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
                     Action::ShowMaterials { lesson_id },
                 )]);
             }
+            // ДЗ доступно и у прошедшего урока, но не у отменённого.
+            if lesson.status != LessonStatus::Cancelled {
+                rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
+            }
+            if works > 0 {
+                rows.push(vec![button(
+                    "Показать работы",
+                    Action::ShowWorks { lesson_id },
+                )]);
+            }
         }
         None => {
             rows.push(vec![button(
                 "📎 Материалы",
                 Action::AttachMaterials { lesson_id },
             )]);
+            rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
+            if works > 0 {
+                rows.push(vec![button(
+                    "Показать работы",
+                    Action::ShowWorks { lesson_id },
+                )]);
+            }
             rows.push(vec![button("Перенести", Action::MoveLesson { lesson_id })]);
             rows.push(vec![button(
                 "Отменить урок",
@@ -280,7 +305,7 @@ pub async fn cancel(
 }
 
 /// Будущие уроки ученика, под каждым кнопка «не смогу прийти», а если к уроку
-/// есть материалы, то и «материалы».
+/// есть материалы или ДЗ, то и кнопки их просмотра.
 pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Screen> {
     let lessons = db.student_lessons_from(student.id, now_utc(config)).await?;
     if lessons.is_empty() {
@@ -312,6 +337,12 @@ pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Sc
             row.push(button(
                 format!("📎 {day}"),
                 Action::ShowMaterials { lesson_id },
+            ));
+        }
+        if db.homework_count(lesson_id).await? > 0 {
+            row.push(button(
+                format!("📝 {day}"),
+                Action::ShowHomework { lesson_id },
             ));
         }
         rows.push(row);
@@ -370,10 +401,87 @@ pub(super) fn lesson_gone() -> Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Booking;
+    use crate::models::{MaterialKind, User, Who};
+    use crate::schedule::Interval;
+    use chrono::{NaiveDateTime, NaiveTime};
     use teloxide::types::InlineKeyboardButtonKind;
 
     fn day(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-lessons-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    fn config() -> Config {
+        Config {
+            id: 1,
+            digest_time: None,
+            timezone: chrono_tz::UTC,
+            reminders: Vec::new(),
+            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            database_url: String::new(),
+            webapp_url: None,
+            http_addr: "0.0.0.0:8080".parse().unwrap(),
+            webapp_dir: std::path::PathBuf::new(),
+        }
+    }
+
+    /// Бот, который никуда не дозвонится: сообщение не доставляется сразу.
+    fn bot() -> Bot {
+        Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap())
+    }
+
+    fn tomorrow(h: u32) -> NaiveDateTime {
+        config()
+            .now()
+            .naive_local()
+            .date()
+            .succ_opt()
+            .unwrap()
+            .and_hms_opt(h, 0, 0)
+            .unwrap()
+    }
+
+    async fn student(db: &Db, id: i64, name: &str) -> Student {
+        db.upsert_user(&User {
+            id,
+            username: None,
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(id, name, None).await.unwrap()
+    }
+
+    /// Урок ученика: его id.
+    async fn lesson_of(db: &Db, student: &Student, start: NaiveDateTime) -> i64 {
+        service::booking::commit(
+            &bot(),
+            &config(),
+            db,
+            Who::Student(student.id),
+            start,
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+            .id
     }
 
     /// Кнопки по рядам как пары (текст, callback data).
@@ -423,5 +531,104 @@ mod tests {
                 &[("Сегодня", "wk:20261102"), ("➕ Записать", "ad")],
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn lesson_card_shows_homework_and_works() {
+        let (db, path) = open("card").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        db.add_work(
+            id,
+            ivan.id,
+            MaterialKind::Text,
+            None,
+            Some("Решение"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("📝 Задание: 1"));
+        assert!(screen.text.contains("📥 Работы: 1"));
+        let buttons = rows(screen.keyboard.inline_keyboard);
+        assert!(buttons.contains(&vec![("📝 ДЗ".to_string(), format!("hw:{id}"))]));
+        assert!(buttons.contains(&vec![("Показать работы".to_string(), format!("hr:{id}"))]));
+
+        // У прошедшего урока ДЗ есть: оно делается после урока.
+        let start = now_utc(&config) - TimeDelta::days(1);
+        let past = Interval::new(start, start + TimeDelta::hours(1));
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[past])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let past_id = lessons[0].id;
+        let screen = lesson_screen(&config, &db, past_id).await.unwrap();
+        assert!(
+            rows(screen.keyboard.inline_keyboard)
+                .contains(&vec![("📝 ДЗ".to_string(), format!("hw:{past_id}"))])
+        );
+
+        // У отменённого ДЗ нет, а просмотр работ остаётся.
+        service::lessons::cancel(&bot(), &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        let buttons = rows(screen.keyboard.inline_keyboard);
+        assert!(!buttons.iter().flatten().any(|(text, _)| text == "📝 ДЗ"));
+        assert!(buttons.contains(&vec![("Показать работы".to_string(), format!("hr:{id}"))]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn my_screen_offers_homework() {
+        let (db, path) = open("my").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Без задания кнопки ДЗ нет.
+        let screen = my_screen(&config, &db, &ivan).await.unwrap();
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(_, data)| data == &format!("ho:{id}"))
+        );
+
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        let screen = my_screen(&config, &db, &ivan).await.unwrap();
+        let start = config.local(db.lesson(id).await.unwrap().unwrap().starts_at);
+        let day = format!("{} {}", text::day_button(start.date()), text::time(start));
+        assert!(
+            rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .any(|row| { row.contains(&(format!("📝 {day}"), format!("ho:{id}"))) })
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

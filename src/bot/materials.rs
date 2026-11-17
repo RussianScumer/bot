@@ -89,9 +89,9 @@ pub async fn show(
     )
 }
 
-/// Сообщение без команды. Если репетитор прикрепляет материалы, сохраняет его
-/// к уроку. Иначе в личном чате подсказывает, куда смотреть, чтобы сообщение
-/// не пропало молча.
+/// Сообщение без команды. Если репетитор прикрепляет материалы или задание,
+/// сохраняет его к уроку; если ученик сдаёт работу — сохраняет работу.
+/// Иначе в личном чате подсказывает, куда смотреть, чтобы сообщение не пропало молча.
 pub async fn on_message(bot: Bot, msg: Message, config: Arc<Config>, db: Db) -> ResponseResult<()> {
     let Some(from) = &msg.from else {
         return Ok(());
@@ -126,6 +126,24 @@ pub async fn on_message(bot: Bot, msg: Message, config: Arc<Config>, db: Db) -> 
             return Ok(());
         }
     };
+    // Ученик с живым черновиком сдачи присылает работы к уроку.
+    if let Role::Student(student) = &role {
+        let reply = super::homework::attach_submission(&config, &db, student, &msg)
+            .await
+            .unwrap_or_else(|err| {
+                log::error!("Не удалось сохранить работу: {err:#}");
+                Some(Screen::new(
+                    "Что-то пошло не так, попробуйте ещё раз",
+                    InlineKeyboardMarkup::default(),
+                ))
+            });
+        if let Some(reply) = reply {
+            bot.send_message(msg.chat.id, reply.text)
+                .reply_markup(reply.keyboard)
+                .await?;
+            return Ok(());
+        }
+    }
     bot.send_message(msg.chat.id, hint(&role)).await?;
     Ok(())
 }
@@ -139,14 +157,20 @@ fn hint(role: &Role) -> &'static str {
     }
 }
 
-/// Сохраняет сообщение репетитора как материал урока из черновика.
+/// Сохраняет сообщение репетитора из черновика: материал, ссылку или задание ДЗ.
 /// `None` — черновика нет, отвечать не нужно.
 async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen>> {
     let Some((lesson_id, kind)) = db.draft(config.id, now_utc(config)).await? else {
         return Ok(None);
     };
-    if kind == DraftKind::Link {
-        return stream::save(config, db, lesson_id, msg).await.map(Some);
+    match kind {
+        DraftKind::Link => return stream::save(config, db, lesson_id, msg).await.map(Some),
+        DraftKind::Homework => {
+            return super::homework::attach(config, db, lesson_id, msg).await;
+        }
+        // Черновик сдачи бывает только у ученика, не у репетитора.
+        DraftKind::Submission => return Ok(None),
+        DraftKind::Materials => {}
     }
     let Some(lesson) = db.lesson(lesson_id).await? else {
         db.end_draft(config.id).await?;
@@ -189,7 +213,7 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
 
 /// Тип, `file_id` и текст материала из сообщения; `None`, если сообщение не текст
 /// и не файл подходящего типа. Из фото берётся самый большой размер.
-fn material_of(msg: &Message) -> Option<(MaterialKind, Option<&str>, Option<&str>)> {
+pub(super) fn material_of(msg: &Message) -> Option<(MaterialKind, Option<&str>, Option<&str>)> {
     if let Some(text) = msg.text() {
         return Some((MaterialKind::Text, None, Some(text)));
     }

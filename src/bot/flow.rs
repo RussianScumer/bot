@@ -4,6 +4,7 @@
 //! поэтому кнопки старого сообщения работают и после перезапуска.
 
 use super::groups;
+use super::homework;
 use super::keyboards::{button, menu, none};
 use super::lessons;
 use super::materials;
@@ -75,9 +76,9 @@ pub async fn on_callback(
         }
     };
 
-    // Все права здесь: репетитор может всё, ученик только «не смогу прийти»
-    // и посмотреть материалы (что урок его, проверяют `cant_come` и `materials::show`),
-    // остальные ничего.
+    // Все права здесь: репетитор может всё, ученик — «не смогу прийти», материалы
+    // и ДЗ своих уроков (что урок его, проверяют `cant_come`, `materials::show`
+    // и `homework`), остальные ничего.
     match (role, action) {
         // Материалы приходят новыми сообщениями, а нажатое остаётся как было.
         (Role::Tutor, Action::ShowMaterials { lesson_id }) => {
@@ -90,6 +91,74 @@ pub async fn on_callback(
             let reply = materials::show(&bot, &db, user_id, Some(&student), lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
+        }
+        // Задание и работы тоже приходят новыми сообщениями.
+        (Role::Tutor, Action::ShowHomework { lesson_id }) => {
+            let reply = homework::show(&bot, &db, config.id, None, lesson_id).await;
+            answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
+            Ok(())
+        }
+        (Role::Tutor, Action::ShowWorks { lesson_id }) => {
+            let reply = homework::show_works(&bot, &db, config.id, None, lesson_id).await;
+            answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
+            Ok(())
+        }
+        // Ученик: файлы новыми сообщениями, нажатое становится меню ДЗ.
+        (Role::Student(student), Action::ShowHomework { lesson_id }) => {
+            let user_id = student.user_id;
+            let reply = homework::show(&bot, &db, user_id, Some(&student), lesson_id).await;
+            answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
+            let Some(message) = &q.message else {
+                return Ok(());
+            };
+            let screen = homework::student_menu(&config, &db, &student, lesson_id)
+                .await
+                .unwrap_or_else(|err| {
+                    log::error!("Не удалось обработать нажатие {action}: {err:#}");
+                    Screen::notice("Что-то пошло не так, попробуйте ещё раз", None)
+                });
+            edit(&bot, message.chat().id, message.id(), screen).await
+        }
+        (Role::Student(student), Action::ShowWorks { lesson_id }) => {
+            let user_id = student.user_id;
+            let reply = homework::show_works(&bot, &db, user_id, Some(&student), lesson_id).await;
+            answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
+            let Some(message) = &q.message else {
+                return Ok(());
+            };
+            let screen = homework::student_menu(&config, &db, &student, lesson_id)
+                .await
+                .unwrap_or_else(|err| {
+                    log::error!("Не удалось обработать нажатие {action}: {err:#}");
+                    Screen::notice("Что-то пошло не так, попробуйте ещё раз", None)
+                });
+            edit(&bot, message.chat().id, message.id(), screen).await
+        }
+        (Role::Student(student), Action::BeginSubmission { lesson_id }) => {
+            answer(&bot, &q, None).await;
+            let Some(message) = &q.message else {
+                return Ok(());
+            };
+            let screen = homework::submit_screen(&config, &db, &student, lesson_id)
+                .await
+                .unwrap_or_else(|err| {
+                    log::error!("Не удалось обработать нажатие {action}: {err:#}");
+                    Screen::notice("Что-то пошло не так, попробуйте ещё раз", None)
+                });
+            edit(&bot, message.chat().id, message.id(), screen).await
+        }
+        (Role::Student(student), Action::SubmissionDone { lesson_id }) => {
+            answer(&bot, &q, None).await;
+            let Some(message) = &q.message else {
+                return Ok(());
+            };
+            let screen = homework::submit_done(&bot, &config, &db, &student, lesson_id)
+                .await
+                .unwrap_or_else(|err| {
+                    log::error!("Не удалось обработать нажатие {action}: {err:#}");
+                    Screen::notice("Что-то пошло не так, попробуйте ещё раз", None)
+                });
+            edit(&bot, message.chat().id, message.id(), screen).await
         }
         (Role::Tutor, action) => {
             // Репетитор узнаётся без сети, так что Telegram отвечаем первым же запросом,
@@ -195,14 +264,19 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::ClearMaterials { lesson_id } => materials::clear(config, db, lesson_id).await,
         // Обрабатывается в `on_callback` без смены экрана.
         Action::ShowMaterials { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
-        // Временно: настоящие экраны ДЗ подключит задача 5.
-        Action::AttachHomework { lesson_id }
-        | Action::HomeworkDone { lesson_id }
-        | Action::ClearHomework { lesson_id }
-        | Action::ShowHomework { lesson_id }
-        | Action::BeginSubmission { lesson_id }
-        | Action::SubmissionDone { lesson_id }
-        | Action::ShowWorks { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        Action::AttachHomework { lesson_id } => {
+            homework::attach_screen(config, db, lesson_id, None).await
+        }
+        Action::HomeworkDone { lesson_id } => homework::done(bot, config, db, lesson_id).await,
+        Action::ClearHomework { lesson_id } => homework::clear(config, db, lesson_id).await,
+        // Обрабатываются в `on_callback` без смены экрана.
+        Action::ShowHomework { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        Action::ShowWorks { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        // Кнопки ученика: у репетитора их быть не должно.
+        Action::BeginSubmission { lesson_id } => {
+            lessons::lesson_screen(config, db, lesson_id).await
+        }
+        Action::SubmissionDone { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
         Action::StreamLink { lesson_id } => stream::link_screen(config, db, lesson_id, None).await,
         Action::ClearStreamLink { lesson_id } => stream::clear(config, db, lesson_id).await,
         Action::GroupMembers { group_id } => groups::members_screen(config, db, group_id).await,
