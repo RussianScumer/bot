@@ -195,6 +195,14 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::ClearMaterials { lesson_id } => materials::clear(config, db, lesson_id).await,
         // Обрабатывается в `on_callback` без смены экрана.
         Action::ShowMaterials { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        // Временно: настоящие экраны ДЗ подключит задача 5.
+        Action::AttachHomework { lesson_id }
+        | Action::HomeworkDone { lesson_id }
+        | Action::ClearHomework { lesson_id }
+        | Action::ShowHomework { lesson_id }
+        | Action::BeginSubmission { lesson_id }
+        | Action::SubmissionDone { lesson_id }
+        | Action::ShowWorks { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
         Action::StreamLink { lesson_id } => stream::link_screen(config, db, lesson_id, None).await,
         Action::ClearStreamLink { lesson_id } => stream::clear(config, db, lesson_id).await,
         Action::GroupMembers { group_id } => groups::members_screen(config, db, group_id).await,

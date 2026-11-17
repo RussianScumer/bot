@@ -116,6 +116,20 @@ pub enum Action {
     ClearMaterials { lesson_id: i64 },
     /// Материалы: прислать их сейчас нажавшему (репетитору или ученику урока).
     ShowMaterials { lesson_id: i64 },
+    /// ДЗ: следующие сообщения репетитора становятся заданием к уроку.
+    AttachHomework { lesson_id: i64 },
+    /// ДЗ: закончить черновик задания, разослать ученикам, вернуться к карточке урока.
+    HomeworkDone { lesson_id: i64 },
+    /// ДЗ: удалить задание урока.
+    ClearHomework { lesson_id: i64 },
+    /// ДЗ: прислать задание нажавшему (репетитору или ученику урока).
+    ShowHomework { lesson_id: i64 },
+    /// Сдача: следующие сообщения ученика становятся его работой к уроку.
+    BeginSubmission { lesson_id: i64 },
+    /// Сдача: закончить черновик, уведомить репетитора.
+    SubmissionDone { lesson_id: i64 },
+    /// Работы: прислать нажавшему (репетитору все, ученику его).
+    ShowWorks { lesson_id: i64 },
     /// Ссылка на трансляцию: следующее сообщение репетитора станет ссылкой ученика или группы урока.
     StreamLink { lesson_id: i64 },
     /// Ссылка на трансляцию: удалить ссылку ученика или группы урока.
@@ -276,6 +290,13 @@ impl fmt::Display for Action {
             Action::MaterialsDone { lesson_id } => write!(f, "mf:{lesson_id}"),
             Action::ClearMaterials { lesson_id } => write!(f, "mz:{lesson_id}"),
             Action::ShowMaterials { lesson_id } => write!(f, "mw:{lesson_id}"),
+            Action::AttachHomework { lesson_id } => write!(f, "hw:{lesson_id}"),
+            Action::HomeworkDone { lesson_id } => write!(f, "hf:{lesson_id}"),
+            Action::ClearHomework { lesson_id } => write!(f, "hz:{lesson_id}"),
+            Action::ShowHomework { lesson_id } => write!(f, "ho:{lesson_id}"),
+            Action::BeginSubmission { lesson_id } => write!(f, "hb:{lesson_id}"),
+            Action::SubmissionDone { lesson_id } => write!(f, "hd:{lesson_id}"),
+            Action::ShowWorks { lesson_id } => write!(f, "hr:{lesson_id}"),
             Action::StreamLink { lesson_id } => write!(f, "sl:{lesson_id}"),
             Action::ClearStreamLink { lesson_id } => write!(f, "sx:{lesson_id}"),
             Action::GroupMembers { group_id } => write!(f, "gm:{group_id}"),
@@ -384,6 +405,27 @@ impl FromStr for Action {
             ["mw", id] => Action::ShowMaterials {
                 lesson_id: number(id)?,
             },
+            ["hw", id] => Action::AttachHomework {
+                lesson_id: number(id)?,
+            },
+            ["hf", id] => Action::HomeworkDone {
+                lesson_id: number(id)?,
+            },
+            ["hz", id] => Action::ClearHomework {
+                lesson_id: number(id)?,
+            },
+            ["ho", id] => Action::ShowHomework {
+                lesson_id: number(id)?,
+            },
+            ["hb", id] => Action::BeginSubmission {
+                lesson_id: number(id)?,
+            },
+            ["hd", id] => Action::SubmissionDone {
+                lesson_id: number(id)?,
+            },
+            ["hr", id] => Action::ShowWorks {
+                lesson_id: number(id)?,
+            },
             ["sl", id] => Action::StreamLink {
                 lesson_id: number(id)?,
             },
@@ -408,9 +450,10 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 28] = [
+const PREFIXES: [&str; 35] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "sc", "sw",
-    "un", "wk", "nc", "am", "mf", "mz", "mw", "sl", "sx", "gm", "tg", "x",
+    "un", "wk", "nc", "am", "mf", "mz", "mw", "hw", "hf", "hz", "ho", "hb", "hd", "hr", "sl", "sx",
+    "gm", "tg", "x",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -570,6 +613,13 @@ mod tests {
             Action::ShowMaterials {
                 lesson_id: i64::MIN,
             },
+            Action::AttachHomework { lesson_id: 7 },
+            Action::HomeworkDone { lesson_id: 7 },
+            Action::ClearHomework { lesson_id: 7 },
+            Action::ShowHomework { lesson_id: 7 },
+            Action::BeginSubmission { lesson_id: 7 },
+            Action::SubmissionDone { lesson_id: 7 },
+            Action::ShowWorks { lesson_id: 7 },
             Action::GroupMembers { group_id: 12 },
             Action::ToggleMember {
                 group_id: 12,
@@ -631,6 +681,12 @@ mod tests {
                 group_id: i64::MIN,
                 student_id: i64::MIN,
             },
+            Action::ShowHomework {
+                lesson_id: i64::MIN,
+            },
+            Action::ShowWorks {
+                lesson_id: i64::MIN,
+            },
         ]
     }
 
@@ -678,6 +734,11 @@ mod tests {
                 lesson_id: 42,
                 start: dt("2026-11-03 17:00")
             })
+        );
+        assert_eq!(Action::AttachHomework { lesson_id: 7 }.to_string(), "hw:7");
+        assert_eq!(
+            "ho:7".parse::<Action>(),
+            Ok(Action::ShowHomework { lesson_id: 7 })
         );
     }
 
@@ -782,6 +843,8 @@ mod tests {
         );
         assert_eq!(rejected("sw:1"), ParseActionError::WrongFieldCount);
         assert_eq!(rejected("sc:1:2:3"), ParseActionError::WrongFieldCount);
+        assert_eq!(rejected("hw"), ParseActionError::WrongFieldCount);
+        assert_eq!(rejected("hd:1:2"), ParseActionError::WrongFieldCount);
     }
 
     #[test]
@@ -804,6 +867,7 @@ mod tests {
             rejected("rp:42:202611031700:-1"),
             ParseActionError::BadNumber
         );
+        assert_eq!(rejected("hr:abc"), ParseActionError::BadNumber);
     }
 
     #[test]
