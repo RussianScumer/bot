@@ -1188,6 +1188,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_keeps_drafts_and_widens_kind() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-homework-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема до таблиц ДЗ: у черновиков уже есть вид materials/link.
+        sqlx::migrate!("./migrations")
+            .run_to(20261030000000, &pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Иван')",
+            "INSERT INTO students (id, user_id, name) VALUES (3, 1, 'Иван')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status)
+             VALUES (7, 3, ?, ?, 'active')",
+        )
+        .bind(at(10, 11).start)
+        .bind(at(10, 11).end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for sql in [
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (1, 7, 'materials', ?)",
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (2, 7, 'link', ?)",
+        ] {
+            sqlx::query(sql)
+                .bind(at(20, 21).end)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        // Черновики пережили пересборку таблицы.
+        assert_eq!(
+            db.draft(1, at(10, 11).start).await.unwrap(),
+            Some((7, DraftKind::Materials))
+        );
+        assert_eq!(
+            db.draft(2, at(10, 11).start).await.unwrap(),
+            Some((7, DraftKind::Link))
+        );
+        // Новые виды проходят расширенный CHECK, неизвестный — нет.
+        for sql in [
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (3, 7, 'homework', ?)",
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (4, 7, 'submission', ?)",
+        ] {
+            sqlx::query(sql)
+                .bind(at(20, 21).end)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let bogus = sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (5, 7, 'bogus', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await;
+        assert!(bogus.is_err());
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        // Сироты в новых таблицах запрещены.
+        let orphan = sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, text, created_at) VALUES (999, 'text', 'x', ?)",
+        )
+        .bind(at(9, 10).start)
+        .execute(&db.pool)
+        .await;
+        assert!(orphan.is_err());
+        for sql in [
+            "INSERT INTO homework_works (lesson_id, student_id, kind, text, created_at)
+             VALUES (999, 3, 'text', 'x', ?)",
+            "INSERT INTO homework_works (lesson_id, student_id, kind, text, created_at)
+             VALUES (7, 999, 'text', 'x', ?)",
+        ] {
+            let orphan = sqlx::query(sql)
+                .bind(at(9, 10).start)
+                .execute(&db.pool)
+                .await;
+            assert!(orphan.is_err());
+        }
+        // Индексы на месте.
+        for name in ["homework_lesson", "homework_works_lesson_student"] {
+            let idx: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+            )
+            .bind(name)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(idx, 1);
+        }
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn groups_upsert_and_membership() {
         let path = std::env::temp_dir().join(format!("bot-test-groups-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
