@@ -38,6 +38,18 @@ pub fn api() -> Router<AppState> {
             "/lessons/{id}/materials/start",
             post(lessons::start_materials),
         )
+        .route(
+            "/lessons/{id}/homework/start",
+            post(lessons::start_homework),
+        )
+        .route("/lessons/{id}/homework/send", post(my::send_homework))
+        .route(
+            "/lessons/{id}/homework/clear",
+            post(lessons::clear_homework),
+        )
+        .route("/lessons/{id}/homework/submit", post(my::submit_homework))
+        .route("/lessons/{id}/homework/finish", post(my::finish_homework))
+        .route("/lessons/{id}/homework/works/send", post(my::send_works))
         .route("/students", get(people::students).post(people::add_student))
         .route("/students/{id}", delete(people::remove_student))
         .route("/invites", post(people::create_invite))

@@ -1,4 +1,4 @@
-//! Репетитор: неделя, карточка урока, перенос, отмена и материалы.
+//! Репетитор: неделя, карточка урока, перенос, отмена, материалы и ДЗ.
 use crate::{
     schedule::{Move, week_start},
     service::{self, Refusal},
@@ -42,6 +42,31 @@ pub async fn start_materials(
     Ok(StatusCode::NO_CONTENT)
 }
 
+pub async fn start_homework(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    service::homework::start_homework(&state.config, &state.db, id).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Удаляет задание неотменённого урока; прошедший урок разрешён.
+pub async fn clear_homework(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    let Some(lesson) = state.db.lesson(id).await? else {
+        return Err(Refusal::NotFound("Урок не найден").into());
+    };
+    if let Some(reason) = service::homework::homework_locked(&state.config, &lesson) {
+        return Err(Refusal::Locked(reason).into());
+    }
+    state.db.clear_homework(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn week(
     State(state): State<AppState>,
     _tutor: Tutor,
@@ -50,7 +75,7 @@ pub async fn week(
     let today = state.config.now().date_naive();
     let monday = week_start(near_date(today, query.start.unwrap_or(today))?);
     let lessons = service::week_lessons(&state.config, &state.db, monday).await?;
-    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons).await?;
+    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons, None).await?;
     Ok(Json(Week {
         monday,
         today,
@@ -70,7 +95,7 @@ pub async fn lesson(
         Some(group_id) => service::member_names(&state.db, group_id).await?,
         None => Vec::new(),
     };
-    let lesson = LessonDto::load(&state.config, &state.db, &lesson).await?;
+    let lesson = LessonDto::load(&state.config, &state.db, &lesson, None).await?;
     Ok(Json(Card { lesson, members }))
 }
 
@@ -298,8 +323,10 @@ pub async fn cancel(
 #[cfg(test)]
 mod tests {
     use crate::{
-        models::Who,
+        db::{Booking, UtcInterval},
+        models::{DraftKind, MaterialKind, Who},
         schedule::week_start,
+        service::now_utc,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
             testing::{self, CHANGED, TUTOR_ID, book, iso, lesson_ids, student, tomorrow},
@@ -364,6 +391,8 @@ mod tests {
                 "group_id": null,
                 "stream_url": null,
                 "materials": 0,
+                "homework": 0,
+                "works": 0,
                 "locked": null,
             })
         );
@@ -457,6 +486,8 @@ mod tests {
                 "group_id": null,
                 "stream_url": null,
                 "materials": 0,
+                "homework": 0,
+                "works": 0,
                 "locked": null,
             })
         );
@@ -976,6 +1007,153 @@ mod tests {
         state.db.cancel_lesson(id).await.unwrap();
         assert_eq!(
             start(id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::CONFLICT, err("Урок отменён"))
+        );
+    }
+
+    #[tokio::test]
+    async fn homework_start() {
+        let app = testing::app("lessons-homework-start").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let router = &app.router;
+        let start = |id: String, user: Option<i64>| async move {
+            testing::call(
+                router,
+                Method::POST,
+                &format!("/api/lessons/{id}/homework/start"),
+                user,
+                None,
+            )
+            .await
+        };
+
+        assert_eq!(
+            start(id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            state.db.draft(TUTOR_ID, chrono::Utc::now()).await.unwrap(),
+            Some((id, DraftKind::Homework))
+        );
+        assert_eq!(
+            start((id + 100).to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(
+            start("abc".into(), Some(TUTOR_ID)).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            start(id.to_string(), Some(42)).await,
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+        assert_eq!(
+            start(id.to_string(), None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+
+        // Прошедший урок разрешён: ДЗ делается после урока.
+        let now = chrono::Utc::now();
+        let past = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[past])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        assert_eq!(
+            start(lessons[0].id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+
+        state.db.cancel_lesson(id).await.unwrap();
+        assert_eq!(
+            start(id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::CONFLICT, err("Урок отменён"))
+        );
+    }
+
+    #[tokio::test]
+    async fn homework_clear() {
+        let app = testing::app("lessons-homework-clear").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        state
+            .db
+            .add_homework(
+                id,
+                MaterialKind::Text,
+                None,
+                Some("Читать гл. 1"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let router = &app.router;
+        let clear = |id: String, user: Option<i64>| async move {
+            testing::call(
+                router,
+                Method::POST,
+                &format!("/api/lessons/{id}/homework/clear"),
+                user,
+                None,
+            )
+            .await
+        };
+
+        assert_eq!(
+            clear(id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(state.db.homework_count(id).await.unwrap(), 0);
+        assert_eq!(
+            clear((id + 100).to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(
+            clear("abc".into(), Some(TUTOR_ID)).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            clear(id.to_string(), Some(42)).await,
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+        assert_eq!(
+            clear(id.to_string(), None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+
+        // Прошедший урок разрешён: задание можно убрать и после урока.
+        let now = chrono::Utc::now();
+        let past = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[past])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let late = lessons[0].id;
+        state
+            .db
+            .add_homework(late, MaterialKind::Text, None, Some("После урока"), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            clear(late.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(state.db.homework_count(late).await.unwrap(), 0);
+
+        state.db.cancel_lesson(id).await.unwrap();
+        assert_eq!(
+            clear(id.to_string(), Some(TUTOR_ID)).await,
             (StatusCode::CONFLICT, err("Урок отменён"))
         );
     }

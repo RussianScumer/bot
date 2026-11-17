@@ -1,4 +1,4 @@
-//! Ученик: свои уроки, «не смогу прийти» и материалы.
+//! Ученик: свои уроки, «не смогу прийти», материалы и ДЗ.
 use crate::{
     bot::role::Role,
     service::{self, now_utc},
@@ -10,7 +10,7 @@ use crate::{
         extract::ApiPath,
     },
 };
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -31,7 +31,7 @@ pub async fn lessons(
         .db
         .student_lessons_from(student.id, now_utc(&state.config))
         .await?;
-    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons).await?;
+    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons, Some(&student)).await?;
     Ok(Json(MyLessons { lessons }))
 }
 
@@ -66,10 +66,74 @@ pub async fn send_materials(
     }))
 }
 
+pub async fn send_homework(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(lesson_id): ApiPath<i64>,
+) -> Result<Json<Message>, ApiError> {
+    let student = match &caller.role {
+        Role::Tutor => None,
+        Role::Student(student) => Some(student),
+        Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
+    };
+    let reply =
+        service::homework::send_homework(&state.bot, &state.db, caller.user.id, student, lesson_id)
+            .await??;
+    Ok(Json(Message {
+        message: reply.message,
+    }))
+}
+
+pub async fn submit_homework(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+    ApiPath(lesson_id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    service::homework::start_submission(&state.config, &state.db, &student, lesson_id).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn finish_homework(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+    ApiPath(lesson_id): ApiPath<i64>,
+) -> Result<Json<Message>, ApiError> {
+    let reply = service::homework::finish_submission(
+        &state.bot,
+        &state.config,
+        &state.db,
+        &student,
+        lesson_id,
+    )
+    .await??;
+    Ok(Json(Message {
+        message: reply.message,
+    }))
+}
+
+pub async fn send_works(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath(lesson_id): ApiPath<i64>,
+) -> Result<Json<Message>, ApiError> {
+    let student = match &caller.role {
+        Role::Tutor => None,
+        Role::Student(student) => Some(student),
+        Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
+    };
+    let reply =
+        service::homework::send_works(&state.bot, &state.db, caller.user.id, student, lesson_id)
+            .await??;
+    Ok(Json(Message {
+        message: reply.message,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
-        models::{MaterialKind, Who},
+        db::{Booking, UtcInterval},
+        models::{DraftKind, MaterialKind, Who},
         service::now_utc,
         web::{
             auth::{NO_AUTH, STRANGER, STUDENT_ONLY},
@@ -77,7 +141,8 @@ mod tests {
         },
     };
     use axum::http::{Method, StatusCode};
-    use serde_json::json;
+    use chrono::TimeDelta;
+    use serde_json::{Value, json};
 
     #[tokio::test]
     async fn my_lists_own_and_group_lessons() {
@@ -124,6 +189,8 @@ mod tests {
                 "group_id": null,
                 "stream_url": null,
                 "materials": 1,
+                "homework": 0,
+                "works": 0,
                 "locked": null,
             })
         );
@@ -249,5 +316,273 @@ mod tests {
             post("/api/lessons/x/materials/send".into(), Some(TUTOR_ID)).await,
             (StatusCode::BAD_REQUEST, json!({"error": "Неверный запрос"}))
         );
+    }
+
+    #[tokio::test]
+    async fn homework_send() {
+        let app = testing::app("my-homework-send").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let own = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let foreign = book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+        let router = &app.router;
+        let post = |uri: String, id| async move {
+            testing::call(router, Method::POST, &uri, id, None).await
+        };
+        let send = |id: i64| format!("/api/lessons/{id}/homework/send");
+
+        assert_eq!(
+            post(send(own), Some(42)).await,
+            (StatusCode::NOT_FOUND, json!({"error": "Задания нет"}))
+        );
+        for id in [own, foreign] {
+            state
+                .db
+                .add_homework(
+                    id,
+                    MaterialKind::Text,
+                    None,
+                    Some("Читать гл. 1"),
+                    now_utc(config),
+                )
+                .await
+                .unwrap();
+        }
+        let sent = (
+            StatusCode::OK,
+            json!({"message": "Не всё задание удалось отправить"}),
+        );
+        let not_found = (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}));
+        assert_eq!(post(send(own), Some(42)).await, sent);
+        assert_eq!(post(send(foreign), Some(42)).await, not_found);
+        assert_eq!(post(send(foreign), Some(TUTOR_ID)).await, sent);
+        assert_eq!(post(send(own + 1000), Some(TUTOR_ID)).await, not_found);
+        assert_eq!(
+            post(send(own), Some(777)).await,
+            (StatusCode::FORBIDDEN, json!({"error": STRANGER}))
+        );
+        assert_eq!(
+            post("/api/lessons/x/homework/send".into(), Some(TUTOR_ID)).await,
+            (StatusCode::BAD_REQUEST, json!({"error": "Неверный запрос"}))
+        );
+
+        // Прошедший урок разрешён: задание можно получить и после урока.
+        let now = chrono::Utc::now();
+        let past = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[past])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let late = lessons[0].id;
+        state
+            .db
+            .add_homework(late, MaterialKind::Text, None, Some("После урока"), now)
+            .await
+            .unwrap();
+        assert_eq!(post(send(late), Some(42)).await, sent);
+    }
+
+    #[tokio::test]
+    async fn homework_submit_finish() {
+        let app = testing::app("my-homework-submit").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let own = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let foreign = book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+        let router = &app.router;
+        let post = |uri: String, id| async move {
+            testing::call(router, Method::POST, &uri, id, None).await
+        };
+        let submit = |id: i64| format!("/api/lessons/{id}/homework/submit");
+        let finish = |id: i64| format!("/api/lessons/{id}/homework/finish");
+        let not_found = (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}));
+
+        assert_eq!(
+            post(submit(own), Some(42)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            state.db.draft(42, chrono::Utc::now()).await.unwrap(),
+            Some((own, DraftKind::Submission))
+        );
+        assert_eq!(post(submit(foreign), Some(42)).await, not_found);
+        assert_eq!(post(submit(own + 1000), Some(42)).await, not_found);
+        assert_eq!(
+            post(submit(own), Some(TUTOR_ID)).await,
+            (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}))
+        );
+        assert_eq!(
+            post(submit(own), None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+        assert_eq!(
+            post("/api/lessons/abc/homework/submit".into(), Some(42)).await,
+            (StatusCode::BAD_REQUEST, json!({"error": "Неверный запрос"}))
+        );
+
+        // «Готово» без работ: черновик стёрт, репетитору ничего не уходит.
+        assert_eq!(
+            post(finish(own), Some(42)).await,
+            (
+                StatusCode::OK,
+                json!({"message": "Вы ничего не прикрепили"})
+            )
+        );
+        assert_eq!(state.db.draft(42, chrono::Utc::now()).await.unwrap(), None);
+
+        assert_eq!(
+            post(submit(own), Some(42)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        state
+            .db
+            .add_work(
+                own,
+                ivan.id,
+                MaterialKind::Text,
+                None,
+                Some("Решение"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            post(finish(own), Some(42)).await,
+            (
+                StatusCode::OK,
+                json!({"message": "Работы отправлены репетитору"})
+            )
+        );
+        assert_eq!(state.db.draft(42, chrono::Utc::now()).await.unwrap(), None);
+
+        state.db.cancel_lesson(own).await.unwrap();
+        let cancelled = (StatusCode::CONFLICT, json!({"error": "Урок отменён"}));
+        assert_eq!(post(submit(own), Some(42)).await, cancelled);
+        assert_eq!(post(finish(own), Some(42)).await, cancelled);
+    }
+
+    #[tokio::test]
+    async fn homework_works_send() {
+        let app = testing::app("my-homework-works").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let own = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let foreign = book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+        let router = &app.router;
+        let post = |uri: String, id| async move {
+            testing::call(router, Method::POST, &uri, id, None).await
+        };
+        let send = |id: i64| format!("/api/lessons/{id}/homework/works/send");
+
+        let empty = (StatusCode::NOT_FOUND, json!({"error": "Работ нет"}));
+        assert_eq!(post(send(own), Some(42)).await, empty);
+        assert_eq!(post(send(own), Some(TUTOR_ID)).await, empty);
+        state
+            .db
+            .add_work(
+                own,
+                ivan.id,
+                MaterialKind::Text,
+                None,
+                Some("Решение"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let sent = (
+            StatusCode::OK,
+            json!({"message": "Не все работы удалось отправить"}),
+        );
+        assert_eq!(post(send(own), Some(42)).await, sent);
+        assert_eq!(post(send(own), Some(TUTOR_ID)).await, sent);
+        assert_eq!(
+            post(send(foreign), Some(42)).await,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
+        );
+        assert_eq!(
+            post(send(own), Some(777)).await,
+            (StatusCode::FORBIDDEN, json!({"error": STRANGER}))
+        );
+        assert_eq!(
+            post("/api/lessons/x/homework/works/send".into(), Some(TUTOR_ID)).await,
+            (StatusCode::BAD_REQUEST, json!({"error": "Неверный запрос"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn homework_group_and_counters() {
+        let app = testing::app("my-homework-group").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let id = book(state, Who::Group(group.id), tomorrow(config, 12)).await;
+        for text in ["Читать гл. 1", "Читать гл. 2"] {
+            state
+                .db
+                .add_homework(id, MaterialKind::Text, None, Some(text), now_utc(config))
+                .await
+                .unwrap();
+        }
+        for (pupil, text) in [(&ivan, "Решение Ивана"), (&petr, "Решение Петра")]
+        {
+            state
+                .db
+                .add_work(
+                    id,
+                    pupil.id,
+                    MaterialKind::Text,
+                    None,
+                    Some(text),
+                    now_utc(config),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Ученику — счётчик его работ, репетитору — всех.
+        let (status, body) =
+            testing::call(&app.router, Method::GET, "/api/my", Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let lessons = body["lessons"].as_array().unwrap();
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0]["id"], id);
+        assert_eq!(lessons[0]["homework"], 2);
+        assert_eq!(lessons[0]["works"], 1);
+        let (status, body) = testing::call(
+            &app.router,
+            Method::GET,
+            &format!("/api/lessons/{id}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["homework"], 2);
+        assert_eq!(body["lesson"]["works"], 2);
+
+        // Ученику уходят только его работы, репетитору — все.
+        let router = &app.router;
+        let post = |uri: String, user| async move {
+            testing::call(router, Method::POST, &uri, user, None).await
+        };
+        let uri = format!("/api/lessons/{id}/homework/works/send");
+        let sent = (
+            StatusCode::OK,
+            json!({"message": "Не все работы удалось отправить"}),
+        );
+        assert_eq!(post(uri.clone(), Some(42)).await, sent);
+        assert_eq!(post(uri, Some(TUTOR_ID)).await, sent);
+        assert_eq!(state.db.student_work_count(id, ivan.id).await.unwrap(), 1);
+        assert_eq!(state.db.student_work_count(id, petr.id).await.unwrap(), 1);
     }
 }

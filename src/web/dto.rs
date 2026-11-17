@@ -20,11 +20,20 @@ pub struct LessonDto {
     pub group_id: Option<i64>,
     pub stream_url: Option<String>,
     pub materials: i64,
+    pub homework: i64,
+    /// Работы: репетитору всего, ученику его собственных.
+    pub works: i64,
     pub locked: Option<&'static str>,
 }
 
 impl LessonDto {
-    pub fn new(config: &Config, lesson: &LessonDetails, materials: i64) -> Self {
+    pub fn new(
+        config: &Config,
+        lesson: &LessonDetails,
+        materials: i64,
+        homework: i64,
+        works: i64,
+    ) -> Self {
         LessonDto {
             id: lesson.id,
             start: config.local(lesson.starts_at),
@@ -39,13 +48,25 @@ impl LessonDto {
             group_id: lesson.group_id,
             stream_url: lesson.stream_url.clone(),
             materials,
+            homework,
+            works,
             locked: locked(config, lesson),
         }
     }
 
-    pub async fn load(config: &Config, db: &Db, lesson: &LessonDetails) -> anyhow::Result<Self> {
+    pub async fn load(
+        config: &Config,
+        db: &Db,
+        lesson: &LessonDetails,
+        student: Option<&Student>,
+    ) -> anyhow::Result<Self> {
         let materials = db.material_count(lesson.id).await?;
-        Ok(Self::new(config, lesson, materials))
+        let homework = db.homework_count(lesson.id).await?;
+        let works = match student {
+            Some(s) => db.student_work_count(lesson.id, s.id).await?,
+            None => db.work_count(lesson.id).await?,
+        };
+        Ok(Self::new(config, lesson, materials, homework, works))
     }
 
     /// Порядок уроков сохраняется.
@@ -53,10 +74,11 @@ impl LessonDto {
         config: &Config,
         db: &Db,
         lessons: &[LessonDetails],
+        student: Option<&Student>,
     ) -> anyhow::Result<Vec<Self>> {
         let mut out = Vec::with_capacity(lessons.len());
         for lesson in lessons {
-            out.push(Self::load(config, db, lesson).await?);
+            out.push(Self::load(config, db, lesson, student).await?);
         }
         Ok(out)
     }
@@ -158,7 +180,7 @@ mod tests {
             title: "Иван".into(),
             stream_url: Some("https://meet.example/x".into()),
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &lesson, 2)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(&config, &lesson, 2, 0, 0)).unwrap();
         assert_eq!(
             value,
             json!({
@@ -172,6 +194,8 @@ mod tests {
                 "group_id": null,
                 "stream_url": "https://meet.example/x",
                 "materials": 2,
+                "homework": 0,
+                "works": 0,
                 "locked": null,
             })
         );
@@ -180,7 +204,7 @@ mod tests {
             status: LessonStatus::Cancelled,
             ..lesson.clone()
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &cancelled, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(&config, &cancelled, 0, 0, 0)).unwrap();
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["locked"], "Урок отменён");
 
@@ -189,7 +213,7 @@ mod tests {
             ends_at: start - TimeDelta::days(5) + TimeDelta::hours(1),
             ..lesson
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &past, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(&config, &past, 0, 0, 0)).unwrap();
         assert_eq!(value["locked"], "Урок уже прошёл");
     }
 
