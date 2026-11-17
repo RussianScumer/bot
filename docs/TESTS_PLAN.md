@@ -126,11 +126,18 @@ CREATE TABLE test_uploads (
 CREATE INDEX test_uploads_assignment ON test_uploads (assignment_id);
 ```
 
-File storage: files are saved to disk under an uploads directory (config
-variable, default `uploads/`), with random stored names; served only to the
-tutor or the owning student. Limit ~20 MB per file; allowed types: images,
-pdf, doc/docx, xls/xlsx, ppt/pptx, zip, txt, rtf. The SurveyJS `file` question
-value stores the returned upload id/URL; the submission keeps it in `answers`.
+File storage: files are saved to disk under `UPLOADS_DIR` — the SAME config
+variable as in `WEB_BROWSER_PLAN.md` (task 5), default `uploads/` locally and
+`/data/uploads` in the Docker image (the persistent `/data` volume). Random
+stored names; served only to the tutor or the owning student. Limit ~20 MB
+per file; allowed types: images, pdf, doc/docx, xls/xlsx, ppt/pptx, zip, txt,
+rtf. The SurveyJS `file` question value stores the returned upload id/URL;
+the submission keeps it in `answers`.
+
+Disk storage (random names, size cap, streaming delivery with permission
+checks) must be ONE shared helper module used by both test uploads and the
+browser-plan materials/homework uploads — whichever plan is implemented
+first builds it, the other reuses it.
 
 ## Backend API
 
@@ -232,6 +239,26 @@ and Telegram theme variables as in existing views.
 5. initData lives 24 h — re-run `dev:auth` when the session expires.
 6. Dev students have fake Telegram ids, so bot notifications to them fail
    silently (logged) — the whole webapp flow remains fully testable.
+
+## Relation to WEB_BROWSER_PLAN.md
+
+The two plans are complementary and must stay consistent:
+
+- Browser login (cookie sessions) is handled inside `authenticate()`; the
+  `Tutor`/`StudentCaller` extractors stay unchanged, so all test endpoints
+  work from a plain browser with no extra work. The `tma` header keeps
+  precedence, so the dev-mode initData flow is unaffected.
+- Test notification deep links (`#/test/{id}`) survive the browser plan's
+  `app.*` → `site.*` redirect because the hash path is preserved.
+- Shared infrastructure: `UPLOADS_DIR` config and the disk-storage helper
+  (see above). Delivery endpoints stay separate (`/api/uploads/{id}` for
+  test files, `/api/files/{id}` for materials/homework) but follow the same
+  permission-check pattern.
+- Both plans touch `router.ts` (role guard), `stores/session.ts`, `App.vue`,
+  `api.ts`, `types.ts`. If the browser plan lands first, the student guard
+  allowlist (`my`, `my-tests`, `test-take`) must also keep the `login` route
+  reachable without a session; if tests land first, the browser plan extends
+  the same guard. No design conflict, only implementation ordering.
 
 ## Tasks (implementation order)
 

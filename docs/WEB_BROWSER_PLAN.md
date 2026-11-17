@@ -120,6 +120,9 @@ Status: plan agreed with the user, implementation not started.
   hash path (the widget does not work on `app.*`).
 - Logout button for browser sessions.
 - Inside Telegram nothing changes.
+- The router guard is also extended by `TESTS_PLAN.md` (student routes
+  `my-tests`, `test-take`): keep those allowed for students, and keep the
+  `login` route reachable without a session.
 
 ### Task 5. Files: upload, storage, delivery
 
@@ -127,7 +130,10 @@ Status: plan agreed with the user, implementation not started.
   CHECK to "`file_id` OR `path`" (Telegram files keep `file_id`, browser
   uploads get `path`).
 - Config: `UPLOADS_DIR` (`/data/uploads` in the image; the `/data` volume is
-  already persistent). Random file names, ~20 MB cap, kind from MIME.
+  already persistent). Random file names, ~20 MB cap, kind from MIME. This
+  config and the disk-storage helper are SHARED with test answer uploads
+  (`TESTS_PLAN.md`, `test_uploads`): one module, whichever plan lands first
+  builds it.
 - New endpoints (all reuse the `material_drafts` flow: start → add → done):
   - `POST /api/lessons/{id}/materials/upload` + text add (tutor, `Materials`
     draft);
