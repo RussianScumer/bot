@@ -1,7 +1,7 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
     DraftKind, Group, Invite, Lesson, LessonDetails, Material, MaterialKind, Student,
-    UpcomingLesson, User, Who,
+    UpcomingLesson, User, Who, Work,
 };
 use crate::schedule::Interval;
 use anyhow::{Context, Result};
@@ -646,6 +646,129 @@ impl Db {
             .bind(lesson_id)
             .fetch_one(&self.pool)
             .await?;
+        Ok(count)
+    }
+
+    /// Прикрепляет задание к уроку. Возвращает, сколько заданий у урока теперь.
+    pub async fn add_homework(
+        &self,
+        lesson_id: i64,
+        kind: MaterialKind,
+        file_id: Option<&str>,
+        text: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(kind)
+        .bind(file_id)
+        .bind(text)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        self.homework_count(lesson_id).await
+    }
+
+    /// Все задания урока в порядке добавления.
+    pub async fn homework(&self, lesson_id: i64) -> Result<Vec<Material>> {
+        let homework = sqlx::query_as::<_, Material>(
+            "SELECT id, kind, file_id, text FROM homework WHERE lesson_id = ? ORDER BY id",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(homework)
+    }
+
+    pub async fn homework_count(&self, lesson_id: i64) -> Result<i64> {
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM homework WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Удаляет все задания урока. Возвращает, сколько удалено.
+    pub async fn clear_homework(&self, lesson_id: i64) -> Result<u64> {
+        let result = sqlx::query("DELETE FROM homework WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Прикрепляет работу ученика. Возвращает, сколько работ этого ученика у урока теперь.
+    pub async fn add_work(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+        kind: MaterialKind,
+        file_id: Option<&str>,
+        text: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        sqlx::query(
+            "INSERT INTO homework_works (lesson_id, student_id, kind, file_id, text, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(kind)
+        .bind(file_id)
+        .bind(text)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        self.student_work_count(lesson_id, student_id).await
+    }
+
+    /// Все работы урока с именем ученика: по имени ученика, затем в порядке добавления.
+    pub async fn works(&self, lesson_id: i64) -> Result<Vec<Work>> {
+        let works = sqlx::query_as::<_, Work>(
+            "SELECT w.id, w.kind, w.file_id, w.text, s.name AS student_name
+             FROM homework_works w JOIN students s ON s.id = w.student_id
+             WHERE w.lesson_id = ? ORDER BY s.name, w.id",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(works)
+    }
+
+    /// Работы одного ученика к уроку в порядке добавления.
+    pub async fn student_works(&self, lesson_id: i64, student_id: i64) -> Result<Vec<Material>> {
+        let works = sqlx::query_as::<_, Material>(
+            "SELECT id, kind, file_id, text FROM homework_works
+             WHERE lesson_id = ? AND student_id = ? ORDER BY id",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(works)
+    }
+
+    /// Всего работ у урока (все ученики).
+    pub async fn work_count(&self, lesson_id: i64) -> Result<i64> {
+        let count = sqlx::query_scalar("SELECT COUNT(*) FROM homework_works WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Работ одного ученика у урока.
+    pub async fn student_work_count(&self, lesson_id: i64, student_id: i64) -> Result<i64> {
+        let count = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework_works WHERE lesson_id = ? AND student_id = ?",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_one(&self.pool)
+        .await?;
         Ok(count)
     }
 
@@ -2157,6 +2280,186 @@ mod tests {
 
         assert_eq!(db.clear_materials(first).await.unwrap(), 3);
         assert_eq!(db.material_count(first).await.unwrap(), 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_and_works_crud() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let path =
+            std::env::temp_dir().join(format!("bot-test-homework-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(2, None, "Пётр")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let petr = db.add_student(2, "Пётр", None).await.unwrap();
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        // Задание: текст и документ, счётчик растёт с каждым добавлением.
+        let count = db
+            .add_homework(
+                lesson_id,
+                MaterialKind::Text,
+                None,
+                Some("Повторить дроби"),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        let count = db
+            .add_homework(
+                lesson_id,
+                MaterialKind::Document,
+                Some("FILE"),
+                Some("ДЗ"),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        let homework = db.homework(lesson_id).await.unwrap();
+        assert_eq!(homework.len(), 2);
+        assert!(homework[0].id < homework[1].id);
+        assert_eq!(homework[0].kind, MaterialKind::Text);
+        assert_eq!(homework[0].text.as_deref(), Some("Повторить дроби"));
+        assert_eq!(homework[1].kind, MaterialKind::Document);
+        assert_eq!(homework[1].file_id.as_deref(), Some("FILE"));
+        // Файл без file_id и текст с file_id не сохраняются.
+        assert!(
+            db.add_homework(lesson_id, MaterialKind::Photo, None, None, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.add_homework(lesson_id, MaterialKind::Text, Some("F"), Some("x"), now)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.homework_count(lesson_id).await.unwrap(), 2);
+
+        // Работы: у каждого ученика свой счётчик, у урока общий.
+        assert_eq!(
+            db.add_work(
+                lesson_id,
+                ivan.id,
+                MaterialKind::Text,
+                None,
+                Some("Решение"),
+                now
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.add_work(
+                lesson_id,
+                ivan.id,
+                MaterialKind::Document,
+                Some("WORK"),
+                None,
+                now
+            )
+            .await
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.add_work(
+                lesson_id,
+                petr.id,
+                MaterialKind::Photo,
+                Some("PHOTO"),
+                None,
+                now
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(db.work_count(lesson_id).await.unwrap(), 3);
+        assert_eq!(db.student_work_count(lesson_id, ivan.id).await.unwrap(), 2);
+        assert_eq!(db.student_work_count(lesson_id, petr.id).await.unwrap(), 1);
+
+        let ivan_works = db.student_works(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(ivan_works.len(), 2);
+        assert!(ivan_works[0].id < ivan_works[1].id);
+        assert_eq!(ivan_works[0].kind, MaterialKind::Text);
+        assert_eq!(ivan_works[1].file_id.as_deref(), Some("WORK"));
+
+        // Все работы: сначала по имени ученика, внутри ученика — по порядку добавления.
+        let works = db.works(lesson_id).await.unwrap();
+        let names: Vec<_> = works.iter().map(|w| w.student_name.as_str()).collect();
+        assert_eq!(names, ["Иван", "Иван", "Пётр"]);
+        assert!(works[0].id < works[1].id);
+        assert_eq!(works[2].file_id.as_deref(), Some("PHOTO"));
+        assert_eq!(
+            Material::from(&works[0]),
+            Material {
+                id: works[0].id,
+                kind: MaterialKind::Text,
+                file_id: None,
+                text: Some("Решение".to_string()),
+            }
+        );
+
+        // Черновики задания и сдачи живут и стираются как черновики материалов.
+        db.start_draft(
+            1,
+            lesson_id,
+            DraftKind::Homework,
+            now + TimeDelta::minutes(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.draft(1, now).await.unwrap(),
+            Some((lesson_id, DraftKind::Homework))
+        );
+        db.start_draft(
+            2,
+            lesson_id,
+            DraftKind::Submission,
+            now + TimeDelta::minutes(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.draft(2, now).await.unwrap(),
+            Some((lesson_id, DraftKind::Submission))
+        );
+        db.end_draft(1).await.unwrap();
+        db.end_draft(2).await.unwrap();
+        assert_eq!(db.draft(1, now).await.unwrap(), None);
+        assert_eq!(db.draft(2, now).await.unwrap(), None);
+
+        // Очистка задания не трогает работы.
+        assert_eq!(db.clear_homework(lesson_id).await.unwrap(), 2);
+        assert_eq!(db.homework_count(lesson_id).await.unwrap(), 0);
+        assert!(db.homework(lesson_id).await.unwrap().is_empty());
+        assert_eq!(db.work_count(lesson_id).await.unwrap(), 3);
+
+        // Работа несуществующего ученика запрещена внешним ключом.
+        assert!(
+            db.add_work(lesson_id, 999, MaterialKind::Text, None, Some("x"), now)
+                .await
+                .is_err()
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

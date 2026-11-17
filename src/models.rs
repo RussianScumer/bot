@@ -123,10 +123,33 @@ pub struct Material {
     pub text: Option<String>,
 }
 
-/// Чем станет следующее сообщение репетитора: материалом урока или ссылкой на трансляцию.
+/// Работа ученика к уроку: материал плюс имя ученика (JOIN students).
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct Work {
+    pub id: i64,
+    pub kind: MaterialKind,
+    pub file_id: Option<String>,
+    pub text: Option<String>,
+    pub student_name: String,
+}
+
+impl From<&Work> for Material {
+    fn from(work: &Work) -> Material {
+        Material {
+            id: work.id,
+            kind: work.kind,
+            file_id: work.file_id.clone(),
+            text: work.text.clone(),
+        }
+    }
+}
+
+/// Чем станет следующее сообщение: материал, ссылка, задание ДЗ или работа ученика.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]
 pub enum DraftKind {
     Materials,
     Link,
+    Homework,
+    Submission,
 }
