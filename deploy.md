@@ -25,8 +25,10 @@ Settings come from environment variables (see `src/config.rs`):
 | `STEP_MINUTES` / `LESSON_MINUTES` | no | `60` / `60` |
 | `RUST_LOG` | no | `info` in the image |
 | `WEBAPP_URL` | no | — (web app off; must start with `https://`) |
+| `SITE_URL` | no | — (browser link login off; must start with `https://`) |
 | `HTTP_ADDR` | no | `0.0.0.0:8080` |
 | `WEBAPP_DIR` | no | `/app/webapp` |
+| `UPLOADS_DIR` | no | `uploads` (the image sets `/data/uploads`) |
 
 ## Web app
 
@@ -54,6 +56,52 @@ app.vasiavoron.ru {
   the bot at startup.
 - Once, after this change, the server needs the updated compose file:
   `scp docker-compose.yml user@host:~/bot/`, then on the server `cd ~/bot && docker compose up -d`.
+
+Browser login lives on `site.vasiavoron.ru`; `app.vasiavoron.ru` remains the Mini App URL. Both
+domains point at the same backend `127.0.0.1:8080` and the same image; the frontend tells Telegram
+from a browser by `initData`, not by domain — inside Telegram nothing changes. Opening
+`app.vasiavoron.ru` in a plain browser redirects to `https://site.vasiavoron.ru/` preserving the
+hash path (hard-coded in `webapp/src/main.ts`), because the Telegram Login Widget is bound to a
+single domain.
+
+- `SITE_URL` enables the one-time bot-link login (`/start weblogin`); the web server itself still
+  starts only when `WEBAPP_URL` is set. The widget endpoint does not check `SITE_URL` — the
+  widget's domain binding is configured in BotFather.
+- Uploaded files (test answers, materials, homework, student works) are stored under `UPLOADS_DIR`
+  — `/data/uploads` in the image, inside the persistent `/data` volume. No `docker-compose.yml` or
+  `Dockerfile` change was needed for the browser feature.
+
+## Browser login setup (manual)
+
+These steps happen outside the repo — in the Cloudflare dashboard, on the VPS and in BotFather.
+They are MANUAL: CI and agents cannot perform them. Do them once, by hand, when shipping the
+browser feature. No repo config change is required: `UPLOADS_DIR=/data/uploads`, the `/data`
+volume and the loopback-only port are already correct.
+
+1. Cloudflare DNS: add a proxied (orange-cloud) A record `site` pointing at the same VPS IP as the
+   existing `app` record. SSL/TLS encryption mode stays **Full (strict)**.
+2. Caddy on the VPS: add a second block next to the `app` one and reload Caddy:
+
+   ```
+   site.vasiavoron.ru {
+       reverse_proxy 127.0.0.1:8080
+   }
+   ```
+
+   Automatic Let's Encrypt TLS; the HTTP-01 challenge works through the Cloudflare proxy exactly
+   as for `app` (inbound 80/443 already required).
+3. Server environment: add `SITE_URL=https://site.vasiavoron.ru` to the existing `~/bot/.env`
+   (keep `WEBAPP_URL=https://app.vasiavoron.ru`). A non-`https` value stops the bot at startup.
+   Restart the container to pick it up: `cd ~/bot && docker compose up -d`. Never commit `.env`.
+4. BotFather (one-time): `/setdomain` → choose the bot → send `site.vasiavoron.ru`. This binds the
+   Telegram Login Widget to the domain; without it the widget will not authenticate on `site.*`.
+5. Verify in a plain browser: `https://site.vasiavoron.ru` shows the login screen; log in via the
+   widget; log in via «Войти через бота» (the bot answers `/start weblogin` with a one-time link
+   valid 10 minutes); as the tutor, upload a material and a homework file; as a student,
+   view/download files and upload a work.
+
+The widget script (`https://telegram.org/js/telegram-widget.js?22`) is embedded by the frontend
+with the bot username from `GET /api/auth/info` — there is nothing else to configure for the widget.
 
 ## Local build
 
@@ -135,4 +183,4 @@ Every build is also tagged with the commit SHA. To roll back, set the image tag 
 
 - Only one instance may poll Telegram per token. Stop the local bot once the server is running, otherwise you get `TerminatedByOtherGetUpdates`.
 - Migrations in `migrations/` are embedded in the binary and applied automatically on startup.
-- Back up `~/bot/data/bot.db` regularly, e.g. with a cron job that runs `sqlite3 bot.db ".backup backup.db"`.
+- Back up `~/bot/data` regularly — both `bot.db` and the `uploads/` folder. For the database, e.g. a cron job that runs `sqlite3 bot.db ".backup backup.db"`.
