@@ -61,15 +61,14 @@ pub async fn done(bot: &Bot, config: &Config, db: &Db, lesson_id: i64) -> Result
     lesson_screen(config, db, lesson_id).await
 }
 
-/// Удаляет задание неотменённого урока (прошедший — можно), снова экран прикрепления.
+/// Удаляет задание неотменённого урока (прошедший — можно) вместе с файлами на диске,
+/// снова экран прикрепления.
 pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
-    let Some(lesson) = db.lesson(lesson_id).await? else {
-        return Ok(lesson_gone());
+    let removed = match homework::clear_homework(config, db, lesson_id).await? {
+        Ok(removed) => removed,
+        Err(Refusal::NotFound(_)) => return Ok(lesson_gone()),
+        Err(refusal) => return Ok(back_to_lesson(&refusal.text(), lesson_id)),
     };
-    if let Some(reason) = homework::homework_locked(config, &lesson) {
-        return Ok(back_to_lesson(reason, lesson_id));
-    }
-    let removed = db.clear_homework(lesson_id).await?;
     let notice = text::count(removed as usize, ["задание", "задания", "заданий"]);
     attach_screen(config, db, lesson_id, Some(&format!("Удалено: {notice}"))).await
 }
@@ -78,13 +77,14 @@ pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
 /// Возвращает подсказку для нажавшего.
 pub async fn show(
     bot: &Bot,
+    config: &Config,
     db: &Db,
     user_id: i64,
     student: Option<&Student>,
     lesson_id: i64,
 ) -> Result<String> {
     Ok(
-        match homework::send_homework(bot, db, user_id, student, lesson_id).await? {
+        match homework::send_homework(bot, config, db, user_id, student, lesson_id).await? {
             Ok(reply) => reply.message.to_string(),
             Err(refusal) => refusal.text(),
         },
@@ -95,13 +95,14 @@ pub async fn show(
 /// Возвращает подсказку для нажавшего.
 pub async fn show_works(
     bot: &Bot,
+    config: &Config,
     db: &Db,
     user_id: i64,
     student: Option<&Student>,
     lesson_id: i64,
 ) -> Result<String> {
     Ok(
-        match homework::send_works(bot, db, user_id, student, lesson_id).await? {
+        match homework::send_works(bot, config, db, user_id, student, lesson_id).await? {
             Ok(reply) => reply.message.to_string(),
             Err(refusal) => refusal.text(),
         },
@@ -319,6 +320,7 @@ mod tests {
     use crate::schedule::Interval;
     use crate::service::booking;
     use crate::service::lessons::cancel;
+    use crate::storage;
     use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
     use teloxide::types::InlineKeyboardButtonKind;
 
@@ -634,6 +636,59 @@ mod tests {
             buttons(&screen),
             [("Сдать работу".to_string(), format!("hb:{own}"))]
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn clear_removes_disk_files() {
+        let (db, path) = open("bot-clear").await;
+        let mut config = config();
+        config.uploads_dir =
+            std::env::temp_dir().join(format!("bot-test-bot-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // По файлу на диске у материалов и у задания.
+        let material = storage::save(&config.uploads_dir, b"data").await.unwrap();
+        let homework_file = storage::save(&config.uploads_dir, b"data").await.unwrap();
+        db.add_material_file(
+            id,
+            MaterialKind::Document,
+            "материал.pdf",
+            "application/pdf",
+            material.size as i64,
+            &material.name,
+            None,
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        db.add_homework_file(
+            id,
+            MaterialKind::Document,
+            "задание.pdf",
+            "application/pdf",
+            homework_file.size as i64,
+            &homework_file.name,
+            None,
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        let screen = crate::bot::materials::clear(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("Удалено: 1 материал"));
+        let screen = clear(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("Удалено: 1 задание"));
+
+        // Файлы удалены с диска, счётчики обнулены.
+        assert!(!storage::path(&config.uploads_dir, &material.name).exists());
+        assert!(!storage::path(&config.uploads_dir, &homework_file.name).exists());
+        assert_eq!(db.material_count(id).await.unwrap(), 0);
+        assert_eq!(db.homework_count(id).await.unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
         let _ = std::fs::remove_file(&path);
     }
 }

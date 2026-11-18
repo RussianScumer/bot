@@ -112,8 +112,9 @@ pub struct WebLogin {
 }
 
 /// Что за материал: текст или файл одного из типов Telegram.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, serde::Serialize)]
 #[sqlx(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
 pub enum MaterialKind {
     Text,
     Document,
@@ -132,6 +133,12 @@ pub struct Material {
     pub file_id: Option<String>,
     /// Текст сообщения или подпись к файлу.
     pub text: Option<String>,
+    /// Случайное имя файла на диске, `None` у Telegram-файлов и текста.
+    pub path: Option<String>,
+    /// Исходное имя файла из браузера.
+    pub filename: Option<String>,
+    pub mime: Option<String>,
+    pub size: Option<i64>,
 }
 
 /// Работа ученика к уроку: материал плюс имя ученика (JOIN students).
@@ -141,6 +148,11 @@ pub struct Work {
     pub kind: MaterialKind,
     pub file_id: Option<String>,
     pub text: Option<String>,
+    /// Случайное имя файла на диске, `None` у Telegram-файлов и текста.
+    pub path: Option<String>,
+    pub filename: Option<String>,
+    pub mime: Option<String>,
+    pub size: Option<i64>,
     pub student_name: String,
 }
 
@@ -151,6 +163,10 @@ impl From<&Work> for Material {
             kind: work.kind,
             file_id: work.file_id.clone(),
             text: work.text.clone(),
+            path: work.path.clone(),
+            filename: work.filename.clone(),
+            mime: work.mime.clone(),
+            size: work.size,
         }
     }
 }

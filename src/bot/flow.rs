@@ -82,31 +82,31 @@ pub async fn on_callback(
     match (role, action) {
         // Материалы приходят новыми сообщениями, а нажатое остаётся как было.
         (Role::Tutor, Action::ShowMaterials { lesson_id }) => {
-            let reply = materials::show(&bot, &db, config.id, None, lesson_id).await;
+            let reply = materials::show(&bot, &config, &db, config.id, None, lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
         }
         (Role::Student(student), Action::ShowMaterials { lesson_id }) => {
             let user_id = student.user_id;
-            let reply = materials::show(&bot, &db, user_id, Some(&student), lesson_id).await;
+            let reply = materials::show(&bot, &config, &db, user_id, Some(&student), lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
         }
         // Задание и работы тоже приходят новыми сообщениями.
         (Role::Tutor, Action::ShowHomework { lesson_id }) => {
-            let reply = homework::show(&bot, &db, config.id, None, lesson_id).await;
+            let reply = homework::show(&bot, &config, &db, config.id, None, lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
         }
         (Role::Tutor, Action::ShowWorks { lesson_id }) => {
-            let reply = homework::show_works(&bot, &db, config.id, None, lesson_id).await;
+            let reply = homework::show_works(&bot, &config, &db, config.id, None, lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             Ok(())
         }
         // Ученик: файлы новыми сообщениями, нажатое становится меню ДЗ.
         (Role::Student(student), Action::ShowHomework { lesson_id }) => {
             let user_id = student.user_id;
-            let reply = homework::show(&bot, &db, user_id, Some(&student), lesson_id).await;
+            let reply = homework::show(&bot, &config, &db, user_id, Some(&student), lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             let Some(message) = &q.message else {
                 return Ok(());
@@ -121,7 +121,7 @@ pub async fn on_callback(
         }
         (Role::Student(student), Action::ShowWorks { lesson_id }) => {
             let user_id = student.user_id;
-            let reply = homework::show_works(&bot, &db, user_id, Some(&student), lesson_id).await;
+            let reply = homework::show_works(&bot, &config, &db, user_id, Some(&student), lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
             let Some(message) = &q.message else {
                 return Ok(());

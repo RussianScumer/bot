@@ -69,13 +69,13 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
         for user_id in db.lesson_recipients(lesson.lesson_id).await? {
             let keyboard = student_keyboard(lesson.lesson_id, lesson.stream_url.as_deref());
             if notify::send_with(bot, user_id, student.clone(), keyboard).await {
-                notify::send_materials(bot, user_id, &materials).await;
+                notify::send_materials(bot, &config.uploads_dir, user_id, &materials).await;
             }
         }
         let tutor = format!("Напоминание: {}, урок {when}{attached}", lesson.title);
         let keyboard = tutor_keyboard(lesson.lesson_id, lesson.stream_url.as_deref());
         if notify::send_with(bot, config.id, tutor, keyboard).await {
-            notify::send_materials(bot, config.id, &materials).await;
+            notify::send_materials(bot, &config.uploads_dir, config.id, &materials).await;
         }
     }
     Ok(())

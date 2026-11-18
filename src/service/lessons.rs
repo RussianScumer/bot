@@ -5,8 +5,8 @@ use super::{Refusal, locked, now_utc};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{DraftKind, LessonDetails, Student};
-use crate::{notify, text};
+use crate::models::{DraftKind, LessonDetails, MaterialKind, Student};
+use crate::{notify, storage, text};
 use anyhow::Result;
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use teloxide::{
@@ -153,6 +153,7 @@ pub async fn cant_come(
 /// Присылает материалы урока репетитору или ученику урока (`student`).
 pub async fn send_materials(
     bot: &Bot,
+    config: &Config,
     db: &Db,
     user_id: i64,
     student: Option<&Student>,
@@ -175,7 +176,7 @@ pub async fn send_materials(
         return Ok(Err(Refusal::NotFound("Материалов нет")));
     }
     Ok(Ok(
-        if notify::send_materials(bot, user_id, &materials).await {
+        if notify::send_materials(bot, &config.uploads_dir, user_id, &materials).await {
             Reply {
                 message: "Материалы отправлены",
                 delivered: true,
@@ -209,6 +210,132 @@ pub async fn start_materials(
     )
     .await?;
     Ok(Ok(lesson))
+}
+
+/// Загрузка файла материала из браузера: живой черновик материалов этого урока,
+/// разрешённый тип и размер, запись на диск и в базу. Возвращает id строки.
+pub async fn add_material_file(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+    text: Option<&str>,
+) -> Result<Result<i64, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Materials)) {
+        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
+    }
+    if !storage::allowed_mime(mime) {
+        return Ok(Err(Refusal::Invalid(storage::BAD_TYPE.into())));
+    }
+    if bytes.len() > storage::MAX_SIZE {
+        return Ok(Err(Refusal::Invalid(storage::TOO_BIG.into())));
+    }
+    let filename = filename.trim();
+    let filename = if filename.is_empty() { "файл" } else { filename };
+    let kind = if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        MaterialKind::Photo
+    } else {
+        MaterialKind::Document
+    };
+    let stored = storage::save(&config.uploads_dir, bytes).await?;
+    let id = db
+        .add_material_file(
+            lesson_id,
+            kind,
+            filename,
+            mime,
+            stored.size as i64,
+            &stored.name,
+            text,
+            now_utc(config),
+        )
+        .await?;
+    // Пока репетитор присылает материалы, черновик не истекает.
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Materials,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(id))
+}
+
+/// Текстовый материал из браузера: те же проверки черновика, что у файла.
+/// Возвращает id строки.
+pub async fn add_material_text(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    text: &str,
+) -> Result<Result<i64, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Materials)) {
+        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
+    }
+    db.add_material(lesson_id, MaterialKind::Text, None, Some(text), now_utc(config))
+        .await?;
+    // add_material возвращает счётчик, а ответу нужен id: берём последнюю строку
+    // списка (ORDER BY id). Черновик один на репетитора, как и в боте, — между
+    // вставкой и выборкой другой материал того же урока не добавляется.
+    let id = db
+        .materials(lesson_id)
+        .await?
+        .last()
+        .expect("материал только что добавлен")
+        .id;
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Materials,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(id))
+}
+
+/// «Готово» репетитора в браузере: черновик заканчивается, материалы уйдут
+/// с напоминаниями — уведомление не шлём, как `bot::materials::done`.
+pub async fn finish_materials(
+    config: &Config,
+    db: &Db,
+    _lesson_id: i64,
+) -> Result<Result<(), Refusal>> {
+    db.end_draft(config.id).await?;
+    Ok(Ok(()))
+}
+
+/// Удаляет материалы урока вместе с файлами на диске. Возвращает, сколько удалено.
+pub async fn clear_materials(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+) -> Result<Result<u64, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    let paths = db.material_paths(lesson_id).await?;
+    let removed = db.clear_materials(lesson_id).await?;
+    for name in paths {
+        storage::remove(&config.uploads_dir, &name).await?;
+    }
+    Ok(Ok(removed))
 }
 
 #[cfg(test)]
@@ -410,15 +537,15 @@ mod tests {
         let id = lesson_of(&db, &ivan, tomorrow(11)).await;
         let gone = Some(Refusal::NotFound("Урок не найден"));
 
-        let missing = send_materials(&bot, &db, 1, Some(&ivan), id + 100)
+        let missing = send_materials(&bot, &config, &db, 1, Some(&ivan), id + 100)
             .await
             .unwrap();
         assert_eq!(missing.err(), gone);
-        let foreign = send_materials(&bot, &db, 2, Some(&other), id)
+        let foreign = send_materials(&bot, &config, &db, 2, Some(&other), id)
             .await
             .unwrap();
         assert_eq!(foreign.err(), gone);
-        let empty = send_materials(&bot, &db, 1, Some(&ivan), id).await.unwrap();
+        let empty = send_materials(&bot, &config, &db, 1, Some(&ivan), id).await.unwrap();
         assert_eq!(empty.err(), Some(Refusal::NotFound("Материалов нет")));
 
         let started = start_materials(&config, &db, id)
@@ -441,7 +568,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let sent = send_materials(&bot, &db, 1, Some(&ivan), id)
+        let sent = send_materials(&bot, &config, &db, 1, Some(&ivan), id)
             .await
             .unwrap()
             .ok()

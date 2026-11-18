@@ -9,7 +9,7 @@ use crate::web_login::{self, WebLoginError};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{
-    Executor, Sqlite, SqlitePool,
+    Executor, FromRow, Row, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use std::collections::HashSet;
@@ -740,7 +740,7 @@ impl Db {
     /// Все материалы урока в порядке добавления.
     pub async fn materials(&self, lesson_id: i64) -> Result<Vec<Material>> {
         let materials = sqlx::query_as::<_, Material>(
-            "SELECT id, kind, file_id, text FROM materials WHERE lesson_id = ? ORDER BY id",
+            "SELECT id, kind, file_id, text, path, filename, mime, size FROM materials WHERE lesson_id = ? ORDER BY id",
         )
         .bind(lesson_id)
         .fetch_all(&self.pool)
@@ -751,7 +751,7 @@ impl Db {
     /// Материалы урока, которые ещё не уходили с напоминанием.
     pub async fn unsent_materials(&self, lesson_id: i64) -> Result<Vec<Material>> {
         let materials = sqlx::query_as::<_, Material>(
-            "SELECT id, kind, file_id, text FROM materials
+            "SELECT id, kind, file_id, text, path, filename, mime, size FROM materials
              WHERE lesson_id = ? AND sent = 0 ORDER BY id",
         )
         .bind(lesson_id)
@@ -814,7 +814,7 @@ impl Db {
     /// Все задания урока в порядке добавления.
     pub async fn homework(&self, lesson_id: i64) -> Result<Vec<Material>> {
         let homework = sqlx::query_as::<_, Material>(
-            "SELECT id, kind, file_id, text FROM homework WHERE lesson_id = ? ORDER BY id",
+            "SELECT id, kind, file_id, text, path, filename, mime, size FROM homework WHERE lesson_id = ? ORDER BY id",
         )
         .bind(lesson_id)
         .fetch_all(&self.pool)
@@ -864,10 +864,101 @@ impl Db {
         self.student_work_count(lesson_id, student_id).await
     }
 
+    /// Прикрепляет материал, загруженный из браузера: файл на диске, не в Telegram.
+    /// Возвращает id новой строки.
+    pub async fn add_material_file(
+        &self,
+        lesson_id: i64,
+        kind: MaterialKind,
+        filename: &str,
+        mime: &str,
+        size: i64,
+        path: &str,
+        text: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO materials (lesson_id, kind, file_id, text, created_at, path, filename, mime, size)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(lesson_id)
+        .bind(kind)
+        .bind(text)
+        .bind(now)
+        .bind(path)
+        .bind(filename)
+        .bind(mime)
+        .bind(size)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Прикрепляет задание, загруженное из браузера. Возвращает id новой строки.
+    pub async fn add_homework_file(
+        &self,
+        lesson_id: i64,
+        kind: MaterialKind,
+        filename: &str,
+        mime: &str,
+        size: i64,
+        path: &str,
+        text: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at, path, filename, mime, size)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(lesson_id)
+        .bind(kind)
+        .bind(text)
+        .bind(now)
+        .bind(path)
+        .bind(filename)
+        .bind(mime)
+        .bind(size)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    /// Прикрепляет работу ученика, загруженную из браузера. Возвращает id новой строки.
+    pub async fn add_work_file(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+        kind: MaterialKind,
+        filename: &str,
+        mime: &str,
+        size: i64,
+        path: &str,
+        text: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let id = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO homework_works (lesson_id, student_id, kind, file_id, text, created_at, path, filename, mime, size)
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(kind)
+        .bind(text)
+        .bind(now)
+        .bind(path)
+        .bind(filename)
+        .bind(mime)
+        .bind(size)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
     /// Все работы урока с именем ученика: по имени ученика, затем в порядке добавления.
     pub async fn works(&self, lesson_id: i64) -> Result<Vec<Work>> {
         let works = sqlx::query_as::<_, Work>(
-            "SELECT w.id, w.kind, w.file_id, w.text, s.name AS student_name
+            "SELECT w.id, w.kind, w.file_id, w.text, w.path, w.filename, w.mime, w.size,
+                    s.name AS student_name
              FROM homework_works w JOIN students s ON s.id = w.student_id
              WHERE w.lesson_id = ? ORDER BY s.name, w.id",
         )
@@ -880,7 +971,7 @@ impl Db {
     /// Работы одного ученика к уроку в порядке добавления.
     pub async fn student_works(&self, lesson_id: i64, student_id: i64) -> Result<Vec<Material>> {
         let works = sqlx::query_as::<_, Material>(
-            "SELECT id, kind, file_id, text FROM homework_works
+            "SELECT id, kind, file_id, text, path, filename, mime, size FROM homework_works
              WHERE lesson_id = ? AND student_id = ? ORDER BY id",
         )
         .bind(lesson_id)
@@ -909,6 +1000,91 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(count)
+    }
+
+    /// Материал по id вместе с id его урока: для отдачи файла.
+    pub async fn material_file(&self, id: i64) -> Result<Option<(i64, Material)>> {
+        let row = sqlx::query(
+            "SELECT lesson_id, id, kind, file_id, text, path, filename, mime, size
+             FROM materials WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some((row.try_get::<i64, _>("lesson_id")?, Material::from_row(&row)?)))
+    }
+
+    /// Задание по id вместе с id его урока: для отдачи файла.
+    pub async fn homework_file(&self, id: i64) -> Result<Option<(i64, Material)>> {
+        let row = sqlx::query(
+            "SELECT lesson_id, id, kind, file_id, text, path, filename, mime, size
+             FROM homework WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some((row.try_get::<i64, _>("lesson_id")?, Material::from_row(&row)?)))
+    }
+
+    /// Работа по id вместе с id её ученика: для отдачи файла.
+    pub async fn work_file(&self, id: i64) -> Result<Option<(i64, Material)>> {
+        let row = sqlx::query(
+            "SELECT student_id, id, kind, file_id, text, path, filename, mime, size
+             FROM homework_works WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        Ok(Some((row.try_get::<i64, _>("student_id")?, Material::from_row(&row)?)))
+    }
+
+    /// Имена файлов на диске у материалов урока: для удаления при очистке.
+    pub async fn material_paths(&self, lesson_id: i64) -> Result<Vec<String>> {
+        let paths = sqlx::query_scalar::<_, String>(
+            "SELECT path FROM materials WHERE lesson_id = ? AND path IS NOT NULL",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(paths)
+    }
+
+    /// Имена файлов на диске у заданий урока: для удаления при очистке.
+    pub async fn homework_paths(&self, lesson_id: i64) -> Result<Vec<String>> {
+        let paths = sqlx::query_scalar::<_, String>(
+            "SELECT path FROM homework WHERE lesson_id = ? AND path IS NOT NULL",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(paths)
+    }
+
+    /// Имена файлов на диске у работ одного ученика: для удаления при очистке.
+    pub async fn student_work_paths(&self, lesson_id: i64, student_id: i64) -> Result<Vec<String>> {
+        let paths = sqlx::query_scalar::<_, String>(
+            "SELECT path FROM homework_works
+             WHERE lesson_id = ? AND student_id = ? AND path IS NOT NULL",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(paths)
+    }
+
+    /// Удаляет работы одного ученика у урока. Возвращает, сколько удалено.
+    pub async fn clear_student_works(&self, lesson_id: i64, student_id: i64) -> Result<u64> {
+        let result =
+            sqlx::query("DELETE FROM homework_works WHERE lesson_id = ? AND student_id = ?")
+                .bind(lesson_id)
+                .bind(student_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected())
     }
 
     /// Следующие сообщения пользователя до `expires_at` прикрепляются к уроку.
@@ -3061,6 +3237,10 @@ mod tests {
                 kind: MaterialKind::Text,
                 file_id: None,
                 text: Some("Решение".to_string()),
+                path: None,
+                filename: None,
+                mime: None,
+                size: None,
             }
         );
 
@@ -3106,6 +3286,192 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn disk_file_rows() {
+        use chrono::TimeZone;
+
+        let path =
+            std::env::temp_dir().join(format!("bot-test-disk-files-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(2, None, "Пётр")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let petr = db.add_student(2, "Пётр", None).await.unwrap();
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        // Дисковые строки: file_id пуст, путь и метаданные заполнены.
+        let mid = db
+            .add_material_file(
+                lesson_id,
+                MaterialKind::Photo,
+                "кот.png",
+                "image/png",
+                12,
+                "diskname1",
+                Some("подпись"),
+                now,
+            )
+            .await
+            .unwrap();
+        let (lesson, m) = db.material_file(mid).await.unwrap().unwrap();
+        assert_eq!(lesson, lesson_id);
+        assert_eq!(m.id, mid);
+        assert_eq!(m.kind, MaterialKind::Photo);
+        assert_eq!(m.file_id, None);
+        assert_eq!(m.path.as_deref(), Some("diskname1"));
+        assert_eq!(m.filename.as_deref(), Some("кот.png"));
+        assert_eq!(m.mime.as_deref(), Some("image/png"));
+        assert_eq!(m.size, Some(12));
+        assert_eq!(m.text.as_deref(), Some("подпись"));
+        assert!(db.material_file(mid + 1000).await.unwrap().is_none());
+
+        let hid = db
+            .add_homework_file(
+                lesson_id,
+                MaterialKind::Document,
+                "задание.pdf",
+                "application/pdf",
+                30,
+                "diskname2",
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let (lesson, h) = db.homework_file(hid).await.unwrap().unwrap();
+        assert_eq!(lesson, lesson_id);
+        assert_eq!(h.file_id, None);
+        assert_eq!(h.path.as_deref(), Some("diskname2"));
+        assert_eq!(h.filename.as_deref(), Some("задание.pdf"));
+        assert_eq!(h.mime.as_deref(), Some("application/pdf"));
+        assert_eq!(h.size, Some(30));
+        assert_eq!(h.text, None);
+        assert!(db.homework_file(hid + 1000).await.unwrap().is_none());
+
+        let wid = db
+            .add_work_file(
+                lesson_id,
+                ivan.id,
+                MaterialKind::Photo,
+                "решение.png",
+                "image/png",
+                8,
+                "diskname3",
+                Some("подпись"),
+                now,
+            )
+            .await
+            .unwrap();
+        let (owner, w) = db.work_file(wid).await.unwrap().unwrap();
+        assert_eq!(owner, ivan.id);
+        assert_eq!(w.file_id, None);
+        assert_eq!(w.path.as_deref(), Some("diskname3"));
+        assert_eq!(w.filename.as_deref(), Some("решение.png"));
+        assert_eq!(w.mime.as_deref(), Some("image/png"));
+        assert_eq!(w.size, Some(8));
+        assert!(db.work_file(wid + 1000).await.unwrap().is_none());
+
+        // Списки отдают новые поля; Telegram-строки прежних add_* без пути.
+        db.add_material(lesson_id, MaterialKind::Document, Some("FILE"), None, now)
+            .await
+            .unwrap();
+        db.add_homework(lesson_id, MaterialKind::Text, None, Some("Читать"), now)
+            .await
+            .unwrap();
+        db.add_work(lesson_id, ivan.id, MaterialKind::Text, None, Some("Решение"), now)
+            .await
+            .unwrap();
+        db.add_work(lesson_id, petr.id, MaterialKind::Photo, Some("PHOTO"), None, now)
+            .await
+            .unwrap();
+        let materials = db.materials(lesson_id).await.unwrap();
+        assert_eq!(materials[0].path.as_deref(), Some("diskname1"));
+        assert_eq!(materials[1].file_id.as_deref(), Some("FILE"));
+        assert_eq!(materials[1].path, None);
+        let unsent = db.unsent_materials(lesson_id).await.unwrap();
+        assert_eq!(unsent[0].path.as_deref(), Some("diskname1"));
+        assert_eq!(unsent[1].path, None);
+        let homework = db.homework(lesson_id).await.unwrap();
+        assert_eq!(homework[0].path.as_deref(), Some("diskname2"));
+        assert_eq!(homework[1].path, None);
+        let works = db.works(lesson_id).await.unwrap();
+        assert_eq!(works[0].path.as_deref(), Some("diskname3"));
+        assert_eq!(works[1].path, None);
+        assert_eq!(works[2].file_id.as_deref(), Some("PHOTO"));
+        assert_eq!(works[2].path, None);
+        let own = db.student_works(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(own[0].path.as_deref(), Some("diskname3"));
+        assert_eq!(own[1].path, None);
+
+        // CHECK: текст с путём, файл с file_id и путём, путь без filename.
+        assert!(
+            db.add_material_file(
+                lesson_id,
+                MaterialKind::Text,
+                "x.txt",
+                "text/plain",
+                1,
+                "diskname4",
+                Some("текст"),
+                now
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            sqlx::query(
+                "INSERT INTO materials (lesson_id, kind, file_id, created_at, path, filename, mime, size)
+                 VALUES (?, 'document', 'F', ?, 'p', 'f', 'image/png', 1)"
+            )
+            .bind(lesson_id)
+            .bind(now)
+            .execute(&db.pool)
+            .await
+            .is_err()
+        );
+        assert!(
+            sqlx::query(
+                "INSERT INTO materials (lesson_id, kind, created_at, path, filename, mime, size)
+                 VALUES (?, 'document', ?, 'p', NULL, 'image/png', 1)"
+            )
+            .bind(lesson_id)
+            .bind(now)
+            .execute(&db.pool)
+            .await
+            .is_err()
+        );
+
+        // Сборщики путей видят только дисковые строки.
+        assert_eq!(db.material_paths(lesson_id).await.unwrap(), ["diskname1"]);
+        assert_eq!(db.homework_paths(lesson_id).await.unwrap(), ["diskname2"]);
+        assert_eq!(
+            db.student_work_paths(lesson_id, ivan.id).await.unwrap(),
+            ["diskname3"]
+        );
+        assert!(db.student_work_paths(lesson_id, petr.id).await.unwrap().is_empty());
+
+        // Очистка работ одного ученика не трогает другого.
+        assert_eq!(db.work_count(lesson_id).await.unwrap(), 3);
+        assert_eq!(db.clear_student_works(lesson_id, ivan.id).await.unwrap(), 2);
+        assert_eq!(db.work_count(lesson_id).await.unwrap(), 1);
+        assert_eq!(db.student_work_count(lesson_id, petr.id).await.unwrap(), 1);
+        assert_eq!(db.clear_student_works(lesson_id, ivan.id).await.unwrap(), 0);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

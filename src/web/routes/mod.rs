@@ -9,6 +9,7 @@ use axum::{
 
 pub mod auth;
 pub mod bookings;
+pub mod files;
 pub mod lessons;
 pub mod me;
 pub mod my;
@@ -56,6 +57,31 @@ pub fn api() -> Router<AppState> {
         .route("/lessons/{id}/homework/submit", post(my::submit_homework))
         .route("/lessons/{id}/homework/finish", post(my::finish_homework))
         .route("/lessons/{id}/homework/works/send", post(my::send_works))
+        .route("/lessons/{id}/materials", get(files::list_materials))
+        .route(
+            "/lessons/{id}/materials/upload",
+            post(files::upload_material).layer(tests::upload_limit()),
+        )
+        .route("/lessons/{id}/materials/text", post(files::text_material))
+        .route(
+            "/lessons/{id}/materials/finish",
+            post(files::finish_materials),
+        )
+        .route("/lessons/{id}/materials/clear", post(files::clear_materials))
+        .route("/lessons/{id}/homework", get(files::list_homework))
+        .route(
+            "/lessons/{id}/homework/upload",
+            post(files::upload_homework).layer(tests::upload_limit()),
+        )
+        .route("/lessons/{id}/homework/text", post(files::text_homework))
+        .route("/lessons/{id}/homework/works", get(files::list_works))
+        .route(
+            "/lessons/{id}/homework/works/upload",
+            post(files::upload_work).layer(tests::upload_limit()),
+        )
+        .route("/lessons/{id}/homework/works/text", post(files::text_work))
+        .route("/lessons/{id}/homework/works/clear", post(files::clear_works))
+        .route("/files/{source}/{id}", get(files::download))
         .route("/students", get(people::students).post(people::add_student))
         .route("/students/{id}", delete(people::remove_student))
         .route("/invites", post(people::create_invite))

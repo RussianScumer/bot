@@ -3,11 +3,12 @@
 
 use super::Refusal;
 use super::lessons::{Reply, draft_expires};
+use super::now_utc;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{DraftKind, LessonDetails, LessonStatus, Material, Student};
-use crate::{notify, text};
+use crate::models::{DraftKind, LessonDetails, LessonStatus, Material, MaterialKind, Student};
+use crate::{notify, storage, text};
 use anyhow::Result;
 use teloxide::{
     prelude::*,
@@ -46,9 +47,105 @@ pub async fn start_homework(
     Ok(Ok(lesson))
 }
 
+/// Загрузка файла задания из браузера: живой черновик задания этого урока,
+/// разрешённый тип и размер, запись на диск и в базу. Возвращает id строки.
+pub async fn add_homework_file(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+    text: Option<&str>,
+) -> Result<Result<i64, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Homework)) {
+        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
+    }
+    if !storage::allowed_mime(mime) {
+        return Ok(Err(Refusal::Invalid(storage::BAD_TYPE.into())));
+    }
+    if bytes.len() > storage::MAX_SIZE {
+        return Ok(Err(Refusal::Invalid(storage::TOO_BIG.into())));
+    }
+    let filename = filename.trim();
+    let filename = if filename.is_empty() { "файл" } else { filename };
+    let kind = if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        MaterialKind::Photo
+    } else {
+        MaterialKind::Document
+    };
+    let stored = storage::save(&config.uploads_dir, bytes).await?;
+    let id = db
+        .add_homework_file(
+            lesson_id,
+            kind,
+            filename,
+            mime,
+            stored.size as i64,
+            &stored.name,
+            text,
+            now_utc(config),
+        )
+        .await?;
+    // Пока репетитор присылает задание, черновик не истекает.
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Homework,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(id))
+}
+
+/// Текстовое задание из браузера: те же проверки черновика, что у файла.
+/// Возвращает id строки.
+pub async fn add_homework_text(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    text: &str,
+) -> Result<Result<i64, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Homework)) {
+        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
+    }
+    db.add_homework(lesson_id, MaterialKind::Text, None, Some(text), now_utc(config))
+        .await?;
+    // add_homework возвращает счётчик, а ответу нужен id: берём последнюю строку
+    // списка (ORDER BY id). Черновик один на репетитора, как и в боте, — между
+    // вставкой и выборкой другое задание того же урока не добавляется.
+    let id = db
+        .homework(lesson_id)
+        .await?
+        .last()
+        .expect("задание только что добавлено")
+        .id;
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Homework,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(id))
+}
+
 /// Присылает задание урока репетитору или ученику урока (`student`).
 pub async fn send_homework(
     bot: &Bot,
+    config: &Config,
     db: &Db,
     user_id: i64,
     student: Option<&Student>,
@@ -71,7 +168,7 @@ pub async fn send_homework(
         return Ok(Err(Refusal::NotFound("Задания нет")));
     }
     Ok(Ok(
-        if notify::send_materials(bot, user_id, &homework).await {
+        if notify::send_materials(bot, &config.uploads_dir, user_id, &homework).await {
             Reply {
                 message: "Задание отправлено",
                 delivered: true,
@@ -106,6 +203,42 @@ pub async fn assign_notice(bot: &Bot, config: &Config, db: &Db, lesson_id: i64) 
     Ok(delivered)
 }
 
+/// «Готово» репетитора в браузере: черновик заканчивается, ученики получают
+/// уведомление о задании, как `bot::homework::done`. Проверок урока нет — как у бота.
+pub async fn finish_homework(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+) -> Result<Result<(), Refusal>> {
+    db.end_draft(config.id).await?;
+    if db.homework_count(lesson_id).await? > 0 {
+        // Недошедшее уведомление уже залогировано; результат доставки не показываем.
+        assign_notice(bot, config, db, lesson_id).await?;
+    }
+    Ok(Ok(()))
+}
+
+/// Удаляет задание урока вместе с файлами на диске. Возвращает, сколько удалено.
+pub async fn clear_homework(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+) -> Result<Result<u64, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    let paths = db.homework_paths(lesson_id).await?;
+    let removed = db.clear_homework(lesson_id).await?;
+    for name in paths {
+        storage::remove(&config.uploads_dir, &name).await?;
+    }
+    Ok(Ok(removed))
+}
+
 /// Начинает черновик сдачи: следующие сообщения ученика станут его работами к уроку.
 pub async fn start_submission(
     config: &Config,
@@ -135,6 +268,131 @@ pub async fn start_submission(
     )
     .await?;
     Ok(Ok(lesson))
+}
+
+/// Загрузка файла работы из браузера: живой черновик сдачи этого урока у ученика,
+/// разрешённый тип и размер, запись на диск и в базу. Возвращает id строки.
+pub async fn add_work_file(
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    lesson_id: i64,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+    text: Option<&str>,
+) -> Result<Result<i64, Refusal>> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    if !db
+        .lesson_recipients(lesson_id)
+        .await?
+        .contains(&student.user_id)
+    {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.draft(student.user_id, now_utc(config)).await?
+        != Some((lesson_id, DraftKind::Submission))
+    {
+        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
+    }
+    if !storage::allowed_mime(mime) {
+        return Ok(Err(Refusal::Invalid(storage::BAD_TYPE.into())));
+    }
+    if bytes.len() > storage::MAX_SIZE {
+        return Ok(Err(Refusal::Invalid(storage::TOO_BIG.into())));
+    }
+    let filename = filename.trim();
+    let filename = if filename.is_empty() { "файл" } else { filename };
+    let kind = if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        MaterialKind::Photo
+    } else {
+        MaterialKind::Document
+    };
+    let stored = storage::save(&config.uploads_dir, bytes).await?;
+    let id = db
+        .add_work_file(
+            lesson_id,
+            student.id,
+            kind,
+            filename,
+            mime,
+            stored.size as i64,
+            &stored.name,
+            text,
+            now_utc(config),
+        )
+        .await?;
+    // Пока ученик присылает работы, черновик не истекает.
+    db.start_draft(
+        student.user_id,
+        lesson_id,
+        DraftKind::Submission,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(id))
+}
+
+/// Текстовая работа из браузера: те же проверки черновика, что у файла.
+/// Возвращает id строки.
+pub async fn add_work_text(
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    lesson_id: i64,
+    text: &str,
+) -> Result<Result<i64, Refusal>> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    if !db
+        .lesson_recipients(lesson_id)
+        .await?
+        .contains(&student.user_id)
+    {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.draft(student.user_id, now_utc(config)).await?
+        != Some((lesson_id, DraftKind::Submission))
+    {
+        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
+    }
+    db.add_work(
+        lesson_id,
+        student.id,
+        MaterialKind::Text,
+        None,
+        Some(text),
+        now_utc(config),
+    )
+    .await?;
+    // add_work возвращает счётчик, а ответу нужен id: берём последнюю строку
+    // списка ученика (ORDER BY id). Черновик сдачи один на ученика, как и в боте, —
+    // между вставкой и выборкой другая его работа не добавляется.
+    let id = db
+        .student_works(lesson_id, student.id)
+        .await?
+        .last()
+        .expect("работа только что добавлена")
+        .id;
+    db.start_draft(
+        student.user_id,
+        lesson_id,
+        DraftKind::Submission,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(id))
 }
 
 /// Конец сдачи: стирает черновик; если работы у ученика есть — уведомляет репетитора
@@ -189,9 +447,40 @@ pub async fn finish_submission(
     }))
 }
 
+/// Удаляет работы одного ученика у урока вместе с файлами на диске.
+/// Возвращает, сколько удалено.
+pub async fn clear_student_works(
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    lesson_id: i64,
+) -> Result<Result<u64, Refusal>> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    if !db
+        .lesson_recipients(lesson_id)
+        .await?
+        .contains(&student.user_id)
+    {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    let paths = db.student_work_paths(lesson_id, student.id).await?;
+    let removed = db.clear_student_works(lesson_id, student.id).await?;
+    for name in paths {
+        storage::remove(&config.uploads_dir, &name).await?;
+    }
+    Ok(Ok(removed))
+}
+
 /// Присылает работы: репетитору все с группировкой по ученику, ученику только свои.
 pub async fn send_works(
     bot: &Bot,
+    config: &Config,
     db: &Db,
     user_id: i64,
     student: Option<&Student>,
@@ -214,7 +503,7 @@ pub async fn send_works(
         if works.is_empty() {
             return Ok(Err(Refusal::NotFound("Работ нет")));
         }
-        notify::send_materials(bot, user_id, &works).await
+        notify::send_materials(bot, &config.uploads_dir, user_id, &works).await
     } else {
         let works = db.works(lesson_id).await?;
         if works.is_empty() {
@@ -226,7 +515,7 @@ pub async fn send_works(
             delivered &=
                 notify::send(bot, user_id, format!("Работа: {}", chunk[0].student_name)).await;
             let materials: Vec<Material> = chunk.iter().map(Material::from).collect();
-            delivered &= notify::send_materials(bot, user_id, &materials).await;
+            delivered &= notify::send_materials(bot, &config.uploads_dir, user_id, &materials).await;
         }
         delivered
     };
@@ -339,13 +628,13 @@ mod tests {
         let id = lesson_of(&db, &ivan, tomorrow(11)).await;
         let gone = Some(Refusal::NotFound("Урок не найден"));
 
-        let missing = send_homework(&bot, &db, 1, Some(&ivan), id + 100)
+        let missing = send_homework(&bot, &config, &db, 1, Some(&ivan), id + 100)
             .await
             .unwrap();
         assert_eq!(missing.err(), gone);
-        let foreign = send_homework(&bot, &db, 2, Some(&other), id).await.unwrap();
+        let foreign = send_homework(&bot, &config, &db, 2, Some(&other), id).await.unwrap();
         assert_eq!(foreign.err(), gone);
-        let empty = send_homework(&bot, &db, 1, Some(&ivan), id).await.unwrap();
+        let empty = send_homework(&bot, &config, &db, 1, Some(&ivan), id).await.unwrap();
         assert_eq!(empty.err(), Some(Refusal::NotFound("Задания нет")));
 
         let started = start_homework(&config, &db, id)
@@ -385,7 +674,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let sent = send_homework(&bot, &db, 1, Some(&ivan), id)
+        let sent = send_homework(&bot, &config, &db, 1, Some(&ivan), id)
             .await
             .unwrap()
             .ok()
@@ -566,7 +855,7 @@ mod tests {
         assert_eq!(names, vec!["Иван", "Пётр"]);
 
         // Ученику уходят только его работы.
-        let sent = send_works(&bot, &db, ivan.user_id, Some(&ivan), id)
+        let sent = send_works(&bot, &config, &db, ivan.user_id, Some(&ivan), id)
             .await
             .unwrap()
             .ok()
@@ -583,7 +872,7 @@ mod tests {
         assert_eq!(own[0].text.as_deref(), Some("Решение Ивана"));
 
         // Чужой ученик не из группы: урок для него как несуществующий.
-        let foreign = send_works(&bot, &db, stranger.user_id, Some(&stranger), id)
+        let foreign = send_works(&bot, &config, &db, stranger.user_id, Some(&stranger), id)
             .await
             .unwrap();
         assert_eq!(foreign.err(), Some(Refusal::NotFound("Урок не найден")));
@@ -601,17 +890,17 @@ mod tests {
         let id = lesson_of(&db, &ivan, tomorrow(11)).await;
         let gone = Some(Refusal::NotFound("Урок не найден"));
 
-        let empty = send_works(&bot, &db, config.id, None, id).await.unwrap();
+        let empty = send_works(&bot, &config, &db, config.id, None, id).await.unwrap();
         assert_eq!(empty.err(), Some(Refusal::NotFound("Работ нет")));
-        let empty = send_works(&bot, &db, ivan.user_id, Some(&ivan), id)
+        let empty = send_works(&bot, &config, &db, ivan.user_id, Some(&ivan), id)
             .await
             .unwrap();
         assert_eq!(empty.err(), Some(Refusal::NotFound("Работ нет")));
-        let foreign = send_works(&bot, &db, other.user_id, Some(&other), id)
+        let foreign = send_works(&bot, &config, &db, other.user_id, Some(&other), id)
             .await
             .unwrap();
         assert_eq!(foreign.err(), gone);
-        let missing = send_works(&bot, &db, config.id, None, id + 100)
+        let missing = send_works(&bot, &config, &db, config.id, None, id + 100)
             .await
             .unwrap();
         assert_eq!(missing.err(), gone);
@@ -626,7 +915,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let sent = send_works(&bot, &db, config.id, None, id)
+        let sent = send_works(&bot, &config, &db, config.id, None, id)
             .await
             .unwrap()
             .ok()

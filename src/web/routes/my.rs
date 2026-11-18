@@ -10,7 +10,12 @@ use crate::{
         extract::ApiPath,
     },
 };
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -59,8 +64,15 @@ pub async fn send_materials(
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let reply =
-        service::lessons::send_materials(&state.bot, &state.db, caller.user.id, student, lesson_id)
-            .await??;
+        service::lessons::send_materials(
+            &state.bot,
+            &state.config,
+            &state.db,
+            caller.user.id,
+            student,
+            lesson_id,
+        )
+        .await??;
     Ok(Json(Message {
         message: reply.message,
     }))
@@ -77,8 +89,15 @@ pub async fn send_homework(
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let reply =
-        service::homework::send_homework(&state.bot, &state.db, caller.user.id, student, lesson_id)
-            .await??;
+        service::homework::send_homework(
+            &state.bot,
+            &state.config,
+            &state.db,
+            caller.user.id,
+            student,
+            lesson_id,
+        )
+        .await??;
     Ok(Json(Message {
         message: reply.message,
     }))
@@ -93,22 +112,35 @@ pub async fn submit_homework(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// «Готово» по роли: репетитор заканчивает черновик задания (204),
+/// ученик сдаёт работы (200 с сообщением, как раньше).
 pub async fn finish_homework(
     State(state): State<AppState>,
-    StudentCaller(student): StudentCaller,
+    caller: Caller,
     ApiPath(lesson_id): ApiPath<i64>,
-) -> Result<Json<Message>, ApiError> {
-    let reply = service::homework::finish_submission(
-        &state.bot,
-        &state.config,
-        &state.db,
-        &student,
-        lesson_id,
-    )
-    .await??;
-    Ok(Json(Message {
-        message: reply.message,
-    }))
+) -> Result<Response, ApiError> {
+    match &caller.role {
+        Role::Tutor => {
+            service::homework::finish_homework(&state.bot, &state.config, &state.db, lesson_id)
+                .await??;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Role::Student(student) => {
+            let reply = service::homework::finish_submission(
+                &state.bot,
+                &state.config,
+                &state.db,
+                student,
+                lesson_id,
+            )
+            .await??;
+            Ok(Json(Message {
+                message: reply.message,
+            })
+            .into_response())
+        }
+        Role::Stranger => Err(ApiError::Forbidden(auth::STRANGER)),
+    }
 }
 
 pub async fn send_works(
@@ -122,8 +154,15 @@ pub async fn send_works(
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let reply =
-        service::homework::send_works(&state.bot, &state.db, caller.user.id, student, lesson_id)
-            .await??;
+        service::homework::send_works(
+            &state.bot,
+            &state.config,
+            &state.db,
+            caller.user.id,
+            student,
+            lesson_id,
+        )
+        .await??;
     Ok(Json(Message {
         message: reply.message,
     }))

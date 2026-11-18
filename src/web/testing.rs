@@ -9,7 +9,8 @@ use crate::{
 use axum::{
     Router,
     body::Body,
-    http::{Method, Request, StatusCode},
+    http::{Method, Request, StatusCode, header},
+    response::{IntoResponse, Response},
 };
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
@@ -216,6 +217,30 @@ pub fn multipart_body(question: &str, filename: &str, mime: &str, bytes: &[u8]) 
     (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
+/// Тело multipart с полями `file` и необязательным `text` (подпись) —
+/// как шлёт загрузку материалов/ДЗ/работ webapp.
+pub fn upload_body(filename: &str, mime: &str, bytes: &[u8], text: Option<&str>) -> (String, Vec<u8>) {
+    let boundary = "----bot-test-boundary";
+    let mut body = Vec::new();
+    if let Some(text) = text {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\n{text}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
 pub async fn student(db: &Db, user_id: i64, name: &str) -> Student {
     db.upsert_user(&User {
         id: user_id,
@@ -261,10 +286,20 @@ pub fn lesson_ids(body: &Value) -> Vec<i64> {
         .collect()
 }
 
-/// Поддельный Bot API на 127.0.0.1: отвечает только на getMe, всё остальное — ошибка.
+/// Поддельный Bot API на 127.0.0.1: getMe, getFile, отдача файлов и приём
+/// sendMessage/sendDocument/sendPhoto; всё остальное — ошибка.
 pub async fn telegram_stub() -> url::Url {
-    async fn handler(uri: axum::http::Uri) -> axum::Json<Value> {
-        if uri.path().to_ascii_lowercase().ends_with("/getme") {
+    async fn handler(uri: axum::http::Uri, body: axum::body::Bytes) -> Response {
+        // Отдача файла: любой путь под /file/bot<token>/ — одни и те же байты.
+        if uri.path().starts_with(&format!("/file/bot{TOKEN}/")) {
+            return (
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                b"telegram-file-data".to_vec(),
+            )
+                .into_response();
+        }
+        let path = uri.path().to_ascii_lowercase();
+        if path.ends_with("/getme") {
             axum::Json(json!({"ok": true, "result": {
                 "id": 999,
                 "is_bot": true,
@@ -274,8 +309,46 @@ pub async fn telegram_stub() -> url::Url {
                 "can_read_all_group_messages": false,
                 "supports_inline_queries": false,
             }}))
+            .into_response()
+        } else if path.ends_with("/getfile") {
+            let file_id = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .and_then(|v| v["file_id"].as_str().map(str::to_string));
+            match file_id {
+                Some(file_id) if !file_id.is_empty() => {
+                    // «too-big» — файл больше лимита браузера, остальные — 18 байт.
+                    let size = if file_id == "too-big" {
+                        crate::storage::MAX_SIZE + 1
+                    } else {
+                        18
+                    };
+                    axum::Json(json!({"ok": true, "result": {
+                        "file_id": file_id,
+                        "file_unique_id": "stub-unique",
+                        "file_size": size,
+                        "file_path": format!("stub/{file_id}"),
+                    }}))
+                    .into_response()
+                }
+                _ => axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+                    .into_response(),
+            }
+        } else if path.ends_with("/sendmessage")
+            || path.ends_with("/senddocument")
+            || path.ends_with("/sendphoto")
+        {
+            // Минимальное Message: teloxide требует хотя бы одно поле медиа,
+            // поэтому текст пустой строкой.
+            axum::Json(json!({"ok": true, "result": {
+                "message_id": 1,
+                "date": 0,
+                "chat": {"id": 1, "type": "private"},
+                "text": "",
+            }}))
+            .into_response()
         } else {
             axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+                .into_response()
         }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1,4 +1,6 @@
 use crate::models::{Material, MaterialKind};
+use crate::storage;
+use std::path::Path;
 use teloxide::{
     prelude::*,
     types::{InlineKeyboardMarkup, InputFile},
@@ -49,13 +51,18 @@ pub async fn send_with(
     }
 }
 
-/// Присылает материалы урока по одному сообщению на материал, файлы — по `file_id`,
-/// без скачивания. Как и `send`, ошибки только логирует; `false`, если не дошёл
-/// хотя бы один материал.
-pub async fn send_materials(bot: &Bot, user_id: i64, materials: &[Material]) -> bool {
+/// Присылает материалы урока по одному сообщению на материал: файлы из Telegram —
+/// по `file_id` без скачивания, файлы с диска — загрузкой из `uploads_dir`.
+/// Как и `send`, ошибки только логирует; `false`, если не дошёл хотя бы один материал.
+pub async fn send_materials(
+    bot: &Bot,
+    uploads_dir: &Path,
+    user_id: i64,
+    materials: &[Material],
+) -> bool {
     let mut delivered = true;
     for material in materials {
-        if let Err(err) = send_material(bot, ChatId(user_id), material).await {
+        if let Err(err) = send_material(bot, uploads_dir, ChatId(user_id), material).await {
             log::warn!(
                 "Не удалось отправить материал {} пользователю {user_id}: {err}",
                 material.id
@@ -66,14 +73,23 @@ pub async fn send_materials(bot: &Bot, user_id: i64, materials: &[Material]) -> 
     delivered
 }
 
-async fn send_material(bot: &Bot, chat: ChatId, material: &Material) -> ResponseResult<()> {
+async fn send_material(
+    bot: &Bot,
+    uploads_dir: &Path,
+    chat: ChatId,
+    material: &Material,
+) -> ResponseResult<()> {
     let text = material.text.clone().unwrap_or_default();
-    let Some(file_id) = material.file_id.clone() else {
-        // Текст. База не даёт сохранить файл без `file_id`, так что сюда попадает только он.
-        bot.send_message(chat, text).await?;
-        return Ok(());
+    let file = match (&material.path, &material.file_id) {
+        (Some(name), _) => InputFile::file(storage::path(uploads_dir, name)),
+        (None, Some(file_id)) => InputFile::file_id(file_id.clone()),
+        (None, None) => {
+            // Текст. База не даёт сохранить файл без `file_id` или `path`,
+            // так что сюда попадает только он.
+            bot.send_message(chat, text).await?;
+            return Ok(());
+        }
     };
-    let file = InputFile::file_id(file_id);
     match material.kind {
         MaterialKind::Text | MaterialKind::Document => {
             bot.send_document(chat, file).caption(text).await?;
@@ -92,4 +108,61 @@ async fn send_material(bot: &Bot, chat: ChatId, material: &Material) -> Response
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::testing;
+
+    #[tokio::test]
+    async fn sends_local_file_and_text() {
+        let dir = std::env::temp_dir().join(format!("bot-test-notify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stored = storage::save(&dir, b"local-file-data").await.unwrap();
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::telegram_stub().await);
+
+        let disk = Material {
+            id: 1,
+            kind: MaterialKind::Document,
+            file_id: None,
+            text: Some("подпись".to_string()),
+            path: Some(stored.name.clone()),
+            filename: Some("файл.pdf".to_string()),
+            mime: Some("application/pdf".to_string()),
+            size: Some(stored.size as i64),
+        };
+        let text = Material {
+            id: 2,
+            kind: MaterialKind::Text,
+            file_id: None,
+            text: Some("Просто текст".to_string()),
+            path: None,
+            filename: None,
+            mime: None,
+            size: None,
+        };
+        // Файл с диска и текст доходят до поддельного Bot API.
+        assert!(send_materials(&bot, &dir, 42, &[disk.clone(), text]).await);
+
+        // Telegram-файл по-прежнему уходит по file_id.
+        let telegram = Material {
+            id: 3,
+            kind: MaterialKind::Photo,
+            file_id: Some("tg-photo".to_string()),
+            text: None,
+            path: None,
+            filename: None,
+            mime: None,
+            size: None,
+        };
+        assert!(send_materials(&bot, &dir, 42, &[telegram]).await);
+
+        // Без файла на диске отправка не удаётся: значит, путь на диске
+        // действительно загружается, а не подменяется чем-то другим.
+        storage::remove(&dir, &stored.name).await.unwrap();
+        assert!(!send_materials(&bot, &dir, 42, &[disk]).await);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

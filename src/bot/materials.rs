@@ -59,15 +59,13 @@ pub async fn done(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
     lesson_screen(config, db, lesson_id).await
 }
 
-/// Удаляет материалы урока, ещё не прошедшего и не отменённого.
+/// Удаляет материалы урока, ещё не прошедшего и не отменённого, вместе с файлами на диске.
 pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
-    let Some(lesson) = db.lesson(lesson_id).await? else {
-        return Ok(lesson_gone());
+    let removed = match lessons::clear_materials(config, db, lesson_id).await? {
+        Ok(removed) => removed,
+        Err(Refusal::NotFound(_)) => return Ok(lesson_gone()),
+        Err(refusal) => return Ok(back_to_lesson(&refusal.text(), lesson_id)),
     };
-    if let Some(reason) = locked(config, &lesson) {
-        return Ok(back_to_lesson(reason, lesson_id));
-    }
-    let removed = db.clear_materials(lesson_id).await?;
     let notice = text::count(removed as usize, ["материал", "материала", "материалов"]);
     attach_screen(config, db, lesson_id, Some(&format!("Удалено: {notice}"))).await
 }
@@ -76,13 +74,14 @@ pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
 /// Возвращает подсказку для нажавшего.
 pub async fn show(
     bot: &Bot,
+    config: &Config,
     db: &Db,
     user_id: i64,
     student: Option<&Student>,
     lesson_id: i64,
 ) -> Result<String> {
     Ok(
-        match lessons::send_materials(bot, db, user_id, student, lesson_id).await? {
+        match lessons::send_materials(bot, config, db, user_id, student, lesson_id).await? {
             Ok(reply) => reply.message.to_string(),
             Err(refusal) => refusal.text(),
         },

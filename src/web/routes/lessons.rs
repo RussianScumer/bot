@@ -51,19 +51,13 @@ pub async fn start_homework(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Удаляет задание неотменённого урока; прошедший урок разрешён.
+/// Удаляет задание неотменённого урока вместе с файлами на диске; прошедший урок разрешён.
 pub async fn clear_homework(
     State(state): State<AppState>,
     _tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let Some(lesson) = state.db.lesson(id).await? else {
-        return Err(Refusal::NotFound("Урок не найден").into());
-    };
-    if let Some(reason) = service::homework::homework_locked(&state.config, &lesson) {
-        return Err(Refusal::Locked(reason).into());
-    }
-    state.db.clear_homework(id).await?;
+    service::homework::clear_homework(&state.config, &state.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
