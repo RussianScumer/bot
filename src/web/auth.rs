@@ -52,6 +52,14 @@ pub(crate) fn mac(token: &str, data_check_string: &str) -> HmacSha256 {
     mac
 }
 
+/// HMAC строки проверки виджета ключом `SHA256(bot_token)` — не «WebAppData», как у initData.
+pub(crate) fn mac_widget(token: &str, data_check_string: &str) -> HmacSha256 {
+    let key = Sha256::digest(token.as_bytes());
+    let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC принимает ключ любой длины");
+    mac.update(data_check_string.as_bytes());
+    mac
+}
+
 /// Проверяет initData по правилам Telegram и возвращает пользователя.
 pub fn validate(init_data: &str, token: &str, now: i64) -> Result<InitUser, &'static str> {
     let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(init_data.as_bytes())
@@ -93,6 +101,59 @@ pub fn validate(init_data: &str, token: &str, now: i64) -> Result<InitUser, &'st
     field("user")
         .and_then(|v| serde_json::from_str(v).ok())
         .ok_or(BAD_AUTH)
+}
+
+/// Поля Telegram Login Widget — тело `POST /api/auth/telegram`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WidgetBody {
+    pub id: i64,
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub photo_url: Option<String>,
+    pub auth_date: i64,
+    pub hash: String,
+}
+
+/// Проверяет поля Telegram Login Widget и возвращает пользователя.
+/// Строка проверки: все поля кроме `hash` (необязательные — только если не null),
+/// сортировка по ключу, `key=value` через `\n`; ключ — SHA256(bot_token).
+pub fn validate_widget(body: &WidgetBody, token: &str, now: i64) -> Result<InitUser, &'static str> {
+    let mut pairs: Vec<(&str, String)> = vec![
+        ("auth_date", body.auth_date.to_string()),
+        ("first_name", body.first_name.clone()),
+        ("id", body.id.to_string()),
+    ];
+    if let Some(last) = &body.last_name {
+        pairs.push(("last_name", last.clone()));
+    }
+    if let Some(username) = &body.username {
+        pairs.push(("username", username.clone()));
+    }
+    if let Some(photo) = &body.photo_url {
+        pairs.push(("photo_url", photo.clone()));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(b.0));
+    let data_check_string = pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tag = hex::decode(&body.hash).map_err(|_| BAD_AUTH)?;
+    mac_widget(token, &data_check_string)
+        .verify_slice(&tag)
+        .map_err(|_| BAD_AUTH)?;
+    if now - body.auth_date > MAX_AGE_SECS {
+        return Err(EXPIRED);
+    }
+    Ok(InitUser {
+        id: body.id,
+        first_name: body.first_name.clone(),
+        last_name: body.last_name.clone(),
+    })
 }
 
 /// Случайный токен сессии: 32 символа латиницы и цифр, как `invite::new_token`.
@@ -312,6 +373,177 @@ mod tests {
         ] {
             assert_eq!(validate(data, TOKEN, 1000), Err(BAD_AUTH), "{data}");
         }
+    }
+
+    #[test]
+    fn widget_known_vector() {
+        // Хеши посчитаны независимо (Python hashlib/hmac, ключ SHA256(TOKEN)),
+        // не функциями этого модуля: защита от круговой самоподписи.
+        let body = WidgetBody {
+            id: 279058397,
+            first_name: "Vladislav".into(),
+            last_name: Some("Kibenko".into()),
+            username: Some("vdkfrost".into()),
+            photo_url: None,
+            auth_date: 1662771648,
+            hash: "e1b4d75bea06baf4833a381041613ac6b317c5fbc7ce9479c2f5acb480460e5d".into(),
+        };
+        let user = validate_widget(&body, TOKEN, 1662771648 + 60).unwrap();
+        assert_eq!(user.id, 279058397);
+        assert_eq!(user.full_name(), "Vladislav Kibenko");
+        assert_eq!(
+            testing::sign_widget(
+                &[
+                    ("auth_date", "1662771648"),
+                    ("first_name", "Vladislav"),
+                    ("id", "279058397"),
+                    ("last_name", "Kibenko"),
+                    ("username", "vdkfrost"),
+                ],
+                TOKEN,
+            ),
+            body.hash
+        );
+        // Минимальный набор: только обязательные поля, второй независимый вектор.
+        let minimal = WidgetBody {
+            id: 279058397,
+            first_name: "Vladislav".into(),
+            last_name: None,
+            username: None,
+            photo_url: None,
+            auth_date: 1662771648,
+            hash: "16ff0d2cfc0d21767c86632ea431f3f772d381318eb3fd41c01cef3939f69132".into(),
+        };
+        let user = validate_widget(&minimal, TOKEN, 1662771648 + 60).unwrap();
+        assert_eq!(user.full_name(), "Vladislav");
+        assert_eq!(
+            testing::sign_widget(
+                &[("auth_date", "1662771648"), ("first_name", "Vladislav"), ("id", "279058397")],
+                TOKEN,
+            ),
+            minimal.hash
+        );
+    }
+
+    #[test]
+    fn widget_tampered() {
+        let body = WidgetBody {
+            id: 5,
+            first_name: "Аня".into(),
+            last_name: None,
+            username: None,
+            photo_url: None,
+            auth_date: 1000,
+            hash: testing::sign_widget(
+                &[("auth_date", "1000"), ("first_name", "Аня"), ("id", "5")],
+                TOKEN,
+            ),
+        };
+        assert!(validate_widget(&body, TOKEN, 1000).is_ok());
+        // Поле изменили после подписи.
+        assert_eq!(
+            validate_widget(
+                &WidgetBody { first_name: "Другая".into(), ..body.clone() },
+                TOKEN,
+                1000
+            ),
+            Err(BAD_AUTH)
+        );
+        // Чужой токен бота.
+        assert_eq!(validate_widget(&body, "0:other", 1000), Err(BAD_AUTH));
+        // Хеш не в hex.
+        assert_eq!(
+            validate_widget(&WidgetBody { hash: "zz".into(), ..body.clone() }, TOKEN, 1000),
+            Err(BAD_AUTH)
+        );
+        // Подпись ключом initData («WebAppData») виджету не подходит.
+        let initdata_hash = hex::encode(
+            hmac::Mac::finalize(mac(TOKEN, "auth_date=1000\nfirst_name=Аня\nid=5")).into_bytes(),
+        );
+        assert_eq!(
+            validate_widget(&WidgetBody { hash: initdata_hash, ..body.clone() }, TOKEN, 1000),
+            Err(BAD_AUTH)
+        );
+        // Поле присутствует, но не было подписано.
+        assert_eq!(
+            validate_widget(
+                &WidgetBody {
+                    photo_url: Some("https://example.ru/p.jpg".into()),
+                    ..body.clone()
+                },
+                TOKEN,
+                1000
+            ),
+            Err(BAD_AUTH)
+        );
+    }
+
+    #[test]
+    fn widget_expiry() {
+        let body = WidgetBody {
+            id: 5,
+            first_name: "Аня".into(),
+            last_name: None,
+            username: None,
+            photo_url: None,
+            auth_date: 1000,
+            hash: testing::sign_widget(
+                &[("auth_date", "1000"), ("first_name", "Аня"), ("id", "5")],
+                TOKEN,
+            ),
+        };
+        assert!(validate_widget(&body, TOKEN, 1000 + MAX_AGE_SECS).is_ok());
+        assert_eq!(
+            validate_widget(&body, TOKEN, 1000 + MAX_AGE_SECS + 1),
+            Err(EXPIRED)
+        );
+    }
+
+    #[test]
+    fn widget_optional_fields() {
+        // Пустая строка — присутствующее поле: входит в строку проверки как `last_name=`.
+        let body = WidgetBody {
+            id: 5,
+            first_name: "Аня".into(),
+            last_name: Some("".into()),
+            username: None,
+            photo_url: None,
+            auth_date: 1000,
+            hash: testing::sign_widget(
+                &[
+                    ("auth_date", "1000"),
+                    ("first_name", "Аня"),
+                    ("id", "5"),
+                    ("last_name", ""),
+                ],
+                TOKEN,
+            ),
+        };
+        assert!(validate_widget(&body, TOKEN, 1000).is_ok());
+        // Хеш без `last_name` для тела с пустым `last_name` не сходится.
+        let three = testing::sign_widget(
+            &[("auth_date", "1000"), ("first_name", "Аня"), ("id", "5")],
+            TOKEN,
+        );
+        assert_eq!(
+            validate_widget(&WidgetBody { hash: three.clone(), ..body.clone() }, TOKEN, 1000),
+            Err(BAD_AUTH)
+        );
+        // Явные null в JSON — как отсутствующие поля.
+        let nulls: WidgetBody = serde_json::from_value(json!({
+            "id": 5,
+            "first_name": "Аня",
+            "auth_date": 1000,
+            "last_name": null,
+            "username": null,
+            "photo_url": null,
+            "hash": three,
+        }))
+        .unwrap();
+        assert_eq!(nulls.last_name, None);
+        assert_eq!(nulls.username, None);
+        assert_eq!(nulls.photo_url, None);
+        assert!(validate_widget(&nulls, TOKEN, 1000).is_ok());
     }
 
     #[tokio::test]

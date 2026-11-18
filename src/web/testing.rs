@@ -99,6 +99,18 @@ pub fn sign(fields: &[(&str, &str)], token: &str) -> String {
     ser.finish()
 }
 
+/// Подпись полей виджета (без `hash`): ключ SHA256(bot_token), возвращается hex хеша.
+pub fn sign_widget(fields: &[(&str, &str)], token: &str) -> String {
+    let mut sorted = fields.to_vec();
+    sorted.sort_by(|a, b| a.0.cmp(b.0));
+    let dcs = sorted
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    hex::encode(hmac::Mac::finalize(auth::mac_widget(token, &dcs)).into_bytes())
+}
+
 pub fn init_data(user_id: i64) -> String {
     let user = json!({"id": user_id, "first_name": FIRST_NAME, "last_name": LAST_NAME}).to_string();
     let now = chrono::Utc::now().timestamp().to_string();
