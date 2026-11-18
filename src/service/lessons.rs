@@ -1,7 +1,7 @@
 //! Отмена урока, «не смогу прийти» и материалы: проверки, запись в базу и уведомления.
 //! Экранов здесь нет.
 
-use super::{Refusal, locked, now_utc};
+use super::{Refusal, locked, now_utc, save_upload};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -232,20 +232,10 @@ pub async fn add_material_file(
     if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Materials)) {
         return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
     }
-    if !storage::allowed_mime(mime) {
-        return Ok(Err(Refusal::Invalid(storage::BAD_TYPE.into())));
-    }
-    if bytes.len() > storage::MAX_SIZE {
-        return Ok(Err(Refusal::Invalid(storage::TOO_BIG.into())));
-    }
-    let filename = filename.trim();
-    let filename = if filename.is_empty() { "файл" } else { filename };
-    let kind = if mime.trim().to_ascii_lowercase().starts_with("image/") {
-        MaterialKind::Photo
-    } else {
-        MaterialKind::Document
+    let (filename, kind, stored) = match save_upload(config, filename, mime, bytes).await? {
+        Ok(saved) => saved,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    let stored = storage::save(&config.uploads_dir, bytes).await?;
     let id = db
         .add_material_file(
             lesson_id,

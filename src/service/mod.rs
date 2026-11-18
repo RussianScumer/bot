@@ -11,8 +11,9 @@ pub mod tests;
 
 use crate::config::Config;
 use crate::db::{Db, UtcInterval};
-use crate::models::{Group, LessonDetails, LessonStatus, Student, Who};
+use crate::models::{Group, LessonDetails, LessonStatus, MaterialKind, Student, Who};
 use crate::schedule::{self, Interval, busy_on};
+use crate::storage;
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
 
@@ -53,6 +54,33 @@ pub fn locked(config: &Config, lesson: &LessonDetails) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Проверяет и сохраняет файл из браузера: разрешённый тип, размер, имя без
+/// пробелов по краям (пустое — «файл»), вид по MIME (image/* — фото, иначе
+/// документ). Общий шаг загрузок материалов, заданий и работ; возвращает
+/// имя, вид и сохранённый файл.
+pub(crate) async fn save_upload<'a>(
+    config: &Config,
+    filename: &'a str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Result<(&'a str, MaterialKind, storage::Stored), Refusal>> {
+    if !storage::allowed_mime(mime) {
+        return Ok(Err(Refusal::Invalid(storage::BAD_TYPE.into())));
+    }
+    if bytes.len() > storage::MAX_SIZE {
+        return Ok(Err(Refusal::Invalid(storage::TOO_BIG.into())));
+    }
+    let filename = filename.trim();
+    let filename = if filename.is_empty() { "файл" } else { filename };
+    let kind = if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        MaterialKind::Photo
+    } else {
+        MaterialKind::Document
+    };
+    let stored = storage::save(&config.uploads_dir, bytes).await?;
+    Ok(Ok((filename, kind, stored)))
 }
 
 /// Свободные и занятые начала уроков длиной `lesson_minutes` в день `day`.
