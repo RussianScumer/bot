@@ -1,11 +1,11 @@
 // Единственное место, где приложение ходит на сервер.
 import { initData } from './telegram'
 import type {
-  AddedStudent, AssignBody, Assigned, AssignmentDetail, Booked, BookingCheck, BookingChecked,
-  BookingRequest, Cancelled, DateStr, Group, Invite, LessonCard, LessonTests, Me, Membership,
-  Message, MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewStudent,
-  ReviewBody, Slots, Student, StreamUrl, Submission, TargetLessons, TestBody, TestFull,
-  TestListItem, TestResults, Uploaded, Week, Who,
+  AddedStudent, AssignBody, Assigned, AssignmentDetail, AuthInfo, Booked, BookingCheck,
+  BookingChecked, BookingRequest, Cancelled, DateStr, Group, Invite, LessonCard, LessonTests, Me,
+  Membership, Message, MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite,
+  NewStudent, ReviewBody, Slots, Student, StreamUrl, Submission, TargetLessons, TestBody, TestFull,
+  TestListItem, TestResults, Uploaded, Week, Who, WidgetUser,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -37,7 +37,7 @@ type Query = Record<string, string | number | boolean | undefined>
 async function request<T>(method: string, path: string, body?: unknown, query?: Query): Promise<T> {
   const headers: Record<string, string> = {}
   const data = initData()
-  // Без initData сервер сам ответит «Откройте приложение из Telegram».
+  // В браузере без initData работает cookie-сессия; заголовок нужен только в Telegram.
   if (data) headers.Authorization = `tma ${data}`
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   let url = '/api' + path
@@ -79,6 +79,12 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
 
 export const api = {
   me: () => request<Me>('GET', '/me'),
+
+  // браузерный вход
+  authInfo: () => request<AuthInfo>('GET', '/auth/info'),
+  authTelegram: (body: WidgetUser) => request<void>('POST', '/auth/telegram', body),
+  authLink: (token: string) => request<void>('POST', '/auth/link', { token }),
+  logout: () => request<void>('POST', '/auth/logout'),
 
   // ученик
   my: () => request<MyLessons>('GET', '/my'),

@@ -325,3 +325,20 @@ export interface SurveyElement {
 export interface SurveyJson {
   pages: { name: string; elements: SurveyElement[] }[]
 }
+
+// Браузерный вход (зеркало src/web/routes/auth.rs).
+
+export interface AuthInfo {
+  enabled: boolean
+  bot_username: string | null
+}
+
+export interface WidgetUser {
+  id: number
+  first_name: string
+  last_name?: string
+  username?: string
+  photo_url?: string
+  auth_date: number
+  hash: string
+}

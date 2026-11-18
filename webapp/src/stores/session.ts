@@ -1,23 +1,34 @@
-// Кто открыл приложение (GET /api/me) и фатальная ошибка на весь экран.
+// Кто открыл приложение (GET /api/me), экран входа в браузере и фатальная ошибка на весь экран.
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { api, errorText } from '../api'
+import { api, ApiError, errorText } from '../api'
+import { initData } from '../telegram'
 import type { Me } from '../types'
 
 export const useSessionStore = defineStore('session', () => {
   const me = ref<Me | null>(null)
   const fatal = ref<string | null>(null)
+  const needLogin = ref(false)
   const isTutor = computed(() => me.value?.role === 'tutor')
   let pending: Promise<Me | null> | null = null
 
   function fail(err: unknown): void {
+    // В обычном браузере 401 — повод показать экран входа, а не фатальную ошибку.
+    // tgWebAppData в адресе — запуск из Telegram (скрипт WebApp мог ещё не загрузиться):
+    // там поведение прежнее.
+    const browser = initData() === '' && !/tgWebAppData=/.test(location.href)
+    if (browser && err instanceof ApiError && err.status === 401) {
+      me.value = null
+      needLogin.value = true
+      return
+    }
     fatal.value = errorText(err)
   }
 
-  /** Один запрос на всё время жизни приложения; после фатальной ошибки не повторяет. */
+  /** Один запрос на всё время жизни приложения; при фатальной ошибке или экране входа не повторяет. */
   function load(): Promise<Me | null> {
     if (me.value) return Promise.resolve(me.value)
-    if (fatal.value) return Promise.resolve(null)
+    if (fatal.value || needLogin.value) return Promise.resolve(null)
     pending ??= api.me().then(
       (value) => (me.value = value),
       (err: unknown) => {
@@ -30,5 +41,21 @@ export const useSessionStore = defineStore('session', () => {
     return pending
   }
 
-  return { me, fatal, isTutor, load, fail }
+  /** После успешного входа: снова пустить load() к /api/me. */
+  function retry(): void {
+    needLogin.value = false
+  }
+
+  /** Выход браузерной сессии: сервер стирает cookie, экран входа показывается сразу. */
+  async function logout(): Promise<void> {
+    try {
+      await api.logout()
+    } catch {
+      // Сервер недоступен — локально всё равно выходим.
+    }
+    me.value = null
+    needLogin.value = true
+  }
+
+  return { me, fatal, needLogin, isTutor, load, fail, retry, logout }
 })

@@ -13,6 +13,7 @@ import TestAssignView from './views/TestAssignView.vue'
 import TestResultsView from './views/TestResultsView.vue'
 import LessonTestsView from './views/LessonTestsView.vue'
 import MyTestsView from './views/MyTestsView.vue'
+import LoginView from './views/LoginView.vue'
 // Экраны с SurveyJS — отдельными кусками: библиотека тяжёлая, нужна не всем.
 const TestBuilderView = () => import('./views/TestBuilderView.vue')
 const TestTakeView = () => import('./views/TestTakeView.vue')
@@ -50,6 +51,8 @@ export const router = createRouter({
     { name: 'my', path: '/my', component: MyView, meta: { root: true } },
     { name: 'my-tests', path: '/my/tests', component: MyTestsView },
     { name: 'test-take', path: '/test/:assignmentId(\\d+)', component: TestTakeView },
+    { name: 'login', path: '/login', component: LoginView, meta: { root: true } },
+    { name: 'login-link', path: '/login/:token', component: LoginView, meta: { root: true } },
     { path: '/:pathMatch(.*)*', redirect: { name: 'home' } },
   ],
 })
@@ -62,9 +65,9 @@ const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
 // Роль решает, куда пускать: ученик — только своё, репетитор — всё, кроме ученицкого.
 router.beforeEach(async (to) => {
   const me = await useSessionStore().load()
-  if (!me) return true // App.vue уже показывает ошибку
+  if (!me) return true // App.vue показывает экран входа или ошибку
   const root = me.role === 'tutor' ? 'week' : 'my'
-  if (to.name === 'home') return { name: root, replace: true }
+  if (to.name === 'home' || to.name === 'login' || to.name === 'login-link') return { name: root, replace: true }
   if (me.role === 'student' && !STUDENT_ROUTES.includes(String(to.name))) return { name: 'my', replace: true }
   if (me.role === 'tutor' && STUDENT_ONLY.includes(String(to.name))) return { name: 'week', replace: true }
   return true
