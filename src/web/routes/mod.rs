@@ -23,6 +23,8 @@ pub fn api() -> Router<AppState> {
     Router::new()
         .route("/auth/logout", post(auth::logout))
         .route("/auth/telegram", post(auth::telegram))
+        .route("/auth/link", post(auth::link))
+        .route("/auth/info", get(auth::info))
         .route("/me", get(me::me))
         .route("/my", get(my::lessons))
         .route("/lessons/{id}/cant-come", post(my::cant_come))

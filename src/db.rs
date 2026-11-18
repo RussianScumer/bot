@@ -1,9 +1,11 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
     AssignmentInfo, DraftKind, Group, Invite, Lesson, LessonDetails, Material, MaterialKind,
-    Student, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, Who, Work,
+    Student, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who,
+    Work,
 };
 use crate::schedule::Interval;
+use crate::web_login::{self, WebLoginError};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{
@@ -273,6 +275,66 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Сохраняет одноразовую ссылку входа с готовым токеном (как create_invite).
+    pub async fn create_web_login(
+        &self,
+        token: &str,
+        user_id: i64,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO web_logins (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Обменивает ссылку входа на id пользователя и помечает её использованной.
+    ///
+    /// Внешний `Result` — сбой базы, внутренний — причина отказа. Как `accept_invite`:
+    /// `BEGIN IMMEDIATE`, условие `used_at IS NULL` и `rows_affected` не дают обменять
+    /// одну ссылку дважды; отказ откатывает транзакцию и не трогает строку.
+    pub async fn take_web_login(
+        &self,
+        token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Result<i64, WebLoginError>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let login = sqlx::query_as::<_, WebLogin>(
+            "SELECT token, user_id, created_at, expires_at, used_at
+             FROM web_logins WHERE token = ?",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(login) = login else {
+            return Ok(Err(WebLoginError::NotFound));
+        };
+        if let Err(err) = web_login::check(&login, now) {
+            return Ok(Err(err));
+        }
+
+        let marked =
+            sqlx::query("UPDATE web_logins SET used_at = ? WHERE token = ? AND used_at IS NULL")
+                .bind(now)
+                .bind(token)
+                .execute(&mut *tx)
+                .await?;
+        if marked.rows_affected() == 0 {
+            return Ok(Err(WebLoginError::Used));
+        }
+
+        tx.commit().await?;
+        Ok(Ok(login.user_id))
     }
 
     pub async fn active_students(&self) -> Result<Vec<Student>> {
@@ -1626,6 +1688,87 @@ mod tests {
         drop(conn);
         assert_eq!(db.session_user("hash3", now).await.unwrap(), Some(1));
         assert!(db.user_by_id(1).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_logins_one_time_and_expiry() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-web-logins-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = web_login::expires_at(now);
+        db.create_web_login("tok1", 42, now, expires).await.unwrap();
+
+        // Неизвестный токен — отказ, строка не создаётся.
+        assert_eq!(
+            db.take_web_login("unknown", now).await.unwrap(),
+            Err(WebLoginError::NotFound)
+        );
+
+        // Обмен за секунду до истечения проходит; повтор — уже «использована».
+        assert_eq!(
+            db.take_web_login("tok1", expires - TimeDelta::seconds(1))
+                .await
+                .unwrap(),
+            Ok(42)
+        );
+        assert_eq!(
+            db.take_web_login("tok1", now).await.unwrap(),
+            Err(WebLoginError::Used)
+        );
+        // Использованная — «использована», даже если заодно и просрочена.
+        assert_eq!(
+            db.take_web_login("tok1", expires + TimeDelta::hours(1))
+                .await
+                .unwrap(),
+            Err(WebLoginError::Used)
+        );
+        // Строка легла с нужным токеном и пользователем и читается в модель.
+        let row = sqlx::query_as::<_, WebLogin>(
+            "SELECT token, user_id, created_at, expires_at, used_at
+             FROM web_logins WHERE token = 'tok1'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.token, "tok1");
+        assert_eq!(row.user_id, 42);
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token = 'tok1'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_some());
+
+        // Просроченная и не использованная: граница строгая (expires_at == now),
+        // отказ не тратит ссылку — used_at остаётся NULL.
+        db.create_web_login("tok2", 42, now - TimeDelta::minutes(10), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.take_web_login("tok2", now).await.unwrap(),
+            Err(WebLoginError::Expired)
+        );
+        assert_eq!(
+            db.take_web_login("tok2", now).await.unwrap(),
+            Err(WebLoginError::Expired)
+        );
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token = 'tok2'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_none());
+
+        // Токен — первичный ключ: дубликат не вставляется.
+        assert!(db.create_web_login("tok1", 43, now, expires).await.is_err());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

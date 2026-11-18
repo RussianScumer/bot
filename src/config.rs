@@ -18,6 +18,8 @@ pub struct Config {
     pub database_url: String,
     /// Адрес веб-приложения (https); `None` — веб-сервер и кнопки выключены.
     pub webapp_url: Option<Url>,
+    /// Адрес сайта для входа из браузера (https); `None` — вход по ссылке бота выключен.
+    pub site_url: Option<Url>,
     /// Где слушает HTTP-сервер веб-приложения.
     pub http_addr: SocketAddr,
     /// Папка со сборкой веб-приложения.
@@ -88,6 +90,9 @@ impl Config {
             webapp_url: read_optional("WEBAPP_URL")?
                 .map(|value| parse_webapp_url(&value))
                 .transpose()?,
+            site_url: read_optional("SITE_URL")?
+                .map(|value| parse_site_url(&value))
+                .transpose()?,
             http_addr: parse_or(
                 "HTTP_ADDR",
                 SocketAddr::from(([0, 0, 0, 0], 8080)),
@@ -156,6 +161,15 @@ fn parse_webapp_url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
+/// Адрес сайта для браузерного входа: только https, как WEBAPP_URL.
+fn parse_site_url(value: &str) -> Result<Url> {
+    let url: Url = parse_value("SITE_URL", value, "адресом вида https://site.example.ru")?;
+    if url.scheme() != "https" {
+        bail!("SITE_URL должен начинаться с https://, а получено «{value}»");
+    }
+    Ok(url)
+}
+
 fn read_required(name: &str) -> Result<String> {
     read_optional(name)?.with_context(|| format!("переменная окружения {name} не задана"))
 }
@@ -198,5 +212,13 @@ mod tests {
         assert_eq!(url.as_str(), "https://app.vasiavoron.ru/");
         assert!(parse_webapp_url("http://app.vasiavoron.ru").is_err());
         assert!(parse_webapp_url("app.vasiavoron.ru").is_err());
+    }
+
+    #[test]
+    fn site_url_must_be_https() {
+        let url = parse_site_url("https://site.vasiavoron.ru").unwrap();
+        assert_eq!(url.as_str(), "https://site.vasiavoron.ru/");
+        assert!(parse_site_url("http://site.vasiavoron.ru").is_err());
+        assert!(parse_site_url("site.vasiavoron.ru").is_err());
     }
 }

@@ -25,6 +25,7 @@ mod service;
 mod storage;
 mod text;
 mod web;
+mod web_login;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

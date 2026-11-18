@@ -48,6 +48,7 @@ pub fn config() -> Config {
         lesson_minutes: 60,
         database_url: String::new(),
         webapp_url: Some(url::Url::parse("https://app.example.ru").unwrap()),
+        site_url: Some(url::Url::parse("https://site.example.ru").unwrap()),
         http_addr: "0.0.0.0:8080".parse().unwrap(),
         webapp_dir: std::env::temp_dir().join("bot-test-web-nodir"),
         uploads_dir: std::env::temp_dir().join("bot-test-uploads"),

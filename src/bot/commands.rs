@@ -8,6 +8,8 @@ use crate::models::{Student, User, Who};
 use crate::notify;
 use crate::schedule::week_start;
 use crate::service::people::{self, StudentRef, parse_student_ref};
+use crate::web::auth::STRANGER;
+use crate::web_login;
 use chrono::{NaiveDate, Utc};
 use std::sync::Arc;
 use teloxide::{
@@ -182,9 +184,19 @@ pub async fn answer(
     }
 
     match cmd {
-        // `/start <токен>` приходит, когда человек открыл ссылку-приглашение.
+        // `/start <токен>` приходит, когда человек открыл ссылку-приглашение
+        // или нажал «Войти через бота» на экране входа (`weblogin`).
         Command::Start(token) if !token.trim().is_empty() => {
-            let text = join(&bot, &config, &db, &msg, token.trim()).await;
+            let token = token.trim();
+            let text = if token == "weblogin" {
+                match web_login_reply(&config, &db, &msg).await {
+                    Some(text) => text,
+                    // SITE_URL не задан: вход по ссылке выключен, это неизвестное приглашение.
+                    None => join(&bot, &config, &db, &msg, token).await,
+                }
+            } else {
+                join(&bot, &config, &db, &msg, token).await
+            };
             bot.send_message(msg.chat.id, text).await?;
         }
         Command::Start(_) => {
@@ -445,6 +457,40 @@ async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -
     )
 }
 
+/// `/start weblogin`: одноразовая ссылка для входа в браузере.
+/// `None` — только «SITE_URL не задан» (тогда обработчик зовёт `join`).
+async fn web_login_reply(config: &Config, db: &Db, msg: &Message) -> Option<String> {
+    const FAILED: &str = "Не удалось создать ссылку для входа, попробуйте ещё раз позже";
+    let site_url = config.site_url.as_ref()?;
+    let Some(user) = &msg.from else {
+        return Some(FAILED.to_string());
+    };
+    let user_id = user.id.0 as i64;
+    let role = match Role::of(config, db, user_id).await {
+        Ok(role) => role,
+        Err(err) => {
+            log::error!("Не удалось найти ученика {user_id}: {err:#}");
+            return Some(FAILED.to_string());
+        }
+    };
+    if matches!(role, Role::Stranger) {
+        return Some(STRANGER.to_string());
+    }
+    let now = config.now().with_timezone(&Utc);
+    let token = invite::new_token();
+    if let Err(err) = db
+        .create_web_login(&token, user_id, now, web_login::expires_at(now))
+        .await
+    {
+        log::error!("Не удалось создать ссылку для входа для {user_id}: {err:#}");
+        return Some(FAILED.to_string());
+    }
+    Some(format!(
+        "Ссылка для входа в браузере:\n{}\nОна действует 10 минут и только один раз.",
+        web_login::link(site_url, &token)
+    ))
+}
+
 /// Выполняет /delstudent и возвращает текст ответа.
 async fn del_student(db: &Db, args: &str) -> String {
     let who = match parse_del_student(args) {
@@ -638,5 +684,142 @@ mod tests {
             .map(|c| c.command)
             .collect();
         assert_eq!(names, ["/start", "/help", "/my"]);
+    }
+
+    fn config() -> Config {
+        Config {
+            id: 1,
+            digest_time: None,
+            timezone: chrono_tz::UTC,
+            reminders: Vec::new(),
+            day_start: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            day_end: chrono::NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            database_url: String::new(),
+            webapp_url: None,
+            site_url: Some(Url::parse("https://site.example.ru").unwrap()),
+            http_addr: "0.0.0.0:8080".parse().unwrap(),
+            webapp_dir: std::path::PathBuf::new(),
+            uploads_dir: std::path::PathBuf::new(),
+        }
+    }
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-commands-{name}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    /// Текстовое сообщение в личном чате (как src/bot/homework.rs).
+    fn text_message(user_id: i64, text: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "message_id": 1,
+            "from": {"id": user_id, "is_bot": false, "first_name": "Ученик"},
+            "chat": {"id": user_id, "type": "private", "first_name": "Ученик"},
+            "date": 0,
+            "text": text,
+        }))
+        .unwrap()
+    }
+
+    /// Токен из ответа бота: после `/#/login/`, до конца строки.
+    fn token_of(text: &str) -> String {
+        text.split("/#/login/")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn weblogin_reply_creates_token() {
+        let (db, path) = open("weblogin").await;
+        let config = config();
+        db.upsert_user(&User {
+            id: 42,
+            username: None,
+            name: "Маша".to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(42, "Маша", None).await.unwrap();
+
+        let msg = text_message(42, "/start weblogin");
+        let text = web_login_reply(&config, &db, &msg).await.unwrap();
+        assert!(text.contains("https://site.example.ru/#/login/"));
+        assert!(text.contains("10 минут"));
+        let token = token_of(&text);
+        assert_eq!(token.len(), 20);
+        assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
+        // Строка создана для отправителя и обменивается на его id.
+        let now = config.now().with_timezone(&Utc);
+        assert_eq!(db.take_web_login(&token, now).await.unwrap(), Ok(42));
+
+        // Репетитору ссылка тоже выдаётся.
+        let msg = text_message(1, "/start weblogin");
+        let text = web_login_reply(&config, &db, &msg).await.unwrap();
+        assert_eq!(db.take_web_login(&token_of(&text), now).await.unwrap(), Ok(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn weblogin_stranger_and_no_sender() {
+        let (db, path) = open("weblogin-stranger").await;
+        let config = config();
+
+        // Посторонний и деактивированный ученик — текст STRANGER.
+        let msg = text_message(777, "/start weblogin");
+        assert_eq!(web_login_reply(&config, &db, &msg).await, Some(STRANGER.to_string()));
+        db.upsert_user(&User {
+            id: 43,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(43, "Пётр", None).await.unwrap();
+        db.deactivate_student(43).await.unwrap();
+        let msg = text_message(43, "/start weblogin");
+        assert_eq!(web_login_reply(&config, &db, &msg).await, Some(STRANGER.to_string()));
+
+        // Сообщение без отправителя — фиксированный текст ошибки.
+        let no_sender: Message = serde_json::from_value(serde_json::json!({
+            "message_id": 2,
+            "chat": {"id": 1, "type": "private", "first_name": "Ученик"},
+            "date": 0,
+            "text": "/start weblogin",
+        }))
+        .unwrap();
+        let text = web_login_reply(&config, &db, &no_sender).await.unwrap();
+        assert!(text.contains("Не удалось создать ссылку"));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn weblogin_disabled_falls_through() {
+        let (db, path) = open("weblogin-off").await;
+        let config = Config {
+            site_url: None,
+            ..config()
+        };
+        let msg = text_message(1, "/start weblogin");
+        // None — сигнал обработчику звать join (неизвестное приглашение).
+        assert_eq!(web_login_reply(&config, &db, &msg).await, None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

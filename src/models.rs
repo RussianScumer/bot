@@ -100,6 +100,17 @@ pub struct Invite {
     pub used_by: Option<i64>,
 }
 
+/// Одноразовая ссылка входа в браузере: бот создаёт её по `/start weblogin`.
+#[derive(Debug, Clone, FromRow)]
+pub struct WebLogin {
+    pub token: String,
+    pub user_id: i64,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    /// Когда ссылку обменяли на сессию; `None`, пока не использована.
+    pub used_at: Option<DateTime<Utc>>,
+}
+
 /// Что за материал: текст или файл одного из типов Telegram.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]

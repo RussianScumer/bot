@@ -1,11 +1,18 @@
 //! Браузерная сессия: вход через Telegram Login Widget и выход.
+use super::NOT_FOUND;
 use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
-use crate::{bot::role::Role, models::User, service};
+use crate::{
+    bot::role::Role,
+    models::User,
+    service::{self, Refusal},
+    web_login::WebLoginError,
+};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
+use teloxide::prelude::Requester;
 
 /// Без проверки входа: выход доступен всегда, cookie стирается в любом случае.
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
@@ -45,16 +52,70 @@ pub async fn telegram(
     ))
 }
 
+/// Тело `POST /api/auth/link`: токен из ссылки `/start weblogin`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LinkBody {
+    token: String,
+}
+
+/// Вход по одноразовой ссылке от бота: токен → сессия в cookie.
+pub async fn link(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<LinkBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    if state.config.site_url.is_none() {
+        return Err(Refusal::NotFound(NOT_FOUND).into());
+    }
+    let now = service::now_utc(&state.config);
+    let user_id = match state.db.take_web_login(&body.token, now).await? {
+        Ok(user_id) => user_id,
+        Err(WebLoginError::NotFound) => {
+            return Err(Refusal::NotFound("Ссылка не найдена").into());
+        }
+        Err(WebLoginError::Used) => {
+            return Err(Refusal::Locked("Ссылка уже использована").into());
+        }
+        Err(WebLoginError::Expired) => {
+            return Err(Refusal::Locked("Срок действия ссылки истёк").into());
+        }
+    };
+    let token = auth::issue_session(&state.db, user_id, now).await?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, auth::session_cookie(&token))],
+    ))
+}
+
+/// Экран входа: включён ли вход по ссылке бота и имя бота для кнопки и виджета.
+pub async fn info(State(state): State<AppState>) -> impl IntoResponse {
+    let enabled = state.config.site_url.is_some();
+    let bot_username = if enabled {
+        match state.bot.get_me().await {
+            Ok(me) => Some(me.username().to_string()),
+            Err(err) => {
+                log::error!("Не удалось узнать имя бота: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    axum::Json(serde_json::json!({ "enabled": enabled, "bot_username": bot_username }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::web::{
         auth::{self, BAD_AUTH, EXPIRED, MAX_AGE_SECS, NO_SESSION, STRANGER},
         extract::BAD_REQUEST,
         testing::{self, TOKEN, TUTOR_ID},
     };
+    use crate::{invite, web_login};
     use axum::http::Method;
     use serde_json::{Value, json};
+    use std::sync::Arc;
 
     async fn tutor_session(app: &testing::TestApp) -> String {
         app.state
@@ -521,5 +582,279 @@ mod tests {
             );
             assert!(headers.get("set-cookie").is_none());
         }
+    }
+
+    /// Свежая ссылка входа для пользователя; возвращает токен.
+    async fn web_login_token(app: &testing::TestApp, user_id: i64) -> String {
+        let now = crate::service::now_utc(&app.state.config);
+        let token = invite::new_token();
+        app.state
+            .db
+            .create_web_login(&token, user_id, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        token
+    }
+
+    async fn post_link(
+        router: &axum::Router,
+        token: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        testing::call_cookie(
+            router,
+            Method::POST,
+            "/api/auth/link",
+            None,
+            Some("application/json"),
+            json!({ "token": token }).to_string().into_bytes(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn link_login_student() {
+        let app = testing::app("auth-link-student").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+        let link_token = web_login_token(&app, 42).await;
+
+        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        let token = session_token(&headers);
+        assert_eq!(
+            headers["set-cookie"].to_str().unwrap(),
+            auth::session_cookie(&token)
+        );
+
+        // Выданная cookie работает на существующих маршрутах.
+        let cookie = format!("session={token}");
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let me = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(me["role"], "student");
+        assert_eq!(me["name"], "Маша");
+        let (status, _, _) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/my",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Повторный обмен той же ссылки — отказ, без сессии.
+        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": "Ссылка уже использована" })
+        );
+        assert!(headers.get("set-cookie").is_none());
+    }
+
+    #[tokio::test]
+    async fn link_login_tutor() {
+        let app = testing::app("auth-link-tutor").await;
+        // issue_session требует строку users (внешний ключ sessions).
+        app.state
+            .db
+            .upsert_user(&User {
+                id: TUTOR_ID,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        let link_token = web_login_token(&app, TUTOR_ID).await;
+
+        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        let cookie = format!("session={}", session_token(&headers));
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let me = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(me["role"], "tutor");
+        assert_eq!(me["name"], "Анна Петрова");
+        let (status, _, _) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/students",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn link_rejections() {
+        let app = testing::app("auth-link-bad").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&app.state.config);
+
+        // Неизвестный токен.
+        let (status, headers, bytes) = post_link(&app.router, "no-such-token").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": "Ссылка не найдена" })
+        );
+        assert!(headers.get("set-cookie").is_none());
+
+        // Просроченная ссылка: отказ не тратит её, повтор даёт тот же отказ.
+        let expired = invite::new_token();
+        app.state
+            .db
+            .create_web_login(
+                &expired,
+                42,
+                now - chrono::TimeDelta::minutes(11),
+                now - chrono::TimeDelta::minutes(1),
+            )
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let (status, headers, bytes) = post_link(&app.router, &expired).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": "Срок действия ссылки истёк" })
+            );
+            assert!(headers.get("set-cookie").is_none());
+        }
+
+        // Неправильное тело — 400 до всякой проверки ссылки.
+        let bad_request = json!({ "error": BAD_REQUEST });
+        let cases: Vec<(Option<&str>, Vec<u8>)> = vec![
+            (Some("application/json"), b"{".to_vec()),
+            (Some("application/json"), Vec::new()),
+            (Some("application/json"), json!({}).to_string().into_bytes()),
+            (
+                Some("application/json"),
+                json!({ "token": 1 }).to_string().into_bytes(),
+            ),
+            (
+                Some("text/plain"),
+                json!({ "token": "abc" }).to_string().into_bytes(),
+            ),
+        ];
+        for (content_type, body) in cases {
+            let (status, headers, bytes) = testing::call_cookie(
+                &app.router,
+                Method::POST,
+                "/api/auth/link",
+                None,
+                content_type,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                bad_request
+            );
+            assert!(headers.get("set-cookie").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn link_and_info_disabled() {
+        let app = testing::app("auth-link-off").await;
+        // Тот же state, но SITE_URL не задан.
+        let router = crate::web::router(crate::web::AppState {
+            config: Arc::new(Config {
+                site_url: None,
+                ..testing::config()
+            }),
+            db: app.state.db.clone(),
+            bot: app.state.bot.clone(),
+        });
+        testing::student(&app.state.db, 42, "Маша").await;
+        let token = web_login_token(&app, 42).await;
+
+        // Выключенный эндпоинт не тратит ссылку.
+        let (status, headers, bytes) = post_link(&router, &token).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NOT_FOUND })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        let (status, _, _) = post_link(&app.router, &token).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, _, bytes) = testing::call_cookie(
+            &router,
+            Method::GET,
+            "/api/auth/info",
+            None,
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "enabled": false, "bot_username": null })
+        );
+    }
+
+    #[tokio::test]
+    async fn info_enabled() {
+        let app = testing::app_with_api("auth-info", testing::telegram_stub().await).await;
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/auth/info",
+            None,
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "enabled": true, "bot_username": testing::BOT_USERNAME })
+        );
+    }
+
+    #[tokio::test]
+    async fn info_get_me_failure() {
+        // Бот недоступен (127.0.0.1:9): имя бота — null, виджет всё равно работает.
+        let app = testing::app("auth-info-bad").await;
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/auth/info",
+            None,
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "enabled": true, "bot_username": null })
+        );
     }
 }
