@@ -2,10 +2,11 @@
 import { initData } from './telegram'
 import type {
   AddedStudent, AssignBody, Assigned, AssignmentDetail, AuthInfo, Booked, BookingCheck,
-  BookingChecked, BookingRequest, Cancelled, DateStr, Group, Invite, LessonCard, LessonTests, Me,
-  Membership, Message, MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite,
-  NewStudent, ReviewBody, Slots, Student, StreamUrl, Submission, TargetLessons, TestBody, TestFull,
-  TestListItem, TestResults, Uploaded, Week, Who, WidgetUser,
+  BookingChecked, BookingRequest, Cancelled, DateStr, FileAdded, FileItem, FileSource, Group,
+  Invite, LessonCard, LessonTests, Me, Membership, Message, MoveCheck, MoveChecked, Moved,
+  MoveRequest, MyLessons, MyTests, NewInvite, NewStudent, ReviewBody, Slots, Student, StreamUrl,
+  Submission, TargetLessons, TestBody, TestFull, TestListItem, TestResults, Uploaded, Week, Who,
+  WidgetUser, WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -101,9 +102,32 @@ export const api = {
   /** Ученик: конец сдачи, репетитор получит уведомление. */
   finishHomework: (lessonId: number) =>
     request<Message>('POST', `/lessons/${lessonId}/homework/finish`),
+  /** Репетитор: конец черновика задания; тот же путь, но ответ 204 без сообщения. */
+  finishHomeworkTutor: (lessonId: number) =>
+    request<void>('POST', `/lessons/${lessonId}/homework/finish`),
   /** Ученику его работы, репетитору все. */
   sendWorks: (lessonId: number) =>
     request<Message>('POST', `/lessons/${lessonId}/homework/works/send`),
+
+  // файлы: списки, текст, готово, очистка
+  materials: (lessonId: number) =>
+    request<{ materials: FileItem[] }>('GET', `/lessons/${lessonId}/materials`),
+  homework: (lessonId: number) =>
+    request<{ homework: FileItem[] }>('GET', `/lessons/${lessonId}/homework`),
+  works: (lessonId: number) =>
+    request<{ works: WorkItem[] }>('GET', `/lessons/${lessonId}/homework/works`),
+  addMaterialText: (lessonId: number, text: string) =>
+    request<FileAdded>('POST', `/lessons/${lessonId}/materials/text`, { text }),
+  addHomeworkText: (lessonId: number, text: string) =>
+    request<FileAdded>('POST', `/lessons/${lessonId}/homework/text`, { text }),
+  addWorkText: (lessonId: number, text: string) =>
+    request<FileAdded>('POST', `/lessons/${lessonId}/homework/works/text`, { text }),
+  finishMaterials: (lessonId: number) =>
+    request<void>('POST', `/lessons/${lessonId}/materials/finish`),
+  clearMaterials: (lessonId: number) =>
+    request<void>('POST', `/lessons/${lessonId}/materials/clear`),
+  clearWorks: (lessonId: number) =>
+    request<void>('POST', `/lessons/${lessonId}/homework/works/clear`),
 
   // репетитор: уроки
   week: (start?: DateStr) => request<Week>('GET', '/week', undefined, { start }),
@@ -214,6 +238,41 @@ export async function uploadTestFile(
   return (await res.json()) as Uploaded
 }
 
+/** Загрузка файла урока (multipart): поле file и необязательная подпись text. */
+async function uploadLessonFile(path: string, file: File, text?: string): Promise<FileAdded> {
+  const form = new FormData()
+  form.append('file', file)
+  const caption = text?.trim()
+  if (caption) form.append('text', caption)
+  let res: Response
+  try {
+    res = await fetch(`/api${path}`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: form,
+    })
+  } catch {
+    throw new ApiError(0, NETWORK_ERROR)
+  }
+  if (!res.ok) throw await responseError(res)
+  return (await res.json()) as FileAdded
+}
+
+/** Репетитор: файл материала к уроку. */
+export function uploadMaterial(lessonId: number, file: File, text?: string): Promise<FileAdded> {
+  return uploadLessonFile(`/lessons/${lessonId}/materials/upload`, file, text)
+}
+
+/** Репетитор: файл задания к уроку. */
+export function uploadHomework(lessonId: number, file: File, text?: string): Promise<FileAdded> {
+  return uploadLessonFile(`/lessons/${lessonId}/homework/upload`, file, text)
+}
+
+/** Ученик: файл работы к уроку. */
+export function uploadWork(lessonId: number, file: File, text?: string): Promise<FileAdded> {
+  return uploadLessonFile(`/lessons/${lessonId}/homework/works/upload`, file, text)
+}
+
 /** Скачивание файла с подписью: ссылка без заголовка не откроется. */
 export async function downloadUpload(id: number): Promise<Blob> {
   let res: Response
@@ -231,5 +290,40 @@ export async function openUpload(id: number): Promise<void> {
   const blob = await downloadUpload(id)
   const url = URL.createObjectURL(blob)
   window.open(url, '_blank', 'noopener')
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Скачивание файла урока с подписью: ссылка без заголовка не откроется. */
+export async function downloadFile(source: FileSource, id: number): Promise<Blob> {
+  let res: Response
+  try {
+    res = await fetch(`/api/files/${source}/${id}`, { headers: authHeaders() })
+  } catch {
+    throw new ApiError(0, NETWORK_ERROR)
+  }
+  if (!res.ok) throw await responseError(res)
+  return await res.blob()
+}
+
+/** Открывает файл урока в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
+export async function openFile(source: FileSource, id: number): Promise<void> {
+  const blob = await downloadFile(source, id)
+  const url = URL.createObjectURL(blob)
+  window.open(url, '_blank', 'noopener')
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Сохраняет файл урока: blob-ссылка и временная ссылка с атрибутом download. */
+export async function saveFile(
+  source: FileSource,
+  id: number,
+  filename?: string | null,
+): Promise<void> {
+  const blob = await downloadFile(source, id)
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename || 'файл'
+  a.click()
   setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }

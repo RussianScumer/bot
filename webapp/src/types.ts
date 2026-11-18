@@ -342,3 +342,31 @@ export interface WidgetUser {
   auth_date: number
   hash: string
 }
+
+// Файлы (зеркало src/web/routes/files.rs).
+
+export type FileSource = 'materials' | 'homework' | 'works'
+
+export type MaterialKind = 'text' | 'photo' | 'document'
+
+/** Файл или текст в списках: url есть у любой файловой строки, у текста — null. */
+export interface FileItem {
+  id: number
+  kind: MaterialKind
+  text: string | null
+  filename: string | null
+  mime: string | null
+  size: number | null
+  url: string | null
+}
+
+/** Работа ученика: файл плюс имя ученика. */
+export interface WorkItem extends FileItem {
+  student_name: string
+}
+
+/** Ответ на успешное добавление файла или текста (201). */
+export interface FileAdded {
+  id: number
+  url: string | null
+}

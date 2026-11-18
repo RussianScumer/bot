@@ -1,0 +1,249 @@
+<script setup lang="ts">
+import { ref, watch } from 'vue'
+import {
+  api, errorText, openFile, saveFile, uploadHomework, uploadMaterial, uploadWork,
+} from '../api'
+import { confirm } from '../telegram'
+import type { FileAdded, FileItem, FileSource, WorkItem } from '../types'
+
+const props = defineProps<{
+  lessonId: number
+  source: FileSource
+  mode: 'edit' | 'view'
+  title: string
+}>()
+
+const emit = defineEmits<{ changed: [] }>()
+
+const items = ref<(FileItem | WorkItem)[] | null>(null)
+const listError = ref<string | null>(null)
+// Последний ответ блока (добавление, готово, очистка, открытие файла)
+const note = ref<{ text: string; ok: boolean } | null>(null)
+const busy = ref(false)
+const file = ref<File | null>(null)
+const caption = ref('')
+const text = ref('')
+const fileInput = ref<HTMLInputElement | null>(null)
+
+// Номер запроса: ответ про прежний урок не перекрывает новый.
+let seq = 0
+
+async function load(): Promise<void> {
+  const my = ++seq
+  listError.value = null
+  try {
+    const list =
+      props.source === 'materials' ? (await api.materials(props.lessonId)).materials
+      : props.source === 'homework' ? (await api.homework(props.lessonId)).homework
+      : (await api.works(props.lessonId)).works
+    if (my === seq) items.value = list
+  } catch (err) {
+    if (my === seq) listError.value = errorText(err)
+  }
+}
+
+watch(
+  () => props.lessonId,
+  () => {
+    items.value = null
+    note.value = null
+    load()
+  },
+  { immediate: true },
+)
+
+// Перед каждым добавлением открываем/продлеваем черновик на сервере.
+function start(): Promise<void> {
+  if (props.source === 'materials') return api.startMaterials(props.lessonId)
+  if (props.source === 'homework') return api.startHomework(props.lessonId)
+  return api.submitHomework(props.lessonId)
+}
+
+function upload(f: File, captionText?: string): Promise<FileAdded> {
+  if (props.source === 'materials') return uploadMaterial(props.lessonId, f, captionText)
+  if (props.source === 'homework') return uploadHomework(props.lessonId, f, captionText)
+  return uploadWork(props.lessonId, f, captionText)
+}
+
+function addTextCall(value: string): Promise<FileAdded> {
+  if (props.source === 'materials') return api.addMaterialText(props.lessonId, value)
+  if (props.source === 'homework') return api.addHomeworkText(props.lessonId, value)
+  return api.addWorkText(props.lessonId, value)
+}
+
+function clearCall(): Promise<void> {
+  if (props.source === 'materials') return api.clearMaterials(props.lessonId)
+  if (props.source === 'homework') return api.clearHomework(props.lessonId)
+  return api.clearWorks(props.lessonId)
+}
+
+function pickFile(event: Event): void {
+  const input = event.target as HTMLInputElement
+  file.value = input.files?.[0] ?? null
+}
+
+async function addFile(): Promise<void> {
+  if (busy.value || !file.value) return
+  busy.value = true
+  try {
+    await start()
+    await upload(file.value, caption.value.trim() || undefined)
+    file.value = null
+    caption.value = ''
+    if (fileInput.value) fileInput.value.value = ''
+    note.value = { text: 'Добавлено', ok: true }
+    await load()
+    emit('changed')
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function addText(): Promise<void> {
+  if (busy.value || !text.value.trim()) return
+  busy.value = true
+  try {
+    await start()
+    await addTextCall(text.value.trim())
+    text.value = ''
+    note.value = { text: 'Добавлено', ok: true }
+    await load()
+    emit('changed')
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function finish(): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    if (props.source === 'materials') {
+      await api.finishMaterials(props.lessonId)
+      note.value = { text: 'Готово', ok: true }
+    } else if (props.source === 'homework') {
+      await api.finishHomeworkTutor(props.lessonId)
+      note.value = { text: 'Готово', ok: true }
+    } else {
+      // Ученик: сервер отвечает сообщением, его и показываем.
+      const { message } = await api.finishHomework(props.lessonId)
+      note.value = { text: message, ok: true }
+    }
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function clear(): Promise<void> {
+  if (busy.value) return
+  const question =
+    props.source === 'materials' ? 'Удалить все материалы к этому уроку?'
+    : props.source === 'homework' ? 'Удалить задание к этому уроку?'
+    : 'Удалить все ваши работы к этому уроку?'
+  if (!(await confirm(question))) return
+  busy.value = true
+  try {
+    await clearCall()
+    await load()
+    emit('changed')
+    note.value = { text: 'Удалено', ok: true }
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function open(item: FileItem | WorkItem): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    await openFile(props.source, item.id)
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
+}
+
+async function save(item: FileItem | WorkItem): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    await saveFile(props.source, item.id, item.filename)
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
+}
+
+function sizeText(size: number | null): string {
+  if (size === null) return ''
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
+  return `${(size / 1024 / 1024).toFixed(1)} МБ`
+}
+</script>
+
+<template>
+  <section class="mt-3">
+    <h2 class="h6">{{ title }}</h2>
+    <template v-if="items !== null">
+      <p v-if="items.length === 0" class="text-body-secondary mb-0">Пока пусто</p>
+      <ul v-else class="list-group">
+        <li v-for="item in items" :key="item.id" class="list-group-item">
+          <p v-if="item.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ item.text }}</p>
+          <template v-else>
+            <p class="mb-0 text-break">
+              <span v-if="source === 'works' && mode === 'view' && 'student_name' in item" class="text-body-secondary">{{ item.student_name }}: </span>{{ item.filename ?? 'файл' }}
+              <span v-if="item.size !== null" class="text-body-secondary"> · {{ sizeText(item.size) }}</span>
+            </p>
+            <div v-if="item.url !== null" class="d-flex flex-wrap gap-2 mt-2">
+              <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open(item)">Открыть</button>
+              <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save(item)">Скачать</button>
+            </div>
+          </template>
+        </li>
+      </ul>
+    </template>
+    <p v-else-if="listError === null" class="text-body-secondary mb-0">Загрузка…</p>
+    <template v-if="listError !== null">
+      <p class="alert alert-danger mb-2">{{ listError }}</p>
+      <button type="button" class="btn btn-outline-danger btn-sm" @click="load()">Повторить</button>
+    </template>
+    <template v-if="mode === 'edit'">
+      <div class="mt-2">
+        <input
+          ref="fileInput"
+          type="file"
+          class="form-control form-control-sm"
+          accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.txt,.rtf"
+          @change="pickFile"
+        />
+      </div>
+      <div class="mt-2">
+        <input v-model="caption" type="text" class="form-control form-control-sm" placeholder="Подпись (необязательно)" />
+      </div>
+      <div class="mt-2">
+        <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !file" @click="addFile">Загрузить</button>
+      </div>
+      <div class="mt-2">
+        <textarea v-model="text" rows="2" class="form-control form-control-sm" placeholder="Текст"></textarea>
+      </div>
+      <div class="mt-2">
+        <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !text.trim()" @click="addText">Добавить текст</button>
+      </div>
+      <div class="d-flex flex-wrap gap-2 mt-2">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="busy" @click="finish">Готово</button>
+        <button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="clear">Очистить</button>
+      </div>
+    </template>
+    <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
+  </section>
+</template>

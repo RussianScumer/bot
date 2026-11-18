@@ -2,12 +2,15 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
+import FilesBlock from '../components/FilesBlock.vue'
 import { dayOf, mondayOf, moment, time } from '../format'
-import { confirm, openLink } from '../telegram'
+import { confirm, inTelegram, openLink } from '../telegram'
 import type { LessonCard, Message } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
+// Вне Telegram файлы загружаются прямо здесь, в Telegram — шлются боту в чат.
+const telegram = inTelegram()
 
 const card = ref<LessonCard | null>(null)
 const error = ref<string | null>(null)
@@ -100,14 +103,32 @@ function showWorks(): Promise<void> {
       <section class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
       </section>
+      <FilesBlock
+        v-if="!telegram"
+        :lesson-id="lesson.id"
+        source="materials"
+        :mode="lesson.locked === null ? 'edit' : 'view'"
+        title="Материалы"
+        @changed="load"
+      />
       <!-- ДЗ доступно любому неотменённому уроку, включая прошедшие -->
       <template v-if="lesson.status !== 'cancelled'">
-        <section class="d-flex flex-wrap gap-2 mt-3">
-          <button class="btn btn-outline-secondary" :disabled="pending" @click="startHomework">Добавить ДЗ</button>
-          <button v-if="lesson.homework > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showHomework">Показать ДЗ</button>
-          <button v-if="lesson.homework > 0" class="btn btn-outline-danger" :disabled="pending" @click="clearHomework">Очистить</button>
-          <button v-if="lesson.works > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showWorks">📥 Работы: {{ lesson.works }}</button>
-        </section>
+        <template v-if="telegram">
+          <section class="d-flex flex-wrap gap-2 mt-3">
+            <button class="btn btn-outline-secondary" :disabled="pending" @click="startHomework">Добавить ДЗ</button>
+            <button v-if="lesson.homework > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showHomework">Показать ДЗ</button>
+            <button v-if="lesson.homework > 0" class="btn btn-outline-danger" :disabled="pending" @click="clearHomework">Очистить</button>
+            <button v-if="lesson.works > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showWorks">📥 Работы: {{ lesson.works }}</button>
+          </section>
+        </template>
+        <FilesBlock
+          v-if="!telegram"
+          :lesson-id="lesson.id"
+          source="homework"
+          mode="edit"
+          title="Задание"
+          @changed="load"
+        />
         <section class="d-flex flex-wrap gap-2 mt-3">
           <RouterLink :to="{ name: 'lesson-tests', params: { id: lesson.id } }" class="btn btn-outline-secondary">
             🧪 Тесты<template v-if="lesson.tests > 0">: {{ lesson.tests }}</template>
@@ -115,6 +136,15 @@ function showWorks(): Promise<void> {
           <RouterLink :to="{ name: 'tests', query: { lesson: lesson.id } }" class="btn btn-outline-secondary">Назначить тест</RouterLink>
         </section>
       </template>
+      <!-- Работы сохраняются и у отменённого урока -->
+      <FilesBlock
+        v-if="!telegram"
+        :lesson-id="lesson.id"
+        source="works"
+        mode="view"
+        title="Работы"
+        @changed="load"
+      />
       <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">

@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { api, errorText } from '../api'
+import FilesBlock from '../components/FilesBlock.vue'
 import { moment } from '../format'
-import { confirm, haptic, openLink } from '../telegram'
+import { confirm, haptic, inTelegram, openLink } from '../telegram'
 import type { Lesson, Message } from '../types'
+
+// Вне Telegram файлы загружаются прямо здесь, в Telegram — шлются боту в чат.
+const telegram = inTelegram()
 
 const lessons = ref<Lesson[] | null>(null)
 const error = ref<string | null>(null)
@@ -109,25 +113,33 @@ function join(l: Lesson): void {
           <button v-if="l.locked === null" class="btn btn-outline-danger btn-sm" :disabled="pending !== null" @click="cantCome(l)">
             Не смогу прийти
           </button>
-          <button v-if="l.materials > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendMaterials(l)">
-            📎 Материалы
-          </button>
-          <button v-if="l.homework > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendHomework(l)">
-            📝 ДЗ
-          </button>
-          <button v-if="l.homework > 0 && l.status !== 'cancelled' && !submitting[l.id]" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="submitHomework(l)">
-            Сдать ДЗ
-          </button>
-          <button v-if="submitting[l.id]" class="btn btn-primary btn-sm" :disabled="pending !== null" @click="finishHomework(l)">
-            Готово
-          </button>
-          <button v-if="l.works > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendWorks(l)">
-            Мои работы
-          </button>
+          <template v-if="telegram">
+            <button v-if="l.materials > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendMaterials(l)">
+              📎 Материалы
+            </button>
+            <button v-if="l.homework > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendHomework(l)">
+              📝 ДЗ
+            </button>
+            <button v-if="l.homework > 0 && l.status !== 'cancelled' && !submitting[l.id]" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="submitHomework(l)">
+              Сдать ДЗ
+            </button>
+            <button v-if="submitting[l.id]" class="btn btn-primary btn-sm" :disabled="pending !== null" @click="finishHomework(l)">
+              Готово
+            </button>
+            <button v-if="l.works > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendWorks(l)">
+              Мои работы
+            </button>
+          </template>
           <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)">🎥 Подключиться</button>
         </div>
         <p v-if="l.locked" class="text-body-secondary mt-2 mb-0">{{ l.locked }}</p>
         <p v-if="notes[l.id]" class="mt-2 mb-0" :class="notes[l.id].ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ notes[l.id].text }}</p>
+        <template v-if="!telegram">
+          <FilesBlock v-if="l.materials > 0" :lesson-id="l.id" source="materials" mode="view" title="Материалы" @changed="load" />
+          <FilesBlock v-if="l.homework > 0" :lesson-id="l.id" source="homework" mode="view" title="ДЗ" @changed="load" />
+          <!-- Сдача доступна и прошедшему уроку; работы можно сдать и без задания -->
+          <FilesBlock v-if="l.status !== 'cancelled'" :lesson-id="l.id" source="works" mode="edit" title="Мои работы" @changed="load" />
+        </template>
       </li>
     </ul>
   </main>
