@@ -7,6 +7,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 
+pub mod auth;
 pub mod bookings;
 pub mod lessons;
 pub mod me;
@@ -20,6 +21,7 @@ pub const NOT_FOUND: &str = "Не найдено";
 
 pub fn api() -> Router<AppState> {
     Router::new()
+        .route("/auth/logout", post(auth::logout))
         .route("/me", get(me::me))
         .route("/my", get(my::lessons))
         .route("/lessons/{id}/cant-come", post(my::cant_come))

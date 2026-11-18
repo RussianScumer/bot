@@ -1,9 +1,11 @@
 //! Вход в API: проверка подписи initData от Telegram и извлечение роли вызывающего.
 use super::{AppState, error::ApiError};
-use crate::{bot::role::Role, models::Student};
+use crate::{bot::role::Role, db::Db, models::Student};
 use axum::{extract::FromRequestParts, http::request::Parts};
+use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use rand::distr::{Alphanumeric, SampleString};
+use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -15,6 +17,10 @@ pub const EXPIRED: &str = "Сессия устарела. Откройте пр�
 pub const STRANGER: &str = "Вы пока не записаны к репетитору";
 pub const TUTOR_ONLY: &str = "Это доступно только репетитору";
 pub const STUDENT_ONLY: &str = "Это доступно только ученикам";
+
+/// Сколько дней живёт браузерная сессия; Max-Age cookie — 2592000 секунд.
+pub const SESSION_DAYS: i64 = 30;
+pub const NO_SESSION: &str = "Нужен вход в приложение";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct InitUser {
@@ -89,15 +95,82 @@ pub fn validate(init_data: &str, token: &str, now: i64) -> Result<InitUser, &'st
         .ok_or(BAD_AUTH)
 }
 
-fn authenticate(parts: &Parts, state: &AppState) -> Result<InitUser, ApiError> {
-    let data = parts
+/// Случайный токен сессии: 32 символа латиницы и цифр, как `invite::new_token`.
+pub fn new_session_token() -> String {
+    Alphanumeric.sample_string(&mut rand::rng(), 32)
+}
+
+/// В базе лежит только SHA-256 токена: lowercase hex, 64 символа.
+pub fn session_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Полный заголовок Set-Cookie для входа (30 дней).
+pub fn session_cookie(token: &str) -> String {
+    format!("session={token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000")
+}
+
+/// Полный заголовок Set-Cookie для выхода.
+pub fn clear_session_cookie() -> String {
+    "session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0".to_string()
+}
+
+/// Создаёт сессию на 30 дней и возвращает СЫРОЙ токен: cookie строит маршрут.
+/// Доли секунды срезаются: база сравнивает время как текст (`Config::now`).
+pub async fn issue_session(db: &Db, user_id: i64, now: DateTime<Utc>) -> anyhow::Result<String> {
+    let now = now.trunc_subsecs(0);
+    let token = new_session_token();
+    db.create_session(user_id, &session_hash(&token), now, now + TimeDelta::days(SESSION_DAYS))
+        .await?;
+    Ok(token)
+}
+
+/// Первое непустое значение cookie `session` из заголовков запроса.
+pub(crate) fn cookie_session(headers: &axum::http::HeaderMap) -> Option<String> {
+    for value in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(value) = value.to_str() else { continue };
+        for pair in value.split(';') {
+            if let Some(token) = pair.trim().strip_prefix("session=") {
+                if !token.is_empty() {
+                    return Some(token.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn authenticate(parts: &Parts, state: &AppState) -> Result<InitUser, ApiError> {
+    if let Some(data) = parts
         .headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("tma "))
-        .ok_or(ApiError::Unauthorized(NO_AUTH))?;
-    validate(data, state.bot.token(), chrono::Utc::now().timestamp())
-        .map_err(ApiError::Unauthorized)
+    {
+        return validate(data, state.bot.token(), chrono::Utc::now().timestamp())
+            .map_err(ApiError::Unauthorized);
+    }
+    let Some(token) = cookie_session(&parts.headers) else {
+        // Без cookie — как раньше; cookie есть, но сессии в нём нет — «нужен вход».
+        let text = if parts.headers.contains_key(axum::http::header::COOKIE) {
+            NO_SESSION
+        } else {
+            NO_AUTH
+        };
+        return Err(ApiError::Unauthorized(text));
+    };
+    let now = chrono::Utc::now().trunc_subsecs(0);
+    let user_id = state
+        .db
+        .session_user(&session_hash(&token), now)
+        .await?
+        .ok_or(ApiError::Unauthorized(NO_SESSION))?;
+    let user = state
+        .db
+        .user_by_id(user_id)
+        .await?
+        .ok_or(ApiError::Unauthorized(NO_SESSION))?;
+    Ok(InitUser { id: user.id, first_name: user.name, last_name: None })
 }
 
 /// Любой допустимый вызывающий: репетитор или активный ученик.
@@ -114,7 +187,7 @@ impl FromRequestParts<AppState> for Caller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state)?;
+        let user = authenticate(parts, state).await?;
         let role = Role::of(&state.config, &state.db, user.id).await?;
         if matches!(role, Role::Stranger) {
             return Err(ApiError::Forbidden(STRANGER));
@@ -135,7 +208,7 @@ impl FromRequestParts<AppState> for Tutor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state)?;
+        let user = authenticate(parts, state).await?;
         if !state.config.is_admin(user.id) {
             return Err(ApiError::Forbidden(TUTOR_ONLY));
         }
@@ -153,7 +226,7 @@ impl FromRequestParts<AppState> for StudentCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state)?;
+        let user = authenticate(parts, state).await?;
         match Role::of(&state.config, &state.db, user.id).await? {
             Role::Student(student) => Ok(StudentCaller(student)),
             Role::Tutor => Err(ApiError::Forbidden(STUDENT_ONLY)),
@@ -166,8 +239,14 @@ impl FromRequestParts<AppState> for StudentCaller {
 mod tests {
     use super::*;
     use crate::web::testing::{self, TOKEN, TUTOR_ID};
-    use axum::{Json, Router, http::Method, routing::get};
-    use serde_json::json;
+    use axum::{
+        Json, Router,
+        body::Body,
+        http::{Method, Request, StatusCode},
+        routing::get,
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
 
     const VECTOR_TOKEN: &str = "5768337691:AAH5YkoiEuPk8-FZa32hStHTqXiLPtAEhx8";
     const VECTOR: &str = "query_id=AAHdF6IQAAAAAN0XohDhrOrc&user=%7B%22id%22%3A279058397%2C%22first_name%22%3A%22Vladislav%22%2C%22last_name%22%3A%22Kibenko%22%2C%22username%22%3A%22vdkfrost%22%2C%22language_code%22%3A%22ru%22%2C%22is_premium%22%3Atrue%7D&auth_date=1662771648&hash=c501b71e775f74ce10e377dea85a7ea24ecd640b223ea86dfe453e0eaed2e2b2";
@@ -273,5 +352,236 @@ mod tests {
         assert_eq!((status.as_u16(), body), (403, err(STRANGER)));
         let (status, body) = testing::call(&router, Method::GET, "/t", None, None).await;
         assert_eq!((status.as_u16(), body), (401, err(NO_AUTH)));
+    }
+
+    #[test]
+    fn session_token_and_hash() {
+        let a = new_session_token();
+        let b = new_session_token();
+        assert_ne!(a, b);
+        for token in [&a, &b] {
+            assert_eq!(token.len(), 32);
+            assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
+        }
+        assert_eq!(
+            session_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(session_hash(&a).len(), 64);
+    }
+
+    #[test]
+    fn cookie_strings() {
+        assert_eq!(
+            session_cookie("Tok123"),
+            "session=Tok123; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000"
+        );
+        assert_eq!(
+            clear_session_cookie(),
+            "session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_login_roles() {
+        let app = testing::app("auth-cookie-roles").await;
+        let state = &app.state;
+        // Внешние ключи включены: строка пользователя нужна и репетитору.
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: TUTOR_ID,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        testing::student(&state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&state.config);
+        let tutor_token = issue_session(&state.db, TUTOR_ID, now).await.unwrap();
+        let student_token = issue_session(&state.db, 42, now).await.unwrap();
+        async fn get(
+            router: &Router,
+            uri: &str,
+            token: &str,
+        ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+            testing::call_cookie(
+                router,
+                Method::GET,
+                uri,
+                Some(&format!("session={token}")),
+                None,
+                Vec::new(),
+            )
+            .await
+        }
+        let parse = |bytes: axum::body::Bytes| serde_json::from_slice::<Value>(&bytes).unwrap();
+
+        let (status, _, bytes) = get(&app.router, "/api/me", &tutor_token).await;
+        let body = parse(bytes);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "tutor");
+        assert_eq!(body["name"], "Анна Петрова");
+        let (status, _, bytes) = get(&app.router, "/api/me", &student_token).await;
+        let body = parse(bytes);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "student");
+        assert_eq!(body["name"], "Маша");
+
+        let (status, _, _) = get(&app.router, "/api/students", &tutor_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = get(&app.router, "/api/students", &student_token).await;
+        assert_eq!(
+            (status, parse(bytes)),
+            (StatusCode::FORBIDDEN, json!({ "error": TUTOR_ONLY }))
+        );
+        let (status, _, _) = get(&app.router, "/api/my", &student_token).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = get(&app.router, "/api/my", &tutor_token).await;
+        assert_eq!(
+            (status, parse(bytes)),
+            (StatusCode::FORBIDDEN, json!({ "error": STUDENT_ONLY }))
+        );
+
+        // Посторонний с сессией: роль проверяется так же, как с tma.
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: 777,
+                username: None,
+                name: "Гость".into(),
+            })
+            .await
+            .unwrap();
+        let stranger_token = issue_session(&state.db, 777, now).await.unwrap();
+        let (status, _, bytes) = get(&app.router, "/api/me", &stranger_token).await;
+        assert_eq!(
+            (status, parse(bytes)),
+            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+        );
+
+        // Деактивированный ученик с живой сессией — тоже посторонний.
+        testing::student(&state.db, 43, "Петя").await;
+        let gone_token = issue_session(&state.db, 43, now).await.unwrap();
+        state.db.deactivate_student(43).await.unwrap();
+        let (status, _, bytes) = get(&app.router, "/api/me", &gone_token).await;
+        assert_eq!(
+            (status, parse(bytes)),
+            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_rejections() {
+        let app = testing::app("auth-cookie-bad").await;
+        let state = &app.state;
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: TUTOR_ID,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        async fn get(
+            router: &Router,
+            cookie: Option<&str>,
+        ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+            testing::call_cookie(router, Method::GET, "/api/me", cookie, None, Vec::new()).await
+        }
+        let parse = |bytes: axum::body::Bytes| serde_json::from_slice::<Value>(&bytes).unwrap();
+        let err = |text: &str| json!({ "error": text });
+
+        // Совсем без заголовков — прежний NO_AUTH (поведение закреплено тестами).
+        let (status, _, bytes) = get(&app.router, None).await;
+        assert_eq!((status, parse(bytes)), (StatusCode::UNAUTHORIZED, err(NO_AUTH)));
+        // Cookie есть, но сессии в нём нет.
+        for cookie in ["other=1", "session=", "session=unknown-token"] {
+            let (status, _, bytes) = get(&app.router, Some(cookie)).await;
+            assert_eq!(
+                (status, parse(bytes)),
+                (StatusCode::UNAUTHORIZED, err(NO_SESSION)),
+                "{cookie}"
+            );
+        }
+        // Истёкшая сессия: expires_at == now, граница строгая.
+        let now = crate::service::now_utc(&state.config);
+        let token = new_session_token();
+        state
+            .db
+            .create_session(TUTOR_ID, &session_hash(&token), now, now)
+            .await
+            .unwrap();
+        let (status, _, bytes) = get(&app.router, Some(&format!("session={token}"))).await;
+        assert_eq!(
+            (status, parse(bytes)),
+            (StatusCode::UNAUTHORIZED, err(NO_SESSION))
+        );
+        // Валидная сессия среди других пар cookie.
+        let good = issue_session(&state.db, TUTOR_ID, now).await.unwrap();
+        let (status, _, _) = get(&app.router, Some(&format!("a=1; session={good}; b=2"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tma_precedence() {
+        let app = testing::app("auth-tma-precedence").await;
+        let state = &app.state;
+        testing::student(&state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&state.config);
+        let student_token = issue_session(&state.db, 42, now).await.unwrap();
+        let cookie = format!("session={student_token}");
+
+        async fn both(router: &Router, auth: &str, cookie: &str) -> (StatusCode, Value) {
+            let request = Request::builder()
+                .uri("/api/me")
+                .header("authorization", auth)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        // Заголовок tma важнее cookie: роль берётся из initData.
+        let (status, body) = both(
+            &app.router,
+            &format!("tma {}", testing::init_data(TUTOR_ID)),
+            &cookie,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "tutor");
+
+        // Неверная подпись tma — своя ошибка, без отката к валидной cookie.
+        let user = json!({"id": TUTOR_ID, "first_name": "Анна"}).to_string();
+        let date = chrono::Utc::now().timestamp().to_string();
+        let bad = testing::sign(&[("user", &user), ("auth_date", &date)], "0:other");
+        let (status, body) = both(&app.router, &format!("tma {bad}"), &cookie).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::UNAUTHORIZED, json!({ "error": BAD_AUTH }))
+        );
+
+        // Валидный tma работает даже с истёкшей cookie: она не читается вовсе.
+        let expired = new_session_token();
+        state
+            .db
+            .create_session(42, &session_hash(&expired), now, now)
+            .await
+            .unwrap();
+        let (status, body) = both(
+            &app.router,
+            &format!("tma {}", testing::init_data(42)),
+            &format!("session={expired}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "student");
     }
 }

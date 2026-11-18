@@ -234,6 +234,47 @@ impl Db {
         Ok(Ok(student))
     }
 
+    /// Сохраняет браузерную сессию: в базе только хеш токена, не сам токен.
+    pub async fn create_session(
+        &self,
+        user_id: i64,
+        token_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Пользователь сессии, пока она не истекла; `None` — неизвестна или истекла.
+    pub async fn session_user(&self, token_hash: &str, now: DateTime<Utc>) -> Result<Option<i64>> {
+        let user_id = sqlx::query_scalar(
+            "SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(user_id)
+    }
+
+    /// Удаляет сессию при выходе; отсутствие строки — не ошибка.
+    pub async fn delete_session(&self, token_hash: &str) -> Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn active_students(&self) -> Result<Vec<Student>> {
         let students = sqlx::query_as::<_, Student>(
             "SELECT id, user_id, name, note, active FROM students WHERE active = 1 ORDER BY name",
@@ -1427,6 +1468,7 @@ where
 mod tests {
     use super::*;
     use crate::models::SubmissionStatus;
+    use chrono::{SubsecRound, TimeDelta};
 
     fn user(id: i64, username: Option<&str>, name: &str) -> User {
         User {
@@ -1530,6 +1572,60 @@ mod tests {
         assert_eq!(back.name, "Иван П.");
         assert_eq!(back.note.as_deref(), Some("10 класс"));
         assert_eq!(db.active_students().await.unwrap().len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sessions_expire_and_delete() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-sessions-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        db.create_session(1, "hash1", now, expires).await.unwrap();
+
+        // Живая сессия: и сейчас, и за секунду до истечения.
+        assert_eq!(db.session_user("hash1", now).await.unwrap(), Some(1));
+        assert_eq!(
+            db.session_user("hash1", expires - TimeDelta::seconds(1))
+                .await
+                .unwrap(),
+            Some(1)
+        );
+        // Граница строгая: в момент expires_at сессия уже недействительна.
+        assert_eq!(db.session_user("hash1", expires).await.unwrap(), None);
+        assert_eq!(db.session_user("unknown", now).await.unwrap(), None);
+
+        // Внешний ключ: сессию нельзя создать для несуществующего пользователя.
+        assert!(db.create_session(999, "hash2", now, expires).await.is_err());
+
+        // Удаление: сессия исчезает, повторное удаление — не ошибка.
+        db.delete_session("hash1").await.unwrap();
+        assert_eq!(db.session_user("hash1", now).await.unwrap(), None);
+        db.delete_session("hash1").await.unwrap();
+
+        // Строка пользователя пропала (защитная ветка authenticate): сессия ещё
+        // числится в базе, но пользователя по её id уже нет.
+        db.create_session(1, "hash3", now, expires).await.unwrap();
+        let mut conn = db.pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM users WHERE id = 1")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(db.session_user("hash3", now).await.unwrap(), Some(1));
+        assert!(db.user_by_id(1).await.unwrap().is_none());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

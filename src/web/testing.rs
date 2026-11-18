@@ -159,6 +159,29 @@ pub async fn call_raw(
     (parts.status, parts.headers, bytes)
 }
 
+/// Запрос с cookie вместо заголовка tma: браузерные сессии.
+pub async fn call_cookie(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
+    let request = request.body(Body::from(body)).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    (parts.status, parts.headers, bytes)
+}
+
 /// Тело multipart с полями `question` и `file` — как шлёт загрузку webapp.
 pub fn multipart_body(question: &str, filename: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
     let boundary = "----bot-test-boundary";
