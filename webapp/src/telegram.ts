@@ -46,6 +46,60 @@ export function launchedFromTelegram(): boolean {
   }
 }
 
+// Декодирование как в SDK (urlSafeDecode): «+» → %20, затем decodeURIComponent;
+// при ошибке возвращаем строку с уже заменёнными «+». Точность обязательна:
+// сервер проверяет HMAC по декодированным парам initData (src/web/auth.rs).
+function urlSafeDecode(value: string): string {
+  try {
+    value = value.replace(/\+/g, '%20')
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+// Hash-роутер стирает параметры запуска Telegram при первой же навигации
+// (catch-all → home → редирект по роли с replace: true), а async-скрипт SDK
+// на медленной мобильной сети загружается позже и читает уже пустой hash.
+// Поэтому синхронно сохраняем параметры запуска в кэш sessionStorage самого
+// SDK ('__telegram__initParams'): при загрузке SDK дополняет из него
+// недостающие ключи и получает initData, тему и версию. Этот модуль
+// выполняется при импорте — раньше тела main.ts и app.use(router), где
+// vue-router начинает первую навигацию, так что hash ещё цел.
+function captureLaunchParams(): void {
+  try {
+    const hash = location.hash.replace(/^#/, '')
+    if (!hash.includes('tgWebApp')) return
+    const captured: Record<string, string> = {}
+    for (const pair of hash.split(/[&;]/)) {
+      const eq = pair.indexOf('=')
+      if (eq <= 0) continue
+      const key = urlSafeDecode(pair.slice(0, eq))
+      if (!key.startsWith('tgWebApp')) continue
+      const value = urlSafeDecode(pair.slice(eq + 1))
+      if (value !== '') captured[key] = value
+    }
+    if (Object.keys(captured).length === 0) return
+    const raw = sessionStorage.getItem('__telegram__initParams')
+    const parsed: unknown = raw ? JSON.parse(raw) : null
+    const stored: Record<string, unknown> =
+      parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {}
+    let added = false
+    for (const [key, value] of Object.entries(captured)) {
+      // Не затираем то, что SDK уже сохранил: он мог загрузиться раньше нас.
+      if (!(key in stored)) {
+        stored[key] = value
+        added = true
+      }
+    }
+    if (added) sessionStorage.setItem('__telegram__initParams', JSON.stringify(stored))
+  } catch {
+    // Приватный режим может запрещать sessionStorage, JSON может быть битым:
+    // молча работаем как раньше — SDK прочитает hash сам, если успеет.
+  }
+}
+captureLaunchParams()
+
 // Переносит themeParams в CSS-переменные --tg-theme-* и выставляет схему Bootstrap (data-bs-theme).
 function applyTheme(app: WebApp): void {
   for (const [key, value] of Object.entries(app.themeParams)) {
@@ -54,6 +108,26 @@ function applyTheme(app: WebApp): void {
     }
   }
   document.documentElement.dataset.bsTheme = app.colorScheme
+}
+
+// Сколько ждём async-скрипт SDK при запуске из Telegram, прежде чем уйти
+// в прежнее поведение (запрос без подписи → 401 → фатальная ошибка).
+const SDK_WAIT_MS = 8000
+
+// Первый запрос с подписью ждёт SDK только при запуске из Telegram и только
+// ограниченное время. Вне Telegram (и в pnpm dev) ждать нечего — страница
+// не должна зависеть от telegram.org (коммит ab2e491). Если скрипт уже
+// загрузился (быстрый ПК), tg() непуст и ожидания нет. По load/error/таймауту
+// разрешаемся безусловно: дальше initData() читает живой SDK, а при его
+// отсутствии запрос уйдёт без подписи — как раньше.
+export function telegramReady(): Promise<void> {
+  if (!launchedFromTelegram() || tg()) return Promise.resolve()
+  return new Promise((resolve) => {
+    const script = document.querySelector('script[src*="telegram-web-app"]')
+    script?.addEventListener('load', () => resolve(), { once: true })
+    script?.addEventListener('error', () => resolve(), { once: true })
+    setTimeout(resolve, SDK_WAIT_MS)
+  })
 }
 
 export function initTelegram(router: Router): void {

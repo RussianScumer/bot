@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api, ApiError, errorText } from '../api'
-import { initData, launchedFromTelegram } from '../telegram'
+import { initData, launchedFromTelegram, telegramReady } from '../telegram'
 import type { Me } from '../types'
 
 export const useSessionStore = defineStore('session', () => {
@@ -29,7 +29,10 @@ export const useSessionStore = defineStore('session', () => {
   function load(): Promise<Me | null> {
     if (me.value) return Promise.resolve(me.value)
     if (fatal.value || needLogin.value) return Promise.resolve(null)
-    pending ??= api.me().then(
+    // При запуске из Telegram ждём SDK (ограниченно, см. telegramReady), чтобы
+    // первый /api/me ушёл с подписью: initData появляется только после загрузки
+    // async-скрипта. Вне Telegram telegramReady разрешается сразу — без ожидания.
+    pending ??= telegramReady().then(() => api.me()).then(
       (value) => (me.value = value),
       (err: unknown) => {
         fail(err)
