@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { api, ApiError, errorText } from '../api'
-import { initData } from '../telegram'
+import { initData, launchedFromTelegram } from '../telegram'
 import type { Me } from '../types'
 
 export const useSessionStore = defineStore('session', () => {
@@ -14,9 +14,9 @@ export const useSessionStore = defineStore('session', () => {
 
   function fail(err: unknown): void {
     // В обычном браузере 401 — повод показать экран входа, а не фатальную ошибку.
-    // tgWebAppData в адресе — запуск из Telegram (скрипт WebApp мог ещё не загрузиться):
-    // там поведение прежнее.
-    const browser = initData() === '' && !/tgWebAppData=/.test(location.href)
+    // Запуск из Telegram (адрес или сохранённые SDK параметры, см. launchedFromTelegram):
+    // там поведение прежнее — фатальная ошибка.
+    const browser = initData() === '' && !launchedFromTelegram()
     if (browser && err instanceof ApiError && err.status === 401) {
       me.value = null
       needLogin.value = true

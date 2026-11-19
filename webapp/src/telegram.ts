@@ -24,6 +24,28 @@ export function initData(): string {
   return import.meta.env.DEV ? (import.meta.env.VITE_DEV_INIT_DATA ?? '') : ''
 }
 
+// Запуск из Telegram определяется не только по адресу. SDK сохраняет параметры
+// запуска (tgWebAppData, tgWebAppVersion, …) в sessionStorage под ключом
+// '__telegram__initParams' и при перезагрузке страницы восстанавливает из него
+// недостающие ключи — наш hash-роутер к этому моменту уже стёр tgWebAppData
+// из адреса (catch-all → home → редирект по роли с replace: true). Ключ стабилен:
+// SDK читает и пишет его через window.Telegram.Utils.sessionStorageGet/Set.
+// Поэтому проверяем адрес ИЛИ сохранённые параметры — как сам SDK.
+export function launchedFromTelegram(): boolean {
+  if (/tgWebAppData=/.test(location.href)) return true
+  try {
+    const raw = sessionStorage.getItem('__telegram__initParams')
+    if (!raw) return false
+    const params: unknown = JSON.parse(raw)
+    if (params === null || typeof params !== 'object') return false
+    const data = (params as Record<string, unknown>).tgWebAppData
+    return typeof data === 'string' && data !== ''
+  } catch {
+    // Приватный режим может запрещать sessionStorage, значение может быть битым.
+    return false
+  }
+}
+
 // Переносит themeParams в CSS-переменные --tg-theme-* и выставляет схему Bootstrap (data-bs-theme).
 function applyTheme(app: WebApp): void {
   for (const [key, value] of Object.entries(app.themeParams)) {
@@ -48,8 +70,8 @@ export function initTelegram(router: Router): void {
     return
   }
   // Скрипт подключён async и страницу не задерживает. Вне Telegram он не нужен;
-  // при запуске из Telegram (tgWebAppData в адресе) настраиваемся после его загрузки.
-  if (!/tgWebAppData=/.test(location.href)) return
+  // при запуске из Telegram (адрес или сохранённые параметры) настраиваемся после его загрузки.
+  if (!launchedFromTelegram()) return
   document
     .querySelector('script[src*="telegram-web-app"]')
     ?.addEventListener('load', () => {

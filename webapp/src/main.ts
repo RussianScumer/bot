@@ -6,13 +6,13 @@ import App from './App.vue'
 import { router } from './router'
 import { setAuthFailureHandler } from './api'
 import { useSessionStore } from './stores/session'
-import { inTelegram, initTelegram } from './telegram'
+import { inTelegram, initTelegram, launchedFromTelegram } from './telegram'
 
 // Виджет входа привязан к site.*: app.* в обычном браузере перенаправляем туда,
-// сохраняя hash-путь. tgWebAppData в адресе — запуск из Telegram: скрипт WebApp
-// грузится async и initData может ещё не быть, поэтому проверяем и адрес
-// (тот же приём, что в initTelegram).
-if (!inTelegram() && !/tgWebAppData=/.test(location.href) && location.hostname === 'app.vasiavoron.ru') {
+// сохраняя hash-путь. Запуск из Telegram виден по адресу или по сохранённым
+// SDK параметрам (launchedFromTelegram): скрипт WebApp грузится async, initData
+// может ещё не быть, а при перезагрузке tgWebAppData в адресе уже нет.
+if (!inTelegram() && !launchedFromTelegram() && location.hostname === 'app.vasiavoron.ru') {
   location.replace('https://site.vasiavoron.ru/' + location.hash)
 } else {
   const app = createApp(App).use(createPinia()).use(router)
