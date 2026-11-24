@@ -145,6 +145,8 @@ export interface Student {
   name: string
   note: string | null
   stream_url: string | null
+  /** Логин входа по паролю; null — ученик только через Telegram. */
+  login: string | null
 }
 
 export interface NewStudent {
@@ -155,6 +157,23 @@ export interface NewStudent {
 
 export interface AddedStudent extends Student {
   delivered: boolean
+}
+
+/** Тело POST /api/web-students: ученик без Telegram. */
+export interface NewWebStudent {
+  name: string
+  phone: string
+  note: string | null
+}
+
+/** Ответ создания: поля ученика плюс пароль, который показывается один раз. */
+export interface WebStudent extends Student {
+  password: string
+}
+
+/** Ответ сброса пароля: новый пароль один раз. */
+export interface PasswordReset {
+  password: string
 }
 
 export interface NewInvite {

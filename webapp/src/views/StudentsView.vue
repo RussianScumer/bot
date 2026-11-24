@@ -9,6 +9,9 @@ import type { Invite, Student } from '../types'
 
 type Note = { text: string; ok: boolean }
 
+// Данные входа, которые показываются один раз (создание или сброс пароля).
+type Creds = { name: string; login: string; password: string }
+
 const students = ref<Student[] | null>(null)
 const error = ref<string | null>(null)
 const busy = ref(false)
@@ -22,6 +25,12 @@ const name = ref('')
 const inviteName = ref('')
 const inviteNoteText = ref('')
 const invite = ref<{ name: string; link: string; expires: string } | null>(null)
+const webName = ref('')
+const webPhone = ref('')
+const webNoteText = ref('')
+const webNote = ref<Note | null>(null)
+const creds = ref<Creds | null>(null)
+const credsCopyNote = ref<Note | null>(null)
 
 async function load(): Promise<void> {
   error.value = null
@@ -96,6 +105,54 @@ async function createInvite(): Promise<void> {
   })
 }
 
+async function addWeb(): Promise<void> {
+  creds.value = null
+  credsCopyNote.value = null
+  await run(webNote, async () => {
+    const res = await api.addWebStudent({
+      name: webName.value.trim(),
+      phone: webPhone.value.trim(),
+      note: webNoteText.value.trim() || null,
+    })
+    const { password, ...student } = res
+    if (students.value) {
+      const i = students.value.findIndex((x) => x.id === student.id)
+      if (i >= 0) students.value[i] = student
+      else students.value.push(student)
+    }
+    // Сервер всегда возвращает логин при создании; ?? '' — только для типа.
+    creds.value = { name: student.name, login: student.login ?? '', password }
+    webName.value = ''
+    webPhone.value = ''
+    webNoteText.value = ''
+    return `Ученик добавлен: ${student.name}`
+  })
+}
+
+async function resetPassword(s: Student): Promise<void> {
+  if (busy.value) return
+  if (!(await confirm(`Сбросить пароль ученика ${s.name}? Старый пароль сразу перестанет работать.`))) return
+  creds.value = null
+  credsCopyNote.value = null
+  const ok = await run(listNote, async () => {
+    const res = await api.resetStudentPassword(s.id)
+    creds.value = { name: s.name, login: s.login ?? '', password: res.password }
+    return `Пароль сброшен: ${s.name}. Новый пароль показан ниже.`
+  })
+  if (!ok) await load()
+}
+
+async function copyCreds(value: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(value)
+    credsCopyNote.value = { text: 'Скопировано', ok: true }
+    haptic('success')
+  } catch {
+    credsCopyNote.value = { text: 'Не удалось скопировать — выделите и скопируйте вручную', ok: false }
+    haptic('error')
+  }
+}
+
 function selectAll(e: FocusEvent): void {
   (e.target as HTMLInputElement).select()
 }
@@ -133,9 +190,12 @@ function share(): void {
       <li v-for="s in students" :key="s.id" class="list-group-item d-flex justify-content-between align-items-center gap-2">
         <div>
           <div>{{ s.name }}</div>
-          <div class="text-body-secondary">{{ s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
+          <div class="text-body-secondary">{{ s.login ?? s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
         </div>
-        <button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="remove(s)">Убрать</button>
+        <div class="d-flex gap-2 flex-shrink-0">
+          <button v-if="s.login !== null" type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="resetPassword(s)">Сбросить пароль</button>
+          <button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="remove(s)">Убрать</button>
+        </div>
       </li>
     </ul>
 
@@ -163,6 +223,30 @@ function share(): void {
         <button type="button" class="btn btn-outline-secondary" @click="share">Переслать</button>
       </div>
       <p v-if="copyNote" class="mt-2 mb-0" :class="copyNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ copyNote.text }}</p>
+    </div>
+
+    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Ученик без Telegram</h2>
+    <form class="vstack gap-2" @submit.prevent="addWeb">
+      <input class="form-control" v-model="webName" placeholder="Имя ученика">
+      <input class="form-control" v-model="webPhone" placeholder="Телефон, например +7 999 123-45-67" autocomplete="off" inputmode="tel">
+      <input class="form-control" v-model="webNoteText" placeholder="Заметка (необязательно)">
+      <button type="submit" class="btn btn-primary" :disabled="busy || !webName.trim() || !webPhone.trim()">Добавить</button>
+    </form>
+    <p class="text-body-secondary mt-2 mb-2">Ученик войдёт в браузере по телефону и паролю, без Telegram.</p>
+    <p v-if="webNote" class="mb-0" :class="webNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ webNote.text }}</p>
+    <div v-if="creds" class="mt-3">
+      <p class="mb-2">Вход для ученика «{{ creds.name }}»: передайте ему логин и пароль. Пароль показывается один раз.</p>
+      <div class="input-group mb-2">
+        <span class="input-group-text">Логин</span>
+        <input class="form-control" readonly :value="creds.login" @focus="selectAll">
+        <button type="button" class="btn btn-outline-secondary" @click="copyCreds(creds.login)">Скопировать</button>
+      </div>
+      <div class="input-group">
+        <span class="input-group-text">Пароль</span>
+        <input class="form-control" readonly :value="creds.password" @focus="selectAll">
+        <button type="button" class="btn btn-outline-secondary" @click="copyCreds(creds.password)">Скопировать</button>
+      </div>
+      <p v-if="credsCopyNote" class="mt-2 mb-0" :class="credsCopyNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ credsCopyNote.text }}</p>
     </div>
   </main>
 </template>

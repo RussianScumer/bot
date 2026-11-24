@@ -4,9 +4,9 @@ import type {
   AddedStudent, AssignBody, Assigned, AssignmentDetail, AuthInfo, Booked, BookingCheck,
   BookingChecked, BookingRequest, Cancelled, DateStr, FileAdded, FileItem, FileSource, Group,
   Invite, LessonCard, LessonTests, Me, Membership, Message, MoveCheck, MoveChecked, Moved,
-  MoveRequest, MyLessons, MyTests, NewInvite, NewStudent, ReviewBody, Slots, Student, StreamUrl,
-  Submission, TargetLessons, TestBody, TestFull, TestListItem, TestResults, Uploaded, Week, Who,
-  WidgetUser, WorkItem,
+  MoveRequest, MyLessons, MyTests, NewInvite, NewStudent, NewWebStudent, PasswordReset, ReviewBody,
+  Slots, Student, StreamUrl, Submission, TargetLessons, TestBody, TestFull, TestListItem,
+  TestResults, Uploaded, WebStudent, Week, Who, WidgetUser, WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -85,6 +85,8 @@ export const api = {
   authInfo: () => request<AuthInfo>('GET', '/auth/info'),
   authTelegram: (body: WidgetUser) => request<void>('POST', '/auth/telegram', body),
   authLink: (token: string) => request<void>('POST', '/auth/link', { token }),
+  authPassword: (login: string, password: string) =>
+    request<void>('POST', '/auth/password', { login, password }),
   logout: () => request<void>('POST', '/auth/logout'),
 
   // ученик
@@ -157,6 +159,9 @@ export const api = {
   students: () => request<Student[]>('GET', '/students'),
   addStudent: (body: NewStudent) => request<AddedStudent>('POST', '/students', body),
   removeStudent: (studentId: number) => request<void>('DELETE', `/students/${studentId}`),
+  addWebStudent: (body: NewWebStudent) => request<WebStudent>('POST', '/web-students', body),
+  resetStudentPassword: (studentId: number) =>
+    request<PasswordReset>('POST', `/students/${studentId}/password`),
   createInvite: (body: NewInvite) => request<Invite>('POST', '/invites', body),
   groups: () => request<Group[]>('GET', '/groups'),
   addGroup: (name: string) => request<Group>('POST', '/groups', { name }),

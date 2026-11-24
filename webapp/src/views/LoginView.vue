@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api'
 import { useSessionStore } from '../stores/session'
-import { openTelegramLink } from '../telegram'
+import { initData, launchedFromTelegram, openTelegramLink } from '../telegram'
 import type { AuthInfo, WidgetUser } from '../types'
 
 declare global {
@@ -17,6 +17,11 @@ const router = useRouter()
 const session = useSessionStore()
 // Один компонент на оба маршрута входа: vue-router переиспользует экземпляр.
 const isLink = computed(() => route.name === 'login-link')
+
+// Форма пароля — только в обычном браузере, ровно как в stores/session.ts:19.
+const browser = computed(() => initData() === '' && !launchedFromTelegram())
+const loginPhone = ref('')
+const loginPassword = ref('')
 
 const info = ref<AuthInfo | null>(null)
 const error = ref<string | null>(null)
@@ -51,6 +56,20 @@ async function onAuth(user: WidgetUser): Promise<void> {
   error.value = null
   try {
     await api.authTelegram(user)
+    await enter()
+  } catch (err) {
+    error.value = errorText(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function loginByPassword(): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  error.value = null
+  try {
+    await api.authPassword(loginPhone.value.trim(), loginPassword.value)
     await enter()
   } catch (err) {
     error.value = errorText(err)
@@ -112,6 +131,8 @@ watch(isLink, (link) => {
   info.value = null
   error.value = null
   busy.value = false
+  loginPhone.value = ''
+  loginPassword.value = ''
   if (link) void exchange()
   else void loadInfo()
 }, { flush: 'post' })
@@ -138,6 +159,14 @@ onUnmounted(() => {
       <div ref="widgetHost" class="d-flex justify-content-center mb-3"></div>
       <p v-if="info !== null && info.bot_username === null" class="text-body-secondary">Вход в браузере пока не настроен</p>
       <button v-if="info?.bot_username" type="button" class="btn btn-outline-primary" @click="openBot">Войти через бота</button>
+      <template v-if="browser">
+        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Вход по паролю</h2>
+        <form class="vstack gap-2" @submit.prevent="loginByPassword">
+          <input class="form-control" v-model="loginPhone" placeholder="Телефон (логин)" autocomplete="username" inputmode="tel">
+          <input class="form-control" type="password" v-model="loginPassword" placeholder="Пароль" autocomplete="current-password">
+          <button type="submit" class="btn btn-primary" :disabled="busy || !loginPhone.trim() || !loginPassword">Войти</button>
+        </form>
+      </template>
       <p v-if="busy" class="text-body-secondary mt-3 mb-0">Выполняется вход…</p>
       <p v-if="error !== null" class="alert alert-danger mt-3 mb-0">{{ error }}</p>
       <button v-if="error !== null && info === null" type="button" class="btn btn-outline-secondary btn-sm mt-2" @click="loadInfo">Повторить</button>
