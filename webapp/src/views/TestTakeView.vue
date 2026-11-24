@@ -7,6 +7,7 @@ import { api, downloadUpload, errorText, uploadTestFile } from '../api'
 import { haptic } from '../telegram'
 import { scoreText } from '../format'
 import { makeSurvey } from '../survey'
+import BackLink from '../components/BackLink.vue'
 import type { AssignmentDetail, Submission } from '../types'
 
 const route = useRoute()
@@ -149,6 +150,7 @@ function retake(): void {
 
 <template>
   <main class="test-take container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'my-tests' }" label="Мои тесты" /></nav>
     <template v-if="detail">
       <h1 class="h4 mb-3">{{ detail.assignment.title }}</h1>
 
@@ -175,7 +177,6 @@ function retake(): void {
         <SurveyComponent :survey="result" />
         <nav class="d-flex flex-wrap gap-2 mt-3">
           <button v-if="canRetake" class="btn btn-primary" @click="retake">Пройти ещё раз</button>
-          <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary">« Мои тесты</RouterLink>
         </nav>
       </template>
 

@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
 import { confirm, haptic } from '../telegram'
 import { count } from '../format'
+import BackLink from '../components/BackLink.vue'
 import type { TestListItem } from '../types'
 
 const route = useRoute()
@@ -44,6 +45,7 @@ async function remove(t: TestListItem): Promise<void> {
 
 <template>
   <main class="tests container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'week' }" label="К неделе" /></nav>
     <h1 class="h4 mb-3">🧪 Тесты</h1>
     <p v-if="lessonId" class="text-body-secondary">Назначение будет привязано к уроку.</p>
     <p v-if="tests === null && error === null" class="text-body-secondary">Загрузка…</p>
@@ -71,7 +73,6 @@ async function remove(t: TestListItem): Promise<void> {
     <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
     <nav class="d-flex flex-wrap gap-2 mt-3">
       <RouterLink :to="{ name: 'test-new', query: lessonId ? { lesson: lessonId } : {} }" class="btn btn-primary">➕ Новый тест</RouterLink>
-      <RouterLink :to="{ name: 'week' }" class="btn btn-outline-secondary">« К неделе</RouterLink>
     </nav>
   </main>
 </template>

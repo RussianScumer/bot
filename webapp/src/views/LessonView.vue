@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
 import FilesBlock from '../components/FilesBlock.vue'
+import BackLink from '../components/BackLink.vue'
 import { dayOf, mondayOf, moment, time } from '../format'
 import { confirm, inTelegram, openLink } from '../telegram'
 import type { LessonCard, Message } from '../types'
@@ -44,6 +45,13 @@ watch(
 
 const lesson = computed(() => card.value?.lesson ?? null)
 
+// Ссылка «К неделе»: неделя урока, а пока урок не загружен — текущая неделя.
+const weekTo = computed(() =>
+  lesson.value
+    ? { name: 'week', params: { monday: mondayOf(dayOf(lesson.value.start)) } }
+    : { name: 'week' },
+)
+
 // Один запрос за раз; ответ сервера (или ошибка) показывается под блоком ДЗ.
 // Ответ про прежний урок не показываем: seq меняется при переходе (load).
 async function run(call: () => Promise<Message | void>, after?: () => void): Promise<void> {
@@ -84,6 +92,7 @@ function showWorks(): Promise<void> {
 
 <template>
   <main class="lesson container py-3">
+    <nav class="mb-3"><BackLink :to="weekTo" label="К неделе" /></nav>
     <template v-if="lesson && card">
       <h1 class="h4 mb-3">{{ lesson.title }}</h1>
       <p class="mb-2">{{ moment(lesson.start) }}–{{ time(lesson.end) }}</p>
@@ -150,7 +159,6 @@ function showWorks(): Promise<void> {
         <RouterLink v-if="lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">
           👥 Состав
         </RouterLink>
-        <RouterLink :to="{ name: 'week', params: { monday: mondayOf(dayOf(lesson.start)) } }" class="btn btn-outline-secondary">« К неделе</RouterLink>
       </nav>
     </template>
     <p v-else-if="!error" class="text-body-secondary">Загрузка…</p>

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api'
 import { shortMoment } from '../format'
 import { haptic } from '../telegram'
+import BackLink from '../components/BackLink.vue'
 import type { Group, Lesson, Student, TestFull, Who } from '../types'
 
 const route = useRoute()
@@ -113,6 +114,7 @@ async function assign(): Promise<void> {
 
 <template>
   <main class="test-assign container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'tests' }" /></nav>
     <h1 class="h4 mb-3">Назначение теста</h1>
     <template v-if="error !== null">
       <p class="alert alert-danger mb-2">{{ error }}</p>

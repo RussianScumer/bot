@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
 import { moment, scoreText, statusBadge, statusLabel } from '../format'
 import { useSessionStore } from '../stores/session'
+import BackLink from '../components/BackLink.vue'
 import type { LessonTests } from '../types'
 
 const route = useRoute()
@@ -36,6 +37,12 @@ const tests = computed(() => data.value?.tests ?? null)
 
 <template>
   <main class="lesson-tests container py-3">
+    <nav class="mb-3">
+      <BackLink
+        :to="session.isTutor ? { name: 'lesson', params: { id } } : { name: 'my-tests' }"
+        :label="session.isTutor ? 'К уроку' : 'Мои тесты'"
+      />
+    </nav>
     <template v-if="data && tests">
       <h1 class="h4 mb-1">🧪 Тесты урока</h1>
       <p class="text-body-secondary mb-3">{{ data.title }} · {{ moment(data.start) }}</p>
@@ -77,8 +84,6 @@ const tests = computed(() => data.value?.tests ?? null)
         >
           Назначить тест
         </RouterLink>
-        <RouterLink v-if="session.isTutor" :to="{ name: 'lesson', params: { id } }" class="btn btn-outline-secondary">« К уроку</RouterLink>
-        <RouterLink v-else :to="{ name: 'my-tests' }" class="btn btn-outline-secondary">« Мои тесты</RouterLink>
       </nav>
     </template>
     <p v-else-if="!error" class="text-body-secondary">Загрузка…</p>

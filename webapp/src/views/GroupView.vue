@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
 import { haptic } from '../telegram'
+import BackLink from '../components/BackLink.vue'
 import type { Group, Student } from '../types'
 
 const route = useRoute()
@@ -65,6 +66,7 @@ async function toggle(s: Student): Promise<void> {
 
 <template>
   <main class="group container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'groups' }" /></nav>
     <p v-if="!group && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
       <p class="alert alert-danger mb-2">{{ error }}</p>

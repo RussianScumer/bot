@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { api, errorText } from '../api'
 import { count } from '../format'
 import { haptic } from '../telegram'
+import BackLink from '../components/BackLink.vue'
 import type { Group } from '../types'
 
 const router = useRouter()
@@ -51,6 +52,7 @@ async function create(): Promise<void> {
 
 <template>
   <main class="groups container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
     <h1 class="h4 mb-3">Группы</h1>
     <p v-if="!groups && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">

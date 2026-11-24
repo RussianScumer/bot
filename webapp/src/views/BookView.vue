@@ -5,6 +5,7 @@ import { api, errorText } from '../api'
 import { count, dates, dayOf, mondayOf } from '../format'
 import { haptic, inTelegram, useMainButton } from '../telegram'
 import SlotPicker from '../components/SlotPicker.vue'
+import BackLink from '../components/BackLink.vue'
 import type { Booked, BookingChecked, DateStr, DateTimeStr, Group, Slots, Student, Who } from '../types'
 
 type Note = { text: string; ok: boolean }
@@ -169,6 +170,7 @@ const telegram = inTelegram()
 
 <template>
   <main class="book container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
     <h1 class="h4 mb-3">Записать</h1>
     <p v-if="done && note" class="note mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
 

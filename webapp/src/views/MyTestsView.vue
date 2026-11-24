@@ -2,6 +2,7 @@
 import { ref } from 'vue'
 import { api, errorText } from '../api'
 import { moment, scoreText, statusBadge, statusLabel } from '../format'
+import BackLink from '../components/BackLink.vue'
 import type { Assignment } from '../types'
 
 const tests = ref<Assignment[] | null>(null)
@@ -20,6 +21,7 @@ load()
 
 <template>
   <main class="my-tests container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'my' }" label="Мои уроки" /></nav>
     <h1 class="h4 mb-3">🧪 Мои тесты</h1>
     <p v-if="tests === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">
@@ -46,8 +48,5 @@ load()
         </RouterLink>
       </li>
     </ul>
-    <nav class="mt-3">
-      <RouterLink :to="{ name: 'my' }" class="btn btn-outline-secondary">« Мои уроки</RouterLink>
-    </nav>
   </main>
 </template>

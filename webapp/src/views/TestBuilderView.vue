@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { SurveyComponent } from 'survey-vue3-ui'
 import { api, errorText } from '../api'
 import { haptic } from '../telegram'
+import BackLink from '../components/BackLink.vue'
 import {
   TYPE_LABELS, buildKey, buildSurvey, builderError, makeSurvey, newOption, newQuestion,
   nextQuestionName, parseTest,
@@ -110,6 +111,7 @@ async function save(): Promise<void> {
 
 <template>
   <main class="test-builder container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'tests' }" /></nav>
     <h1 class="h4 mb-3">{{ id === null ? 'Новый тест' : 'Изменение теста' }}</h1>
     <template v-if="error !== null">
       <p class="alert alert-danger mb-2">{{ error }}</p>

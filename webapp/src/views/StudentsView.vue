@@ -4,6 +4,7 @@ import type { Ref } from 'vue'
 import { api, errorText } from '../api'
 import { moment } from '../format'
 import { confirm, haptic, openTelegramLink } from '../telegram'
+import BackLink from '../components/BackLink.vue'
 import type { Invite, Student } from '../types'
 
 type Note = { text: string; ok: boolean }
@@ -119,6 +120,7 @@ function share(): void {
 
 <template>
   <main class="students container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
     <h1 class="h4 mb-3">Ученики</h1>
     <p v-if="!students && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">

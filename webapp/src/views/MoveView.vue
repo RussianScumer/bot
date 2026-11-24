@@ -5,6 +5,7 @@ import { api, errorText } from '../api'
 import { dates, moment } from '../format'
 import { haptic, inTelegram, useMainButton } from '../telegram'
 import SlotPicker from '../components/SlotPicker.vue'
+import BackLink from '../components/BackLink.vue'
 import type { DateTimeStr, Lesson, MoveChecked, Moved, Slots } from '../types'
 
 type Note = { text: string; ok: boolean }
@@ -180,6 +181,7 @@ const telegram = inTelegram()
 
 <template>
   <main class="move container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'lesson', params: { id } }" /></nav>
     <h1 class="h4 mb-3">Перенос урока</h1>
     <p v-if="!lesson && !lessonError" class="text-body-secondary mb-2">Загрузка…</p>
     <template v-if="lessonError">
