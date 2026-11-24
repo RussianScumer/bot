@@ -44,6 +44,8 @@ pub enum Command {
     Users,
     /// Ссылка приглашение для ученика: имя, комментарий
     Invite(String),
+    /// Добавить ученика без Telegram: имя, телефон, заметка
+    InvitePhone(String),
 }
 
 impl Command {
@@ -59,6 +61,7 @@ impl Command {
                 | Command::DelStudent(_)
                 | Command::Users
                 | Command::Invite(_)
+                | Command::InvitePhone(_)
         )
     }
 
@@ -94,6 +97,25 @@ pub fn parse_add_student(args: &str) -> Result<(StudentRef<'_>, Option<&str>), &
 
     let who = parse_student_ref(who).ok_or(USAGE)?;
     Ok((who, name))
+}
+
+/// Разбирает аргументы `/invitephone <имя>, <телефон>[, заметка]`. Первая запятая
+/// отделяет имя, вторая — телефон; остаток — заметка (может содержать запятые).
+pub fn parse_invite_phone(args: &str) -> Result<(&str, &str, Option<&str>), &'static str> {
+    const USAGE: &str = "Использование: /invitephone <имя>, <телефон>[, заметка], например /invitephone Маша, +7 999 123-45-67, 9 класс";
+
+    let (name, rest) = args.split_once(',').ok_or(USAGE)?;
+    let (phone, note) = match rest.split_once(',') {
+        Some((phone, note)) => (phone, Some(note)),
+        None => (rest, None),
+    };
+    let name = name.trim();
+    let phone = phone.trim();
+    if name.is_empty() || phone.is_empty() {
+        return Err(USAGE);
+    }
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
+    Ok((name, phone, note))
 }
 
 /// Разбирает аргумент `/delstudent <@username|id>`.
@@ -298,6 +320,10 @@ pub async fn answer(
             let text = create_invite(&bot, &config, &db, &args).await;
             bot.send_message(msg.chat.id, text).await?;
         }
+        Command::InvitePhone(args) => {
+            let text = invite_phone(&config, &db, &args).await;
+            bot.send_message(msg.chat.id, text).await?;
+        }
     }
     Ok(())
 }
@@ -393,6 +419,36 @@ async fn create_invite(bot: &Bot, config: &Config, db: &Db, args: &str) -> Strin
         Err(err) => {
             log::error!("{err:#}");
             "Не удалось создать приглашение".to_string()
+        }
+    }
+}
+
+/// Выполняет /invitephone и возвращает текст ответа с логином и паролем.
+async fn invite_phone(config: &Config, db: &Db, args: &str) -> String {
+    let (name, phone, note) = match parse_invite_phone(args) {
+        Ok(parsed) => parsed,
+        Err(usage) => return usage.to_string(),
+    };
+    match people::create_web_student(db, name, phone, note).await {
+        Ok(Ok(web)) => {
+            let address = config
+                .site_url
+                .as_ref()
+                .or(config.webapp_url.as_ref())
+                .map(|url| url.as_str().trim_end_matches('/'));
+            let mut lines = vec![format!("Ученик без Telegram добавлен: {}", web.student.name)];
+            if let Some(address) = address {
+                lines.push(format!("Вход в браузере: {address}"));
+            }
+            lines.push(format!("Логин: {}", web.login));
+            lines.push(format!("Пароль: {}", web.password));
+            lines.push("Пароль показывается один раз — передайте его ученику.".to_string());
+            lines.join("\n")
+        }
+        Ok(Err(refusal)) => refusal.text(),
+        Err(err) => {
+            log::error!("Не удалось добавить ученика {name}: {err:#}");
+            "Не удалось добавить ученика".to_string()
         }
     }
 }
@@ -818,6 +874,154 @@ mod tests {
         let msg = text_message(1, "/start weblogin");
         // None — сигнал обработчику звать join (неизвестное приглашение).
         assert_eq!(web_login_reply(&config, &db, &msg).await, None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_invite_phone_args() {
+        // Имя, телефон и заметка; запятые внутри заметки сохраняются.
+        assert_eq!(
+            parse_invite_phone("Маша, +7 999 123-45-67, 9 класс"),
+            Ok(("Маша", "+7 999 123-45-67", Some("9 класс")))
+        );
+        assert_eq!(
+            parse_invite_phone("Маша, +7 999 123-45-67, 9 класс, группа 2"),
+            Ok(("Маша", "+7 999 123-45-67", Some("9 класс, группа 2")))
+        );
+        // Пробелы по краям имени, телефона и заметки убираются.
+        assert_eq!(
+            parse_invite_phone("  Маша ,  +7 999 123-45-67 ,  9 класс  "),
+            Ok(("Маша", "+7 999 123-45-67", Some("9 класс")))
+        );
+        // Заметки нет: весь остаток после первой запятой — телефон.
+        assert_eq!(
+            parse_invite_phone("Маша, +7 999 123-45-67"),
+            Ok(("Маша", "+7 999 123-45-67", None))
+        );
+        // Пустая заметка после запятой — то же, что её нет.
+        assert_eq!(
+            parse_invite_phone("Маша, +7 999 123-45-67,   "),
+            Ok(("Маша", "+7 999 123-45-67", None))
+        );
+        assert!(parse_invite_phone("").is_err());
+        assert!(parse_invite_phone("   ").is_err());
+        assert!(parse_invite_phone("Маша").is_err());
+        assert!(parse_invite_phone("Маша,").is_err());
+        assert!(parse_invite_phone("Маша,  ").is_err());
+        assert!(parse_invite_phone(", +7 999 123-45-67").is_err());
+        assert!(parse_invite_phone("Маша,, 9 класс").is_err());
+        assert_eq!(
+            parse_invite_phone("Маша"),
+            Err("Использование: /invitephone <имя>, <телефон>[, заметка], например /invitephone Маша, +7 999 123-45-67, 9 класс")
+        );
+    }
+
+    #[test]
+    fn invitephone_is_tutor_only() {
+        assert!(Command::InvitePhone(String::new()).is_tutor_only());
+        // teloxide отдаёт всё после первого пробела как есть, без обрезки.
+        // Command не реализует Debug, поэтому сравнение через PartialEq.
+        assert!(
+            Command::parse("/invitephone Маша, +7 999 123-45-67, 9 класс", "").unwrap()
+                == Command::InvitePhone("Маша, +7 999 123-45-67, 9 класс".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn invitephone_success_reply() {
+        let (db, path) = open("invitephone").await;
+        let config = config();
+
+        let text = invite_phone(&config, &db, "Маша, +7 999 123-45-67, 9 класс").await;
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "Ученик без Telegram добавлен: Маша");
+        assert_eq!(lines[1], "Вход в браузере: https://site.example.ru");
+        assert_eq!(lines[2], "Логин: 79991234567");
+        // Пароль случайный: проверяем только длину, не значение.
+        let password = lines[3].strip_prefix("Пароль: ").unwrap();
+        assert_eq!(password.chars().count(), 10);
+        assert_eq!(
+            lines[4],
+            "Пароль показывается один раз — передайте его ученику."
+        );
+
+        // Ученик создан: имя и заметка сохранены, id отрицательный (без Telegram).
+        let students = db.active_students().await.unwrap();
+        assert_eq!(students.len(), 1);
+        assert_eq!(students[0].name, "Маша");
+        assert_eq!(students[0].note, Some("9 класс".to_string()));
+        assert!(students[0].user_id < 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invitephone_refusals() {
+        let (db, path) = open("invitephone-refusals").await;
+        let config = config();
+
+        // Плохой телефон отказывает и ничего не создаёт.
+        assert_eq!(
+            invite_phone(&config, &db, "Маша, abc").await,
+            "Укажите телефон: от 10 до 15 цифр"
+        );
+        assert!(db.active_students().await.unwrap().is_empty());
+
+        // Дубль номера в другой записи (8… нормализуется в тот же 7…).
+        let text = invite_phone(&config, &db, "Маша, +7 999 123-45-67").await;
+        assert_eq!(text.lines().count(), 5);
+        assert_eq!(
+            invite_phone(&config, &db, "Дубль, 89991234567").await,
+            "Этот номер уже используется для входа"
+        );
+
+        // Плохие аргументы — точный текст использования.
+        assert_eq!(
+            invite_phone(&config, &db, "Маша").await,
+            "Использование: /invitephone <имя>, <телефон>[, заметка], например /invitephone Маша, +7 999 123-45-67, 9 класс"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invitephone_address_fallback_and_omission() {
+        let (db, path) = open("invitephone-address").await;
+
+        // Без site_url адрес берётся из webapp_url, хвостовой «/» убирается.
+        let fallback = Config {
+            site_url: None,
+            webapp_url: Some(Url::parse("https://app.example.ru/base/").unwrap()),
+            ..config()
+        };
+        let text = invite_phone(&fallback, &db, "Маша, +7 999 000-00-01").await;
+        assert!(text.contains("Вход в браузере: https://app.example.ru/base\n"));
+
+        // site_url важнее webapp_url.
+        let priority = Config {
+            webapp_url: Some(Url::parse("https://app.example.ru").unwrap()),
+            ..config()
+        };
+        let text = invite_phone(&priority, &db, "Маша, +7 999 000-00-02").await;
+        assert!(text.contains("Вход в браузере: https://site.example.ru\n"));
+
+        // Оба адреса не заданы: строка адреса отсутствует, ученик всё равно создан.
+        let no_address = Config {
+            site_url: None,
+            webapp_url: None,
+            ..config()
+        };
+        let text = invite_phone(&no_address, &db, "Маша, +7 999 000-00-03").await;
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(!text.contains("Вход в браузере"));
+        assert!(lines[1].starts_with("Логин: "));
+        assert_eq!(db.active_students().await.unwrap().len(), 3);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
