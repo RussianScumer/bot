@@ -12,6 +12,8 @@ use teloxide::{
 /// урок или ученик уже сохранены. Поэтому ошибка только логируется, а `false`
 /// позволяет сказать репетитору, что сообщение не доставлено.
 pub async fn send(bot: &Bot, user_id: i64, text: impl Into<String>) -> bool {
+    // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
+    if user_id < 0 { return true; }
     match bot.send_message(ChatId(user_id), text).await {
         Ok(_) => true,
         Err(err) => {
@@ -38,6 +40,8 @@ pub async fn send_with(
     text: impl Into<String>,
     keyboard: InlineKeyboardMarkup,
 ) -> bool {
+    // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
+    if user_id < 0 { return true; }
     match bot
         .send_message(ChatId(user_id), text)
         .reply_markup(keyboard)
@@ -60,6 +64,8 @@ pub async fn send_materials(
     user_id: i64,
     materials: &[Material],
 ) -> bool {
+    // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
+    if user_id < 0 { return true; }
     let mut delivered = true;
     for material in materials {
         if let Err(err) = send_material(bot, uploads_dir, ChatId(user_id), material).await {
@@ -164,5 +170,39 @@ mod tests {
         assert!(!send_materials(&bot, &dir, 42, &[disk]).await);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn web_only_recipients_skip_silently() {
+        use teloxide::types::InlineKeyboardButton;
+
+        // Bot API недоступен: любая реальная отправка вернула бы false,
+        // поэтому true для отрицательного id доказывает, что вызова не было.
+        let bot = Bot::new(testing::TOKEN)
+            .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+        let keyboard =
+            InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback("Кнопка", "x")]]);
+        // Материал, который не смог бы уйти: файла нет и каталога нет.
+        let material = Material {
+            id: 1,
+            kind: MaterialKind::Document,
+            file_id: None,
+            text: None,
+            path: Some("нет-такого-файла.pdf".to_string()),
+            filename: None,
+            mime: None,
+            size: None,
+        };
+
+        assert!(send(&bot, -1, "текст").await);
+        assert!(send_with(&bot, -2, "текст", keyboard).await);
+        assert!(
+            send_materials(&bot, Path::new("/nonexistent-notify-dir"), -3, &[material]).await
+        );
+        assert!(send_all(&bot, &[-1, -2], "текст").await);
+
+        // Контроль: положительный id действительно пытается отправить и получает false.
+        assert!(!send(&bot, 42, "текст").await);
+        assert!(!send_all(&bot, &[42, -1], "текст").await);
     }
 }

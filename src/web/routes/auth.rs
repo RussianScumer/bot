@@ -1,10 +1,11 @@
-//! Браузерная сессия: вход через Telegram Login Widget и выход.
+//! Браузерная сессия: вход через Telegram Login Widget, по ссылке бота, по паролю и выход.
 use super::NOT_FOUND;
 use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
 use crate::{
     bot::role::Role,
     models::User,
     service::{self, Refusal},
+    web_account,
     web_login::WebLoginError,
 };
 use axum::{
@@ -80,6 +81,39 @@ pub async fn link(
         }
     };
     let token = auth::issue_session(&state.db, user_id, now).await?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, auth::session_cookie(&token))],
+    ))
+}
+
+/// Единый отказ входа по паролю: не раскрывает, что именно неверно.
+pub const BAD_CREDENTIALS: &str = "Неверный логин или пароль";
+
+/// Тело `POST /api/auth/password`: логин-телефон и пароль.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct PasswordBody {
+    login: String,
+    password: String,
+}
+
+/// Вход по паролю для ученика без Telegram: телефон → хеш → роль → сессия в cookie.
+pub async fn password(
+    State(state): State<AppState>,
+    ApiJson(body): ApiJson<PasswordBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let login = web_account::normalize_phone(&body.login)
+        .ok_or(ApiError::Unauthorized(BAD_CREDENTIALS))?;
+    let Some((user_id, password_hash)) = state.db.web_account_by_login(&login).await? else {
+        return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
+    };
+    if !web_account::verify_password(&body.password, &password_hash) {
+        return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
+    }
+    if matches!(Role::of(&state.config, &state.db, user_id).await?, Role::Stranger) {
+        return Err(ApiError::Forbidden(auth::STRANGER));
+    }
+    let token = auth::issue_session(&state.db, user_id, service::now_utc(&state.config)).await?;
     Ok((
         StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -609,6 +643,229 @@ mod tests {
             json!({ "token": token }).to_string().into_bytes(),
         )
         .await
+    }
+
+    async fn post_password(
+        router: &axum::Router,
+        login: &str,
+        password: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        testing::call_cookie(
+            router,
+            Method::POST,
+            "/api/auth/password",
+            None,
+            Some("application/json"),
+            json!({ "login": login, "password": password }).to_string().into_bytes(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn password_login_student() {
+        let app = testing::app("auth-password-student").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(web.login, "79991234567");
+        assert_eq!(web.student.user_id, -1);
+
+        let (status, headers, bytes) =
+            post_password(&app.router, "+7 (999) 123-45-67", &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        let token = session_token(&headers);
+        assert_eq!(
+            headers["set-cookie"].to_str().unwrap(),
+            auth::session_cookie(&token)
+        );
+
+        // Выданная cookie работает на существующих маршрутах ученика.
+        let cookie = format!("session={token}");
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let me = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(me["role"], "student");
+        assert_eq!(me["name"], "Маша");
+        let (status, _, _) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/my",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            app.state
+                .db
+                .session_user(
+                    &auth::session_hash(&token),
+                    crate::service::now_utc(&app.state.config)
+                )
+                .await
+                .unwrap(),
+            Some(-1)
+        );
+
+        // Строка users не тронута: вход по паролю ничего не создаёт и не обновляет.
+        let user = app.state.db.user_by_id(-1).await.unwrap().unwrap();
+        assert_eq!(user.name, "Маша");
+        assert_eq!(user.username, None);
+
+        // Форма с ведущей `8` нормализуется в тот же логин: новая сессия.
+        let (status, headers, bytes) =
+            post_password(&app.router, "89991234567", &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        assert_ne!(session_token(&headers), token);
+    }
+
+    #[tokio::test]
+    async fn password_login_rejections() {
+        let app = testing::app("auth-password-bad").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Неизвестный логин, неверный пароль и ненормализуемый логин — один отказ.
+        let bad_credentials = json!({ "error": BAD_CREDENTIALS });
+        for (login, password) in [
+            ("70000000000", "пароль"),
+            (web.login.as_str(), "непароль"),
+            ("abc", "пароль"),
+            ("123", "пароль"),
+            ("", "пароль"),
+        ] {
+            let (status, headers, bytes) = post_password(&app.router, login, password).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "логин {login:?}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                bad_credentials
+            );
+            assert!(headers.get("set-cookie").is_none());
+        }
+
+        // Неправильное тело — 400 до всякой проверки пароля.
+        let bad_request = json!({ "error": BAD_REQUEST });
+        let good = json!({ "login": web.login, "password": web.password });
+        let cases: Vec<(Option<&str>, Vec<u8>)> = vec![
+            (Some("application/json"), b"{".to_vec()),
+            (Some("application/json"), Vec::new()),
+            (Some("application/json"), json!({}).to_string().into_bytes()),
+            (
+                Some("application/json"),
+                json!({ "login": 1, "password": "x" }).to_string().into_bytes(),
+            ),
+            (
+                Some("application/json"),
+                json!({ "login": "79991234567" }).to_string().into_bytes(),
+            ),
+            (Some("text/plain"), good.to_string().into_bytes()),
+            (None, good.to_string().into_bytes()),
+        ];
+        for (content_type, body) in cases {
+            let (status, headers, bytes) = testing::call_cookie(
+                &app.router,
+                Method::POST,
+                "/api/auth/password",
+                None,
+                content_type,
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                bad_request
+            );
+            assert!(headers.get("set-cookie").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn password_login_deactivated() {
+        let app = testing::app("auth-password-gone").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            app.state
+                .db
+                .deactivate_student(web.student.user_id)
+                .await
+                .unwrap()
+        );
+
+        // Верные данные деактивированного ученика — посторонний, без сессии.
+        let (status, headers, bytes) =
+            post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+    }
+
+    #[tokio::test]
+    async fn password_login_without_site_url() {
+        let app = testing::app("auth-password-nosite").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        // Тот же state, но SITE_URL не задан: вход по паролю от него не зависит.
+        let router = crate::web::router(crate::web::AppState {
+            config: Arc::new(Config {
+                site_url: None,
+                ..testing::config()
+            }),
+            db: app.state.db.clone(),
+            bot: app.state.bot.clone(),
+        });
+
+        let (status, headers, bytes) =
+            post_password(&router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        let cookie = format!("session={}", session_token(&headers));
+        let (status, _, bytes) = testing::call_cookie(
+            &router,
+            Method::GET,
+            "/api/me",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let me = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(me["role"], "student");
     }
 
     #[tokio::test]
