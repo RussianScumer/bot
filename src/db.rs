@@ -5,9 +5,10 @@ use crate::models::{
     Work,
 };
 use crate::schedule::Interval;
+use crate::web_account::{self, WebAccountError};
 use crate::web_login::{self, WebLoginError};
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use sqlx::{
     Executor, FromRow, Row, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -26,6 +27,15 @@ pub enum Booking {
     /// Часть времени уже занята, поэтому не записано ничего. Внутри — те из
     /// переданных уроков, что пересеклись с занятыми.
     Conflicts(Vec<UtcInterval>),
+}
+
+/// Итог `create_web_student`: ученик и его вход по паролю. `password` — открытый
+/// пароль, показывается один раз (ответ создания/сброса или сообщение бота) и не логируется.
+#[derive(Debug, Clone)]
+pub struct WebStudent {
+    pub student: Student,
+    pub login: String,
+    pub password: String,
 }
 
 /// Занятое уроком время вместе с id урока: переносимые уроки по id отличаются от чужих.
@@ -335,6 +345,99 @@ impl Db {
 
         tx.commit().await?;
         Ok(Ok(login.user_id))
+    }
+
+    /// Создаёт ученика без Telegram: синтетический отрицательный id (Telegram id всегда
+    /// положительны), активная запись ученика и вход по нормализованному телефону.
+    /// Всё в одной транзакции `BEGIN IMMEDIATE`: отказ не оставляет строк. Логин остаётся
+    /// занятым навсегда, даже после деактивации ученика. Пароль возвращается один раз.
+    ///
+    /// Внешний `Result` — сбой базы, внутренний — причина отказа.
+    pub async fn create_web_student(
+        &self,
+        name: &str,
+        note: Option<&str>,
+        phone: &str,
+    ) -> Result<Result<WebStudent, WebAccountError>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let Some(login) = web_account::normalize_phone(phone) else {
+            return Ok(Err(WebAccountError::BadPhone));
+        };
+        let taken = sqlx::query_scalar::<_, i64>("SELECT user_id FROM web_accounts WHERE login = ?")
+            .bind(&login)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if taken.is_some() {
+            return Ok(Err(WebAccountError::LoginTaken));
+        }
+
+        // Первый веб-ученик получает -1, следующий -2 и так далее; считаем внутри
+        // транзакции, чтобы два параллельных создания не взяли один id.
+        let user_id = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MIN(id), 0) - 1 FROM users WHERE id < 0",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (?, NULL, ?)")
+            .bind(user_id)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        let student = add_student(&mut *tx, user_id, name, note).await?;
+
+        let password = web_account::new_password();
+        let password_hash = web_account::hash_password(&password)?;
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(&login)
+        .bind(&password_hash)
+        .bind(Utc::now().trunc_subsecs(0))
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Ok(WebStudent { student, login, password }))
+    }
+
+    /// Новый пароль для существующего входа: в базе меняется только хеш.
+    /// `None` — у пользователя нет входа по паролю. Новый пароль возвращается один раз.
+    pub async fn reset_web_password(&self, user_id: i64) -> Result<Option<String>> {
+        let password = web_account::new_password();
+        let password_hash = web_account::hash_password(&password)?;
+        let updated = sqlx::query("UPDATE web_accounts SET password_hash = ? WHERE user_id = ?")
+            .bind(&password_hash)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(password))
+    }
+
+    /// `(user_id, password_hash)` по логину; логин уже нормализован вызывающей стороной.
+    pub async fn web_account_by_login(&self, login: &str) -> Result<Option<(i64, String)>> {
+        let row = sqlx::query_as::<_, (i64, String)>(
+            "SELECT user_id, password_hash FROM web_accounts WHERE login = ?",
+        )
+        .bind(login)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Логин входа по паролю для списка учеников; `None` — вход только через Telegram.
+    pub async fn login_by_user_id(&self, user_id: i64) -> Result<Option<String>> {
+        let login = sqlx::query_scalar("SELECT login FROM web_accounts WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(login)
     }
 
     pub async fn active_students(&self) -> Result<Vec<Student>> {
@@ -1714,6 +1817,17 @@ mod tests {
             username: username.map(str::to_string),
             name: name.to_string(),
         }
+    }
+
+    /// Свежая база для тестов входа без Telegram.
+    async fn open_web(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-web-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
     }
 
     #[tokio::test]
@@ -3660,6 +3774,151 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_student_created_with_negative_id() {
+        let (db, path) = open_web("create").await;
+        // Положительный Telegram id не сдвигает последовательность синтетических id.
+        db.upsert_user(&user(100, Some("ivan"), "Иван"))
+            .await
+            .unwrap();
+
+        let ws = db
+            .create_web_student("Маша", Some("9 класс"), "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ws.student.user_id, -1);
+        assert!(ws.student.active);
+        assert_eq!(ws.student.name, "Маша");
+        assert_eq!(ws.student.note.as_deref(), Some("9 класс"));
+        assert_eq!(ws.login, "79991234567");
+        assert_eq!(ws.password.len(), 10);
+
+        let u = db.user_by_id(-1).await.unwrap().unwrap();
+        assert_eq!(u.username, None);
+        assert_eq!(u.name, "Маша");
+
+        let (id, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, -1);
+        assert!(web_account::verify_password(&ws.password, &hash));
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+        assert!(
+            db.active_students()
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.name == "Маша")
+        );
+
+        let second = db
+            .create_web_student("Петя", None, "89991234568")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.student.user_id, -2);
+        assert_eq!(second.login, "79991234568");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_student_refusals_leave_no_rows() {
+        let (db, path) = open_web("refusals").await;
+
+        let bad = db.create_web_student("Маша", None, "123").await.unwrap();
+        assert_eq!(bad.unwrap_err(), WebAccountError::BadPhone);
+        assert!(db.users().await.unwrap().is_empty());
+        assert!(db.active_students().await.unwrap().is_empty());
+
+        db.create_web_student("Маша", None, "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        // Тот же номер в другом формате: логин занят, откат не оставляет строк.
+        let taken = db
+            .create_web_student("Другая", None, "8 (999) 123-45-67")
+            .await
+            .unwrap();
+        assert_eq!(taken.unwrap_err(), WebAccountError::LoginTaken);
+        assert_eq!(db.users().await.unwrap().len(), 1);
+        assert_eq!(db.active_students().await.unwrap().len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_login_stays_taken_after_deactivation() {
+        let (db, path) = open_web("deactivate").await;
+        db.create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.deactivate_student(-1).await.unwrap());
+
+        let taken = db
+            .create_web_student("Другая", None, "+7 (999) 123-45-67")
+            .await
+            .unwrap();
+        assert_eq!(taken.unwrap_err(), WebAccountError::LoginTaken);
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_password_reset_replaces_hash() {
+        let (db, path) = open_web("reset").await;
+        let ws = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let old = ws.password;
+        let new = db.reset_web_password(-1).await.unwrap().unwrap();
+        assert_ne!(new, old);
+        assert_eq!(new.len(), 10);
+
+        let (_, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(web_account::verify_password(&new, &hash));
+        assert!(!web_account::verify_password(&old, &hash));
+
+        // Нет входа по паролю: ни у несуществующего пользователя, ни у Telegram-ученика.
+        assert_eq!(db.reset_web_password(999).await.unwrap(), None);
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.add_student(1, "Иван", None).await.unwrap();
+        assert_eq!(db.reset_web_password(1).await.unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_account_lookups_miss() {
+        let (db, path) = open_web("lookups").await;
+        assert_eq!(db.web_account_by_login("70000000000").await.unwrap(), None);
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        assert_eq!(db.login_by_user_id(1).await.unwrap(), None);
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
