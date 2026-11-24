@@ -1,6 +1,6 @@
 # Бот для репетитора: состояние проекта
 
-Состояние на 2026-11-18. Все 263 теста проходят (`cargo test`).
+Состояние на 2026-11-24. Все 285 тестов проходят (`cargo test`).
 
 ## Стек
 
@@ -42,6 +42,8 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
   и уведомляет репетитора. Отказы — `InviteError`: `NotFound`, `Used`, `Expired`.
   Репетитору и уже активному ученику приглашение не тратится. Ученик и отметка
   `used_by` пишутся в одной транзакции, повтор отсекает `WHERE used_by IS NULL`.
+- `/invitephone <имя>, <телефон>[, заметка]`: добавляет ученика без Telegram; логин-телефон
+  и пароль показываются один раз (см. «Вход без Telegram»).
 - Разбор аргументов `/addstudent` и `/delstudent` покрыт тестами.
 
 ### Конфигурация (`src/config.rs`)
@@ -52,7 +54,7 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 ### База (`src/db.rs`, `src/models.rs`, `migrations/`)
 - Таблицы `users`, `students`, `lessons`, `reminders_sent`, `invites`, `materials`,
   `material_drafts`, `digests_sent`, `groups`, `group_members`, `homework`, `homework_works`,
-  `tests`, `test_assignments`, `test_submissions`, `test_uploads`, `sessions`, `web_logins`;
+  `tests`, `test_assignments`, `test_submissions`, `test_uploads`, `sessions`, `web_logins`, `web_accounts`;
   миграции применяются при подключении. CHECK `material_drafts.kind` допускает `materials`,
   `link`, `homework`, `submission`.
 - Время уроков хранится в UTC, пояс репетитора применяется при показе и расчёте слотов.
@@ -271,6 +273,50 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 - `POST /api/auth/logout` — всегда 204 + стирающий Set-Cookie, сессия удаляется.
 - `SITE_URL` (https, как `WEBAPP_URL`) включает только вход по ссылке; веб-сервер по-прежнему
   требует `WEBAPP_URL`. CSRF закрыт `SameSite=Lax` + JSON-only API, отдельных токенов нет.
+- Вход по паролю для учеников без Telegram — в разделе «Вход без Telegram» ниже.
+
+### Вход без Telegram (`src/web_account.rs`, `src/db.rs`, `src/web/routes/auth.rs`, `src/bot/commands.rs`)
+- Ученик без Telegram: репетитор добавляет его по номеру телефона, ученик входит в браузере
+  по логину-телефону и паролю. Таблица `web_accounts`
+  (`migrations/20261124000000_create_web_accounts.sql`): `user_id` — ссылка на `users`,
+  `login` UNIQUE (нормализованный телефон), `password_hash` (argon2 PHC), `created_at`.
+  Зависимость `argon2 = "0.6"`.
+- Синтетические отрицательные id: `users.id` такого ученика = `COALESCE(MIN(id), 0) - 1`
+  по отрицательным id (первый — `-1`). Telegram id всегда положительные, поэтому `Role::of`,
+  сессии, экстракторы и все существующие endpoints работают без изменений.
+- `src/web_account.rs`: `normalize_phone` (убирает `+`, пробел, `-`, `(`, `)`; остаток —
+  10–15 цифр, иначе отказ; 11 цифр с ведущей `8` → `7`), `new_password` (10 символов,
+  алфавит без `0`, `O`, `1`, `l`, `I`, `rand::rng()`), `hash_password`/`verify_password`
+  (argon2 PHC). В базе только хеш; сырой пароль не хранится и не логируется.
+- `Db::create_web_student`: одна транзакция `BEGIN IMMEDIATE` — проверка телефона,
+  уникальность логина, синтетический id, строки `users`, `students` (через `add_student`)
+  и `web_accounts`; возвращает `WebStudent` с сырым паролем ровно один раз. Логин занят
+  навсегда: деактивация ученика его не освобождает. Ещё `reset_web_password`,
+  `web_account_by_login`, `login_by_user_id`.
+- Вход: `POST /api/auth/password` (публичный) — нормализация логина, поиск, проверка хеша,
+  `Role::of`. Неверный логин/пароль/формат — одинаковый 401 «Неверный логин или пароль»
+  (`BAD_CREDENTIALS`); деактивированный ученик — 403 «Вы пока не записаны к репетитору»;
+  успех — 204 + та же 30-дневная cookie. `SITE_URL` не проверяется.
+- Репетитор: `POST /api/web-students` → 200, поля `StudentDto` + `password` (пароль только
+  в этом ответе); `POST /api/students/{id}/password` → 200 `{"password"}` (сброс, старый
+  пароль сразу перестаёт работать). `StudentDto.login` — логин или `null` у Telegram-учеников.
+  Сервис `people::create_web_student`/`reset_password`; отказы: «Укажите телефон: от 10 до
+  15 цифр», «Этот номер уже используется для входа», «У ученика нет входа по паролю».
+- Бот: `/invitephone <имя>, <телефон>[, заметка]` (только репетитору, в общем меню скрыта).
+  Ответ: имя, адрес входа (`SITE_URL`, запасной `WEBAPP_URL`; без обоих строки адреса нет),
+  логин, пароль и «Пароль показывается один раз — передайте его ученику.» Пароль в истории
+  чата репетитора — принятый компромисс.
+- Уведомления: `notify::send`, `send_with`, `send_materials` молча пропускают `user_id < 0`
+  (пропуск считается доставкой). Покрывает напоминания, материалы, ДЗ, тесты, записи,
+  сводки и рассылку новостей. В `/students` у такого ученика виден отрицательный id —
+  принято для v1; в webapp вместо id показан логин.
+- Webapp: форма «Вход по паролю» в `LoginView.vue` только вне Telegram (рядом с виджетом
+  и кнопкой бота); в `StudentsView.vue` раздел «Ученик без Telegram», блок логин/пароль
+  с кнопками «Скопировать» и фразой «Пароль показывается один раз», в списке — логин
+  вместо id и кнопка «Сбросить пароль» с подтверждением.
+- Принятые риски (v1): нет ограничения частоты входа и нет самостоятельной смены пароля
+  учеником; веб-аккаунт нельзя позже привязать к Telegram; при удалении ученика сессии
+  и строка `web_accounts` не удаляются — доступ уже закрыт ролью (403).
 
 ### Файлы из браузера (`src/web/routes/files.rs`, `src/service/lessons.rs`, `src/service/homework.rs`, `src/storage.rs`)
 - Колонки `path`, `filename`, `mime`, `size` во всех трёх таблицах (`materials`, `homework`,
