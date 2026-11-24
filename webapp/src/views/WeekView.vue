@@ -74,10 +74,10 @@ function go(monday?: DateStr): void {
       </section>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, -7))">« Пред. неделя</button>
+        <button v-if="!isCurrent" type="button" class="btn btn-outline-secondary" @click="go()">Сегодня</button>
         <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, 7))">След. неделя »</button>
       </nav>
       <nav class="d-flex flex-wrap gap-2 mt-3">
-        <button v-if="!isCurrent" type="button" class="btn btn-outline-secondary" @click="go()">Сегодня</button>
         <RouterLink :to="{ name: 'book' }" class="btn btn-primary">➕ Записать</RouterLink>
       </nav>
       <nav class="d-flex flex-wrap gap-2 mt-3">
