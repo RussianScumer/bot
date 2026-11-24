@@ -146,7 +146,7 @@ pub async fn student_menu(
         )]);
     }
     if db.student_work_count(lesson_id, student.id).await? > 0 {
-        rows.push(vec![button("Мои работы", Action::ShowWorks { lesson_id })]);
+        rows.push(vec![button("Домашнее задание", Action::ShowWorks { lesson_id })]);
     }
     Ok(Screen::new(
         lines.join("\n"),
@@ -591,7 +591,7 @@ mod tests {
             buttons(&screen),
             [
                 ("Сдать работу".to_string(), format!("hb:{id}")),
-                ("Мои работы".to_string(), format!("hr:{id}")),
+                ("Домашнее задание".to_string(), format!("hr:{id}")),
             ]
         );
         let _ = std::fs::remove_file(&path);

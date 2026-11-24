@@ -127,7 +127,7 @@ function join(l: Lesson): void {
               Готово
             </button>
             <button v-if="l.works > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendWorks(l)">
-              Мои работы
+              Домашнее задание
             </button>
           </template>
           <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)">🎥 Подключиться</button>
@@ -138,7 +138,7 @@ function join(l: Lesson): void {
           <FilesBlock v-if="l.materials > 0" :lesson-id="l.id" source="materials" mode="view" title="Материалы" @changed="load" />
           <FilesBlock v-if="l.homework > 0" :lesson-id="l.id" source="homework" mode="view" title="ДЗ" @changed="load" />
           <!-- Сдача доступна и прошедшему уроку; работы можно сдать и без задания -->
-          <FilesBlock v-if="l.status !== 'cancelled'" :lesson-id="l.id" source="works" mode="edit" title="Мои работы" @changed="load" />
+          <FilesBlock v-if="l.status !== 'cancelled'" :lesson-id="l.id" source="works" mode="edit" title="Домашнее задание" @changed="load" />
         </template>
       </li>
     </ul>
