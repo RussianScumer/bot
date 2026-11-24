@@ -3,9 +3,9 @@
 
 use super::{Refusal, now_utc};
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{Db, WebStudent};
 use crate::models::{Group, Student, User, Who};
-use crate::{invite, notify, text};
+use crate::{invite, notify, text, web_account::WebAccountError};
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
 use std::fmt;
@@ -20,6 +20,12 @@ pub const STUDENT_GONE: &str = "Ученика нет в списке";
 pub const NOT_A_LINK: &str = "Это не ссылка. Пришлите ссылку, которая начинается с https://";
 const BAD_USER: &str = "Укажите @username или числовой id";
 const NO_NAME: &str = "Укажите имя ученика";
+/// Телефон не нормализуется в логин. HTTP 422.
+pub const BAD_PHONE: &str = "Укажите телефон: от 10 до 15 цифр";
+/// Логин уже занят другим входом, в том числе удалённым. HTTP 422.
+pub const PHONE_TAKEN: &str = "Этот номер уже используется для входа";
+/// У ученика нет входа по паролю. HTTP 404.
+pub const NO_WEB_ACCOUNT: &str = "У ученика нет входа по паролю";
 
 /// Кто ученик: по @username или по числовому Telegram id.
 #[derive(Debug, PartialEq)]
@@ -192,6 +198,38 @@ pub async fn remove_student(db: &Db, student_id: i64) -> Result<Result<Student, 
         return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
     }
     Ok(Ok(student))
+}
+
+/// Добавляет ученика без Telegram: вход по нормализованному телефону, пароль один раз.
+/// Сообщений в Telegram нет: у такого ученика нет чата с ботом.
+pub async fn create_web_student(
+    db: &Db,
+    name: &str,
+    phone: &str,
+    note: Option<&str>,
+) -> Result<Result<WebStudent, Refusal>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(Err(Refusal::Invalid(NO_NAME.to_string())));
+    }
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
+    match db.create_web_student(name, note, phone).await? {
+        Ok(web) => Ok(Ok(web)),
+        Err(WebAccountError::BadPhone) => Ok(Err(Refusal::Invalid(BAD_PHONE.to_string()))),
+        Err(WebAccountError::LoginTaken) => Ok(Err(Refusal::Invalid(PHONE_TAKEN.to_string()))),
+    }
+}
+
+/// Новый пароль входа ученика без Telegram; возвращается один раз.
+/// Ищет по `students.id`, как `remove_student`.
+pub async fn reset_password(db: &Db, student_id: i64) -> Result<Result<String, Refusal>> {
+    let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    };
+    match db.reset_web_password(student.user_id).await? {
+        Some(password) => Ok(Ok(password)),
+        None => Ok(Err(Refusal::NotFound(NO_WEB_ACCOUNT))),
+    }
 }
 
 /// Создаёт приглашение со ссылкой.
@@ -648,6 +686,101 @@ mod tests {
                 .await
                 .unwrap(),
             Err(Refusal::NotFound("Ученик или группа не найдены"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_student_create_and_refusals() {
+        let (db, path) = open("web-create").await;
+        assert_eq!(
+            create_web_student(&db, "   ", "+7 999 123-45-67", None)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid("Укажите имя ученика".to_string())
+        );
+        for phone in ["abc", "123", ""] {
+            assert_eq!(
+                create_web_student(&db, "Маша", phone, None)
+                    .await
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::Invalid(BAD_PHONE.to_string())
+            );
+        }
+        let web = create_web_student(&db, "  Маша ", "+7 (999) 123-45-67", Some("  9 класс "))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(web.student.name, "Маша");
+        assert_eq!(web.student.user_id, -1);
+        assert!(web.student.active);
+        assert_eq!(web.student.note.as_deref(), Some("9 класс"));
+        assert_eq!(web.login, "79991234567");
+        assert_eq!(web.password.len(), 10);
+        // Тот же номер в форме «8» нормализуется в тот же логин — отказ.
+        assert_eq!(
+            create_web_student(&db, "Дубль", "89991234567", None)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(PHONE_TAKEN.to_string())
+        );
+        // Пустая заметка не сохраняется; второй синтетический id — -2.
+        let second = create_web_student(&db, "Петя", "+7 999 000-00-00", Some("   "))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.student.user_id, -2);
+        assert_eq!(second.student.note, None);
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn reset_password_needs_web_account() {
+        let (db, path) = open("web-reset").await;
+        assert_eq!(
+            reset_password(&db, 999).await.unwrap().unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+        // Ученик только через Telegram: входа по паролю нет.
+        user(&db, 1001, Some("ivan"), "Иван").await;
+        let telegram = db.add_student(1001, "Иван", None).await.unwrap();
+        assert_eq!(
+            reset_password(&db, telegram.id).await.unwrap().unwrap_err(),
+            Refusal::NotFound(NO_WEB_ACCOUNT)
+        );
+        let web = create_web_student(&db, "Маша", "+7 999 123-45-67", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = reset_password(&db, web.student.id).await.unwrap().unwrap();
+        assert_eq!(fresh.len(), 10);
+        assert_ne!(fresh, web.password);
+        // В базе теперь хеш нового пароля: старый не подходит.
+        let (_, hash) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
+        assert!(crate::web_account::verify_password(&fresh, &hash));
+        assert!(!crate::web_account::verify_password(&web.password, &hash));
+        // Деактивированный ученик: сброс недоступен, логин остаётся занятым навсегда.
+        db.deactivate_student(web.student.user_id).await.unwrap();
+        assert_eq!(
+            reset_password(&db, web.student.id)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+        assert_eq!(
+            create_web_student(&db, "Снова", "+7 999 123-45-67", None)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(PHONE_TAKEN.to_string())
         );
         let _ = std::fs::remove_file(&path);
     }

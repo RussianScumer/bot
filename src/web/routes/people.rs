@@ -30,6 +30,29 @@ pub struct AddedDto {
     delivered: bool,
 }
 
+/// Тело `POST /api/web-students`: ученик без Telegram.
+#[derive(Deserialize)]
+pub struct WebStudentBody {
+    name: String,
+    phone: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Ответ создания: поля ученика плюс пароль, который показывается один раз.
+#[derive(Serialize)]
+pub struct WebStudentDto {
+    #[serde(flatten)]
+    student: StudentDto,
+    password: String,
+}
+
+/// Ответ сброса пароля: новый пароль один раз.
+#[derive(Serialize)]
+pub struct PasswordDto {
+    password: String,
+}
+
 #[derive(Deserialize)]
 pub struct InviteBody {
     name: String,
@@ -111,6 +134,30 @@ pub async fn remove_student(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Создаёт ученика без Telegram: вход по телефону, пароль в ответе один раз.
+pub async fn add_web_student(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiJson(body): ApiJson<WebStudentBody>,
+) -> Result<Json<WebStudentDto>, ApiError> {
+    let web = people::create_web_student(&state.db, &body.name, &body.phone, body.note.as_deref())
+        .await??;
+    Ok(Json(WebStudentDto {
+        student: StudentDto::load(&state.db, &web.student).await?,
+        password: web.password,
+    }))
+}
+
+/// Новый пароль входа ученика без Telegram; id — `students.id`, как у удаления.
+pub async fn reset_password(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<PasswordDto>, ApiError> {
+    let password = people::reset_password(&state.db, id).await??;
+    Ok(Json(PasswordDto { password }))
+}
+
 pub async fn create_invite(
     State(state): State<AppState>,
     _tutor: Tutor,
@@ -187,6 +234,7 @@ pub async fn set_stream_url(
 #[cfg(test)]
 mod tests {
     use super::NO_GROUP_NAME;
+    use crate::service::people::{BAD_PHONE, NO_WEB_ACCOUNT, PHONE_TAKEN};
     use crate::{
         models::User,
         web::{
@@ -270,7 +318,7 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": id, "user_id": 77, "name": "Маша", "note": null,
-                "stream_url": null, "delivered": false})
+                "stream_url": null, "login": null, "delivered": false})
         );
         let (status, again) = send(
             &app,
@@ -285,7 +333,7 @@ mod tests {
         let (_, list) = send(&app, Method::GET, "/api/students", None).await;
         assert_eq!(
             list,
-            json!([{"id": id, "user_id": 77, "name": "Мария", "note": null, "stream_url": null}])
+            json!([{"id": id, "user_id": 77, "name": "Мария", "note": null, "stream_url": null, "login": null}])
         );
 
         assert_eq!(
@@ -541,7 +589,7 @@ mod tests {
     async fn people_auth_and_bad_body() {
         let app = testing::app("people-auth").await;
         testing::student(&app.state.db, 42, "Иван").await;
-        let routes: [(Method, &str, Option<Value>); 8] = [
+        let routes: [(Method, &str, Option<Value>); 10] = [
             (Method::GET, "/api/students", None),
             (
                 Method::POST,
@@ -549,6 +597,12 @@ mod tests {
                 Some(json!({"user": "@masha"})),
             ),
             (Method::DELETE, "/api/students/1", None),
+            (Method::POST, "/api/students/1/password", None),
+            (
+                Method::POST,
+                "/api/web-students",
+                Some(json!({"name": "Маша", "phone": "+7 999 123-45-67"})),
+            ),
             (Method::POST, "/api/invites", Some(json!({"name": "Маша"}))),
             (Method::GET, "/api/groups", None),
             (Method::POST, "/api/groups", Some(json!({"name": "Python"}))),
@@ -585,6 +639,160 @@ mod tests {
         assert_eq!(
             send(&app, Method::DELETE, "/api/students/abc", None).await,
             (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            send(&app, Method::POST, "/api/students/abc/password", None).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+    }
+
+    #[tokio::test]
+    async fn web_students_add_and_list() {
+        let app = testing::app("people-web-add").await;
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/web-students",
+            Some(json!({"name": "  Маша ", "phone": "+7 (999) 123-45-67", "note": "  9 класс "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = body["id"].as_i64().unwrap();
+        let password = body["password"].as_str().unwrap().to_string();
+        assert_eq!(password.len(), 10);
+        assert_eq!(
+            body,
+            json!({"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
+                "stream_url": null, "login": "79991234567", "password": password})
+        );
+        assert_eq!(
+            send(&app, Method::GET, "/api/students", None).await,
+            (
+                StatusCode::OK,
+                json!([{"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
+                    "stream_url": null, "login": "79991234567"}])
+            )
+        );
+        // Тот же телефон в форме «8» нормализуется в тот же логин.
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/web-students",
+                Some(json!({"name": "Дубль", "phone": "89991234567"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(PHONE_TAKEN))
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/web-students",
+                Some(json!({"name": "Маша", "phone": "abc"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(BAD_PHONE))
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/web-students",
+                Some(json!({"name": "   ", "phone": "+7 999 123-45-67"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err("Укажите имя ученика"))
+        );
+        // Заметку можно не передавать; следующий синтетический id — -2.
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/web-students",
+            Some(json!({"name": "Петя", "phone": "+7 999 000-00-00"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["user_id"], -2);
+        assert_eq!(body["note"], Value::Null);
+        assert_eq!(body["login"], "79990000000");
+    }
+
+    #[tokio::test]
+    async fn web_student_password_reset() {
+        let app = testing::app("people-web-reset").await;
+        let db = &app.state.db;
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            "/api/web-students",
+            Some(json!({"name": "Маша", "phone": "+7 999 123-45-67"})),
+        )
+        .await;
+        let id = body["id"].as_i64().unwrap();
+        let old = body["password"].as_str().unwrap().to_string();
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &format!("/api/students/{id}/password"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let fresh = body["password"].as_str().unwrap().to_string();
+        assert_eq!(fresh.len(), 10);
+        assert_ne!(fresh, old);
+        assert_eq!(body, json!({ "password": fresh }));
+        // В базе хеш нового пароля: старый больше не подходит.
+        let (_, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::web_account::verify_password(&fresh, &hash));
+        assert!(!crate::web_account::verify_password(&old, &hash));
+
+        // Ученик только через Telegram и несуществующий id — 404.
+        let telegram = student(db, 42, "Иван").await;
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                &format!("/api/students/{}/password", telegram.id),
+                None
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err(NO_WEB_ACCOUNT))
+        );
+        assert_eq!(
+            send(&app, Method::POST, "/api/students/999/password", None).await,
+            (StatusCode::NOT_FOUND, err("Ученика нет в списке"))
+        );
+        // После удаления сброс недоступен, а логин остаётся занятым навсегда.
+        assert_eq!(
+            send(&app, Method::DELETE, &format!("/api/students/{id}"), None).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                &format!("/api/students/{id}/password"),
+                None
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err("Ученика нет в списке"))
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/web-students",
+                Some(json!({"name": "Снова", "phone": "89991234567"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(PHONE_TAKEN))
         );
     }
 }

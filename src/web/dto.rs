@@ -99,6 +99,8 @@ pub struct StudentDto {
     pub name: String,
     pub note: Option<String>,
     pub stream_url: Option<String>,
+    /// Логин входа по паролю; `null` — ученик только через Telegram.
+    pub login: Option<String>,
 }
 
 impl StudentDto {
@@ -109,6 +111,7 @@ impl StudentDto {
             name: student.name.clone(),
             note: student.note.clone(),
             stream_url: db.stream_url(Who::Student(student.id)).await?,
+            login: db.login_by_user_id(student.user_id).await?,
         })
     }
 }
@@ -254,13 +257,25 @@ mod tests {
         assert_eq!(
             value,
             json!({"id": student.id, "user_id": 5, "name": "Иван", "note": null,
-                "stream_url": "https://zoom.us/j/1"})
+                "stream_url": "https://zoom.us/j/1", "login": null})
         );
         let value = serde_json::to_value(GroupDto::load(db, &group).await.unwrap()).unwrap();
         assert_eq!(
             value,
             json!({"id": group.id, "name": "Python", "stream_url": null,
                 "member_ids": [student.id]})
+        );
+        let web = db
+            .create_web_student("Оля", None, "+7 999 111-22-33")
+            .await
+            .unwrap()
+            .unwrap();
+        let value =
+            serde_json::to_value(StudentDto::load(db, &web.student).await.unwrap()).unwrap();
+        assert_eq!(
+            value,
+            json!({"id": web.student.id, "user_id": -1, "name": "Оля", "note": null,
+                "stream_url": null, "login": "79991112233"})
         );
     }
 }

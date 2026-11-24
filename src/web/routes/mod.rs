@@ -85,6 +85,8 @@ pub fn api() -> Router<AppState> {
         .route("/files/{source}/{id}", get(files::download))
         .route("/students", get(people::students).post(people::add_student))
         .route("/students/{id}", delete(people::remove_student))
+        .route("/students/{id}/password", post(people::reset_password))
+        .route("/web-students", post(people::add_web_student))
         .route("/invites", post(people::create_invite))
         .route("/groups", get(people::groups).post(people::add_group))
         .route("/groups/{id}/members/{student}", put(people::set_member))
