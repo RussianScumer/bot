@@ -20,6 +20,8 @@ export interface BuilderQuestion {
   options: BuilderOption[]
   /** значения правильных вариантов (для выбора) */
   correct: string[]
+  /** пояснение к вопросу; ученик видит его только после сдачи */
+  explanation: string
 }
 
 export const TYPE_LABELS: Record<QuestionType, string> = {
@@ -43,6 +45,7 @@ export function newQuestion(name: string): BuilderQuestion {
     title: '',
     options: [newOption(), newOption()],
     correct: [],
+    explanation: '',
   }
 }
 
@@ -54,8 +57,12 @@ export function newOption(): BuilderOption {
 export function buildSurvey(questions: BuilderQuestion[]): SurveyJson {
   const elements: SurveyElement[] = []
   for (const q of questions) {
+    const explanation = q.explanation.trim()
     if (q.type === 'text') {
-      elements.push({ type: 'comment', name: q.name, title: q.title, isRequired: true })
+      elements.push({
+        type: 'comment', name: q.name, title: q.title, isRequired: true,
+        ...(explanation ? { explanation } : {}),
+      })
       elements.push({
         type: 'file',
         name: `${q.name}_file`,
@@ -71,6 +78,7 @@ export function buildSurvey(questions: BuilderQuestion[]): SurveyJson {
         title: q.title,
         isRequired: true,
         choices: q.options.map((o) => ({ value: o.value, text: o.text })),
+        ...(explanation ? { explanation } : {}),
       })
     }
   }
@@ -99,6 +107,7 @@ export function parseTest(test: TestFull): BuilderQuestion[] {
       title: el.title,
       options: (el.choices ?? []).map((c) => ({ value: c.value, text: c.text })),
       correct: correct === undefined ? [] : Array.isArray(correct) ? [...correct] : [correct],
+      explanation: el.explanation ?? '',
     })
   }
   return questions

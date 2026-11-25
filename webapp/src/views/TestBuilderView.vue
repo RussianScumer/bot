@@ -172,6 +172,11 @@ async function save(): Promise<void> {
           <p v-else class="text-body-secondary small mb-0">
             Ученик ответит текстом и сможет приложить файлы. Ответ проверяет репетитор.
           </p>
+          <div class="mt-2">
+            <label class="form-label small mb-1" :for="`explanation-${q.name}`">Пояснение</label>
+            <textarea :id="`explanation-${q.name}`" v-model="q.explanation" class="form-control" rows="2"></textarea>
+            <p class="text-body-secondary small mb-0 mt-1">Ученик увидит пояснение после сдачи теста</p>
+          </div>
         </div>
       </div>
 

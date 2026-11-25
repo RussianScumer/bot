@@ -339,6 +339,8 @@ export interface SurveyElement {
   choices?: SurveyChoice[]
   allowMultiple?: boolean
   allowImagesPreview?: boolean
+  /** пояснение к вопросу; ученик видит его только после сдачи */
+  explanation?: string
 }
 
 export interface SurveyJson {
