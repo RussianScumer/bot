@@ -31,6 +31,17 @@ const canRetake = computed(() =>
   && submission.value.status !== 'reviewed',
 )
 
+// Пояснения репетитора для экрана результата; во время прохождения не показываются.
+const explanations = computed(() => {
+  const items: { name: string; title: string; text: string }[] = []
+  for (const el of detail.value?.json.pages.flatMap((p) => p.elements) ?? []) {
+    if (el.type === 'file') continue // приложение текстового вопроса
+    const text = (el.explanation ?? '').trim()
+    if (text) items.push({ name: el.name, title: el.title, text })
+  }
+  return items
+})
+
 let seq = 0
 
 async function load(): Promise<void> {
@@ -89,12 +100,23 @@ async function submit(data: Record<string, unknown>): Promise<void> {
   if (submitting.value) return
   submitting.value = true
   note.value = null
+  const my = seq
   try {
     const saved = await api.submitTest(id.value, data)
     haptic('success')
+    if (my !== seq) return
     if (detail.value) detail.value.submission = saved
+    // После сдачи сервер отдаёт json с пояснениями — обновляем снимок для результата.
+    try {
+      const fresh = await api.assignment(id.value)
+      if (my === seq && detail.value) detail.value = fresh
+    } catch {
+      // Пояснения не получены: результат из кэшированного снимка, без ошибки.
+    }
+    if (my !== seq) return
     showResult(saved)
   } catch (err) {
+    if (my !== seq) return
     note.value = errorText(err)
     haptic('error')
     // Возвращаем ответы ученику: можно поправить и сдать снова.
@@ -175,6 +197,13 @@ function retake(): void {
           </template>
         </div>
         <SurveyComponent :survey="result" />
+        <section v-if="explanations.length > 0" class="mt-3">
+          <h2 class="h5 mb-2">Разбор вопросов</h2>
+          <div v-for="item in explanations" :key="item.name" class="mb-3">
+            <p class="fw-semibold mb-1">{{ item.title }}</p>
+            <p class="mb-0" style="white-space: pre-wrap">{{ item.text }}</p>
+          </div>
+        </section>
         <nav class="d-flex flex-wrap gap-2 mt-3">
           <button v-if="canRetake" class="btn btn-primary" @click="retake">Пройти ещё раз</button>
         </nav>
