@@ -359,6 +359,7 @@ pub async fn results(
 }
 
 /// Детали назначения: репетитору с правильными ответами, ученику только свои.
+/// Пояснения ученику видны только после сдачи.
 pub async fn assignment(
     State(state): State<AppState>,
     caller: Caller,
@@ -384,9 +385,14 @@ pub async fn assignment(
         .expect("назначение есть в списке своего теста");
     let submission = state.db.latest_submission(id).await?;
     let uploads = state.db.uploads_for_assignment(id).await?;
+    let mut json: Value = serde_json::from_str(&assignment.json)?;
+    // До сдачи ученик не видит пояснения; после любой сдачи и репетитору — полный JSON.
+    if student.is_some() && submission.is_none() {
+        service::tests::strip_explanations(&mut json);
+    }
     Ok(Json(AssignmentDetail {
         assignment: AssignmentDto::new(&state.config, info),
-        json: serde_json::from_str(&assignment.json)?,
+        json,
         answers: match student {
             None => Some(serde_json::from_str(&assignment.answers)?),
             Some(_) => None,
@@ -635,6 +641,15 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         body["id"].as_i64().unwrap()
+    }
+
+    /// Опрос с пояснениями у трёх вопросов; у файла пояснения нет.
+    fn explained_survey() -> Value {
+        let mut s = survey();
+        s["pages"][0]["elements"][0]["explanation"] = json!("Париж — столица Франции.");
+        s["pages"][0]["elements"][1]["explanation"] = json!("Чётные числа: 2 и 4.");
+        s["pages"][0]["elements"][2]["explanation"] = json!("Сравните с образцом.");
+        s
     }
 
     #[tokio::test]
@@ -1083,6 +1098,139 @@ mod tests {
             (status, body),
             (StatusCode::CONFLICT, json!({"error": "Тест уже проверен"}))
         );
+    }
+
+    #[tokio::test]
+    async fn explanations_hidden_until_submit() {
+        let app = testing::app("tests-explanations").await;
+        let state = &app.state;
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+
+        // Создание с пояснениями и чтение библиотеки: свойство сохраняется.
+        let mut body = test_body();
+        body["json"] = explained_survey();
+        let (status, body) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_i64().unwrap();
+        let (_, body) =
+            testing::call(router, Method::GET, &format!("/api/tests/{id}"), Some(TUTOR_ID), None)
+                .await;
+        assert_eq!(body["json"], explained_survey());
+
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let uri = format!("/api/assignments/{assignment}");
+
+        // До сдачи: пояснений нет нигде — JSON в точности равен опросу без них.
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["json"], survey());
+        assert!(body.get("answers").is_none());
+        assert!(body["submission"].is_null());
+        assert_eq!(body["assignment"]["status"], "assigned");
+
+        // Репетитор до сдачи: полный JSON и правильные ответы.
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["json"], explained_survey());
+        assert_eq!(body["answers"], key());
+
+        // Сдача: статус submitted, пояснения видны ученику.
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/submit"),
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["json"], explained_survey());
+        assert_eq!(body["submission"]["status"], "submitted");
+        assert!(body.get("answers").is_none());
+
+        // Проверка: статус reviewed, пояснения по-прежнему видны.
+        testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "5"})),
+        )
+        .await;
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(body["json"], explained_survey());
+        assert_eq!(body["submission"]["status"], "reviewed");
+        // Репетитор после проверки: тоже полный JSON.
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await;
+        assert_eq!(body["json"], explained_survey());
+        assert_eq!(body["answers"], key());
+    }
+
+    #[tokio::test]
+    async fn explanation_snapshot_survives_library_edit() {
+        let app = testing::app("tests-expl-snapshot").await;
+        let state = &app.state;
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let mut body = test_body();
+        body["json"] = explained_survey();
+        let (status, body) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_i64().unwrap();
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+
+        // Правка библиотеки с новым пояснением: обновление принимает свойство.
+        let mut changed = test_body();
+        changed["title"] = json!("Контрольная 2");
+        changed["json"] = explained_survey();
+        changed["json"]["pages"][0]["elements"][0]["explanation"] = json!("Новое пояснение.");
+        let (status, _) = testing::call(
+            router,
+            Method::PUT,
+            &format!("/api/tests/{id}"),
+            Some(TUTOR_ID),
+            Some(changed),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) =
+            testing::call(router, Method::GET, &format!("/api/tests/{id}"), Some(TUTOR_ID), None)
+                .await;
+        assert_eq!(
+            body["json"]["pages"][0]["elements"][0]["explanation"],
+            "Новое пояснение."
+        );
+
+        // Снимок назначения не изменился: старые пояснения на месте (constraint 10).
+        let uri = format!("/api/assignments/{assignment}");
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["json"], explained_survey());
+        assert_eq!(body["assignment"]["title"], "Контрольная 2");
+        // Ученик до сдачи видит снимок без пояснений.
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(body["json"], survey());
     }
 
     #[tokio::test]
