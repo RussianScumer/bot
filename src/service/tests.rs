@@ -31,6 +31,7 @@ struct Element<'a> {
     title: &'a str,
     required: bool,
     choices: Vec<&'a str>,
+    explanation: Option<&'a Value>,
 }
 
 /// Разбирает SurveyJS JSON конструктора в плоский список элементов.
@@ -67,6 +68,7 @@ fn elements(json: &Value) -> Vec<Element<'_>> {
                 title,
                 required: item.get("isRequired").and_then(Value::as_bool) == Some(true),
                 choices,
+                explanation: item.get("explanation"),
             });
         }
     }
@@ -79,6 +81,25 @@ pub fn question_count(json: &Value) -> i64 {
         .iter()
         .filter(|e| e.kind != "file")
         .count() as i64
+}
+
+/// Убирает пояснения из JSON опроса: до сдачи ученик их не видит.
+/// Форма та же, что у `elements()`: плоские `pages[].elements[]`.
+/// Без свойства или с неверной формой — ничего не делает.
+pub fn strip_explanations(json: &mut Value) {
+    let Some(pages) = json.get_mut("pages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for page in pages {
+        let Some(items) = page.get_mut("elements").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for item in items {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("explanation");
+            }
+        }
+    }
 }
 
 /// Проверяет JSON конструктора и ключ правильных ответов.
@@ -101,6 +122,13 @@ pub fn validate_test(json: &Value, answers: &Value) -> Result<(), Refusal> {
             return Err(bad(format!("Имя вопроса повторяется: {}", item.name)));
         }
         names.push(item.name);
+        // Пояснение необязательно; если есть — только текст (тип элемента не важен).
+        if item.explanation.is_some_and(|v| !v.is_string()) {
+            return Err(bad(format!(
+                "Пояснение вопроса «{}» должно быть текстом",
+                item.title
+            )));
+        }
         if CHOICE_TYPES.contains(&item.kind) {
             if item.choices.len() < 2 {
                 return Err(bad(format!(
@@ -724,6 +752,94 @@ mod tests {
         let mut dup = survey();
         dup["pages"][0]["elements"][1]["name"] = json!("q1");
         assert!(validate_test(&dup, &key()).is_err());
+    }
+
+    #[test]
+    fn validate_accepts_explanations() {
+        // Тест без пояснений по-прежнему валиден.
+        assert_eq!(validate_test(&survey(), &key()), Ok(()));
+        // Строковые пояснения допустимы, пустая строка тоже.
+        let mut with = survey();
+        with["pages"][0]["elements"][0]["explanation"] = json!("Париж — столица Франции.");
+        with["pages"][0]["elements"][1]["explanation"] = json!("2 и 4 — чётные.");
+        with["pages"][0]["elements"][2]["explanation"] = json!("");
+        // Файл: строковое пояснение допустимо — вырезка и экран результата его не покажут.
+        with["pages"][0]["elements"][3]["explanation"] = json!("Приложите решение.");
+        assert_eq!(validate_test(&with, &key()), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_non_string_explanation() {
+        // Любое нестроковое значение, включая null, отклоняется с точным текстом.
+        for value in [json!(42), json!(true), json!(null), json!(["a"]), json!({"x": 1})] {
+            let mut s = survey();
+            s["pages"][0]["elements"][0]["explanation"] = value;
+            assert_eq!(
+                validate_test(&s, &key()),
+                Err(Refusal::Invalid(
+                    "Пояснение вопроса «Столица?» должно быть текстом".into()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn strip_explanations_removes_only_explanations() {
+        let mut json = json!({
+            "title": "Тест",
+            "pages": [
+                {"name": "page1", "elements": [
+                    {"type": "radiogroup", "name": "q1", "title": "Столица?", "isRequired": true,
+                     "choices": [{"value": "a", "text": "Париж"}],
+                     "explanation": "Париж — столица Франции."},
+                    {"type": "comment", "name": "q2", "title": "Решение"}
+                ]},
+                {"name": "page2", "elements": [
+                    {"type": "checkbox", "name": "q3", "title": "Чётные?",
+                     "choices": [{"value": "a", "text": "2"}], "explanation": "2 — чётное."},
+                    {"type": "file", "name": "q3_file", "title": "Файл",
+                     "explanation": "Приложите решение."}
+                ]}
+            ]
+        });
+        strip_explanations(&mut json);
+        // Ожидаемый JSON написан отдельно: убраны только пояснения, всё остальное на месте.
+        assert_eq!(json, json!({
+            "title": "Тест",
+            "pages": [
+                {"name": "page1", "elements": [
+                    {"type": "radiogroup", "name": "q1", "title": "Столица?", "isRequired": true,
+                     "choices": [{"value": "a", "text": "Париж"}]},
+                    {"type": "comment", "name": "q2", "title": "Решение"}
+                ]},
+                {"name": "page2", "elements": [
+                    {"type": "checkbox", "name": "q3", "title": "Чётные?",
+                     "choices": [{"value": "a", "text": "2"}]},
+                    {"type": "file", "name": "q3_file", "title": "Файл"}
+                ]}
+            ]
+        }));
+    }
+
+    #[test]
+    fn strip_explanations_noop_when_absent() {
+        // Без свойства ничего не меняется.
+        let mut s = survey();
+        strip_explanations(&mut s);
+        assert_eq!(s, survey());
+        // Неверная форма — без паники и изменений.
+        for shape in [
+            json!({}),
+            json!({"pages": []}),
+            json!({"pages": "x"}),
+            json!({"pages": [{}]}),
+            json!({"pages": [{"elements": "x"}]}),
+            json!({"pages": [{"elements": [1, "x"]}]}),
+        ] {
+            let mut s = shape.clone();
+            strip_explanations(&mut s);
+            assert_eq!(s, shape);
+        }
     }
 
     #[test]
