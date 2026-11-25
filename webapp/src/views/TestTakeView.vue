@@ -31,17 +31,6 @@ const canRetake = computed(() =>
   && submission.value.status !== 'reviewed',
 )
 
-// Пояснения репетитора для экрана результата; во время прохождения не показываются.
-const explanations = computed(() => {
-  const items: { name: string; title: string; text: string }[] = []
-  for (const el of detail.value?.json.pages.flatMap((p) => p.elements) ?? []) {
-    if (el.type === 'file') continue // приложение текстового вопроса
-    const text = (el.explanation ?? '').trim()
-    if (text) items.push({ name: el.name, title: el.title, text })
-  }
-  return items
-})
-
 let seq = 0
 
 async function load(): Promise<void> {
@@ -132,6 +121,16 @@ function showResult(saved: Submission): void {
   const survey = makeSurvey(detail.value.json)
   survey.mode = 'display'
   survey.data = saved.answers
+  // Пояснения репетитора — под каждым вопросом, только в модели результата.
+  for (const el of detail.value.json.pages.flatMap((p) => p.elements)) {
+    if (el.type === 'file') continue // приложение текстового вопроса
+    const text = (el.explanation ?? '').trim()
+    if (!text) continue
+    const q = survey.getQuestionByName(el.name)
+    if (!q) continue
+    q.description = text
+    q.descriptionLocation = 'underInput'
+  }
   survey.onDownloadFile.add((_, options) => {
     void (async () => {
       const match = typeof options.content === 'string'
@@ -197,13 +196,6 @@ function retake(): void {
           </template>
         </div>
         <SurveyComponent :survey="result" />
-        <section v-if="explanations.length > 0" class="mt-3">
-          <h2 class="h5 mb-2">Разбор вопросов</h2>
-          <div v-for="item in explanations" :key="item.name" class="mb-3">
-            <p class="fw-semibold mb-1">{{ item.title }}</p>
-            <p class="mb-0" style="white-space: pre-wrap">{{ item.text }}</p>
-          </div>
-        </section>
         <nav class="d-flex flex-wrap gap-2 mt-3">
           <button v-if="canRetake" class="btn btn-primary" @click="retake">Пройти ещё раз</button>
         </nav>
@@ -218,3 +210,10 @@ function retake(): void {
     </template>
   </main>
 </template>
+
+<style scoped>
+/* Пояснения под вопросом сохраняют переносы строк (SurveyJS их не задаёт). */
+.test-take :deep(.sd-question__description) {
+  white-space: pre-wrap;
+}
+</style>
