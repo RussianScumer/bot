@@ -10,6 +10,7 @@ export const useSessionStore = defineStore('session', () => {
   const fatal = ref<string | null>(null)
   const needLogin = ref(false)
   const isTutor = computed(() => me.value?.role === 'tutor')
+  const isParent = computed(() => me.value?.role === 'parent')
   let pending: Promise<Me | null> | null = null
 
   function fail(err: unknown): void {
@@ -60,5 +61,5 @@ export const useSessionStore = defineStore('session', () => {
     needLogin.value = true
   }
 
-  return { me, fatal, needLogin, isTutor, load, fail, retry, logout }
+  return { me, fatal, needLogin, isTutor, isParent, load, fail, retry, logout }
 })

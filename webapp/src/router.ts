@@ -7,6 +7,8 @@ import MoveView from './views/MoveView.vue'
 import BookView from './views/BookView.vue'
 import StudentsView from './views/StudentsView.vue'
 import ParentsView from './views/ParentsView.vue'
+import ParentChildrenView from './views/ParentChildrenView.vue'
+import ParentChildView from './views/ParentChildView.vue'
 import GroupsView from './views/GroupsView.vue'
 import GroupView from './views/GroupView.vue'
 import TestsView from './views/TestsView.vue'
@@ -43,6 +45,8 @@ export const router = createRouter({
     { name: 'book', path: '/book', component: BookView },
     { name: 'students', path: '/students', component: StudentsView },
     { name: 'parents', path: '/parents', component: ParentsView },
+    { name: 'parent-children', path: '/children', component: ParentChildrenView, meta: { root: true } },
+    { name: 'parent-child', path: '/children/:id(\\d+)', component: ParentChildView },
     { name: 'groups', path: '/groups', component: GroupsView },
     { name: 'group', path: '/groups/:id(\\d+)', component: GroupView },
     { name: 'tests', path: '/tests', component: TestsView, meta: { root: true } },
@@ -65,14 +69,17 @@ const STUDENT_ROUTES = ['my', 'my-tests', 'test-take', 'lesson-tests']
 const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
 // Экраны только репетитора: ученику и родителю туда нельзя.
 const TUTOR_ONLY = ['parents']
+// Куда пускать родителя: «Мои дети» и карточка ребёнка.
+const PARENT_ROUTES = ['parent-children', 'parent-child']
 
 // Роль решает, куда пускать: ученик — только своё, репетитор — всё, кроме ученицкого.
 router.beforeEach(async (to) => {
   const me = await useSessionStore().load()
   if (!me) return true // App.vue показывает экран входа или ошибку
-  const root = me.role === 'tutor' ? 'week' : 'my'
+  const root = me.role === 'tutor' ? 'week' : me.role === 'parent' ? 'parent-children' : 'my'
   if (to.name === 'home' || to.name === 'login' || to.name === 'login-link') return { name: root, replace: true }
   if (me.role === 'student' && !STUDENT_ROUTES.includes(String(to.name))) return { name: 'my', replace: true }
+  if (me.role === 'parent' && !PARENT_ROUTES.includes(String(to.name))) return { name: 'parent-children', replace: true }
   if (me.role === 'tutor' && STUDENT_ONLY.includes(String(to.name))) return { name: 'week', replace: true }
   if (me.role !== 'tutor' && TUTOR_ONLY.includes(String(to.name))) return { name: root, replace: true }
   return true

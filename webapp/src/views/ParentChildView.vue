@@ -1,0 +1,304 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { api, errorText, openFile, saveFile } from '../api'
+import { moment, scoreText, statusBadge, statusLabel } from '../format'
+import BackLink from '../components/BackLink.vue'
+import type {
+  Assignment, Child, FileItem, FileSource, Lesson, ParentHomeworkItem, StudentComment, WorkItem,
+} from '../types'
+
+type Tab = 'lessons' | 'homework' | 'tests' | 'notes'
+const TABS: { id: Tab; title: string }[] = [
+  { id: 'lessons', title: 'Занятия' },
+  { id: 'homework', title: 'ДЗ' },
+  { id: 'tests', title: 'Тесты' },
+  { id: 'notes', title: 'Заметки' },
+]
+
+const route = useRoute()
+const router = useRouter()
+const childId = computed(() => Number(route.params.id))
+// Активная вкладка — в query: возврат из карточки урока/теста попадает на нужную.
+const tab = computed<Tab>(() => {
+  const q = route.query.tab
+  return q === 'homework' || q === 'tests' || q === 'notes' ? q : 'lessons'
+})
+function openTab(t: Tab): void {
+  void router.replace({ query: { ...route.query, tab: t } })
+}
+
+const child = ref<Child | null>(null)
+const childError = ref<string | null>(null)
+const lessons = ref<Lesson[] | null>(null)
+const lessonsError = ref<string | null>(null)
+const homework = ref<ParentHomeworkItem[] | null>(null)
+const homeworkError = ref<string | null>(null)
+const tests = ref<Assignment[] | null>(null)
+const testsError = ref<string | null>(null)
+const comments = ref<StudentComment[] | null>(null)
+const commentsError = ref<string | null>(null)
+// Открытие/скачивание файла: один запрос за раз, ошибка под списком ДЗ.
+const busy = ref(false)
+const fileError = ref<string | null>(null)
+
+// Номер запроса: ответ про прежнего ребёнка не перекрывает нового (образец LessonView).
+let seq = 0
+
+// Так же, как в боте: у группового урока после времени идёт название
+function line(l: Lesson): string {
+  return l.group_id !== null ? `${moment(l.start)} ${l.title}` : moment(l.start)
+}
+
+function sizeText(size: number | null): string {
+  if (size === null) return ''
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
+  return `${(size / 1024 / 1024).toFixed(1)} МБ`
+}
+
+async function loadLessons(): Promise<void> {
+  const my = seq
+  lessonsError.value = null
+  try {
+    const res = await api.parentLessons(childId.value)
+    if (my === seq) lessons.value = res.lessons
+  } catch (err) {
+    if (my === seq) lessonsError.value = errorText(err)
+  }
+}
+
+async function loadHomework(): Promise<void> {
+  const my = seq
+  homeworkError.value = null
+  try {
+    const res = await api.parentHomework(childId.value)
+    if (my === seq) homework.value = res.items
+  } catch (err) {
+    if (my === seq) homeworkError.value = errorText(err)
+  }
+}
+
+async function loadTests(): Promise<void> {
+  const my = seq
+  testsError.value = null
+  try {
+    const res = await api.parentTests(childId.value)
+    if (my === seq) tests.value = res.tests
+  } catch (err) {
+    if (my === seq) testsError.value = errorText(err)
+  }
+}
+
+async function loadComments(): Promise<void> {
+  const my = seq
+  commentsError.value = null
+  try {
+    const res = await api.parentComments(childId.value)
+    if (my === seq) comments.value = res.comments
+  } catch (err) {
+    if (my === seq) commentsError.value = errorText(err)
+  }
+}
+
+// Ленивая загрузка: только если данных ещё нет и не было ошибки; иначе — кнопка «Повторить».
+function loadTab(t: Tab): Promise<void> {
+  if (t === 'lessons' && lessons.value === null && lessonsError.value === null) return loadLessons()
+  if (t === 'homework' && homework.value === null && homeworkError.value === null) return loadHomework()
+  if (t === 'tests' && tests.value === null && testsError.value === null) return loadTests()
+  if (t === 'notes' && comments.value === null && commentsError.value === null) return loadComments()
+  return Promise.resolve()
+}
+
+// Имя ребёнка — из списка детей (список мал, один запрос), затем активная вкладка.
+async function init(): Promise<void> {
+  const my = seq
+  childError.value = null
+  try {
+    const res = await api.parentChildren()
+    if (my !== seq) return
+    const found = res.children.find((c) => c.id === childId.value)
+    if (!found) {
+      childError.value = 'Ученик не найден'
+      return
+    }
+    child.value = found
+    await loadTab(tab.value)
+  } catch (err) {
+    if (my === seq) childError.value = errorText(err)
+  }
+}
+
+watch(childId, () => {
+  seq++
+  child.value = null
+  childError.value = null
+  lessons.value = null
+  lessonsError.value = null
+  homework.value = null
+  homeworkError.value = null
+  tests.value = null
+  testsError.value = null
+  comments.value = null
+  commentsError.value = null
+  void init()
+}, { immediate: true })
+
+watch(tab, (t) => {
+  if (child.value !== null) void loadTab(t)
+})
+
+// Файлы ДЗ: source передаётся явно — задание 'homework', работы 'works'.
+async function open(source: FileSource, item: FileItem | WorkItem): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  fileError.value = null
+  try {
+    await openFile(source, item.id)
+  } catch (err) {
+    fileError.value = errorText(err)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function save(source: FileSource, item: FileItem | WorkItem): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  fileError.value = null
+  try {
+    await saveFile(source, item.id, item.filename)
+  } catch (err) {
+    fileError.value = errorText(err)
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+
+<template>
+  <main class="parent-child container py-3">
+    <nav class="mb-3"><BackLink :to="{ name: 'parent-children' }" label="Мои дети" /></nav>
+    <template v-if="child">
+      <h1 class="h4 mb-3">{{ child.name }}</h1>
+      <ul class="nav nav-tabs mb-3">
+        <li v-for="t in TABS" :key="t.id" class="nav-item">
+          <button type="button" class="nav-link" :class="{ active: tab === t.id }" @click="openTab(t.id)">{{ t.title }}</button>
+        </li>
+      </ul>
+      <template v-if="tab === 'lessons'">
+        <p v-if="lessons === null && lessonsError === null" class="text-body-secondary">Загрузка…</p>
+        <template v-if="lessonsError !== null">
+          <p class="alert alert-danger mb-2">{{ lessonsError }}</p>
+          <button type="button" class="btn btn-outline-danger btn-sm" @click="loadLessons">Повторить</button>
+        </template>
+        <p v-if="lessons !== null && lessons.length === 0" class="text-body-secondary">Уроков пока нет</p>
+        <ul v-if="lessons !== null && lessons.length > 0" class="list-group">
+          <li v-for="l in lessons" :key="l.id" class="list-group-item">
+            <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+              <span>{{ line(l) }}</span>
+              <span v-if="l.attendance === 'attended'" class="text-nowrap">✅ был</span>
+              <span v-else-if="l.attendance === 'absent'" class="text-nowrap">❌ пропустил</span>
+            </div>
+            <RouterLink :to="{ name: 'lesson', params: { id: l.id }, query: { child: childId } }" class="btn btn-outline-secondary btn-sm mt-2">Открыть</RouterLink>
+          </li>
+        </ul>
+      </template>
+      <template v-if="tab === 'homework'">
+        <p v-if="homework === null && homeworkError === null" class="text-body-secondary">Загрузка…</p>
+        <template v-if="homeworkError !== null">
+          <p class="alert alert-danger mb-2">{{ homeworkError }}</p>
+          <button type="button" class="btn btn-outline-danger btn-sm" @click="loadHomework">Повторить</button>
+        </template>
+        <p v-if="homework !== null && homework.length === 0" class="text-body-secondary">Домашних заданий пока нет</p>
+        <ul v-if="homework !== null && homework.length > 0" class="list-group">
+          <li v-for="item in homework" :key="item.lesson.id" class="list-group-item">
+            <p class="mb-1">{{ line(item.lesson) }}</p>
+            <template v-if="item.homework.length > 0">
+              <h3 class="h6 mt-2 mb-1">📝 Задано</h3>
+              <ul class="list-group">
+                <li v-for="f in item.homework" :key="f.id" class="list-group-item px-2 py-1">
+                  <p v-if="f.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ f.text }}</p>
+                  <template v-else>
+                    <p class="mb-0 text-break">
+                      {{ f.filename ?? 'файл' }}
+                      <span v-if="f.size !== null" class="text-body-secondary"> · {{ sizeText(f.size) }}</span>
+                    </p>
+                    <div v-if="f.url !== null" class="d-flex flex-wrap gap-2 mt-2">
+                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open('homework', f)">Открыть</button>
+                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save('homework', f)">Скачать</button>
+                    </div>
+                  </template>
+                </li>
+              </ul>
+            </template>
+            <p v-else class="text-body-secondary small mb-1">Задания нет</p>
+            <template v-if="item.works.length > 0">
+              <h3 class="h6 mt-2 mb-1">📥 Сдано</h3>
+              <ul class="list-group">
+                <li v-for="w in item.works" :key="w.id" class="list-group-item px-2 py-1">
+                  <p v-if="w.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ w.text }}</p>
+                  <template v-else>
+                    <p class="mb-0 text-break">
+                      {{ w.filename ?? 'файл' }}
+                      <span v-if="w.size !== null" class="text-body-secondary"> · {{ sizeText(w.size) }}</span>
+                    </p>
+                    <div v-if="w.url !== null" class="d-flex flex-wrap gap-2 mt-2">
+                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open('works', w)">Открыть</button>
+                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save('works', w)">Скачать</button>
+                    </div>
+                  </template>
+                  <p v-if="w.comment !== null" class="mb-0 mt-2 text-break" style="white-space: pre-wrap">💬 {{ w.comment }}</p>
+                </li>
+              </ul>
+            </template>
+            <p v-else class="text-body-secondary small mb-0">Не сдано</p>
+          </li>
+        </ul>
+        <p v-if="fileError !== null" class="text-danger-emphasis mt-2 mb-0">{{ fileError }}</p>
+      </template>
+      <template v-if="tab === 'tests'">
+        <p v-if="tests === null && testsError === null" class="text-body-secondary">Загрузка…</p>
+        <template v-if="testsError !== null">
+          <p class="alert alert-danger mb-2">{{ testsError }}</p>
+          <button type="button" class="btn btn-outline-danger btn-sm" @click="loadTests">Повторить</button>
+        </template>
+        <p v-if="tests !== null && tests.length === 0" class="text-body-secondary">Тестов пока нет</p>
+        <ul v-if="tests !== null && tests.length > 0" class="list-group">
+          <li v-for="t in tests" :key="t.id" class="list-group-item">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <span class="fw-semibold">{{ t.title }}</span>
+              <span class="badge" :class="statusBadge(t.status)">{{ statusLabel(t.status) }}</span>
+            </div>
+            <p class="text-body-secondary small mb-2 mt-1">
+              <template v-if="t.lesson_start">к уроку {{ moment(t.lesson_start) }} · </template>
+              назначен {{ moment(t.created_at) }}
+            </p>
+            <p v-if="scoreText(t.auto_score, t.auto_total)" class="small mb-1">Баллы: {{ scoreText(t.auto_score, t.auto_total) }}</p>
+            <p v-if="t.grade" class="small mb-1">Оценка: {{ t.grade }}</p>
+            <p v-if="t.comment" class="small mb-1 text-break" style="white-space: pre-wrap">💬 {{ t.comment }}</p>
+            <RouterLink v-if="t.status !== 'assigned'" :to="{ name: 'test-take', params: { assignmentId: t.id }, query: { child: childId } }" class="btn btn-outline-secondary btn-sm">Открыть</RouterLink>
+          </li>
+        </ul>
+      </template>
+      <template v-if="tab === 'notes'">
+        <p v-if="comments === null && commentsError === null" class="text-body-secondary">Загрузка…</p>
+        <template v-if="commentsError !== null">
+          <p class="alert alert-danger mb-2">{{ commentsError }}</p>
+          <button type="button" class="btn btn-outline-danger btn-sm" @click="loadComments">Повторить</button>
+        </template>
+        <p v-if="comments !== null && comments.length === 0" class="text-body-secondary">Заметок пока нет</p>
+        <ul v-if="comments !== null && comments.length > 0" class="list-group">
+          <li v-for="c in comments" :key="c.id" class="list-group-item">
+            <div class="small text-body-secondary">{{ moment(c.created_at) }}</div>
+            <div class="text-break" style="white-space: pre-wrap">{{ c.text }}</div>
+          </li>
+        </ul>
+      </template>
+    </template>
+    <p v-else-if="childError === null" class="text-body-secondary">Загрузка…</p>
+    <template v-if="childError !== null">
+      <p class="alert alert-danger mb-2">{{ childError }}</p>
+      <button type="button" class="btn btn-outline-danger btn-sm" @click="init">Повторить</button>
+    </template>
+  </main>
+</template>
