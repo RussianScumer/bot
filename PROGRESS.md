@@ -1,6 +1,6 @@
 # Бот для репетитора: состояние проекта
 
-Состояние на 2026-11-24. Все 291 тестов проходят (`cargo test`).
+Состояние на 2026-11-30. Все 382 теста проходят (`cargo test`).
 
 ## Стек
 
@@ -54,7 +54,7 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 ### База (`src/db.rs`, `src/models.rs`, `migrations/`)
 - Таблицы `users`, `students`, `lessons`, `reminders_sent`, `invites`, `materials`,
   `material_drafts`, `digests_sent`, `groups`, `group_members`, `homework`, `homework_works`,
-  `tests`, `test_assignments`, `test_submissions`, `test_uploads`, `sessions`, `web_logins`, `web_accounts`;
+  `tests`, `test_assignments`, `test_submissions`, `test_uploads`, `sessions`, `web_logins`, `web_accounts`, `parents`, `parent_students`, `student_comments`;
   миграции применяются при подключении. CHECK `material_drafts.kind` допускает `materials`,
   `link`, `homework`, `submission`.
 - Время уроков хранится в UTC, пояс репетитора применяется при показе и расчёте слотов.
@@ -96,7 +96,7 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
   отменить нельзя.
 - `/my`: до 10 ближайших уроков ученика, под каждым «не смогу прийти» (`CantCome`).
   Репетитору приходит сообщение с именем, датой и кнопкой карточки урока.
-- Права: `Role` (репетитор, активный ученик, посторонний) определяется один раз в
+- Права: `Role` (репетитор, активный ученик, активный родитель, посторонний) определяется один раз в
   `on_callback`, дальше `match` по паре «роль и действие». Ученику по своему уроку доступны
   `CantCome`, `ShowMaterials` и действия ДЗ (`ShowHomework`, `BeginSubmission`,
   `SubmissionDone`, `ShowWorks`), остальным — подсказка «эта кнопка не для вас».
@@ -418,6 +418,70 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 - Не сделано: `/delgroup`, переименование, история состава (убранный участник перестаёт
   видеть прошлые уроки группы в `/my`).
 
+### Родительские аккаунты (`src/bot/role.rs`, `src/web/routes/parent.rs`, `webapp/src/views/Parent*.vue`)
+- Схема — одна миграция `migrations/20261130000002_parent_accounts.sql`: `parents` (зеркало
+  `students` без note/price: `user_id` UNIQUE, name, active), `parent_students` (PK на паре;
+  один родитель — много учеников, несколько родителей у ученика допустимо), `invites.kind`
+  ('student'|'parent', DEFAULT 'student'), `lessons.attendance` ('attended'|'absent', nullable),
+  `homework_works.comment`, `student_comments` (+ индекс по student_id). Модели `Parent`,
+  `Attendance`, `InviteKind`, `StudentComment`; поля `LessonDetails.attendance` (все 5 SELECT),
+  `Work.comment`, `AssignmentInfo.comment` (комментарий проверки последней сдачи).
+- Роль: `Role::Parent(Parent)`, разрешение tutor → активный ученик → активный родитель →
+  Stranger; одна роль на человека, ученик приоритетнее; неактивный родитель — Stranger.
+  Экстрактор `ParentCaller`, отказы `PARENT_ONLY` («Это доступно только родителям») и
+  `PARENT_READ_ONLY` («Родителю доступно только чтение»); `/api/me` → role "parent".
+  Парольный вход, виджет и ссылка бота не менялись — они отсекают только Stranger.
+- Вход родителя: `/inviteparent <имя>[, заметка]` — одноразовая ссылка kind=parent (заметка
+  в `invites.note`); `/start <токен>` принимает только Stranger, репетитору/ученику/родителю
+  отказ без траты приглашения; повторное принятие реактивирует запись. `/parentphone <имя>,
+  <телефон>[, заметка]` — зеркало `/invitephone`: синтетический отрицательный id,
+  users+parents+web_accounts в одной транзакции, argon2, пароль один раз; заметка показывается
+  в ответе, но не хранится. Мягкое удаление `/delparent` и `DELETE /api/parents/{id}`: сессии
+  не удаляются, доступ закрывается ролью.
+- Управление репетитора: бот `/parents` (список с детьми и логинами); веб `GET/POST /api/parents`
+  (создание по телефону, пароль один раз в ответе), `POST /api/parents/{id}/password` (сброс),
+  `PUT/DELETE /api/parents/{id}/children/{student_id}` (привязка/отвязка, идемпотентно).
+  Экран «Родители» (`ParentsView.vue`) — по образцу «Ученик без Telegram»; при удалении
+  очищается блок одноразового пароля удалённого родителя.
+- Посещаемость: отметка уроковая (в том числе у группового), только у прошедшего активного
+  урока («прошёл» = ends_at <= now). Бот: кнопки «✅ Был» / «❌ Пропустил» / «✖ Снять» в карточке
+  только репетитору, `Action::SetAttendance` (`at:{lesson_id}:{attended|absent|}`, пустое поле —
+  снять). Единый сервис `service::lessons::set_attendance` для кнопки и
+  `POST /api/lessons/{id}/attendance`; отметку можно поменять и снять. В webapp — кнопки
+  в карточке прошедшего урока (`LessonView.vue`).
+- Комментарии: лента заметок по ученику `student_comments` (`POST/GET /api/students/{id}/comments`,
+  `DELETE /api/comments/{id}`, новые сверху) и комментарий к работе ДЗ
+  (`POST /api/works/{id}/comment`, trim, пустое → null). Создание — только через веб (лента
+  в `StudentsView.vue`, комментарий работы в `FilesBlock.vue`); бот показывает и уведомляет.
+- API родителя — только чтение (`src/web/routes/parent.rs`, `ParentCaller`):
+  `GET /api/parent/children`, по ребёнку `lessons?from=` (по умолчанию 30 дней назад,
+  `student_lessons_from` с учётом групп), `homework?from=` (задано/сдано, работы ребёнка
+  с комментариями), `tests`, `comments`. Непривязанный или неактивный ребёнок — 404
+  «Ученик не найден»; мутирующие endpoints — 403 `PARENT_READ_ONLY`. Права расширены
+  у существующих: карточка `GET /api/lessons/{id}` (ученику по-прежнему 403), материалы/ДЗ
+  уроков детей и работы всех своих детей в уроке (`files.rs`), назначения и файлы ответов
+  без ключа правильных ответов, пояснения скрыты до сдачи (`tests.rs`). DTO-поля:
+  `LessonDto.attendance`, `AssignmentDto.comment`, `WorkItem.comment` (ученику тоже видны
+  комментарии его работ).
+- Бот родителя: `/children` — список детей и webapp-кнопка; `/help` — только /help и /children;
+  `/start` и `/my` — подсказка; любое нажатие кнопки — подсказка, действий нет.
+- Уведомления родителю: `notify::send_all` по `db.parents_of_student`, обычный текст без
+  кнопок. События: новый комментарий ленты, непустой комментарий к работе (снятие — без
+  уведомления), впервые отмеченный пропуск (у группового урока — родителям всех активных
+  участников), сдача ДЗ, сдача теста (`service::tests::submit` получает bot), проверка теста
+  (оценка + комментарий). user_id < 0 пропускается самим notify. Known limitation v1: две
+  параллельные отметки absent могут дать два уведомления (косметическая гонка, данные целы).
+- Webapp родителя: роль 'parent', `isParent`, allowlist `PARENT_ROUTES` (parent-children,
+  parent-child, lesson, lesson-tests, test-take), корень роли — «Мои дети»
+  (`ParentChildrenView.vue`) → карточка ребёнка (`ParentChildView.vue`, вкладки «Занятия» /
+  «ДЗ» / «Тесты» / «Заметки», активная вкладка в query). Карточка урока — read-only режим
+  того же `LessonView.vue` (FilesBlock mode="view", кнопок изменений нет, назад с query
+  child); `TestTakeView.vue` для родителя никогда не начинает прохождение (двойной guard),
+  без сдачи — «Тест ещё не сдан», пересдачи нет. `LoginView.vue` не менялся.
+- Тесты: inline в стиле проекта (TestApp, временная SQLite) — Db-методы, вход родителя
+  и отказы, разбор команд, кодирование Action, уведомления через записывающий стаб
+  (`web::testing::send_stub`).
+
 ### Новости версии (`src/releases.rs`, `src/RELEASES.md`)
 - Формат файла: запись начинается строкой `## ГГГГ-ММ-ДД` (второй релиз за день — `.2`),
   текст — обычный, без разметки. Рассылается только верхняя запись, старые никогда.
@@ -475,6 +539,7 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 | `BeginSubmission` | `hb:7` |
 | `SubmissionDone` | `hd:7` |
 | `ShowWorks` | `hr:7` |
+| `SetAttendance` | `at:7:attended`, `at:7:absent`, снять — `at:7:` |
 | `GroupMembers` | `gm:3` |
 | `ToggleMember` | `tg:3:42` (группа, ученик) |
 | `Abort` | `x` |
