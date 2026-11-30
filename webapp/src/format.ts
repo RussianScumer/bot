@@ -10,6 +10,12 @@ const EVERY = [
   'каждый четверг', 'каждую пятницу', 'каждую субботу',
 ]
 
+// Индекс — номер месяца минус 1.
+const MONTHS = [
+  'январь', 'февраль', 'март', 'апрель', 'май', 'июнь',
+  'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь',
+]
+
 function utc(day: DateStr): Date {
   const [y, m, d] = day.split('-').map(Number)
   return new Date(Date.UTC(y, m - 1, d))
@@ -33,6 +39,19 @@ export function addDays(day: DateStr, n: number): DateStr {
 /** Понедельник недели, в которую попадает день. */
 export function mondayOf(day: DateStr): DateStr {
   return addDays(day, -((weekday(day) + 6) % 7))
+}
+
+/** «2026-11» → «ноябрь». */
+export function monthName(month: string): string {
+  return MONTHS[Number(month.slice(5, 7)) - 1]
+}
+
+/** Сдвиг месяца «YYYY-MM» на n месяцев, в том числе назад через границу года. */
+export function addMonths(month: string, n: number): string {
+  const t = Number(month.slice(0, 4)) * 12 + Number(month.slice(5, 7)) - 1 + n
+  const y = Math.floor(t / 12)
+  const m = (t % 12) + 1
+  return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}`
 }
 
 /** «пн», «вт», ... */

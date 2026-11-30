@@ -151,6 +151,10 @@ export interface Student {
   stream_url: string | null
   /** Логин входа по паролю; null — ученик только через Telegram. */
   login: string | null
+  /** Цена занятия в целых рублях; null — не задана. */
+  price: number | null
+  /** Текущий счёт: последний неоплаченный, иначе последний вообще; null — счетов нет. */
+  payment: PaymentSummary | null
 }
 
 export interface NewStudent {
@@ -272,6 +276,67 @@ export interface Membership {
 
 export interface StreamUrl {
   url: string | null
+}
+
+// Оплаты (зеркало src/web/routes/payments.rs и src/web/dto.rs).
+
+/** Счёт за пакет занятий; время — местное время репетитора. */
+export interface Payment {
+  id: number
+  student_id: number
+  series_id: number | null
+  /** число занятий в пакете, >= 1 */
+  lessons: number
+  /** сумма в целых рублях, >= 0 */
+  amount: number
+  due: DateStr
+  paid: boolean
+  paid_at: DateTimeStr | null
+  created_at: DateTimeStr
+}
+
+/** Сводка текущего счёта для столбца в списке учеников (Student.payment). */
+export interface PaymentSummary {
+  id: number
+  lessons: number
+  amount: number
+  due: DateStr
+  paid: boolean
+}
+
+/** Статистика: оплачено за месяц (по месяцу paid_at) и не оплачено сейчас. */
+export interface PaymentStats {
+  /** "YYYY-MM", нормализованный сервером */
+  month: string
+  paid_count: number
+  paid_amount: number
+  unpaid_count: number
+  unpaid_amount: number
+}
+
+/** Серия для формы создания счёта; first — местная дата первого активного урока. */
+export interface SeriesOption {
+  series_id: number
+  title: string
+  /** число активных уроков серии (прошлых и будущих) */
+  lessons: number
+  first: DateStr
+}
+
+/** Тело POST /api/students/{id}/payments; серия необязательна. */
+export interface NewPayment {
+  series_id?: number | null
+  lessons: number
+  amount: number
+  due: DateStr
+}
+
+/** Тело PUT /api/payments/{id}: отсутствующие поля не меняются. */
+export interface PaymentPatch {
+  paid?: boolean
+  amount?: number
+  due?: DateStr
+  lessons?: number
 }
 
 // Тесты (зеркало src/web/routes/tests.rs).

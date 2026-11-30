@@ -1,13 +1,12 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import type { Ref } from 'vue'
+import { ref, watch } from 'vue'
+import { useAction, whole } from '../action'
+import type { Note } from '../action'
 import { api, errorText } from '../api'
-import { moment } from '../format'
+import { addMonths, count, date, moment, monthName } from '../format'
 import { confirm, haptic, openTelegramLink } from '../telegram'
 import BackLink from '../components/BackLink.vue'
-import type { Invite, Student, StudentComment } from '../types'
-
-type Note = { text: string; ok: boolean }
+import type { Invite, PaymentStats, Student, StudentComment } from '../types'
 
 // Данные входа, которые показываются один раз (создание или сброс пароля).
 type Creds = { name: string; login: string; password: string }
@@ -17,7 +16,7 @@ type Feed = { items: StudentComment[] | null; error: string | null; note: Note |
 
 const students = ref<Student[] | null>(null)
 const error = ref<string | null>(null)
-const busy = ref(false)
+const { busy, run } = useAction()
 const listNote = ref<Note | null>(null)
 const addNote = ref<Note | null>(null)
 const inviteNote = ref<Note | null>(null)
@@ -38,31 +37,89 @@ const credsCopyNote = ref<Note | null>(null)
 const feeds = ref<Record<number, Feed>>({})
 const feedOpen = ref<Record<number, boolean>>({})
 
+// Черновики цены по id ученика: строки, чтобы пустое поле означало «убрать цену».
+// Между перезагрузками списка сохраняются — стираются только после успешного сохранения.
+const priceText = ref<Record<number, string>>({})
+
+// Статистика оплат: месяц «YYYY-MM» и ответ сервера за него.
+const month = ref(new Date().toISOString().slice(0, 7))
+const stats = ref<PaymentStats | null>(null)
+const statsError = ref<string | null>(null)
+const PAYMENTS: [string, string, string] = ['счёт', 'счёта', 'счетов']
+
 async function load(): Promise<void> {
   error.value = null
   try {
     students.value = await api.students()
+    // Черновик цены заводим только для новых строк: несохранённый ввод не затираем.
+    for (const s of students.value) {
+      if (!(s.id in priceText.value)) priceText.value[s.id] = s.price === null ? '' : String(s.price)
+    }
   } catch (err) {
     error.value = errorText(err)
   }
 }
 load()
 
-// Одно действие за раз; вернёт false, если запрос не удался (текст ошибки уже в note).
-async function run(note: Ref<Note | null>, call: () => Promise<string>): Promise<boolean> {
-  if (busy.value) return false
-  busy.value = true
+// Номер запроса: медленный ответ про старый месяц не затирает новый (как в WeekView).
+let statsSeq = 0
+
+async function loadStats(): Promise<void> {
+  const my = ++statsSeq
+  statsError.value = null
   try {
-    note.value = { text: await call(), ok: true }
-    haptic('success')
-    return true
+    const st = await api.paymentStats(month.value)
+    if (my === statsSeq) stats.value = st
   } catch (err) {
-    note.value = { text: errorText(err), ok: false }
-    haptic('error')
-    return false
-  } finally {
-    busy.value = false
+    if (my === statsSeq) statsError.value = errorText(err)
   }
+}
+watch(month, loadStats, { immediate: true })
+
+function shift(delta: number): void {
+  month.value = addMonths(month.value, delta)
+}
+
+// Цена сохраняется по change (blur/Enter): пусто — убрать, целое >= 0 — задать.
+async function savePrice(s: Student): Promise<void> {
+  if (busy.value) {
+    // Правка во время другого действия не теряется молча: черновик возвращаем и подсказываем.
+    priceText.value[s.id] = s.price === null ? '' : String(s.price)
+    listNote.value = { text: 'Цена не сохранена: сейчас выполняется другое действие — повторите ввод', ok: false }
+    haptic('error')
+    return
+  }
+  const text = priceText.value[s.id] ?? ''
+  const value = whole(text)
+  if (text.trim() !== '' && (value === null || value < 0)) {
+    priceText.value[s.id] = s.price === null ? '' : String(s.price)
+    listNote.value = { text: 'Цена — целое число рублей, 0 или больше; пустое поле убирает цену', ok: false }
+    haptic('error')
+    return
+  }
+  if (value === s.price) return
+  const ok = await run(listNote, async () => {
+    const res = await api.setStudentPrice(s.id, value)
+    s.price = res.price
+    priceText.value[s.id] = res.price === null ? '' : String(res.price)
+    return res.price === null ? `Цена убрана: ${s.name}` : `Цена задана: ${s.name} — ${res.price} ₽`
+  })
+  if (!ok) {
+    priceText.value[s.id] = s.price === null ? '' : String(s.price)
+    await load()
+  }
+}
+
+// «+»/«−» действуют на текущий счёт; после перехода сервер может выбрать другой счёт,
+// а статистика меняется всегда — перечитываем и список, и статистику.
+async function togglePaid(s: Student, paid: boolean): Promise<void> {
+  const p = s.payment
+  if (busy.value || !p) return
+  await run(listNote, async () => {
+    await api.updatePayment(p.id, { paid })
+    return paid ? `Счёт оплачен: ${s.name}` : `Оплата снята: ${s.name}`
+  })
+  await Promise.all([load(), loadStats()])
 }
 
 async function remove(s: Student): Promise<void> {
@@ -248,6 +305,22 @@ function share(): void {
   <main class="students container py-3">
     <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
     <h1 class="h4 mb-3">Ученики</h1>
+    <section class="mb-3">
+      <div class="d-flex align-items-center gap-2 mb-1">
+        <button type="button" class="btn btn-outline-secondary btn-sm" aria-label="Предыдущий месяц" @click="shift(-1)">‹</button>
+        <span class="fw-semibold">{{ monthName(month) }} {{ month.slice(0, 4) }}</span>
+        <button type="button" class="btn btn-outline-secondary btn-sm" aria-label="Следующий месяц" @click="shift(1)">›</button>
+      </div>
+      <template v-if="stats && stats.month === month">
+        <p class="mb-0 text-body-secondary">Оплачено за месяц: {{ count(stats.paid_count, PAYMENTS) }} на {{ stats.paid_amount }} ₽</p>
+        <p class="mb-0 text-body-secondary">Не оплачено сейчас: {{ count(stats.unpaid_count, PAYMENTS) }} на {{ stats.unpaid_amount }} ₽</p>
+      </template>
+      <template v-else-if="statsError">
+        <p class="alert alert-danger mb-2">{{ statsError }}</p>
+        <button type="button" class="btn btn-outline-danger btn-sm" @click="loadStats">Повторить</button>
+      </template>
+      <p v-else class="text-body-secondary mb-0">Загрузка…</p>
+    </section>
     <p v-if="!students && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
       <p class="alert alert-danger mb-2">{{ error }}</p>
@@ -259,13 +332,25 @@ function share(): void {
       <li v-for="s in students" :key="s.id" class="list-group-item">
         <div class="d-flex justify-content-between align-items-center gap-2">
           <div>
-            <div>{{ s.name }}</div>
+            <RouterLink :to="{ name: 'student-payments', params: { id: s.id } }">{{ s.name }}</RouterLink>
             <div class="text-body-secondary">{{ s.login ?? s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
           </div>
           <div class="d-flex gap-2 flex-shrink-0">
             <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="toggleComments(s)">Заметки</button>
             <button v-if="s.login !== null" type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="resetPassword(s)">Сбросить пароль</button>
             <button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="remove(s)">Убрать</button>
+          </div>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2 mt-2">
+          <input class="form-control form-control-sm" style="max-width: 9rem" v-model="priceText[s.id]" type="number" min="0" step="1" inputmode="numeric" placeholder="Цена, ₽" aria-label="Цена занятия, ₽" @change="savePrice(s)">
+          <div class="d-flex align-items-center gap-2">
+            <template v-if="s.payment">
+              <span>{{ s.payment.amount }} ₽ · до {{ date(s.payment.due) }}</span>
+              <span class="badge" :class="s.payment.paid ? 'text-bg-success' : 'text-bg-secondary'">{{ s.payment.paid ? 'Оплачен' : 'Не оплачен' }}</span>
+            </template>
+            <span v-else class="text-body-secondary">Счетов нет</span>
+            <button type="button" class="btn btn-outline-success btn-sm" :disabled="busy || !s.payment || s.payment.paid" aria-label="Отметить оплаченным" @click="togglePaid(s, true)">+</button>
+            <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !s.payment || !s.payment.paid" aria-label="Вернуть в неоплаченные" @click="togglePaid(s, false)">−</button>
           </div>
         </div>
         <div v-if="feedOpen[s.id]" class="mt-2">

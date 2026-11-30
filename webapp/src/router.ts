@@ -9,6 +9,7 @@ import StudentsView from './views/StudentsView.vue'
 import ParentsView from './views/ParentsView.vue'
 import ParentChildrenView from './views/ParentChildrenView.vue'
 import ParentChildView from './views/ParentChildView.vue'
+import StudentPaymentsView from './views/StudentPaymentsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import GroupView from './views/GroupView.vue'
 import TestsView from './views/TestsView.vue'
@@ -47,6 +48,7 @@ export const router = createRouter({
     { name: 'parents', path: '/parents', component: ParentsView },
     { name: 'parent-children', path: '/children', component: ParentChildrenView, meta: { root: true } },
     { name: 'parent-child', path: '/children/:id(\\d+)', component: ParentChildView },
+    { name: 'student-payments', path: '/students/:id(\\d+)/payments', component: StudentPaymentsView },
     { name: 'groups', path: '/groups', component: GroupsView },
     { name: 'group', path: '/groups/:id(\\d+)', component: GroupView },
     { name: 'tests', path: '/tests', component: TestsView, meta: { root: true } },

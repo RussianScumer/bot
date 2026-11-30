@@ -4,11 +4,11 @@ import type {
   AddedStudent, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked, BookingCheck,
   BookingChecked, BookingRequest, Cancelled, DateStr, FileAdded, FileItem, FileSource, Group,
   Invite, LessonCard, LessonTests, Me, Membership, Message, MoveCheck, MoveChecked, Moved,
-  MoveRequest, MyLessons, MyTests, NewInvite, NewStudent, NewWebParent, NewWebStudent,
-  ParentChildren, ParentHomework, ParentLessons, ParentTests, Parents, PasswordReset, ReviewBody,
-  Slots, Student, StudentComment, StudentComments, StreamUrl, Submission, TargetLessons, TestBody,
-  TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser,
-  WorkItem,
+  MoveRequest, MyLessons, MyTests, NewInvite, NewPayment, NewStudent, NewWebParent, NewWebStudent,
+  ParentChildren, ParentHomework, ParentLessons, ParentTests, Parents, PasswordReset, Payment,
+  PaymentPatch, PaymentStats, ReviewBody, SeriesOption, Slots, Student, StudentComment,
+  StudentComments, StreamUrl, Submission, TargetLessons, TestBody, TestFull, TestListItem,
+  TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser, WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -93,6 +93,8 @@ export const api = {
 
   // ученик
   my: () => request<MyLessons>('GET', '/my'),
+  /** Последний неоплаченный счёт для баннера; null — долгов нет. */
+  myPayments: () => request<{ payment: Payment | null }>('GET', '/my/payments'),
   cantCome: (lessonId: number) => request<Message>('POST', `/lessons/${lessonId}/cant-come`),
   /** Ученику и репетитору: бот пришлёт материалы в чат. */
   sendMaterials: (lessonId: number) =>
@@ -193,6 +195,24 @@ export const api = {
   deleteComment: (commentId: number) => request<void>('DELETE', `/comments/${commentId}`),
   setWorkComment: (workId: number, comment: string | null) =>
     request<void>('POST', `/works/${workId}/comment`, { comment }),
+
+  // репетитор: оплаты
+  /** Цена ученика; null стирает цену. Поле price всегда присутствует в теле. */
+  setStudentPrice: (studentId: number, price: number | null) =>
+    request<{ price: number | null }>('PUT', `/students/${studentId}/price`, { price }),
+  /** История счетов (по убыванию id), цена и серии для формы создания. */
+  studentPayments: (studentId: number) =>
+    request<{ price: number | null; payments: Payment[]; series: SeriesOption[] }>(
+      'GET', `/students/${studentId}/payments`),
+  addPayment: (studentId: number, body: NewPayment) =>
+    request<Payment>('POST', `/students/${studentId}/payments`, body),
+  /** Правка счёта: передавать только меняемые поля. */
+  updatePayment: (paymentId: number, patch: PaymentPatch) =>
+    request<Payment>('PUT', `/payments/${paymentId}`, patch),
+  deletePayment: (paymentId: number) => request<void>('DELETE', `/payments/${paymentId}`),
+  /** month — "YYYY-MM"; сервер нормализует его в ответе. */
+  paymentStats: (month: string) =>
+    request<PaymentStats>('GET', '/payments/stats', undefined, { month }),
 
   // репетитор: тесты
   tests: () => request<TestListItem[]>('GET', '/tests'),
