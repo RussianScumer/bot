@@ -6,6 +6,7 @@ import LessonView from './views/LessonView.vue'
 import MoveView from './views/MoveView.vue'
 import BookView from './views/BookView.vue'
 import StudentsView from './views/StudentsView.vue'
+import StudentPaymentsView from './views/StudentPaymentsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import GroupView from './views/GroupView.vue'
 import TestsView from './views/TestsView.vue'
@@ -41,6 +42,7 @@ export const router = createRouter({
     { name: 'move', path: '/lesson/:id(\\d+)/move', component: MoveView },
     { name: 'book', path: '/book', component: BookView },
     { name: 'students', path: '/students', component: StudentsView },
+    { name: 'student-payments', path: '/students/:id(\\d+)/payments', component: StudentPaymentsView },
     { name: 'groups', path: '/groups', component: GroupsView },
     { name: 'group', path: '/groups/:id(\\d+)', component: GroupView },
     { name: 'tests', path: '/tests', component: TestsView, meta: { root: true } },
