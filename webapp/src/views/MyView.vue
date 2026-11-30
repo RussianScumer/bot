@@ -2,14 +2,16 @@
 import { ref } from 'vue'
 import { api, errorText } from '../api'
 import FilesBlock from '../components/FilesBlock.vue'
-import { moment } from '../format'
+import { count, date, moment } from '../format'
 import { confirm, haptic, inTelegram, openLink } from '../telegram'
-import type { Lesson, Message } from '../types'
+import type { Lesson, Message, Payment } from '../types'
 
 // Вне Telegram файлы загружаются прямо здесь, в Telegram — шлются боту в чат.
 const telegram = inTelegram()
 
 const lessons = ref<Lesson[] | null>(null)
+// Последний неоплаченный счёт для баннера; null — долгов нет
+const payment = ref<Payment | null>(null)
 const error = ref<string | null>(null)
 // id урока, чей запрос выполняется
 const pending = ref<number | null>(null)
@@ -21,7 +23,9 @@ const submitting = ref<Record<number, boolean>>({})
 async function load(): Promise<void> {
   error.value = null
   try {
-    lessons.value = (await api.my()).lessons
+    const [my, payments] = await Promise.all([api.my(), api.myPayments()])
+    lessons.value = my.lessons
+    payment.value = payments.payment
   } catch (err) {
     error.value = errorText(err)
   }
@@ -100,6 +104,7 @@ function join(l: Lesson): void {
     <nav class="mb-3">
       <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary btn-sm">🧪 Мои тесты</RouterLink>
     </nav>
+    <p v-if="payment !== null" class="alert alert-warning">Пора оплатить: {{ count(payment.lessons, ['занятие', 'занятия', 'занятий']) }}, {{ payment.amount }} ₽, до {{ date(payment.due) }}</p>
     <p v-if="lessons === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">
       <p class="alert alert-danger mb-2">{{ error }}</p>
