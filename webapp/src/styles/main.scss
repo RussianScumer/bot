@@ -385,14 +385,16 @@ fieldset:disabled .btn.active {
   --bs-form-check-bg: var(--island-surface);
 }
 
-.form-check-input:checked {
-  background-color: var(--island-btn-bg);
-  border-color: var(--island-btn-bg);
-}
-
+// :focus идёт ДО :checked (порядок штатного Bootstrap): при равной
+// специфичности checked+focused иначе брал бы волосяную рамку поверх заливки.
 .form-check-input:focus {
   border-color: var(--island-line);
   box-shadow: none;
+}
+
+.form-check-input:checked {
+  background-color: var(--island-btn-bg);
+  border-color: var(--island-btn-bg);
 }
 
 .form-check-input:focus-visible {
@@ -534,6 +536,14 @@ a {
     border-color var(--island-dur-1) var(--island-ease),
     opacity var(--island-dur-1) var(--island-ease),
     transform var(--island-dur-1) var(--island-ease);
+}
+
+// Штатный transition полей форм (border-color/box-shadow .15s ease-in-out)
+// вне контракта §4 и инертен: рамка всегда transparent, focus-тени погашены
+// в 4.5. Гасим, а не добавляем поля в список анимируемых селекторов.
+.form-control,
+.form-select {
+  transition: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
