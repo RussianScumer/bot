@@ -203,7 +203,7 @@ async function unassign(row: Assignment): Promise<void> {
                   </p>
                 </template>
               </div>
-              <div class="border rounded p-3 bg-body-tertiary">
+              <div class="rounded p-3 bg-body-tertiary">
                 <p class="fw-semibold mb-2">Проверка</p>
                 <div class="mb-2">
                   <label class="form-label" :for="`grade-${row.id}`">Оценка</label>

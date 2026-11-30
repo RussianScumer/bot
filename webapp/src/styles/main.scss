@@ -519,9 +519,10 @@ fieldset:disabled .btn.active {
 // — .btn-check:checked + .btn берёт active-переменные контурной кнопки (заливка);
 // — радиусы btn-group скомпилированы из $btn-border-radius = 4px;
 // — кольцо фокуса .btn-check:focus-visible + .btn задано в 4.2.
-// Утилиты border / border-top / rounded / bg-body / bg-body-tertiary уже
-// монохромны через мост (--bs-border-color = --island-line, --bs-tertiary-bg =
-// --island-surface) и радиусы секции 1 — правок не требуют.
+// Утилиты border / border-top / rounded уже монохромны через мост
+// (--bs-border-color = --island-line) и радиусы секции 1 — правок не требуют.
+// bg-body-tertiary читает --bs-tertiary-bg-rgb, а не --bs-tertiary-bg моста —
+// переопределён в конце секции (ripple-fix slice 4 task 2).
 // ----------------------------------------------------------------------------
 
 // correct/wrong marks (§5): success-emphasis должен быть чернилами в обеих
@@ -548,6 +549,16 @@ fieldset:disabled .btn.active {
   cursor: auto;
   background-color: transparent;
   opacity: 1;
+}
+
+// Ripple-fix (slice 4 task 2): утилита bg-body-tertiary читает --bs-tertiary-bg-rgb
+// (фиксированные 248,249,250 / 43,48,53 из _root.scss), а не --bs-tertiary-bg моста,
+// поэтому обёртки-острова (проверка TestResults, предпросмотр TestBuilder) рендерили
+// штатный серый Bootstrap вместо island-поверхности и не следовали теме Telegram
+// (§1, §4). Утилита с !important (0,1,0) — переопределяем тоже с !important;
+// равная специфичность, наше правило позже — побеждает.
+.bg-body-tertiary {
+  background-color: var(--island-surface) !important;
 }
 
 // ============================================================================
