@@ -1,0 +1,198 @@
+// ============================================================================
+// main.scss — единственный источник дизайна мини-приложения (14islands).
+// Секции 1–3 заполнены (slice 1 task 1); секции 4–6 заполняют следующие задачи.
+// ============================================================================
+
+// ============================================================================
+// 1. Bootstrap variable overrides (значения решены в outline §3–§5)
+// ============================================================================
+
+// Монохромная семантика (§5): единственный сохранённый цвет — destructive red.
+$primary: #070707;
+$secondary: #6E6E76;
+$success: #070707;
+$info: #6E6E76;
+$warning: #A2A2A9;
+$danger: #B42318;
+$link-color: #070707;
+
+// Типографика (§3). $enable-rfs: false — фиксированные размеры на мобильных
+// (иначе Bootstrap делает h1/h2/h4 флюидными ниже 1200px).
+$enable-rfs: false;
+$font-size-base: 1rem;
+$line-height-base: 1.5;
+$h1-font-size: 1.75rem;
+$h2-font-size: 1.375rem;
+$h3-font-size: 1.125rem;
+$h4-font-size: 1.75rem; // заголовки страниц — h1.h4: размер задаёт .h4
+$h5-font-size: 1.125rem;
+$h6-font-size: 0.75rem; // uppercase-подписи секций
+$headings-font-weight: 400;
+$headings-line-height: 1.1;
+$headings-font-family: "Avenir Next", Futura, "Century Gothic", "Segoe UI", system-ui, sans-serif;
+$font-family-sans-serif: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+$small-font-size: 0.8125rem;
+
+// Поверхности (§4, SCSS-уровень). $btn-border-radius / $input-border-radius /
+// $card-border-radius уже равны var(--bs-border-radius) и наследуют $border-radius —
+// отдельные переопределения не нужны. $spacer и шкала spacing-утилит НЕ меняются.
+$border-radius: 4px;
+$border-radius-sm: 4px;
+$border-radius-lg: 5px;
+$btn-font-size: 0.9375rem;
+$btn-padding-y: 0.5rem;
+$btn-padding-x: 1rem;
+$btn-font-size-sm: 0.8125rem;
+$btn-padding-y-sm: 0.25rem;
+$btn-padding-x-sm: 0.625rem;
+
+// Поля контейнера (§3).
+$container-padding-x: 1.25rem;
+
+// ============================================================================
+// 2. Bootstrap source (FULL import — все классы инвентаря должны работать)
+// ============================================================================
+
+@import 'bootstrap/scss/bootstrap';
+
+// ============================================================================
+// 3. Island tokens + мост Telegram (порт src/style.css с island-запасными)
+// ============================================================================
+
+/* Мост Bootstrap → Telegram: единственное место, где читаются --tg-theme-*.
+   Island-токены (--island-*) читают tg-переменные первыми; запасные значения —
+   палитра 14islands: вне Telegram применяется island-палитра, внутри Telegram
+   выигрывает тема пользователя. Блок идёт после Bootstrap, поэтому при равной
+   специфичности побеждает. */
+
+:root,
+[data-bs-theme='light'] {
+  // Island-токены, светлая схема.
+  --island-bg: var(--tg-theme-bg-color, #F2F2F2);
+  --island-ink: var(--tg-theme-text-color, #070707);
+  --island-soft: var(--tg-theme-hint-color, #A2A2A9);
+  --island-surface: var(--tg-theme-secondary-bg-color, #FFFFFF);
+  --island-line: var(--tg-theme-section-separator-color, rgba(7, 7, 7, 0.12));
+  --island-danger: var(--tg-theme-destructive-text-color, #B42318);
+  --island-btn-bg: var(--tg-theme-button-color, #070707);
+  --island-btn-text: var(--tg-theme-button-text-color, #F2F2F2);
+
+  // Не-цветовые токены, не зависят от схемы: :root совпадает с <html> в обеих
+  // схемах, тёмный блок ниже их не переопределяет.
+  --island-radius-sm: 4px;
+  --island-radius-md: 4px;
+  --island-radius-lg: 5px;
+  --island-radius-pill: 999px;
+  --island-dur-1: 200ms;
+  --island-dur-2: 300ms;
+  --island-dur-3: 500ms;
+  --island-ease: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+
+  // Bootstrap runtime vars из island-токенов.
+  --bs-body-bg: var(--island-bg);
+  --bs-body-color: var(--island-ink);
+  --bs-secondary-color: var(--island-soft);
+  --bs-secondary-bg: var(--island-surface);
+  --bs-tertiary-bg: var(--island-surface);
+  --bs-border-color: var(--island-line);
+  --bs-link-color: var(--tg-theme-link-color, var(--island-ink));
+  --bs-link-hover-color: var(--tg-theme-link-color, var(--island-ink));
+  --bs-danger-text-emphasis: var(--island-danger);
+}
+
+/* Должен идти после блока выше: :root совпадает с <html> и в тёмной схеме. */
+[data-bs-theme='dark'] {
+  --island-bg: var(--tg-theme-bg-color, #111113);
+  --island-ink: var(--tg-theme-text-color, #F2F2F2);
+  --island-soft: var(--tg-theme-hint-color, #9A9AA2);
+  --island-surface: var(--tg-theme-secondary-bg-color, #1C1C1F);
+  --island-line: var(--tg-theme-section-separator-color, rgba(242, 242, 242, 0.14));
+  --island-danger: var(--tg-theme-destructive-text-color, #E5534B);
+  --island-btn-bg: var(--tg-theme-button-color, #F2F2F2);
+  --island-btn-text: var(--tg-theme-button-text-color, #070707);
+
+  --bs-body-bg: var(--island-bg);
+  --bs-body-color: var(--island-ink);
+  --bs-secondary-color: var(--island-soft);
+  --bs-secondary-bg: var(--island-surface);
+  --bs-tertiary-bg: var(--island-surface);
+  --bs-border-color: var(--island-line);
+  --bs-link-color: var(--tg-theme-link-color, var(--island-ink));
+  --bs-link-hover-color: var(--tg-theme-link-color, var(--island-ink));
+  --bs-danger-text-emphasis: var(--island-danger);
+}
+
+body {
+  min-height: var(--tg-viewport-stable-height, 100vh);
+}
+
+.btn-primary {
+  --bs-btn-color: var(--island-btn-text);
+  --bs-btn-bg: var(--island-btn-bg);
+  --bs-btn-border-color: var(--island-btn-bg);
+  --bs-btn-hover-color: var(--island-btn-text);
+  --bs-btn-hover-bg: var(--island-btn-bg);
+  --bs-btn-hover-border-color: var(--island-btn-bg);
+  --bs-btn-active-color: var(--island-btn-text);
+  --bs-btn-active-bg: var(--island-btn-bg);
+  --bs-btn-active-border-color: var(--island-btn-bg);
+  --bs-btn-disabled-color: var(--island-btn-text);
+  --bs-btn-disabled-bg: var(--island-btn-bg);
+  --bs-btn-disabled-border-color: var(--island-btn-bg);
+}
+
+/* Наведение у контурных кнопок не заливает: на тач-экране hover залипает после
+   нажатия, и невыбранный переключатель выглядел бы выбранным (.active). */
+.btn-outline-primary {
+  --bs-btn-color: var(--island-btn-bg);
+  --bs-btn-border-color: var(--island-btn-bg);
+  --bs-btn-hover-color: var(--island-btn-bg);
+  --bs-btn-hover-bg: transparent;
+  --bs-btn-hover-border-color: var(--island-btn-bg);
+  --bs-btn-active-color: var(--island-btn-text);
+  --bs-btn-active-bg: var(--island-btn-bg);
+  --bs-btn-active-border-color: var(--island-btn-bg);
+  --bs-btn-disabled-color: var(--island-btn-bg);
+  --bs-btn-disabled-bg: transparent;
+  --bs-btn-disabled-border-color: var(--island-btn-bg);
+}
+
+.btn-outline-danger {
+  --bs-btn-color: var(--island-danger);
+  --bs-btn-border-color: var(--island-danger);
+  --bs-btn-hover-color: var(--island-danger);
+  --bs-btn-hover-bg: transparent;
+  --bs-btn-hover-border-color: var(--island-danger);
+  --bs-btn-active-color: #fff;
+  --bs-btn-active-bg: var(--island-danger);
+  --bs-btn-active-border-color: var(--island-danger);
+  --bs-btn-disabled-color: var(--island-danger);
+  --bs-btn-disabled-bg: transparent;
+  --bs-btn-disabled-border-color: var(--island-danger);
+}
+
+/* Выбранный переключатель остаётся залитым, пока форма занята
+   (у Bootstrap :disabled идёт после .btn.active и перебивает его). */
+.btn.active:disabled,
+fieldset:disabled .btn.active {
+  --bs-btn-disabled-color: var(--bs-btn-active-color);
+  --bs-btn-disabled-bg: var(--bs-btn-active-bg);
+}
+
+/* Строки-ссылки цветом текста, а не цветом подсказки. */
+.list-group {
+  --bs-list-group-action-color: var(--bs-body-color);
+  --bs-list-group-action-hover-color: var(--bs-body-color);
+}
+
+// ============================================================================
+// 4. Component restyle layer — ПУСТО: заполняет slice 1 task 2 (outline §4–§5)
+// ============================================================================
+
+// ============================================================================
+// 5. Motion layer — ПУСТО: заполняет slice 1 task 2 (outline §4)
+// ============================================================================
+
+// ============================================================================
+// 6. SurveyJS override layer — ПУСТО: заполняет slice 4 task 1 (outline §7)
+// ============================================================================
