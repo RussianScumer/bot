@@ -11,6 +11,30 @@ const route = useRoute()
 const session = useSessionStore()
 const id = computed(() => Number(route.params.id))
 
+// Ребёнок, из карточки которого родитель пришёл (query child); иначе null.
+const childId = computed<number | null>(() => {
+  const q = route.query.child
+  if (typeof q !== 'string') return null
+  const n = Number(q)
+  return Number.isInteger(n) && n > 0 ? n : null
+})
+
+// Назад: репетитору к уроку, родителю к карточке ребёнка (вкладка «Тесты»), ученику к его тестам.
+const backTo = computed(() => {
+  if (session.isTutor) return { name: 'lesson', params: { id: id.value } }
+  if (session.isParent) {
+    return childId.value !== null
+      ? { name: 'parent-child', params: { id: childId.value }, query: { tab: 'tests' } }
+      : { name: 'parent-children' }
+  }
+  return { name: 'my-tests' }
+})
+const backLabel = computed(() => {
+  if (session.isTutor) return 'К уроку'
+  if (session.isParent) return childId.value !== null ? 'К ребёнку' : 'Мои дети'
+  return 'Мои тесты'
+})
+
 const data = ref<LessonTests | null>(null)
 const error = ref<string | null>(null)
 
@@ -38,10 +62,7 @@ const tests = computed(() => data.value?.tests ?? null)
 <template>
   <main class="lesson-tests container py-3">
     <nav class="mb-3">
-      <BackLink
-        :to="session.isTutor ? { name: 'lesson', params: { id } } : { name: 'my-tests' }"
-        :label="session.isTutor ? 'К уроку' : 'Мои тесты'"
-      />
+      <BackLink :to="backTo" :label="backLabel" />
     </nav>
     <template v-if="data && tests">
       <h1 class="h4 mb-1">🧪 Тесты урока</h1>
@@ -57,7 +78,7 @@ const tests = computed(() => data.value?.tests ?? null)
             </span>
             <span v-if="t.grade" class="text-body-secondary small">оценка: {{ t.grade }}</span>
           </div>
-          <p v-if="session.isTutor" class="text-body-secondary small mb-2 mt-1">{{ t.student_name }}</p>
+          <p v-if="session.isTutor || session.isParent" class="text-body-secondary small mb-2 mt-1">{{ t.student_name }}</p>
           <div class="d-flex flex-wrap gap-2">
             <RouterLink
               v-if="session.isTutor"
@@ -66,8 +87,16 @@ const tests = computed(() => data.value?.tests ?? null)
             >
               Результаты
             </RouterLink>
+            <!-- Родителю только результат сданного теста; ребёнок — из student_id назначения -->
             <RouterLink
-              v-else
+              v-else-if="session.isParent && t.status !== 'assigned'"
+              :to="{ name: 'test-take', params: { assignmentId: t.id }, query: { child: t.student_id } }"
+              class="btn btn-outline-secondary btn-sm"
+            >
+              Открыть
+            </RouterLink>
+            <RouterLink
+              v-else-if="!session.isParent"
               :to="{ name: 'test-take', params: { assignmentId: t.id } }"
               class="btn btn-primary btn-sm"
             >

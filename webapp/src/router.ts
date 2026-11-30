@@ -69,8 +69,8 @@ const STUDENT_ROUTES = ['my', 'my-tests', 'test-take', 'lesson-tests']
 const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
 // Экраны только репетитора: ученику и родителю туда нельзя.
 const TUTOR_ONLY = ['parents']
-// Куда пускать родителя: «Мои дети» и карточка ребёнка.
-const PARENT_ROUTES = ['parent-children', 'parent-child']
+// Куда пускать родителя: «Мои дети», карточка ребёнка, read-only урок и результаты тестов.
+const PARENT_ROUTES = ['parent-children', 'parent-child', 'lesson', 'lesson-tests', 'test-take']
 
 // Роль решает, куда пускать: ученик — только своё, репетитор — всё, кроме ученицкого.
 router.beforeEach(async (to) => {

@@ -8,10 +8,31 @@ import { haptic } from '../telegram'
 import { scoreText } from '../format'
 import { makeSurvey } from '../survey'
 import BackLink from '../components/BackLink.vue'
+import { useSessionStore } from '../stores/session'
 import type { AssignmentDetail, Submission } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.assignmentId))
+const session = useSessionStore()
+
+// Ребёнок, из карточки которого родитель пришёл (query child); иначе null.
+const childId = computed<number | null>(() => {
+  const q = route.query.child
+  if (typeof q !== 'string') return null
+  const n = Number(q)
+  return Number.isInteger(n) && n > 0 ? n : null
+})
+
+// Назад: родителю к карточке ребёнка (вкладка «Тесты»), ученику к его тестам.
+const backTo = computed(() => {
+  if (!session.isParent) return { name: 'my-tests' }
+  return childId.value !== null
+    ? { name: 'parent-child', params: { id: childId.value }, query: { tab: 'tests' } }
+    : { name: 'parent-children' }
+})
+const backLabel = computed(() =>
+  session.isParent ? (childId.value !== null ? 'К ребёнку' : 'Мои дети') : 'Мои тесты',
+)
 
 const detail = ref<AssignmentDetail | null>(null)
 const error = ref<string | null>(null)
@@ -25,7 +46,8 @@ const result = shallowRef<SurveyModel | null>(null)
 
 const submission = computed<Submission | null>(() => detail.value?.submission ?? null)
 const canRetake = computed(() =>
-  detail.value !== null
+  !session.isParent
+  && detail.value !== null
   && detail.value.assignment.allow_retakes
   && submission.value !== null
   && submission.value.status !== 'reviewed',
@@ -41,8 +63,10 @@ async function load(): Promise<void> {
     const d = await api.assignment(id.value)
     if (my !== seq) return
     detail.value = d
-    if (d.submission === null) startTaking()
-    else showResult(d.submission)
+    if (d.submission === null) {
+      // Родитель не начинает прохождение: без сдачи шаблон покажет «Тест ещё не сдан».
+      if (!session.isParent) startTaking()
+    } else showResult(d.submission)
   } catch (err) {
     if (my === seq) error.value = errorText(err)
   }
@@ -57,6 +81,7 @@ watch(id, () => {
 
 /** Модель прохождения: загрузка файлов на сервер и сдача по «Завершить». */
 function startTaking(data?: Record<string, unknown>): void {
+  if (session.isParent) return // родитель только смотрит результат, не сдаёт
   if (!detail.value) return
   const survey = makeSurvey(detail.value.json)
   survey.showCompletedPage = false
@@ -171,9 +196,11 @@ function retake(): void {
 
 <template>
   <main class="test-take container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'my-tests' }" label="Мои тесты" /></nav>
+    <nav class="mb-3"><BackLink :to="backTo" :label="backLabel" /></nav>
     <template v-if="detail">
       <h1 class="h4 mb-3">{{ detail.assignment.title }}</h1>
+      <!-- Родителю без сдачи: заглушка вместо формы прохождения -->
+      <p v-if="session.isParent && submission === null" class="text-body-secondary">Тест ещё не сдан</p>
 
       <!-- Прохождение -->
       <template v-if="taking && runner">

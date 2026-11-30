@@ -73,6 +73,32 @@ const weekTo = computed(() =>
     : { name: 'week' },
 )
 
+// Ребёнок, из карточки которого родитель пришёл (query child); иначе null.
+const childId = computed<number | null>(() => {
+  const q = route.query.child
+  if (typeof q !== 'string') return null
+  const n = Number(q)
+  return Number.isInteger(n) && n > 0 ? n : null
+})
+
+// Назад: родителю к карточке ребёнка (вкладка «Занятия»), остальным к неделе.
+const backTo = computed(() => {
+  if (!session.isParent) return weekTo.value
+  return childId.value !== null
+    ? { name: 'parent-child', params: { id: childId.value }, query: { tab: 'lessons' } }
+    : { name: 'parent-children' }
+})
+const backLabel = computed(() =>
+  session.isParent ? (childId.value !== null ? 'К ребёнку' : 'Мои дети') : 'К неделе',
+)
+
+// Тесты урока: родитель несёт query child дальше, чтобы вернуться к тому же ребёнку.
+const testsTo = computed(() => ({
+  name: 'lesson-tests',
+  params: { id: id.value },
+  query: session.isParent && childId.value !== null ? { child: childId.value } : {},
+}))
+
 // Один запрос за раз; ответ сервера (или ошибка) показывается под блоком ДЗ.
 // Ответ про прежний урок не показываем: seq меняется при переходе (load).
 async function run(call: () => Promise<Message | void>, after?: () => void): Promise<void> {
@@ -120,7 +146,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
 
 <template>
   <main class="lesson container py-3">
-    <nav class="mb-3"><BackLink :to="weekTo" label="К неделе" /></nav>
+    <nav class="mb-3"><BackLink :to="backTo" :label="backLabel" /></nav>
     <template v-if="lesson && card">
       <h1 class="h4 mb-3">{{ lesson.title }}</h1>
       <p class="mb-2">{{ moment(lesson.start) }}–{{ time(lesson.end) }}</p>
@@ -138,33 +164,33 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       <p v-if="lesson.tests > 0" class="mb-2">🧪 Тесты: {{ lesson.tests }}</p>
       <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
       <section class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink v-if="lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
+        <RouterLink v-if="session.isTutor && lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
       </section>
-      <!-- Отметка посещаемости: только репетитору, у прошедшего активного урока -->
-      <section v-if="session.isTutor && lesson.status === 'active' && past" class="mt-3">
+      <!-- Отметка посещаемости: текст репетитору и родителю, кнопки только репетитору, у прошедшего активного урока -->
+      <section v-if="(session.isTutor || session.isParent) && lesson.status === 'active' && past" class="mt-3">
         <p class="mb-2">
           Посещение:
           <template v-if="lesson.attendance === 'attended'">✅ был</template>
           <template v-else-if="lesson.attendance === 'absent'">❌ пропустил</template>
           <template v-else>не отмечено</template>
         </p>
-        <div class="d-flex flex-wrap gap-2">
+        <div v-if="session.isTutor" class="d-flex flex-wrap gap-2">
           <button v-if="lesson.attendance !== 'attended'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('attended')">✅ Был</button>
           <button v-if="lesson.attendance !== 'absent'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('absent')">❌ Пропустил</button>
           <button v-if="lesson.attendance !== null" type="button" class="btn btn-outline-danger" :disabled="pending" @click="markAttendance(null)">✖ Снять</button>
         </div>
       </section>
       <FilesBlock
-        v-if="!telegram"
+        v-if="!telegram || session.isParent"
         :lesson-id="lesson.id"
         source="materials"
-        :mode="lesson.locked === null ? 'edit' : 'view'"
+        :mode="session.isParent || lesson.locked !== null ? 'view' : 'edit'"
         title="Материалы"
         @changed="load"
       />
       <!-- ДЗ доступно любому неотменённому уроку, включая прошедшие -->
       <template v-if="lesson.status !== 'cancelled'">
-        <template v-if="telegram">
+        <template v-if="telegram && !session.isParent">
           <section class="d-flex flex-wrap gap-2 mt-3">
             <button class="btn btn-outline-secondary" :disabled="pending" @click="startHomework">Добавить ДЗ</button>
             <button v-if="lesson.homework > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showHomework">Показать ДЗ</button>
@@ -173,23 +199,23 @@ function markAttendance(mark: Attendance | null): Promise<void> {
           </section>
         </template>
         <FilesBlock
-          v-if="!telegram"
+          v-if="!telegram || session.isParent"
           :lesson-id="lesson.id"
           source="homework"
-          mode="edit"
+          :mode="session.isParent ? 'view' : 'edit'"
           title="Задание"
           @changed="load"
         />
         <section class="d-flex flex-wrap gap-2 mt-3">
-          <RouterLink :to="{ name: 'lesson-tests', params: { id: lesson.id } }" class="btn btn-outline-secondary">
+          <RouterLink :to="testsTo" class="btn btn-outline-secondary">
             🧪 Тесты<template v-if="lesson.tests > 0">: {{ lesson.tests }}</template>
           </RouterLink>
-          <RouterLink :to="{ name: 'tests', query: { lesson: lesson.id } }" class="btn btn-outline-secondary">Назначить тест</RouterLink>
+          <RouterLink v-if="session.isTutor" :to="{ name: 'tests', query: { lesson: lesson.id } }" class="btn btn-outline-secondary">Назначить тест</RouterLink>
         </section>
       </template>
       <!-- Работы сохраняются и у отменённого урока -->
       <FilesBlock
-        v-if="!telegram"
+        v-if="!telegram || session.isParent"
         :lesson-id="lesson.id"
         source="works"
         mode="view"
@@ -198,7 +224,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       />
       <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       <nav class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink v-if="lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">
+        <RouterLink v-if="session.isTutor && lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">
           👥 Состав
         </RouterLink>
       </nav>
