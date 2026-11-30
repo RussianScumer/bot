@@ -537,7 +537,9 @@ async fn check_files(
 }
 
 /// Сдача теста: проверка обязательных вопросов, автопроверка выбора, запись.
+/// Родители ученика получают сообщение о сдаче.
 pub async fn submit(
+    bot: &Bot,
     config: &Config,
     db: &Db,
     student: &Student,
@@ -574,10 +576,14 @@ pub async fn submit(
             now_utc(config),
         )
         .await?;
+    // Родителям — сообщение о сдаче; недошедшее только логируется.
+    let notice = format!("🧪 {} сдал тест «{}»", student.name, test.title);
+    notify::send_all(bot, &db.parents_of_student(student.id).await?, &notice).await;
     Ok(Ok(submission))
 }
 
-/// Проверка репетитора: оценка и комментарий последней сдачи, уведомление ученику.
+/// Проверка репетитора: оценка и комментарий последней сдачи, уведомление ученику
+/// и родителям ученика.
 pub async fn review(
     bot: &Bot,
     config: &Config,
@@ -623,6 +629,17 @@ pub async fn review(
             notify::send(bot, student.user_id, text).await;
         }
     }
+    // Родителям — оценка и комментарий с именем ученика, без кнопки.
+    let mut parent_text = format!("🧪 {} — тест «{title}» проверен: {grade}", student.name);
+    if let Some(comment) = comment {
+        parent_text.push_str(&format!("\nКомментарий: {comment}"));
+    }
+    notify::send_all(
+        bot,
+        &db.parents_of_student(assignment.student_id).await?,
+        &parent_text,
+    )
+    .await;
     Ok(Ok(reviewed))
 }
 
@@ -1068,18 +1085,18 @@ mod tests {
 
         // Чужое назначение как несуществующее.
         assert_eq!(
-            submit(&config, &db, &petr, id, data()).await.unwrap().err(),
+            submit(&bot(), &config, &db, &petr, id, data()).await.unwrap().err(),
             Some(Refusal::NotFound("Тест не найден"))
         );
         // Обязательные вопросы проверяются.
         assert!(
-            submit(&config, &db, &ivan, id, json!({"q1": "a"}))
+            submit(&bot(), &config, &db, &ivan, id, json!({"q1": "a"}))
                 .await
                 .unwrap()
                 .is_err()
         );
         // Верная сдача: автопроверка 2 из 2.
-        let submission = submit(&config, &db, &ivan, id, data())
+        let submission = submit(&bot(), &config, &db, &ivan, id, data())
             .await
             .unwrap()
             .ok()
@@ -1089,7 +1106,7 @@ mod tests {
         assert_eq!(submission.status, SubmissionStatus::Submitted);
         // Одна попытка: повторная сдача запрещена.
         assert_eq!(
-            submit(&config, &db, &ivan, id, data()).await.unwrap().err(),
+            submit(&bot(), &config, &db, &ivan, id, data()).await.unwrap().err(),
             Some(Refusal::Locked("Тест уже сдан"))
         );
 
@@ -1111,9 +1128,9 @@ mod tests {
             .await
             .unwrap();
         let rid = assigned[0].id;
-        submit(&config, &db, &ivan, rid, data()).await.unwrap().ok().unwrap();
+        submit(&bot(), &config, &db, &ivan, rid, data()).await.unwrap().ok().unwrap();
         let wrong = json!({"q1": "b", "q2": ["a"], "q3": "Другое решение"});
-        let second = submit(&config, &db, &ivan, rid, wrong)
+        let second = submit(&bot(), &config, &db, &ivan, rid, wrong)
             .await
             .unwrap()
             .ok()
@@ -1127,7 +1144,7 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(
-            submit(&config, &db, &ivan, rid, data()).await.unwrap().err(),
+            submit(&bot(), &config, &db, &ivan, rid, data()).await.unwrap().err(),
             Some(Refusal::Locked("Тест уже проверен"))
         );
         let _ = std::fs::remove_file(&path);
@@ -1154,7 +1171,7 @@ mod tests {
             review(&bot, &config, &db, id, "5", None).await.unwrap().err(),
             Some(Refusal::NotFound("Ученик ещё не сдал тест"))
         );
-        submit(&config, &db, &ivan, id, data()).await.unwrap().ok().unwrap();
+        submit(&bot, &config, &db, &ivan, id, data()).await.unwrap().ok().unwrap();
         assert!(review(&bot, &config, &db, id, "  ", None).await.unwrap().is_err());
         let reviewed = review(&bot, &config, &db, id, "5", Some("Отлично"))
             .await
@@ -1252,13 +1269,13 @@ mod tests {
             "q1": "a", "q2": ["a", "c"], "q3": "x",
             "q3_file": [{"content": format!("/api/uploads/{}", foreign.id), "name": "b.pdf"}]
         });
-        assert!(submit(&config, &db, &ivan, id, stolen).await.unwrap().is_err());
+        assert!(submit(&bot(), &config, &db, &ivan, id, stolen).await.unwrap().is_err());
         // Своя загрузка принимается.
         let own = json!({
             "q1": "a", "q2": ["a", "c"], "q3": "x",
             "q3_file": [{"content": format!("/api/uploads/{}", saved.id), "name": "ответ.pdf"}]
         });
-        submit(&config, &db, &ivan, id, own).await.unwrap().ok().unwrap();
+        submit(&bot(), &config, &db, &ivan, id, own).await.unwrap().ok().unwrap();
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&config.uploads_dir);
     }

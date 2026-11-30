@@ -458,7 +458,8 @@ pub async fn submit(
     ApiJson(body): ApiJson<SubmitBody>,
 ) -> Result<Json<SubmissionDto>, ApiError> {
     let submission =
-        service::tests::submit(&state.config, &state.db, &student, id, body.answers).await??;
+        service::tests::submit(&state.bot, &state.config, &state.db, &student, id, body.answers)
+            .await??;
     Ok(Json(SubmissionDto::new(&state.config, &submission)?))
 }
 
@@ -635,7 +636,9 @@ mod tests {
         },
     };
     use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse;
     use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
 
     /// Тест из трёх вопросов: одиночный, множественный, текст с файлом.
     fn survey() -> Value {
@@ -675,6 +678,46 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         body["id"].as_i64().unwrap()
+    }
+
+    /// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
+    /// остальное — ошибка. Образцы: testing::telegram_stub и callback_stub в bot/flow.rs.
+    async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_ascii_lowercase();
+                if path.ends_with("/sendmessage") {
+                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    log.lock().unwrap().push(value);
+                    axum::Json(json!({"ok": true, "result": {
+                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
+                    }}))
+                    .into_response()
+                } else {
+                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+                        .into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url::Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
+    fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["chat_id"].as_i64().unwrap(),
+                    v["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
     }
 
     /// Опрос с пояснениями у трёх вопросов; у файла пояснения нет.
@@ -1739,6 +1782,122 @@ mod tests {
         assert_eq!(
             testing::call(router, Method::GET, &uri, Some(55), None).await,
             (StatusCode::FORBIDDEN, json!({"error": STRANGER}))
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_and_review_notify_parents() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app = testing::app_with_api("tests-parent-notify", send_stub(log.clone()).await).await;
+        let (state, router) = (&app.state, &app.router);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let web = state
+            .db
+            .create_web_parent("Павел", "+7 999 111-22-33")
+            .await
+            .unwrap()
+            .unwrap();
+        state.db.link_child(web.parent.id, ivan.id).await.unwrap();
+        // «Чужой» родитель: ничего получить не должна.
+        let nina = parent(&state.db, 57, "Нина").await;
+        state.db.link_child(nina.id, petr.id).await.unwrap();
+
+        let tid = create_test(&app).await;
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let aid = body["assignment_ids"][0].as_i64().unwrap();
+        // Назначение шлёт сообщение ученику: журнал очищаем.
+        log.lock().unwrap().clear();
+
+        // Сдача: уведомление только родителю (репетитору и Нине не уходит).
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{aid}/submit"),
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            sent(&log),
+            vec![(55, "🧪 Иван сдал тест «Контрольная»".to_string())]
+        );
+
+        // Проверка с комментарием: сначала ученику (с кнопкой), затем родителю.
+        log.lock().unwrap().clear();
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{aid}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "5", "comment": "Отлично"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            sent(&log),
+            vec![
+                (42, "🧪 Тест «Контрольная» проверен: 5\nКомментарий: Отлично".to_string()),
+                (55, "🧪 Иван — тест «Контрольная» проверен: 5\nКомментарий: Отлично".to_string()),
+            ]
+        );
+        let entries = log.lock().unwrap().clone();
+        let to_student = entries
+            .iter()
+            .find(|v| v["chat_id"].as_i64() == Some(42))
+            .unwrap();
+        assert!(to_student.get("reply_markup").is_some());
+        let to_parent = entries
+            .iter()
+            .find(|v| v["chat_id"].as_i64() == Some(55))
+            .unwrap();
+        assert!(to_parent.get("reply_markup").is_none());
+
+        // Без комментария: строки «Комментарий» нет ни у кого.
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let bid = body["assignment_ids"][0].as_i64().unwrap();
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{bid}/submit"),
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        log.lock().unwrap().clear();
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{bid}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "4"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            sent(&log),
+            vec![
+                (42, "🧪 Тест «Контрольная» проверен: 4".to_string()),
+                (55, "🧪 Иван — тест «Контрольная» проверен: 4".to_string()),
+            ]
         );
     }
 }

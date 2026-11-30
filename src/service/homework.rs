@@ -376,7 +376,8 @@ pub async fn add_work_text(
 }
 
 /// Конец сдачи: стирает черновик; если работы у ученика есть — уведомляет репетитора
-/// одним сообщением с кнопкой карточки урока.
+/// одним сообщением с кнопкой карточки урока, а родителей ученика — тем же текстом
+/// с emoji, без кнопки.
 pub async fn finish_submission(
     bot: &Bot,
     config: &Config,
@@ -420,7 +421,10 @@ pub async fn finish_submission(
         "Открыть урок",
         Action::OpenLesson { lesson_id }.to_string(),
     )]]);
+    // Родителям — тот же текст с emoji, без кнопки; недошедшее только логируется.
+    let parent_text = format!("📝 {text}");
     let delivered = notify::send_with(bot, config.id, text, keyboard).await;
+    notify::send_all(bot, &db.parents_of_student(student.id).await?, &parent_text).await;
     Ok(Ok(Reply {
         message: "Работы отправлены репетитору",
         delivered,
@@ -513,8 +517,8 @@ pub async fn send_works(
 }
 
 /// Комментарий репетитора к сданной работе: обрезка, пустое или None стирает.
-/// Параметры bot и config зарезервированы для среза 5 (уведомление родителям),
-/// пока не используются.
+/// Непустой комментарий уведомляет родителей ученика, снятие — нет. Параметр
+/// config не используется: текст про работу, без момента урока.
 pub async fn set_work_comment(
     bot: &Bot,
     config: &Config,
@@ -522,10 +526,18 @@ pub async fn set_work_comment(
     work_id: i64,
     comment: Option<&str>,
 ) -> Result<Result<(), Refusal>> {
-    let _ = (bot, config);
+    let _ = config;
     let comment = comment.map(str::trim).filter(|c| !c.is_empty());
     if !db.set_work_comment(work_id, comment).await? {
         return Ok(Err(Refusal::NotFound("Работа не найдена")));
+    }
+    // Непустой комментарий уведомляет родителей; снятие — нет.
+    if let Some(comment) = comment
+        && let Some(student_id) = db.work_student(work_id).await?
+        && let Some(student) = db.student_by_id(student_id).await?
+    {
+        let notice = format!("💬 {}: комментарий к работе\n{comment}", student.name);
+        notify::send_all(bot, &db.parents_of_student(student_id).await?, &notice).await;
     }
     Ok(Ok(()))
 }
@@ -538,7 +550,12 @@ mod tests {
     use crate::schedule::Interval;
     use crate::service::lessons::cancel;
     use crate::service::{booking, now_utc};
+    use crate::web::testing;
+    use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse;
     use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
@@ -616,6 +633,46 @@ mod tests {
         .unwrap()
         .lessons[0]
             .id
+    }
+
+    /// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
+    /// остальное — ошибка. Образцы: testing::telegram_stub и callback_stub в bot/flow.rs.
+    async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_ascii_lowercase();
+                if path.ends_with("/sendmessage") {
+                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    log.lock().unwrap().push(value);
+                    axum::Json(json!({"ok": true, "result": {
+                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
+                    }}))
+                    .into_response()
+                } else {
+                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+                        .into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url::Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
+    fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["chat_id"].as_i64().unwrap(),
+                    v["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
     }
 
     #[tokio::test]
@@ -1011,5 +1068,163 @@ mod tests {
             Refusal::NotFound("Работа не найдена")
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn submission_notifies_parents() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app = testing::app_with_api("submission-notify", send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let web = state
+            .db
+            .create_web_parent("Павел", "+7 999 111-22-33")
+            .await
+            .unwrap()
+            .unwrap();
+        state.db.link_child(web.parent.id, ivan.id).await.unwrap();
+        let id = lesson_of(&state.db, &ivan, tomorrow(11)).await;
+        let moment =
+            text::moment(config.local(state.db.lesson(id).await.unwrap().unwrap().starts_at));
+        state
+            .db
+            .add_work(
+                id,
+                ivan.id,
+                MaterialKind::Text,
+                None,
+                Some("Решение"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+
+        // Сдача: сначала репетитору (с кнопкой), затем родителю тот же текст с emoji.
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/lessons/{id}/homework/finish"),
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"message": "Работы отправлены репетитору"}));
+        assert_eq!(
+            sent(&log),
+            vec![
+                (testing::TUTOR_ID, format!("Иван сдал ДЗ к уроку {moment}")),
+                (55, format!("📝 Иван сдал ДЗ к уроку {moment}")),
+            ]
+        );
+        // У родительского сообщения нет кнопки.
+        let entries = log.lock().unwrap().clone();
+        let parent = entries
+            .iter()
+            .find(|v| v["chat_id"].as_i64() == Some(55))
+            .unwrap();
+        assert!(parent.get("reply_markup").is_none());
+
+        // Урок без работ: ответ прежний, уведомлений нет.
+        log.lock().unwrap().clear();
+        let empty = lesson_of(&state.db, &ivan, tomorrow(13)).await;
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/lessons/{empty}/homework/finish"),
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"message": "Вы ничего не прикрепили"}));
+        assert!(sent(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn work_comment_notifies_parents() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app = testing::app_with_api("work-comment-notify", send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let web = state
+            .db
+            .create_web_parent("Павел", "+7 999 111-22-33")
+            .await
+            .unwrap()
+            .unwrap();
+        state.db.link_child(web.parent.id, ivan.id).await.unwrap();
+        let id = lesson_of(&state.db, &ivan, tomorrow(11)).await;
+        state
+            .db
+            .add_work(
+                id,
+                ivan.id,
+                MaterialKind::Text,
+                None,
+                Some("Решение"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let wid = state.db.works(id).await.unwrap()[0].id;
+        let uri = format!("/api/works/{wid}/comment");
+
+        // Непустой комментарий: сообщение только Telegram-родителю, текст после обрезки.
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"comment": "  Молодец  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            sent(&log),
+            vec![(55, "💬 Иван: комментарий к работе\nМолодец".to_string())]
+        );
+
+        // Стирание пустым и null: без уведомлений.
+        log.lock().unwrap().clear();
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"comment": "   "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(sent(&log).is_empty());
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"comment": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(sent(&log).is_empty());
+
+        // Замена текста: снова уведомление.
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"comment": "Хорошо"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            sent(&log),
+            vec![(55, "💬 Иван: комментарий к работе\nХорошо".to_string())]
+        );
     }
 }

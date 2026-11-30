@@ -99,8 +99,9 @@ pub async fn cancel(
 }
 
 /// Отметка репетитора о посещении: ставит, меняет или снимает (`None`) у прошедшего
-/// активного урока. Единая точка для бот-кнопки и web-роута; уведомление родителю
-/// добавится в срезе 5.
+/// активного урока. Единая точка для бот-кнопки и web-роута. Впервые отмеченный
+/// пропуск уведомляет родителей ученика; у группового урока — родителей всех
+/// активных участников.
 pub async fn set_attendance(
     bot: &Bot,
     config: &Config,
@@ -108,8 +109,6 @@ pub async fn set_attendance(
     lesson_id: i64,
     mark: Option<Attendance>,
 ) -> Result<Result<(), Refusal>> {
-    // Параметр нужен срезу 5 (уведомление родителю); пока не используется.
-    let _ = bot;
     let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok(Err(Refusal::NotFound("Урок не найден")));
     };
@@ -123,7 +122,51 @@ pub async fn set_attendance(
         // Урок успели отменить между проверкой и запросом.
         return Ok(Err(Refusal::Locked("Урок отменён")));
     }
+    // Родителям — только впервые отмеченный пропуск: повторный absent не уведомляет.
+    if mark == Some(Attendance::Absent) && lesson.attendance != Some(Attendance::Absent) {
+        absence_notice(bot, config, db, &lesson).await?;
+    }
     Ok(Ok(()))
+}
+
+/// Сообщение родителям о пропуске. У группового урока получатели — родители всех
+/// активных участников (каждый родитель один раз), текст про урок, не про ребёнка.
+/// Недошедшее только логируется.
+async fn absence_notice(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    lesson: &LessonDetails,
+) -> Result<()> {
+    let moment = text::moment(config.local(lesson.starts_at));
+    let (recipients, text) = if let Some(group_id) = lesson.group_id {
+        let mut recipients: Vec<i64> = Vec::new();
+        for id in db.group_member_ids(group_id).await? {
+            if db.student_by_id(id).await?.is_some_and(|s| s.active) {
+                for user_id in db.parents_of_student(id).await? {
+                    if !recipients.contains(&user_id) {
+                        recipients.push(user_id);
+                    }
+                }
+            }
+        }
+        (
+            recipients,
+            format!("❌ Отмечен пропуск урока {}: {moment}", lesson.title),
+        )
+    } else if let Some(student_id) = lesson.student_id {
+        let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
+            return Ok(());
+        };
+        (
+            db.parents_of_student(student_id).await?,
+            format!("❌ {} пропустил урок: {moment}", student.name),
+        )
+    } else {
+        return Ok(());
+    };
+    notify::send_all(bot, &recipients, &text).await;
+    Ok(())
 }
 
 /// «Не смогу прийти» от ученика: репетитор получает сообщение с кнопкой карточки
@@ -363,7 +406,12 @@ mod tests {
     use crate::models::{MaterialKind, User, Who};
     use crate::schedule::Interval;
     use crate::service::booking;
+    use crate::web::testing;
+    use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse;
     use chrono::NaiveTime;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path =
@@ -452,6 +500,46 @@ mod tests {
             panic!("свободное время должно записаться");
         };
         lessons[0].id
+    }
+
+    /// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
+    /// остальное — ошибка. Образцы: testing::telegram_stub и callback_stub в bot/flow.rs.
+    async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_ascii_lowercase();
+                if path.ends_with("/sendmessage") {
+                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    log.lock().unwrap().push(value);
+                    axum::Json(json!({"ok": true, "result": {
+                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
+                    }}))
+                    .into_response()
+                } else {
+                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+                        .into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url::Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
+    fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["chat_id"].as_i64().unwrap(),
+                    v["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
     }
 
     #[tokio::test]
@@ -744,5 +832,138 @@ mod tests {
                 .is_none()
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn attendance_notifies_parents() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app = testing::app_with_api("attendance-notify", send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let web = state
+            .db
+            .create_web_parent("Павел", "+7 999 111-22-33")
+            .await
+            .unwrap()
+            .unwrap();
+        state.db.link_child(web.parent.id, ivan.id).await.unwrap();
+        let id = past_lesson(&state.db, Who::Student(ivan.id), 1).await;
+        let moment =
+            text::moment(config.local(state.db.lesson(id).await.unwrap().unwrap().starts_at));
+        let uri = format!("/api/lessons/{id}/attendance");
+        let notice = format!("❌ Иван пропустил урок: {moment}");
+
+        // Первый пропуск: сообщение только Telegram-родителю (web-родитель пропущен,
+        // ученику и репетитору не ушло).
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"attendance": "absent"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(sent(&log), vec![(55, notice.clone())]);
+
+        // Отметка «был»: без уведомления.
+        log.lock().unwrap().clear();
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"attendance": "attended"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(sent(&log).is_empty());
+
+        // Смена attended → absent: снова уведомление.
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"attendance": "absent"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(sent(&log), vec![(55, notice.clone())]);
+
+        // Повторный absent и снятие отметки: тишина.
+        log.lock().unwrap().clear();
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"attendance": "absent"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(sent(&log).is_empty());
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"attendance": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(sent(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_absence_notifies_all_parents() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app =
+            testing::app_with_api("group-absence-notify", send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let petr = testing::student(&state.db, 43, "Пётр").await;
+        let sidor = testing::student(&state.db, 44, "Сидор").await;
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        let maria = testing::parent(&state.db, 56, "Мария").await;
+        let pavel = testing::parent(&state.db, 57, "Павел").await;
+        // Ольга — родитель двоих детей в группе: должна получить одно сообщение.
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.link_child(olga.id, petr.id).await.unwrap();
+        state.db.link_child(maria.id, petr.id).await.unwrap();
+        state.db.link_child(pavel.id, sidor.id).await.unwrap();
+        // Сидор неактивен: его родитель уведомления не получает.
+        state.db.deactivate_student(sidor.user_id).await.unwrap();
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        state.db.toggle_member(group.id, sidor.id).await.unwrap();
+        let id = past_lesson(&state.db, Who::Group(group.id), 3).await;
+        let moment =
+            text::moment(config.local(state.db.lesson(id).await.unwrap().unwrap().starts_at));
+
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/lessons/{id}/attendance"),
+            Some(testing::TUTOR_ID),
+            Some(json!({"attendance": "absent"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let messages = sent(&log);
+        assert_eq!(messages.len(), 2);
+        let mut ids: Vec<i64> = messages.iter().map(|(id, _)| *id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![55, 56]);
+        // Текст про урок, без имён детей; каждому родителю — один раз.
+        let notice = format!("❌ Отмечен пропуск урока 👥 Python: {moment}");
+        for (_, message) in &messages {
+            assert_eq!(message, &notice);
+            assert!(!message.contains("Иван"));
+            assert!(!message.contains("Пётр"));
+        }
     }
 }

@@ -456,8 +456,8 @@ pub async fn set_child(
 }
 
 /// Новая заметка репетитора об ученике в ленте. Ученик должен быть активен,
-/// текст — непустым после обрезки. Параметр bot зарезервирован для среза 5
-/// (уведомление родителям), пока не используется.
+/// текст — непустым после обрезки. Родители ученика получают сообщение о новом
+/// комментарии.
 pub async fn add_comment(
     bot: &Bot,
     config: &Config,
@@ -465,15 +465,17 @@ pub async fn add_comment(
     student_id: i64,
     text: &str,
 ) -> Result<Result<StudentComment, Refusal>> {
-    let _ = bot;
-    let Some(_student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
+    let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
         return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
     };
     let text = text.trim();
     if text.is_empty() {
         return Ok(Err(Refusal::Invalid(NO_COMMENT_TEXT.to_string())));
     }
-    Ok(Ok(db.add_student_comment(student_id, text, now_utc(config)).await?))
+    let comment = db.add_student_comment(student_id, text, now_utc(config)).await?;
+    let notice = format!("💬 {}: новый комментарий репетитора\n{}", student.name, comment.text);
+    notify::send_all(bot, &db.parents_of_student(student_id).await?, &notice).await;
+    Ok(Ok(comment))
 }
 
 /// Сохраняет или (при `None`) убирает ссылку на трансляцию. Возвращает сохранённую ссылку.
@@ -522,7 +524,11 @@ fn upcoming_summary(lessons: &[(Option<i64>, NaiveDateTime)]) -> String {
 mod tests {
     use super::*;
     use crate::web::testing;
+    use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse;
     use chrono::NaiveTime;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path =
@@ -571,6 +577,46 @@ mod tests {
 
     fn dt(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    /// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
+    /// остальное — ошибка. Образцы: testing::telegram_stub и callback_stub в bot/flow.rs.
+    async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_ascii_lowercase();
+                if path.ends_with("/sendmessage") {
+                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    log.lock().unwrap().push(value);
+                    axum::Json(json!({"ok": true, "result": {
+                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
+                    }}))
+                    .into_response()
+                } else {
+                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+                        .into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url::Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
+    fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["chat_id"].as_i64().unwrap(),
+                    v["text"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -1130,5 +1176,64 @@ mod tests {
             Refusal::NotFound(STUDENT_GONE)
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn comment_notifies_parents() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app = testing::app_with_api("comment-notify", send_stub(log.clone()).await).await;
+        let state = &app.state;
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let web = state
+            .db
+            .create_web_parent("Павел", "+7 999 111-22-33")
+            .await
+            .unwrap()
+            .unwrap();
+        state.db.link_child(web.parent.id, ivan.id).await.unwrap();
+        let uri = format!("/api/students/{}/comments", ivan.id);
+
+        // Новый комментарий: сообщение только Telegram-родителю, текст после обрезки.
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"text": "  Хорошо работает  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            sent(&log),
+            vec![(55, "💬 Иван: новый комментарий репетитора\nХорошо работает".to_string())]
+        );
+
+        // Удаление комментария: без уведомления.
+        log.lock().unwrap().clear();
+        let cid = body["id"].as_i64().unwrap();
+        let (status, _) = testing::call(
+            &app.router,
+            Method::DELETE,
+            &format!("/api/comments/{cid}"),
+            Some(testing::TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(sent(&log).is_empty());
+
+        // Пустой текст: отказ, без уведомления.
+        let (status, _) = testing::call(
+            &app.router,
+            Method::POST,
+            &uri,
+            Some(testing::TUTOR_ID),
+            Some(json!({"text": "   "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(sent(&log).is_empty());
     }
 }
