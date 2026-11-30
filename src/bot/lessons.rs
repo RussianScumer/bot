@@ -11,7 +11,7 @@ use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{LessonDetails, LessonStatus, Student};
+use crate::models::{Attendance, LessonDetails, LessonStatus, Student};
 use crate::schedule::week_start;
 use crate::service::{self, Refusal, locked, now_utc};
 use crate::text;
@@ -176,6 +176,12 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     if works > 0 {
         lines.push(format!("📥 Работы: {works}"));
     }
+    if let Some(mark) = lesson.attendance {
+        lines.push(match mark {
+            Attendance::Attended => "✅ Был".to_string(),
+            Attendance::Absent => "❌ Пропустил".to_string(),
+        });
+    }
 
     let mut rows = Vec::new();
     let lesson_id = lesson.id;
@@ -197,6 +203,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
                     "Показать работы",
                     Action::ShowWorks { lesson_id },
                 )]);
+            }
+            // Отметка посещаемости — только у прошедшего активного урока.
+            if lesson.status == LessonStatus::Active && lesson.ends_at <= now_utc(config) {
+                rows.push(attendance_buttons(lesson_id, lesson.attendance));
             }
         }
         None => {
@@ -304,6 +314,23 @@ pub async fn cancel(
     )
 }
 
+/// Отметка посещаемости от репетитора: сервис перепроверяет урок, карточка перерисовывается.
+pub async fn set_attendance(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    mark: Option<Attendance>,
+) -> Result<Screen> {
+    Ok(
+        match service::lessons::set_attendance(bot, config, db, lesson_id, mark).await? {
+            Ok(()) => lesson_screen(config, db, lesson_id).await?,
+            Err(Refusal::NotFound(_)) => lesson_gone(),
+            Err(refusal) => back_to_lesson(&refusal.text(), lesson_id),
+        },
+    )
+}
+
 /// Будущие уроки ученика, под каждым кнопка «не смогу прийти», а если к уроку
 /// есть материалы или ДЗ, то и кнопки их просмотра.
 pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Screen> {
@@ -386,6 +413,29 @@ pub async fn cant_come(
 pub(super) fn to_week(config: &Config, lesson: &LessonDetails) -> InlineKeyboardButton {
     let monday = week_start(config.local(lesson.starts_at).date());
     button("« К неделе", Action::Week { monday })
+}
+
+/// Ряд отметок посещаемости: без отметки — «был»/«пропустил», с отметкой —
+/// противоположная и «снять».
+fn attendance_buttons(lesson_id: i64, mark: Option<Attendance>) -> Vec<InlineKeyboardButton> {
+    let set = |m: Option<Attendance>| {
+        button(
+            match m {
+                Some(Attendance::Attended) => "✅ Был",
+                Some(Attendance::Absent) => "❌ Пропустил",
+                None => "✖ Снять",
+            },
+            Action::SetAttendance { lesson_id, mark: m },
+        )
+    };
+    match mark {
+        None => vec![
+            set(Some(Attendance::Attended)),
+            set(Some(Attendance::Absent)),
+        ],
+        Some(Attendance::Attended) => vec![set(Some(Attendance::Absent)), set(None)],
+        Some(Attendance::Absent) => vec![set(Some(Attendance::Attended)), set(None)],
+    }
 }
 
 pub(super) fn back_to_lesson(text: &str, lesson_id: i64) -> Screen {
@@ -485,6 +535,22 @@ mod tests {
         .unwrap()
         .lessons[0]
             .id
+    }
+
+    /// Прошедший урок ученика: кончился час назад.
+    async fn past_lesson(db: &Db, student: &Student) -> i64 {
+        let start = now_utc(&config()) - TimeDelta::hours(2);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(student.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        lessons[0].id
     }
 
     /// Кнопки по рядам как пары (текст, callback data).
@@ -596,6 +662,99 @@ mod tests {
         let buttons = rows(screen.keyboard.inline_keyboard);
         assert!(!buttons.iter().flatten().any(|(text, _)| text == "📝 ДЗ"));
         assert!(buttons.contains(&vec![("Показать работы".to_string(), format!("hr:{id}"))]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_card_attendance_buttons() {
+        let (db, path) = open("attendance-card").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+
+        // Без отметки: обе кнопки, строки отметки в тексте нет.
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(!screen.text.contains("✅ Был"));
+        assert!(!screen.text.contains("❌ Пропустил"));
+        assert!(rows(screen.keyboard.inline_keyboard).contains(&vec![
+            ("✅ Был".to_string(), format!("at:{id}:attended")),
+            ("❌ Пропустил".to_string(), format!("at:{id}:absent")),
+        ]));
+
+        // Отметка «был»: противоположная + снять, строка в тексте.
+        db.set_attendance(id, Some(Attendance::Attended))
+            .await
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("✅ Был"));
+        assert!(rows(screen.keyboard.inline_keyboard).contains(&vec![
+            ("❌ Пропустил".to_string(), format!("at:{id}:absent")),
+            ("✖ Снять".to_string(), format!("at:{id}:")),
+        ]));
+
+        // Отметка «пропустил».
+        db.set_attendance(id, Some(Attendance::Absent))
+            .await
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("❌ Пропустил"));
+        assert!(rows(screen.keyboard.inline_keyboard).contains(&vec![
+            ("✅ Был".to_string(), format!("at:{id}:attended")),
+            ("✖ Снять".to_string(), format!("at:{id}:")),
+        ]));
+
+        // Снятие: снова обе кнопки.
+        db.set_attendance(id, None).await.unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(rows(screen.keyboard.inline_keyboard).contains(&vec![
+            ("✅ Был".to_string(), format!("at:{id}:attended")),
+            ("❌ Пропустил".to_string(), format!("at:{id}:absent")),
+        ]));
+
+        // Будущий урок: кнопок отметки нет.
+        let future = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let screen = lesson_screen(&config, &db, future).await.unwrap();
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(_, data)| data.starts_with("at:"))
+        );
+
+        // Идущий сейчас урок: кнопок отметки нет.
+        let start = now_utc(&config) - TimeDelta::minutes(30);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let ongoing = lessons[0].id;
+        let screen = lesson_screen(&config, &db, ongoing).await.unwrap();
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(_, data)| data.starts_with("at:"))
+        );
+
+        // Отменённый урок: кнопок отметки нет.
+        service::lessons::cancel(&bot(), &config, &db, future, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = lesson_screen(&config, &db, future).await.unwrap();
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(_, data)| data.starts_with("at:"))
+        );
         let _ = std::fs::remove_file(&path);
     }
 

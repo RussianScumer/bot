@@ -5,7 +5,7 @@ use super::{Refusal, locked, now_utc, save_upload};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{DraftKind, LessonDetails, MaterialKind, Student};
+use crate::models::{Attendance, DraftKind, LessonDetails, LessonStatus, MaterialKind, Student};
 use crate::{notify, storage, text};
 use anyhow::Result;
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
@@ -96,6 +96,34 @@ pub async fn cancel(
         summary,
         delivered,
     }))
+}
+
+/// Отметка репетитора о посещении: ставит, меняет или снимает (`None`) у прошедшего
+/// активного урока. Единая точка для бот-кнопки и web-роута; уведомление родителю
+/// добавится в срезе 5.
+pub async fn set_attendance(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    mark: Option<Attendance>,
+) -> Result<Result<(), Refusal>> {
+    // Параметр нужен срезу 5 (уведомление родителю); пока не используется.
+    let _ = bot;
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if lesson.status == LessonStatus::Cancelled {
+        return Ok(Err(Refusal::Locked("Урок отменён")));
+    }
+    if lesson.ends_at > now_utc(config) {
+        return Ok(Err(Refusal::Locked("Урок ещё не прошёл")));
+    }
+    if !db.set_attendance(lesson_id, mark).await? {
+        // Урок успели отменить между проверкой и запросом.
+        return Ok(Err(Refusal::Locked("Урок отменён")));
+    }
+    Ok(Ok(()))
 }
 
 /// «Не смогу прийти» от ученика: репетитор получает сообщение с кнопкой карточки
@@ -331,7 +359,9 @@ pub async fn clear_materials(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::Booking;
     use crate::models::{MaterialKind, User, Who};
+    use crate::schedule::Interval;
     use crate::service::booking;
     use chrono::NaiveTime;
 
@@ -409,6 +439,19 @@ mod tests {
         .unwrap()
         .lessons[0]
             .id
+    }
+
+    /// Прошедший урок (кончился `hours_ago` часов назад): отметки ставятся только у таких.
+    async fn past_lesson(db: &Db, who: Who, hours_ago: i64) -> i64 {
+        let start = now_utc(&config()) - TimeDelta::hours(hours_ago + 1);
+        let Booking::Added(lessons) = db
+            .add_lessons(who, &[Interval::new(start, start + TimeDelta::hours(1))])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        lessons[0].id
     }
 
     #[tokio::test]
@@ -581,6 +624,125 @@ mod tests {
             .unwrap();
         let late = start_materials(&config, &db, id).await.unwrap();
         assert_eq!(late.err(), Some(Refusal::Locked("Урок отменён")));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn attendance_set_change_clear() {
+        let (db, path) = open("attendance").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let id = past_lesson(&db, Who::Student(ivan.id), 1).await;
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None);
+        set_attendance(&bot, &config, &db, id, Some(Attendance::Attended))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Attended)
+        );
+        // смена
+        set_attendance(&bot, &config, &db, id, Some(Attendance::Absent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Absent)
+        );
+        // снятие
+        set_attendance(&bot, &config, &db, id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None);
+        // групповой урок тоже отмечается (другое окно, чтобы не пересечься с уроком Ивана)
+        let group = db.upsert_group("Python").await.unwrap();
+        let gid = past_lesson(&db, Who::Group(group.id), 3).await;
+        set_attendance(&bot, &config, &db, gid, Some(Attendance::Absent))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.lesson(gid).await.unwrap().unwrap().attendance,
+            Some(Attendance::Absent)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn attendance_refusals() {
+        let (db, path) = open("attendance-refusals").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let future = lesson_of(&db, &ivan, tomorrow(11)).await;
+        // несуществующий
+        assert_eq!(
+            set_attendance(&bot, &config, &db, future + 100, Some(Attendance::Attended))
+                .await
+                .unwrap()
+                .err(),
+            Some(Refusal::NotFound("Урок не найден"))
+        );
+        // будущий
+        assert_eq!(
+            set_attendance(&bot, &config, &db, future, Some(Attendance::Attended))
+                .await
+                .unwrap()
+                .err(),
+            Some(Refusal::Locked("Урок ещё не прошёл"))
+        );
+        // идущий сейчас: начался, но не кончился
+        let start = now_utc(&config) - TimeDelta::minutes(30);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let ongoing = lessons[0].id;
+        assert_eq!(
+            set_attendance(&bot, &config, &db, ongoing, Some(Attendance::Attended))
+                .await
+                .unwrap()
+                .err(),
+            Some(Refusal::Locked("Урок ещё не прошёл"))
+        );
+        // отменённый
+        cancel(&bot, &config, &db, future, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            set_attendance(&bot, &config, &db, future, Some(Attendance::Attended))
+                .await
+                .unwrap()
+                .err(),
+            Some(Refusal::Locked("Урок отменён"))
+        );
+        // отказы ничего не отметили
+        assert!(
+            db.lesson(future)
+                .await
+                .unwrap()
+                .unwrap()
+                .attendance
+                .is_none()
+        );
+        assert!(
+            db.lesson(ongoing)
+                .await
+                .unwrap()
+                .unwrap()
+                .attendance
+                .is_none()
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

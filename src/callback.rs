@@ -10,7 +10,7 @@
 //! Эти строки присылает клиент, и подделать их несложно. Разобранный `Action` — просьба,
 //! а не приказ: обработчик проверяет, кто нажал, что урок существует и что время свободно.
 
-use crate::models::Who;
+use crate::models::{Attendance, Who};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use std::fmt;
 use std::str::FromStr;
@@ -130,6 +130,11 @@ pub enum Action {
     SubmissionDone { lesson_id: i64 },
     /// Работы: прислать нажавшему (репетитору все, ученику его).
     ShowWorks { lesson_id: i64 },
+    /// Отметка посещаемости у прошедшего урока: `None` снимает отметку.
+    SetAttendance {
+        lesson_id: i64,
+        mark: Option<Attendance>,
+    },
     /// Ссылка на трансляцию: следующее сообщение репетитора станет ссылкой ученика или группы урока.
     StreamLink { lesson_id: i64 },
     /// Ссылка на трансляцию: удалить ссылку ученика или группы урока.
@@ -304,6 +309,14 @@ impl fmt::Display for Action {
                 group_id,
                 student_id,
             } => write!(f, "tg:{group_id}:{student_id}"),
+            Action::SetAttendance { lesson_id, mark } => {
+                let mark = match mark {
+                    Some(Attendance::Attended) => "attended",
+                    Some(Attendance::Absent) => "absent",
+                    None => "",
+                };
+                write!(f, "at:{lesson_id}:{mark}")
+            }
             Action::Abort => write!(f, "x"),
         }
     }
@@ -439,6 +452,15 @@ impl FromStr for Action {
                 group_id: number(group)?,
                 student_id: number(student)?,
             },
+            ["at", id, mark] => Action::SetAttendance {
+                lesson_id: number(id)?,
+                mark: match *mark {
+                    "" => None,
+                    "attended" => Some(Attendance::Attended),
+                    "absent" => Some(Attendance::Absent),
+                    _ => return Err(ParseActionError::BadFlag),
+                },
+            },
             ["x"] => Action::Abort,
             [prefix, ..] if PREFIXES.contains(prefix) => {
                 return Err(ParseActionError::WrongFieldCount);
@@ -450,10 +472,10 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 35] = [
+const PREFIXES: [&str; 36] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "sc", "sw",
     "un", "wk", "nc", "am", "mf", "mz", "mw", "hw", "hf", "hz", "ho", "hb", "hd", "hr", "sl", "sx",
-    "gm", "tg", "x",
+    "gm", "tg", "x", "at",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -620,6 +642,26 @@ mod tests {
             Action::BeginSubmission { lesson_id: 7 },
             Action::SubmissionDone { lesson_id: 7 },
             Action::ShowWorks { lesson_id: 7 },
+            Action::SetAttendance {
+                lesson_id: 7,
+                mark: Some(Attendance::Attended),
+            },
+            Action::SetAttendance {
+                lesson_id: 7,
+                mark: Some(Attendance::Absent),
+            },
+            Action::SetAttendance {
+                lesson_id: 7,
+                mark: None,
+            },
+            Action::SetAttendance {
+                lesson_id: i64::MIN,
+                mark: Some(Attendance::Attended),
+            },
+            Action::SetAttendance {
+                lesson_id: i64::MAX,
+                mark: Some(Attendance::Absent),
+            },
             Action::GroupMembers { group_id: 12 },
             Action::ToggleMember {
                 group_id: 12,
@@ -907,5 +949,58 @@ mod tests {
         assert_eq!(rejected("cl:7:true"), ParseActionError::BadFlag);
         assert_eq!(rejected("ok:42:202611031700:8:"), ParseActionError::BadFlag);
         assert_eq!(rejected("md:7:yes"), ParseActionError::BadFlag);
+    }
+
+    #[test]
+    fn attendance_encoding() {
+        assert_eq!(
+            Action::SetAttendance {
+                lesson_id: 7,
+                mark: Some(Attendance::Attended)
+            }
+            .to_string(),
+            "at:7:attended"
+        );
+        assert_eq!(
+            Action::SetAttendance {
+                lesson_id: 7,
+                mark: Some(Attendance::Absent)
+            }
+            .to_string(),
+            "at:7:absent"
+        );
+        assert_eq!(
+            Action::SetAttendance {
+                lesson_id: 7,
+                mark: None
+            }
+            .to_string(),
+            "at:7:"
+        );
+        assert_eq!(
+            "at:7:".parse::<Action>(),
+            Ok(Action::SetAttendance {
+                lesson_id: 7,
+                mark: None
+            })
+        );
+    }
+
+    #[test]
+    fn attendance_garbage_is_rejected() {
+        for data in ["at", "at:7", "at:7:attended:1"] {
+            assert_eq!(rejected(data), ParseActionError::WrongFieldCount, "{data}");
+        }
+        for data in [
+            "at:x:attended",
+            "at::attended",
+            "at:+7:attended",
+            "at: 7:attended",
+        ] {
+            assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
+        }
+        for data in ["at:7:yes", "at:7:Attended", "at:7:1", "at:7:attended "] {
+            assert_eq!(rejected(data), ParseActionError::BadFlag, "{data}");
+        }
     }
 }

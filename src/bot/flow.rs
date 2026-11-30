@@ -235,6 +235,9 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
             lesson_id,
             whole_series,
         } => lessons::cancel(bot, config, db, lesson_id, whole_series).await,
+        Action::SetAttendance { lesson_id, mark } => {
+            lessons::set_attendance(bot, config, db, lesson_id, mark).await
+        }
         Action::MoveLesson { lesson_id } => reschedule::start_screen(config, db, lesson_id).await,
         Action::MovePickDay {
             lesson_id,
@@ -566,8 +569,16 @@ fn refused(who: Who, start: NaiveDateTime, refusal: Refusal) -> Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Student, User};
-    use teloxide::types::InlineKeyboardButtonKind;
+    use crate::db::Booking;
+    use crate::models::{Attendance, Student, User};
+    use crate::schedule::Interval;
+    use crate::service::now_utc;
+    use crate::web::testing;
+    use axum::response::IntoResponse;
+    use chrono::TimeDelta;
+    use serde_json::{Value, json};
+    use std::sync::Mutex;
+    use teloxide::types::{CallbackQuery, InlineKeyboardButtonKind};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path =
@@ -639,6 +650,190 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Поддельный Bot API: принимает answerCallbackQuery и editMessageText, записывая
+    /// тела запросов в журнал; остальное — ошибка.
+    async fn callback_stub(log: Arc<Mutex<Vec<(String, Value)>>>) -> url::Url {
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+            let log = log.clone();
+            async move {
+                let path = uri.path().to_ascii_lowercase();
+                let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if path.ends_with("/answercallbackquery") {
+                    log.lock().unwrap().push(("answer".to_string(), value));
+                    axum::Json(json!({"ok": true, "result": true})).into_response()
+                } else if path.ends_with("/editmessagetext") {
+                    log.lock().unwrap().push(("edit".to_string(), value));
+                    axum::Json(json!({"ok": true, "result": {
+                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
+                    }}))
+                    .into_response()
+                } else {
+                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
+                        .into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url::Url::parse(&format!("http://{addr}/")).unwrap()
+    }
+
+    /// Нажатие кнопки; `with_message` — редактируемое сообщение у нажатия.
+    fn query(user_id: i64, data: &str, with_message: bool) -> CallbackQuery {
+        let mut value = json!({
+            "id": "q1",
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat_instance": "ci",
+            "data": data,
+        });
+        if with_message {
+            value["message"] = json!({
+                "message_id": 1, "date": 1, "chat": {"id": user_id, "type": "private"},
+            });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// Прошедший урок ученика: кончился час назад.
+    async fn past_lesson(db: &Db, student: &Student) -> i64 {
+        let start = now_utc(&testing::config()) - TimeDelta::hours(2);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(student.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        lessons[0].id
+    }
+
+    /// Кнопки из тела editMessageText как пары (текст, callback data).
+    fn edited_buttons(body: &Value) -> Vec<(String, String)> {
+        body["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row.as_array().unwrap().iter())
+            .map(|b| {
+                (
+                    b["text"].as_str().unwrap().to_string(),
+                    b["callback_data"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn parent_press_gets_hint_and_no_action() {
+        let (db, path) = open("parent-press").await;
+        let config = testing::config();
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        testing::parent(&db, 55, "Ольга").await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        on_callback(
+            bot,
+            query(55, &format!("at:{id}:attended"), false),
+            Arc::new(config),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1); // только подсказка, без правки сообщения
+        assert_eq!(log[0].0, "answer");
+        assert_eq!(log[0].1["text"], PARENT_HINT);
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None); // действий нет
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_and_stranger_press_is_refused() {
+        let (db, path) = open("foreign-press").await;
+        let config = Arc::new(testing::config());
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        for user_id in [2, 777] {
+            // ученик и посторонний
+            on_callback(
+                bot.clone(),
+                query(user_id, &format!("at:{id}:attended"), false),
+                config.clone(),
+                db.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        for (_, body) in log.iter() {
+            assert_eq!(body["text"], "Эта кнопка не для вас");
+        }
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tutor_press_marks_and_redraws_card() {
+        let (db, path) = open("tutor-press").await;
+        let config = Arc::new(testing::config());
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        // «✅ Был»: отметка в базе, карточка перерисована.
+        on_callback(
+            bot.clone(),
+            query(config.id, &format!("at:{id}:attended"), true),
+            config.clone(),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Attended)
+        );
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log[0].0, "answer");
+            assert!(log[0].1.get("text").is_none());
+            let edit = log
+                .iter()
+                .find(|(m, _)| m == "edit")
+                .expect("карточка должна быть перерисована");
+            assert!(edit.1["text"].as_str().unwrap().contains("✅ Был"));
+            let buttons = edited_buttons(&edit.1);
+            assert!(buttons.contains(&("❌ Пропустил".to_string(), format!("at:{id}:absent"))));
+            assert!(buttons.contains(&("✖ Снять".to_string(), format!("at:{id}:"))));
+        }
+
+        // «✖ Снять»: отметка снята, снова обе кнопки.
+        on_callback(
+            bot,
+            query(config.id, &format!("at:{id}:"), true),
+            config,
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None);
+        let log = log.lock().unwrap();
+        let edit = log.iter().rev().find(|(m, _)| m == "edit").unwrap();
+        let buttons = edited_buttons(&edit.1);
+        assert!(buttons.contains(&("✅ Был".to_string(), format!("at:{id}:attended"))));
+        assert!(buttons.contains(&("❌ Пропустил".to_string(), format!("at:{id}:absent"))));
         let _ = std::fs::remove_file(&path);
     }
 }
