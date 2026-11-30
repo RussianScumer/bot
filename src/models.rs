@@ -15,6 +15,8 @@ pub struct Student {
     pub name: String,
     pub note: Option<String>,
     pub active: bool,
+    /// Цена занятия в целых рублях; `None` — не задана.
+    pub price: Option<i64>,
 }
 
 /// Отменённый урок остаётся в базе, но не занимает время.

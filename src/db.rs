@@ -442,7 +442,7 @@ impl Db {
 
     pub async fn active_students(&self) -> Result<Vec<Student>> {
         let students = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active FROM students WHERE active = 1 ORDER BY name",
+            "SELECT id, user_id, name, note, active, price FROM students WHERE active = 1 ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -470,9 +470,20 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Цена занятия в целых рублях; `None` стирает цену.
+    /// Возвращает `false`, если ученика с таким id нет.
+    pub async fn set_student_price(&self, id: i64, price: Option<i64>) -> Result<bool> {
+        let result = sqlx::query("UPDATE students SET price = ? WHERE id = ?")
+            .bind(price)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn student_by_id(&self, id: i64) -> Result<Option<Student>> {
         let student = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active FROM students WHERE id = ?",
+            "SELECT id, user_id, name, note, active, price FROM students WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -483,7 +494,7 @@ impl Db {
     /// Ученик по Telegram id пользователя, активный или нет.
     pub async fn student_by_user_id(&self, user_id: i64) -> Result<Option<Student>> {
         let student = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active FROM students WHERE user_id = ?",
+            "SELECT id, user_id, name, note, active, price FROM students WHERE user_id = ?",
         )
         .bind(user_id)
         .fetch_optional(&self.pool)
@@ -1749,7 +1760,7 @@ where
              SET name = excluded.name,
                  note = COALESCE(excluded.note, students.note),
                  active = 1
-         RETURNING id, user_id, name, note, active",
+         RETURNING id, user_id, name, note, active, price",
     )
     .bind(user_id)
     .bind(name)
@@ -1924,6 +1935,65 @@ mod tests {
         assert_eq!(back.name, "Иван П.");
         assert_eq!(back.note.as_deref(), Some("10 класс"));
         assert_eq!(db.active_students().await.unwrap().len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_price_set_clear_and_check() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-price-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+
+        // Новая цена не задана: и в RETURNING, и при чтении.
+        assert_eq!(ivan.price, None);
+        assert_eq!(db.student_by_id(ivan.id).await.unwrap().unwrap().price, None);
+
+        // Установка и чтение всеми способами.
+        assert!(db.set_student_price(ivan.id, Some(1500)).await.unwrap());
+        assert_eq!(
+            db.student_by_id(ivan.id).await.unwrap().unwrap().price,
+            Some(1500)
+        );
+        assert_eq!(
+            db.student_by_user_id(1).await.unwrap().unwrap().price,
+            Some(1500)
+        );
+        assert_eq!(db.active_students().await.unwrap()[0].price, Some(1500));
+
+        // Ноль допустим, None стирает цену.
+        assert!(db.set_student_price(ivan.id, Some(0)).await.unwrap());
+        assert_eq!(db.student_by_id(ivan.id).await.unwrap().unwrap().price, Some(0));
+        assert!(db.set_student_price(ivan.id, None).await.unwrap());
+        assert_eq!(db.student_by_id(ivan.id).await.unwrap().unwrap().price, None);
+
+        // Несуществующий ученик — false.
+        assert!(!db.set_student_price(999, Some(100)).await.unwrap());
+
+        // CHECK в базе: отрицательная цена не записывается.
+        assert!(
+            sqlx::query("UPDATE students SET price = ? WHERE id = ?")
+                .bind(-1_i64)
+                .bind(ivan.id)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.student_by_id(ivan.id).await.unwrap().unwrap().price, None);
+
+        // Возврат ученика в список сохраняет цену.
+        db.set_student_price(ivan.id, Some(1500)).await.unwrap();
+        assert!(db.deactivate_student(ivan.user_id).await.unwrap());
+        let back = db.add_student(1, "Иван", None).await.unwrap();
+        assert_eq!(back.id, ivan.id);
+        assert_eq!(back.price, Some(1500));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

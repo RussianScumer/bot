@@ -259,6 +259,7 @@ mod tests {
             name: "Иван".to_string(),
             note: None,
             active: true,
+            price: None,
         };
         assert_eq!(
             hint(&Role::Student(student)),
