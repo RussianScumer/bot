@@ -14,7 +14,10 @@ use axum::{
 };
 use chrono::{NaiveDateTime, SubsecRound};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use teloxide::Bot;
 use tower::ServiceExt;
 
@@ -381,4 +384,46 @@ pub async fn telegram_stub() -> url::Url {
     let app = Router::new().fallback(handler);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     url::Url::parse(&format!("http://{addr}/")).unwrap()
+}
+
+/// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
+/// остальное — ошибка. Образцы: telegram_stub выше и callback_stub в bot/flow.rs.
+pub async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
+    let app = Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+        let log = log.clone();
+        async move {
+            let path = uri.path().to_ascii_lowercase();
+            if path.ends_with("/sendmessage") {
+                let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                log.lock().unwrap().push(value);
+                axum::Json(json!({"ok": true, "result": {
+                    "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
+                }}))
+                .into_response()
+            } else {
+                axum::Json(
+                    json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}),
+                )
+                .into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url::Url::parse(&format!("http://{addr}/")).unwrap()
+}
+
+/// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
+pub fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["chat_id"].as_i64().unwrap(),
+                v["text"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
 }

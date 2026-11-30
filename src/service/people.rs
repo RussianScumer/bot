@@ -525,9 +525,8 @@ mod tests {
     use super::*;
     use crate::web::testing;
     use axum::http::{Method, StatusCode};
-    use axum::response::IntoResponse;
     use chrono::NaiveTime;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
@@ -577,46 +576,6 @@ mod tests {
 
     fn dt(s: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
-    }
-
-    /// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
-    /// остальное — ошибка. Образцы: testing::telegram_stub и callback_stub в bot/flow.rs.
-    async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
-        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
-            let log = log.clone();
-            async move {
-                let path = uri.path().to_ascii_lowercase();
-                if path.ends_with("/sendmessage") {
-                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    log.lock().unwrap().push(value);
-                    axum::Json(json!({"ok": true, "result": {
-                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
-                    }}))
-                    .into_response()
-                } else {
-                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
-                        .into_response()
-                }
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url::Url::parse(&format!("http://{addr}/")).unwrap()
-    }
-
-    /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
-    fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
-        log.lock()
-            .unwrap()
-            .iter()
-            .map(|v| {
-                (
-                    v["chat_id"].as_i64().unwrap(),
-                    v["text"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect()
     }
 
     #[test]
@@ -1181,7 +1140,8 @@ mod tests {
     #[tokio::test]
     async fn comment_notifies_parents() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let app = testing::app_with_api("comment-notify", send_stub(log.clone()).await).await;
+        let app =
+            testing::app_with_api("comment-notify", testing::send_stub(log.clone()).await).await;
         let state = &app.state;
         let ivan = testing::student(&state.db, 42, "Иван").await;
         let olga = testing::parent(&state.db, 55, "Ольга").await;
@@ -1206,7 +1166,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(
-            sent(&log),
+            testing::sent(&log),
             vec![(55, "💬 Иван: новый комментарий репетитора\nХорошо работает".to_string())]
         );
 
@@ -1222,7 +1182,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(sent(&log).is_empty());
+        assert!(testing::sent(&log).is_empty());
 
         // Пустой текст: отказ, без уведомления.
         let (status, _) = testing::call(
@@ -1234,6 +1194,6 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(sent(&log).is_empty());
+        assert!(testing::sent(&log).is_empty());
     }
 }

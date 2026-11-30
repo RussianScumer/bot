@@ -408,9 +408,8 @@ mod tests {
     use crate::service::booking;
     use crate::web::testing;
     use axum::http::{Method, StatusCode};
-    use axum::response::IntoResponse;
     use chrono::NaiveTime;
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
@@ -500,46 +499,6 @@ mod tests {
             panic!("свободное время должно записаться");
         };
         lessons[0].id
-    }
-
-    /// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
-    /// остальное — ошибка. Образцы: testing::telegram_stub и callback_stub в bot/flow.rs.
-    async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
-        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
-            let log = log.clone();
-            async move {
-                let path = uri.path().to_ascii_lowercase();
-                if path.ends_with("/sendmessage") {
-                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    log.lock().unwrap().push(value);
-                    axum::Json(json!({"ok": true, "result": {
-                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
-                    }}))
-                    .into_response()
-                } else {
-                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
-                        .into_response()
-                }
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url::Url::parse(&format!("http://{addr}/")).unwrap()
-    }
-
-    /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
-    fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
-        log.lock()
-            .unwrap()
-            .iter()
-            .map(|v| {
-                (
-                    v["chat_id"].as_i64().unwrap(),
-                    v["text"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect()
     }
 
     #[tokio::test]
@@ -837,7 +796,8 @@ mod tests {
     #[tokio::test]
     async fn attendance_notifies_parents() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let app = testing::app_with_api("attendance-notify", send_stub(log.clone()).await).await;
+        let app =
+            testing::app_with_api("attendance-notify", testing::send_stub(log.clone()).await).await;
         let (state, config) = (&app.state, &app.state.config);
         let ivan = testing::student(&state.db, 42, "Иван").await;
         let olga = testing::parent(&state.db, 55, "Ольга").await;
@@ -866,7 +826,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert_eq!(sent(&log), vec![(55, notice.clone())]);
+        assert_eq!(testing::sent(&log), vec![(55, notice.clone())]);
 
         // Отметка «был»: без уведомления.
         log.lock().unwrap().clear();
@@ -879,7 +839,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(sent(&log).is_empty());
+        assert!(testing::sent(&log).is_empty());
 
         // Смена attended → absent: снова уведомление.
         let (status, _) = testing::call(
@@ -891,7 +851,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert_eq!(sent(&log), vec![(55, notice.clone())]);
+        assert_eq!(testing::sent(&log), vec![(55, notice.clone())]);
 
         // Повторный absent и снятие отметки: тишина.
         log.lock().unwrap().clear();
@@ -904,7 +864,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(sent(&log).is_empty());
+        assert!(testing::sent(&log).is_empty());
         let (status, _) = testing::call(
             &app.router,
             Method::POST,
@@ -914,14 +874,17 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        assert!(sent(&log).is_empty());
+        assert!(testing::sent(&log).is_empty());
     }
 
     #[tokio::test]
     async fn group_absence_notifies_all_parents() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let app =
-            testing::app_with_api("group-absence-notify", send_stub(log.clone()).await).await;
+        let app = testing::app_with_api(
+            "group-absence-notify",
+            testing::send_stub(log.clone()).await,
+        )
+        .await;
         let (state, config) = (&app.state, &app.state.config);
         let ivan = testing::student(&state.db, 42, "Иван").await;
         let petr = testing::student(&state.db, 43, "Пётр").await;
@@ -953,7 +916,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
-        let messages = sent(&log);
+        let messages = testing::sent(&log);
         assert_eq!(messages.len(), 2);
         let mut ids: Vec<i64> = messages.iter().map(|(id, _)| *id).collect();
         ids.sort();

@@ -636,7 +636,6 @@ mod tests {
         },
     };
     use axum::http::{Method, StatusCode};
-    use axum::response::IntoResponse;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
 
@@ -678,46 +677,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         body["id"].as_i64().unwrap()
-    }
-
-    /// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
-    /// остальное — ошибка. Образцы: testing::telegram_stub и callback_stub в bot/flow.rs.
-    async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
-        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
-            let log = log.clone();
-            async move {
-                let path = uri.path().to_ascii_lowercase();
-                if path.ends_with("/sendmessage") {
-                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    log.lock().unwrap().push(value);
-                    axum::Json(json!({"ok": true, "result": {
-                        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
-                    }}))
-                    .into_response()
-                } else {
-                    axum::Json(json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}))
-                        .into_response()
-                }
-            }
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url::Url::parse(&format!("http://{addr}/")).unwrap()
-    }
-
-    /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
-    fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
-        log.lock()
-            .unwrap()
-            .iter()
-            .map(|v| {
-                (
-                    v["chat_id"].as_i64().unwrap(),
-                    v["text"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect()
     }
 
     /// Опрос с пояснениями у трёх вопросов; у файла пояснения нет.
@@ -1788,7 +1747,9 @@ mod tests {
     #[tokio::test]
     async fn submit_and_review_notify_parents() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let app = testing::app_with_api("tests-parent-notify", send_stub(log.clone()).await).await;
+        let app =
+            testing::app_with_api("tests-parent-notify", testing::send_stub(log.clone()).await)
+                .await;
         let (state, router) = (&app.state, &app.router);
         let ivan = student(&state.db, 42, "Иван").await;
         let petr = student(&state.db, 43, "Пётр").await;
@@ -1829,7 +1790,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            sent(&log),
+            testing::sent(&log),
             vec![(55, "🧪 Иван сдал тест «Контрольная»".to_string())]
         );
 
@@ -1845,7 +1806,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            sent(&log),
+            testing::sent(&log),
             vec![
                 (42, "🧪 Тест «Контрольная» проверен: 5\nКомментарий: Отлично".to_string()),
                 (55, "🧪 Иван — тест «Контрольная» проверен: 5\nКомментарий: Отлично".to_string()),
@@ -1893,7 +1854,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
-            sent(&log),
+            testing::sent(&log),
             vec![
                 (42, "🧪 Тест «Контрольная» проверен: 4".to_string()),
                 (55, "🧪 Иван — тест «Контрольная» проверен: 4".to_string()),
