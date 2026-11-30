@@ -1,6 +1,6 @@
 // ============================================================================
 // main.scss — единственный источник дизайна мини-приложения (14islands).
-// Секции 1–3 заполнены (slice 1 task 1); секции 4–6 заполняют следующие задачи.
+// Секции 1–5 заполнены (slice 1); секцию 6 заполняет slice 4 task 1.
 // ============================================================================
 
 // ============================================================================
@@ -186,12 +186,364 @@ fieldset:disabled .btn.active {
 }
 
 // ============================================================================
-// 4. Component restyle layer — ПУСТО: заполняет slice 1 task 2 (outline §4–§5)
+// 4. Component restyle layer (outline §4–§5)
 // ============================================================================
 
+// ----------------------------------------------------------------------------
+// 4.1 Трекинг заголовков (§3). Секционные подписи — h2.h6.text-uppercase:
+// классы (0,2,0) бьют элементный селектор, поэтому у подписей +0.06em.
+// ----------------------------------------------------------------------------
+
+h1, h2, h3, h4,
+.h1, .h2, .h3, .h4 {
+  letter-spacing: -0.02em;
+}
+
+.h6.text-uppercase {
+  letter-spacing: 0.06em;
+}
+
+// ----------------------------------------------------------------------------
+// 4.2 Кнопки (§4): финальный вид поверх tg-семантики секции 3. Hover контурных
+// кнопок — оттенок чернил ≤4%, НЕ заливка: залипший на тач-экране hover не
+// делает невыбранный переключатель похожим на выбранный (§6.2). Выбранный
+// (.active / btn-check:checked) — полная заливка btn-bg/btn-text.
+// ----------------------------------------------------------------------------
+
+// Все focus-тени кнопок гасятся одним значением: каждый focus-путь Bootstrap
+// (.btn:focus-visible, .btn-check:focus-visible + .btn, .active:focus-visible,
+// .btn-check:checked:focus-visible + .btn) читает --bs-btn-focus-box-shadow.
+.btn {
+  --bs-btn-focus-box-shadow: none;
+}
+
+// Единственное кольцо фокуса. Специфичность равна штатным правилам Bootstrap
+// ((0,2,0) и (0,3,0)), которые ставят outline: 0; наш блок позже — побеждает.
+// .btn-check:checked:focus-visible + .btn покрывается вторым селектором.
+.btn:focus-visible,
+.btn-check:focus-visible + .btn {
+  outline: 2px solid var(--island-ink);
+  outline-offset: 2px;
+}
+
+// Контурные кнопки: прозрачный фон, текст-чернила, волосяная рамка.
+// Active-переменные наследуются из секции 3 (tg-кнопка); здесь только вид.
+.btn-outline-primary {
+  --bs-btn-color: var(--island-ink);
+  --bs-btn-border-color: var(--island-line);
+  --bs-btn-hover-color: var(--island-ink);
+  --bs-btn-hover-bg: color-mix(in srgb, var(--island-ink) 4%, transparent);
+  --bs-btn-hover-border-color: var(--island-line);
+  --bs-btn-disabled-color: var(--island-soft);
+  --bs-btn-disabled-border-color: var(--island-line);
+}
+
+// secondary/success в секции 3 не тронуты, а скомпилированный hover у них
+// ЗАЛИВАЕТ (mixins/_buttons.scss) — задаём полный набор переменных.
+.btn-outline-secondary,
+.btn-outline-success {
+  --bs-btn-color: var(--island-ink);
+  --bs-btn-border-color: var(--island-line);
+  --bs-btn-hover-color: var(--island-ink);
+  --bs-btn-hover-bg: color-mix(in srgb, var(--island-ink) 4%, transparent);
+  --bs-btn-hover-border-color: var(--island-line);
+  --bs-btn-active-color: var(--island-btn-text);
+  --bs-btn-active-bg: var(--island-btn-bg);
+  --bs-btn-active-border-color: var(--island-btn-bg);
+  --bs-btn-disabled-color: var(--island-soft);
+  --bs-btn-disabled-bg: transparent;
+  --bs-btn-disabled-border-color: var(--island-line);
+}
+
+// Danger-контур сохраняет --island-danger из секции 3; добавляем только оттенок.
+.btn-outline-danger {
+  --bs-btn-hover-bg: color-mix(in srgb, var(--island-danger) 4%, transparent);
+}
+
+// §6.3: выбранный переключатель остаётся залитым, пока форма занята. Секция 3
+// задаёт disabled color/bg из active; это правило той же специфичности
+// дополняет рамку, чтобы заливка выглядела цельной. Блок секции 3 не меняем.
+.btn.active:disabled,
+fieldset:disabled .btn.active {
+  --bs-btn-disabled-border-color: var(--bs-btn-active-border-color);
+}
+
+// Текстовая ссылка (BackLink после class swap в slice 2): без хрома, без
+// подчёркивания, hover — прозрачность. Padding btn/btn-sm сохраняется как
+// тач-цель. --bs-btn-color читает мост (tg link color), не фиксированный $link-color.
+.btn-link {
+  --bs-btn-color: var(--bs-link-color);
+  --bs-btn-hover-color: var(--bs-link-color);
+  --bs-btn-active-color: var(--bs-link-color);
+  --bs-btn-disabled-color: var(--island-soft);
+  text-decoration: none;
+}
+
+.btn-link:hover,
+.btn-link:focus-visible {
+  text-decoration: none;
+}
+
+.btn-link:hover {
+  opacity: 0.7;
+}
+
+// ----------------------------------------------------------------------------
+// 4.3 Списки (§4): прозрачные строки на плоскости, волосяная линия только
+// между строками, у последней — нет. Цвет строк-ссылок = цвет текста (§6.4):
+// переменные --bs-list-group-action-color/-hover-color заданы в секции 3 и
+// здесь НЕ трогаются. Padding меняем ТОЛЬКО через переменные на .list-group:
+// штатное объявление padding на .list-group-item остаётся в секции 2, и
+// утилиты px-2 py-1 вложенных списков (идут после компонентов внутри импорта
+// Bootstrap) продолжают побеждать.
+// ----------------------------------------------------------------------------
+
+.list-group {
+  --bs-list-group-bg: transparent;
+  --bs-list-group-border-width: 0;
+  --bs-list-group-border-radius: 0;
+  --bs-list-group-item-padding-y: 0.875rem;
+  --bs-list-group-item-padding-x: 0;
+  --bs-list-group-action-hover-bg: color-mix(in srgb, var(--island-ink) 4%, transparent);
+  --bs-list-group-action-active-bg: color-mix(in srgb, var(--island-ink) 8%, transparent);
+  --bs-list-group-disabled-color: var(--island-soft);
+  --bs-list-group-disabled-bg: transparent;
+  --bs-list-group-active-color: var(--island-btn-text);
+  --bs-list-group-active-bg: var(--island-btn-bg);
+  --bs-list-group-active-border-color: var(--island-btn-bg);
+}
+
+.list-group-item {
+  border-bottom: 1px solid var(--island-line);
+}
+
+.list-group-item:last-child {
+  border-bottom: 0;
+}
+
+// ----------------------------------------------------------------------------
+// 4.4 Карточки-острова (§4): поверхность, без рамки и тени. Радиус 4px и
+// padding card-body 1rem уже скомпилированы из переменных секции 1.
+// Сюда же попадает .confirm (BookView/MoveView: confirm card card-body).
+// ----------------------------------------------------------------------------
+
+.card {
+  --bs-card-bg: var(--island-surface);
+  --bs-card-border-width: 0;
+}
+
+// ----------------------------------------------------------------------------
+// 4.5 Поля форм (§4): поверхность, прозрачная рамка (ширина 1px сохраняется —
+// иначе поля разъедутся по высоте с input-group-text и кнопками), placeholder
+// soft. Focus-тени Bootstrap литеральные — гасим объявлением; кольцо — outline.
+// ----------------------------------------------------------------------------
+
+.form-control,
+.form-select {
+  color: var(--island-ink);
+  background-color: var(--island-surface);
+  border-color: transparent;
+}
+
+.form-control::placeholder {
+  color: var(--island-soft);
+}
+
+.form-control:focus,
+.form-select:focus {
+  color: var(--island-ink);
+  background-color: var(--island-surface);
+  border-color: transparent;
+  box-shadow: none;
+}
+
+// Текстовые поля всегда совпадают с :focus-visible при фокусе (включая клик);
+// у select кольцо появляется с клавиатуры — штатное поведение focus-visible.
+.form-control:focus-visible,
+.form-select:focus-visible {
+  outline: 2px solid var(--island-ink);
+  outline-offset: 2px;
+}
+
+.form-select:disabled {
+  color: var(--island-soft);
+}
+
+// Стрелка select в тёмной схеме уже светлая: штатный блок Bootstrap
+// [data-bs-theme=dark] .form-select подменяет SVG. НЕ добавлять свою стрелку.
+
+.input-group-text {
+  color: var(--island-soft);
+  background-color: var(--island-surface);
+  border-color: transparent;
+}
+
+// Чекбоксы/радио: unchecked — поверхность (рамка уже волосяная через мост),
+// checked — заливка tg-кнопки. Штатный checked-фон фиксированный #070707 и в
+// тёмной схеме невидим — поэтому переопределяем.
+.form-check-input {
+  --bs-form-check-bg: var(--island-surface);
+}
+
+.form-check-input:checked {
+  background-color: var(--island-btn-bg);
+  border-color: var(--island-btn-bg);
+}
+
+.form-check-input:focus {
+  border-color: var(--island-line);
+  box-shadow: none;
+}
+
+.form-check-input:focus-visible {
+  outline: 2px solid var(--island-ink);
+  outline-offset: 2px;
+}
+
+// В тёмной схеме заливка checked светлая (btn-bg инвертирован), и штатная
+// белая галочка/точка становится невидимой. Подменяем SVG на тёмный штрих
+// (паттерн самого Bootstrap для dark-стрелки select). Специфичность (0,4,0)
+// против (0,3,0) у штатного правила — побеждает независимо от порядка.
+// Светлая схема использует штатные белые SVG без изменений.
+[data-bs-theme='dark'] {
+  .form-check-input:checked[type='checkbox'] {
+    --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3e%3cpath fill='none' stroke='%23070707' stroke-linecap='round' stroke-linejoin='round' stroke-width='3' d='m6 10 3 3 6-6'/%3e%3c/svg%3e");
+  }
+
+  .form-check-input:checked[type='radio'] {
+    --bs-form-check-bg-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 8 8'%3e%3ccircle r='2' fill='%23070707'/%3e%3c/svg%3e");
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 4.6 Бейджи (§4): монохром, pill, 12px/1.4. text-bg-* — утилиты с !important
+// (helpers/_color-bg.scss), поэтому переопределение с !important и
+// специфичностью (0,2,0). Базовая рамка 1px transparent выравнивает высоту
+// контурного чипа с залитыми.
+// ----------------------------------------------------------------------------
+
+.badge {
+  --bs-badge-font-size: 0.75rem;
+  --bs-badge-font-weight: 400;
+  --bs-badge-border-radius: var(--island-radius-pill);
+  line-height: 1.4;
+  border: 1px solid transparent;
+}
+
+// Оплачен / проверен: заливка чернил, текст цвета фона (tg-aware).
+.badge.text-bg-success {
+  color: var(--island-btn-text) !important;
+  background-color: var(--island-btn-bg) !important;
+}
+
+// Не оплачен / назначен: контурный чип — прозрачный фон, soft-текст, рамка.
+.badge.text-bg-secondary {
+  color: var(--island-soft) !important;
+  background-color: transparent !important;
+  border-color: var(--island-line);
+}
+
+// text-bg-info (отправлен): после коллапса $info = #6E6E76 штатный цвет уже
+// средний серый с белым текстом (§5) — цветовое переопределение не нужно.
+
+// ----------------------------------------------------------------------------
+// 4.7 Алерты (§4): без рамок, радиус 4px уже скомпилирован. danger — лёгкий
+// красный оттенок + danger-текст; warning/info — поверхность + чернила.
+// ----------------------------------------------------------------------------
+
+.alert {
+  --bs-alert-border: 0;
+}
+
+.alert-danger {
+  --bs-alert-bg: color-mix(in srgb, var(--island-danger) 8%, transparent);
+  --bs-alert-color: var(--island-danger);
+  --bs-alert-link-color: var(--island-danger);
+}
+
+.alert-warning,
+.alert-info {
+  --bs-alert-bg: var(--island-surface);
+  --bs-alert-color: var(--island-ink);
+  --bs-alert-link-color: var(--island-ink);
+}
+
+// ----------------------------------------------------------------------------
+// 4.8 Вкладки (§4): волосяная линия под рядом, активная вкладка — чернильное
+// подчёркивание 1px, без коробок и верхних радиусов. Всё через переменные:
+// штатные .nav-tabs .nav-link(.active) читают их, специфичность не растёт.
+// --bs-nav-link-color объявлен на .nav; .nav-tabs — тот же элемент, наше
+// правило позже при равной специфичности — побеждает.
+// ----------------------------------------------------------------------------
+
+.nav-tabs {
+  --bs-nav-link-color: var(--island-soft);
+  --bs-nav-link-hover-color: var(--island-ink);
+  --bs-nav-tabs-border-color: var(--island-line);
+  --bs-nav-tabs-border-radius: 0;
+  --bs-nav-tabs-link-hover-border-color: transparent;
+  --bs-nav-tabs-link-active-color: var(--island-ink);
+  --bs-nav-tabs-link-active-bg: transparent;
+  --bs-nav-tabs-link-active-border-color: transparent transparent var(--island-ink);
+}
+
+// Штатный .nav-link:focus-visible ставит outline: 0 и литеральную тень.
+.nav-link:focus-visible {
+  outline: 2px solid var(--island-ink);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+// ----------------------------------------------------------------------------
+// 4.9 Сегментированный контроль и утилиты — проверено, правил не нужно:
+// — .btn-check + .btn:hover сбрасывает hover на базовые переменные (не залипает);
+// — .btn-check:checked + .btn берёт active-переменные контурной кнопки (заливка);
+// — радиусы btn-group скомпилированы из $btn-border-radius = 4px;
+// — кольцо фокуса .btn-check:focus-visible + .btn задано в 4.2.
+// Утилиты border / border-top / rounded / bg-body / bg-body-tertiary уже
+// монохромны через мост (--bs-border-color = --island-line, --bs-tertiary-bg =
+// --island-surface) и радиусы секции 1 — правок не требуют.
+// ----------------------------------------------------------------------------
+
+// correct/wrong marks (§5): success-emphasis должен быть чернилами в обеих
+// схемах (скомпилированное --bs-success-text-emphasis фиксировано и в dark
+// даёт серый). Утилита с !important — переопределяем тоже с !important;
+// равная специфичность, наше правило позже — побеждает.
+.text-success-emphasis {
+  color: var(--island-ink) !important;
+}
+
+// text-danger-emphasis уже следует --island-danger через мост (секция 3).
+
 // ============================================================================
-// 5. Motion layer — ПУСТО: заполняет slice 1 task 2 (outline §4)
+// 5. Motion layer (outline §4)
 // ============================================================================
+
+// Переходы только на color/background-color/border-color/opacity/transform (§4):
+// микро-длительность --island-dur-1, единый easing. Штатные transition кнопок и
+// nav-link (с box-shadow .15s) заменяются целиком при равной специфичности.
+// Никаких entrance-анимаций и scroll-эффектов.
+
+.btn,
+.nav-link,
+.list-group-item-action,
+a {
+  transition:
+    color var(--island-dur-1) var(--island-ease),
+    background-color var(--island-dur-1) var(--island-ease),
+    border-color var(--island-dur-1) var(--island-ease),
+    opacity var(--island-dur-1) var(--island-ease),
+    transform var(--island-dur-1) var(--island-ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .nav-link,
+  .list-group-item-action,
+  a {
+    transition: none;
+  }
+}
 
 // ============================================================================
 // 6. SurveyJS override layer — ПУСТО: заполняет slice 4 task 1 (outline §7)
