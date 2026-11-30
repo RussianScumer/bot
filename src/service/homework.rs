@@ -512,6 +512,24 @@ pub async fn send_works(
     }))
 }
 
+/// Комментарий репетитора к сданной работе: обрезка, пустое или None стирает.
+/// Параметры bot и config зарезервированы для среза 5 (уведомление родителям),
+/// пока не используются.
+pub async fn set_work_comment(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    work_id: i64,
+    comment: Option<&str>,
+) -> Result<Result<(), Refusal>> {
+    let _ = (bot, config);
+    let comment = comment.map(str::trim).filter(|c| !c.is_empty());
+    if !db.set_work_comment(work_id, comment).await? {
+        return Ok(Err(Refusal::NotFound("Работа не найдена")));
+    }
+    Ok(Ok(()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,6 +963,53 @@ mod tests {
         );
 
         assert!(!assign_notice(&bot, &config, &db, id + 100).await.unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn work_comment_set_trim_clear() {
+        let (db, path) = open("work-comment").await;
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_work(
+            id,
+            ivan.id,
+            MaterialKind::Text,
+            None,
+            Some("Решение"),
+            now_utc(&config()),
+        )
+        .await
+        .unwrap();
+        let wid = db.works(id).await.unwrap()[0].id;
+
+        set_work_comment(&bot(), &config(), &db, wid, Some("  Молодец  "))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.works(id).await.unwrap()[0].comment, Some("Молодец".into()));
+        // Пустое после обрезки стирает комментарий.
+        set_work_comment(&bot(), &config(), &db, wid, Some("   "))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.works(id).await.unwrap()[0].comment, None);
+        set_work_comment(&bot(), &config(), &db, wid, Some("Текст"))
+            .await
+            .unwrap()
+            .unwrap();
+        set_work_comment(&bot(), &config(), &db, wid, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.works(id).await.unwrap()[0].comment, None);
+        assert_eq!(
+            set_work_comment(&bot(), &config(), &db, wid + 100, Some("Текст"))
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound("Работа не найдена")
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

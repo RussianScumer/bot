@@ -1,5 +1,6 @@
 //! Репетитор: неделя, карточка урока, перенос, отмена, материалы и ДЗ.
 use crate::{
+    models::Attendance,
     schedule::{Move, week_start},
     service::{self, Refusal},
     text,
@@ -314,16 +315,34 @@ pub async fn cancel(
     }))
 }
 
+#[derive(Deserialize)]
+pub struct AttendanceBody {
+    #[serde(default)]
+    attendance: Option<Attendance>,
+}
+
+/// Отметка репетитора о посещении: ставит, меняет или снимает у прошедшего активного урока.
+pub async fn set_attendance(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<AttendanceBody>,
+) -> Result<StatusCode, ApiError> {
+    service::lessons::set_attendance(&state.bot, &state.config, &state.db, id, body.attendance)
+        .await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
         db::{Booking, UtcInterval},
-        models::{DraftKind, MaterialKind, Who},
+        models::{Attendance, DraftKind, MaterialKind, Who},
         schedule::week_start,
         service::now_utc,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, CHANGED, TUTOR_ID, book, iso, lesson_ids, student, tomorrow},
+            testing::{self, CHANGED, TUTOR_ID, book, iso, lesson_ids, parent, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -1151,6 +1170,132 @@ mod tests {
         assert_eq!(
             clear(id.to_string(), Some(TUTOR_ID)).await,
             (StatusCode::CONFLICT, err("Урок отменён"))
+        );
+    }
+
+    #[tokio::test]
+    async fn attendance_set_change_clear_and_refusals() {
+        let app = testing::app("lessons-attendance").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let now = chrono::Utc::now();
+        let past = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[past])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        let uri = format!("/api/lessons/{id}/attendance");
+        let mark = |id: i64, body: Value| {
+            let app = &app;
+            async move {
+                post(app, &format!("/api/lessons/{id}/attendance"), body).await
+            }
+        };
+
+        assert_eq!(
+            post(&app, &uri, json!({"attendance": "attended"})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            state.db.lesson(id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Attended)
+        );
+        assert_eq!(
+            post(&app, &uri, json!({"attendance": "absent"})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            state.db.lesson(id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Absent)
+        );
+        assert_eq!(
+            post(&app, &uri, json!({"attendance": null})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(state.db.lesson(id).await.unwrap().unwrap().attendance, None);
+        assert_eq!(
+            post(&app, &uri, json!({"attendance": "attended"})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        // Отсутствие поля снимает отметку.
+        assert_eq!(
+            post(&app, &uri, json!({})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(state.db.lesson(id).await.unwrap().unwrap().attendance, None);
+        assert_eq!(
+            post(&app, &uri, json!({"attendance": "xxx"})).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+
+        let future = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        assert_eq!(
+            mark(future, json!({"attendance": "attended"})).await,
+            (StatusCode::CONFLICT, err("Урок ещё не прошёл"))
+        );
+        let ongoing =
+            UtcInterval::new(now - TimeDelta::minutes(30), now + TimeDelta::minutes(30));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[ongoing])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        assert_eq!(
+            mark(lessons[0].id, json!({"attendance": "attended"})).await,
+            (StatusCode::CONFLICT, err("Урок ещё не прошёл"))
+        );
+        state.db.cancel_lesson(future).await.unwrap();
+        assert_eq!(
+            mark(future, json!({"attendance": "attended"})).await,
+            (StatusCode::CONFLICT, err("Урок отменён"))
+        );
+        assert_eq!(
+            mark(id + 1000, json!({"attendance": "attended"})).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(state.db.lesson(future).await.unwrap().unwrap().attendance, None);
+
+        // Групповой прошедший урок тоже отмечается.
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        let group_past = UtcInterval::new(now - TimeDelta::hours(4), now - TimeDelta::hours(3));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Group(group.id), &[group_past])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        assert_eq!(
+            mark(lessons[0].id, json!({"attendance": "absent"})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+
+        // Роли и битый путь.
+        parent(&state.db, 55, "Ольга").await;
+        let valid = json!({"attendance": "attended"});
+        for (user, status, text) in [
+            (Some(42), StatusCode::FORBIDDEN, TUTOR_ONLY),
+            (Some(55), StatusCode::FORBIDDEN, TUTOR_ONLY),
+            (None, StatusCode::UNAUTHORIZED, NO_AUTH),
+        ] {
+            assert_eq!(
+                testing::call(&app.router, Method::POST, &uri, user, Some(valid.clone())).await,
+                (status, err(text))
+            );
+        }
+        assert_eq!(
+            post(&app, "/api/lessons/abc/attendance", valid).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
         );
     }
 }

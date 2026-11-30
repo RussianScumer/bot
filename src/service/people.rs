@@ -4,7 +4,7 @@
 use super::{Refusal, now_utc};
 use crate::config::Config;
 use crate::db::{Db, WebParent, WebStudent};
-use crate::models::{Group, InviteKind, Parent, Student, User, Who};
+use crate::models::{Group, InviteKind, Parent, Student, StudentComment, User, Who};
 use crate::{invite, notify, text, web_account::WebAccountError};
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
@@ -31,6 +31,8 @@ pub const PARENT_GONE: &str = "Родителя нет в списке";
 /// У родителя нет входа по паролю. HTTP 404.
 pub const NO_PARENT_WEB_ACCOUNT: &str = "У родителя нет входа по паролю";
 const NO_PARENT_NAME: &str = "Укажите имя родителя";
+/// Текст заметки пуст после обрезки. HTTP 422.
+const NO_COMMENT_TEXT: &str = "Укажите текст комментария";
 
 /// Кто ученик: по @username или по числовому Telegram id.
 #[derive(Debug, PartialEq)]
@@ -451,6 +453,27 @@ pub async fn set_child(
         db.unlink_child(parent.id, student_id).await?;
     }
     Ok(Ok(()))
+}
+
+/// Новая заметка репетитора об ученике в ленте. Ученик должен быть активен,
+/// текст — непустым после обрезки. Параметр bot зарезервирован для среза 5
+/// (уведомление родителям), пока не используется.
+pub async fn add_comment(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    student_id: i64,
+    text: &str,
+) -> Result<Result<StudentComment, Refusal>> {
+    let _ = bot;
+    let Some(_student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Err(Refusal::Invalid(NO_COMMENT_TEXT.to_string())));
+    }
+    Ok(Ok(db.add_student_comment(student_id, text, now_utc(config)).await?))
 }
 
 /// Сохраняет или (при `None`) убирает ссылку на трансляцию. Возвращает сохранённую ссылку.
@@ -1067,6 +1090,44 @@ mod tests {
         assert_eq!(
             set_child(&db, pid, sid, true).await.unwrap().unwrap_err(),
             Refusal::NotFound(PARENT_GONE)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn add_comment_checks() {
+        let (db, path) = open("comments").await;
+        let sid = testing::student(&db, 42, "Иван").await.id;
+
+        let comment = add_comment(&bot(), &config(), &db, sid, "  Хорошо работает  ")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(comment.text, "Хорошо работает");
+        assert_eq!(comment.student_id, sid);
+        for text in ["   ", ""] {
+            assert_eq!(
+                add_comment(&bot(), &config(), &db, sid, text)
+                    .await
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::Invalid("Укажите текст комментария".to_string())
+            );
+        }
+        assert_eq!(
+            add_comment(&bot(), &config(), &db, sid + 100, "Текст")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+        db.deactivate_student(42).await.unwrap();
+        assert_eq!(
+            add_comment(&bot(), &config(), &db, sid, "Текст")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
         );
         let _ = std::fs::remove_file(&path);
     }

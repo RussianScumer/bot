@@ -1,5 +1,8 @@
 //! Репетитор: ученики, приглашения, группы и ссылки на трансляцию.
 use crate::{
+    config::Config,
+    db::Db,
+    models::{Parent, StudentComment},
     service::{Refusal, people},
     web::{
         AppState,
@@ -94,6 +97,88 @@ pub struct StreamDto {
     url: Option<String>,
 }
 
+/// Ребёнок родителя в списках: только id и имя.
+#[derive(Serialize)]
+pub struct ChildDto {
+    pub id: i64,
+    pub name: String,
+}
+
+/// Родитель для списка репетитора: логин входа по паролю и привязанные дети.
+#[derive(Serialize)]
+pub struct ParentDto {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    /// Логин входа по паролю; `null` — родитель только через Telegram.
+    pub login: Option<String>,
+    pub children: Vec<ChildDto>,
+}
+
+impl ParentDto {
+    pub async fn load(db: &Db, parent: &Parent) -> anyhow::Result<Self> {
+        let children = db.children_of_parent(parent.id).await?;
+        Ok(ParentDto {
+            id: parent.id,
+            user_id: parent.user_id,
+            name: parent.name.clone(),
+            login: db.login_by_user_id(parent.user_id).await?,
+            children: children
+                .iter()
+                .map(|s| ChildDto { id: s.id, name: s.name.clone() })
+                .collect(),
+        })
+    }
+}
+
+/// Ответ создания родителя: поля плюс пароль, который показывается один раз.
+#[derive(Serialize)]
+pub struct WebParentDto {
+    #[serde(flatten)]
+    parent: ParentDto,
+    password: String,
+}
+
+#[derive(Serialize)]
+pub struct Parents {
+    parents: Vec<ParentDto>,
+}
+
+/// Заметка репетитора об ученике; время — в местном поясе репетитора.
+#[derive(Serialize)]
+pub struct CommentDto {
+    pub id: i64,
+    pub text: String,
+    pub created_at: NaiveDateTime,
+}
+
+impl CommentDto {
+    pub fn new(config: &Config, comment: &StudentComment) -> Self {
+        CommentDto {
+            id: comment.id,
+            text: comment.text.clone(),
+            created_at: config.local(comment.created_at),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct Comments {
+    comments: Vec<CommentDto>,
+}
+
+/// Тело `POST /api/parents`: родитель без Telegram.
+#[derive(Deserialize)]
+pub struct WebParentBody {
+    name: String,
+    phone: String,
+}
+
+#[derive(Deserialize)]
+pub struct CommentBody {
+    text: String,
+}
+
 pub async fn students(
     State(state): State<AppState>,
     _tutor: Tutor,
@@ -156,6 +241,107 @@ pub async fn reset_password(
 ) -> Result<Json<PasswordDto>, ApiError> {
     let password = people::reset_password(&state.db, id).await??;
     Ok(Json(PasswordDto { password }))
+}
+
+pub async fn parents(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+) -> Result<Json<Parents>, ApiError> {
+    let parents = state.db.active_parents().await?;
+    let mut out = Vec::with_capacity(parents.len());
+    for parent in &parents {
+        out.push(ParentDto::load(&state.db, parent).await?);
+    }
+    Ok(Json(Parents { parents: out }))
+}
+
+/// Создаёт родителя без Telegram: вход по телефону, пароль в ответе один раз.
+pub async fn add_web_parent(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiJson(body): ApiJson<WebParentBody>,
+) -> Result<(StatusCode, Json<WebParentDto>), ApiError> {
+    let web = people::create_web_parent(&state.db, &body.name, &body.phone).await??;
+    Ok((
+        StatusCode::CREATED,
+        Json(WebParentDto {
+            parent: ParentDto::load(&state.db, &web.parent).await?,
+            password: web.password,
+        }),
+    ))
+}
+
+pub async fn remove_parent(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    people::remove_parent(&state.db, id).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Новый пароль входа родителя без Telegram; id — `parents.id`, как у удаления.
+pub async fn reset_parent_password(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<PasswordDto>, ApiError> {
+    let password = people::reset_parent_password(&state.db, id).await??;
+    Ok(Json(PasswordDto { password }))
+}
+
+pub async fn link_child(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath((parent_id, student_id)): ApiPath<(i64, i64)>,
+) -> Result<StatusCode, ApiError> {
+    people::set_child(&state.db, parent_id, student_id, true).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn unlink_child(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath((parent_id, student_id)): ApiPath<(i64, i64)>,
+) -> Result<StatusCode, ApiError> {
+    people::set_child(&state.db, parent_id, student_id, false).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn add_comment(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<CommentBody>,
+) -> Result<(StatusCode, Json<CommentDto>), ApiError> {
+    let comment =
+        people::add_comment(&state.bot, &state.config, &state.db, id, &body.text).await??;
+    Ok((StatusCode::CREATED, Json(CommentDto::new(&state.config, &comment))))
+}
+
+pub async fn student_comments(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<Comments>, ApiError> {
+    let Some(_student) = state.db.student_by_id(id).await?.filter(|s| s.active) else {
+        return Err(Refusal::NotFound(people::STUDENT_GONE).into());
+    };
+    let comments = state.db.student_comments(id).await?;
+    Ok(Json(Comments {
+        comments: comments.iter().map(|c| CommentDto::new(&state.config, c)).collect(),
+    }))
+}
+
+pub async fn delete_comment(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<StatusCode, ApiError> {
+    if !state.db.delete_student_comment(id).await? {
+        return Err(Refusal::NotFound("Комментарий не найден").into());
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn create_invite(
@@ -234,12 +420,14 @@ pub async fn set_stream_url(
 #[cfg(test)]
 mod tests {
     use super::NO_GROUP_NAME;
-    use crate::service::people::{BAD_PHONE, NO_WEB_ACCOUNT, PHONE_TAKEN};
+    use crate::service::people::{
+        BAD_PHONE, NO_PARENT_WEB_ACCOUNT, NO_WEB_ACCOUNT, PARENT_GONE, PHONE_TAKEN, STUDENT_GONE,
+    };
     use crate::{
         models::User,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, BOT_USERNAME, TUTOR_ID, student},
+            testing::{self, BOT_USERNAME, TUTOR_ID, parent, student},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -798,5 +986,411 @@ mod tests {
             .await,
             (StatusCode::UNPROCESSABLE_ENTITY, err(PHONE_TAKEN))
         );
+    }
+
+    #[tokio::test]
+    async fn parents_crud() {
+        let app = testing::app("people-parents").await;
+        assert_eq!(
+            send(&app, Method::GET, "/api/parents", None).await,
+            (StatusCode::OK, json!({"parents": []}))
+        );
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/api/parents",
+            Some(json!({"name": "  Ольга ", "phone": "+7 (999) 123-45-67"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_i64().unwrap();
+        let password = body["password"].as_str().unwrap().to_string();
+        assert_eq!(password.len(), 10);
+        assert_eq!(
+            body,
+            json!({"id": id, "user_id": -1, "name": "Ольга", "login": "79991234567",
+                "children": [], "password": password})
+        );
+        let olga = json!({"id": id, "user_id": -1, "name": "Ольга",
+            "login": "79991234567", "children": []});
+        assert_eq!(
+            send(&app, Method::GET, "/api/parents", None).await,
+            (StatusCode::OK, json!({"parents": [olga]}))
+        );
+
+        // Тот же телефон в форме «8» нормализуется в тот же логин.
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/parents",
+                Some(json!({"name": "Дубль", "phone": "89991234567"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(PHONE_TAKEN))
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/parents",
+                Some(json!({"name": "Ольга", "phone": "abc"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(BAD_PHONE))
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/parents",
+                Some(json!({"name": "   ", "phone": "+7 999 123-45-67"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err("Укажите имя родителя"))
+        );
+
+        // Родитель через приглашение: без логина, в списке по имени после Ольги.
+        let petr = parent(&app.state.db, 55, "Пётр").await;
+        let petr_dto = json!({"id": petr.id, "user_id": 55, "name": "Пётр",
+            "login": null, "children": []});
+        assert_eq!(
+            send(&app, Method::GET, "/api/parents", None).await,
+            (StatusCode::OK, json!({"parents": [olga, petr_dto]}))
+        );
+
+        assert_eq!(
+            send(&app, Method::DELETE, &format!("/api/parents/{id}"), None).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        let gone = (StatusCode::NOT_FOUND, err(PARENT_GONE));
+        assert_eq!(
+            send(&app, Method::DELETE, &format!("/api/parents/{id}"), None).await,
+            gone
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::DELETE,
+                &format!("/api/parents/{}", id + 100),
+                None
+            )
+            .await,
+            gone
+        );
+        assert_eq!(
+            send(&app, Method::GET, "/api/parents", None).await,
+            (StatusCode::OK, json!({"parents": [petr_dto]}))
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_children_links() {
+        let app = testing::app("people-parent-links").await;
+        let db = &app.state.db;
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            "/api/parents",
+            Some(json!({"name": "Ольга", "phone": "+7 999 123-45-67"})),
+        )
+        .await;
+        let pid = body["id"].as_i64().unwrap();
+        let masha = student(db, 42, "Маша").await;
+        let ivan = student(db, 43, "Иван").await;
+        let link = |method: Method, pid: i64, sid: i64| {
+            let app = &app;
+            async move {
+                send(app, method, &format!("/api/parents/{pid}/children/{sid}"), None).await
+            }
+        };
+        let children = || {
+            let app = &app;
+            async move {
+                send(app, Method::GET, "/api/parents", None).await.1["parents"][0]["children"]
+                    .clone()
+            }
+        };
+
+        let no_content = (StatusCode::NO_CONTENT, Value::Null);
+        assert_eq!(link(Method::PUT, pid, masha.id).await, no_content);
+        assert_eq!(link(Method::PUT, pid, masha.id).await, no_content);
+        assert_eq!(
+            children().await,
+            json!([{"id": masha.id, "name": "Маша"}])
+        );
+        assert_eq!(link(Method::PUT, pid, ivan.id).await, no_content);
+        assert_eq!(
+            children().await,
+            json!([{"id": ivan.id, "name": "Иван"}, {"id": masha.id, "name": "Маша"}])
+        );
+        assert_eq!(link(Method::DELETE, pid, masha.id).await, no_content);
+        assert_eq!(link(Method::DELETE, pid, masha.id).await, no_content);
+        assert_eq!(children().await, json!([{"id": ivan.id, "name": "Иван"}]));
+
+        // У ученика может быть несколько родителей.
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            "/api/parents",
+            Some(json!({"name": "Пётр", "phone": "+7 999 000-00-00"})),
+        )
+        .await;
+        let pid2 = body["id"].as_i64().unwrap();
+        assert_eq!(link(Method::PUT, pid2, ivan.id).await, no_content);
+
+        assert_eq!(
+            link(Method::PUT, pid + 100, ivan.id).await,
+            (StatusCode::NOT_FOUND, err(PARENT_GONE))
+        );
+        assert_eq!(
+            link(Method::PUT, pid, ivan.id + 100).await,
+            (StatusCode::NOT_FOUND, err(STUDENT_GONE))
+        );
+        // Неактивный ученик: проверка активности в обоих направлениях.
+        db.deactivate_student(43).await.unwrap();
+        let gone_student = (StatusCode::NOT_FOUND, err(STUDENT_GONE));
+        assert_eq!(link(Method::PUT, pid, ivan.id).await, gone_student);
+        assert_eq!(link(Method::DELETE, pid, ivan.id).await, gone_student);
+
+        assert_eq!(
+            send(&app, Method::DELETE, &format!("/api/parents/{pid}"), None).await,
+            no_content
+        );
+        let gone_parent = (StatusCode::NOT_FOUND, err(PARENT_GONE));
+        assert_eq!(link(Method::PUT, pid, ivan.id).await, gone_parent);
+        assert_eq!(link(Method::DELETE, pid, ivan.id).await, gone_parent);
+    }
+
+    #[tokio::test]
+    async fn parent_password_reset() {
+        let app = testing::app("people-parent-password").await;
+        let db = &app.state.db;
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            "/api/parents",
+            Some(json!({"name": "Ольга", "phone": "+7 999 123-45-67"})),
+        )
+        .await;
+        let id = body["id"].as_i64().unwrap();
+        let old = body["password"].as_str().unwrap().to_string();
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &format!("/api/parents/{id}/password"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let fresh = body["password"].as_str().unwrap().to_string();
+        assert_eq!(fresh.len(), 10);
+        assert_ne!(fresh, old);
+        assert_eq!(body, json!({ "password": fresh }));
+        // В базе хеш нового пароля: старый больше не подходит.
+        let (_, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::web_account::verify_password(&fresh, &hash));
+        assert!(!crate::web_account::verify_password(&old, &hash));
+
+        // Родитель только через Telegram и несуществующий id — 404.
+        let telegram = parent(db, 55, "Пётр").await;
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                &format!("/api/parents/{}/password", telegram.id),
+                None
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err(NO_PARENT_WEB_ACCOUNT))
+        );
+        assert_eq!(
+            send(&app, Method::POST, "/api/parents/999/password", None).await,
+            (StatusCode::NOT_FOUND, err(PARENT_GONE))
+        );
+        // После удаления сброс недоступен, а логин остаётся занятым навсегда.
+        assert_eq!(
+            send(&app, Method::DELETE, &format!("/api/parents/{id}"), None).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                &format!("/api/parents/{id}/password"),
+                None
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err(PARENT_GONE))
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/parents",
+                Some(json!({"name": "Снова", "phone": "89991234567"}))
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(PHONE_TAKEN))
+        );
+    }
+
+    #[tokio::test]
+    async fn student_comments_flow() {
+        let app = testing::app("people-comments").await;
+        let db = &app.state.db;
+        let sid = student(db, 42, "Иван").await.id;
+        let uri = format!("/api/students/{sid}/comments");
+
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"text": "  Хорошо работает  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["text"], "Хорошо работает");
+        let created =
+            NaiveDateTime::parse_from_str(body["created_at"].as_str().unwrap(), "%Y-%m-%dT%H:%M:%S")
+                .unwrap();
+        assert!((created - app.state.config.now().naive_local()).num_seconds().abs() <= 5);
+        let first_id = body["id"].as_i64().unwrap();
+
+        assert_eq!(
+            send(&app, Method::POST, &uri, Some(json!({"text": "   "}))).await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err("Укажите текст комментария"))
+        );
+        assert_eq!(
+            send(&app, Method::POST, &uri, Some(json!({}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                "/api/students/999/comments",
+                Some(json!({"text": "заметка"}))
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err(STUDENT_GONE))
+        );
+
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            (StatusCode::OK, json!({"comments": [body]}))
+        );
+        let (status, second) =
+            send(&app, Method::POST, &uri, Some(json!({"text": "Вторая"}))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        // Новые сверху.
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            (StatusCode::OK, json!({"comments": [second, body]}))
+        );
+
+        assert_eq!(
+            send(&app, Method::DELETE, &format!("/api/comments/{first_id}"), None).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        let gone = (StatusCode::NOT_FOUND, err("Комментарий не найден"));
+        assert_eq!(
+            send(&app, Method::DELETE, &format!("/api/comments/{first_id}"), None).await,
+            gone
+        );
+        assert_eq!(
+            send(&app, Method::DELETE, "/api/comments/999", None).await,
+            gone
+        );
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            (StatusCode::OK, json!({"comments": [second]}))
+        );
+
+        assert_eq!(
+            send(&app, Method::GET, "/api/students/999/comments", None).await,
+            (StatusCode::NOT_FOUND, err(STUDENT_GONE))
+        );
+        db.deactivate_student(42).await.unwrap();
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            (StatusCode::NOT_FOUND, err(STUDENT_GONE))
+        );
+        assert_eq!(
+            send(&app, Method::POST, &uri, Some(json!({"text": "заметка"}))).await,
+            (StatusCode::NOT_FOUND, err(STUDENT_GONE))
+        );
+    }
+
+    #[tokio::test]
+    async fn parents_auth_and_bad_body() {
+        let app = testing::app("people-parents-auth").await;
+        testing::student(&app.state.db, 42, "Иван").await;
+        testing::parent(&app.state.db, 55, "Ольга").await;
+        let routes: [(Method, &str, Option<Value>); 9] = [
+            (Method::GET, "/api/parents", None),
+            (
+                Method::POST,
+                "/api/parents",
+                Some(json!({"name": "Ольга", "phone": "+7 999 123-45-67"})),
+            ),
+            (Method::DELETE, "/api/parents/1", None),
+            (Method::POST, "/api/parents/1/password", None),
+            (Method::PUT, "/api/parents/1/children/1", None),
+            (Method::DELETE, "/api/parents/1/children/1", None),
+            (Method::GET, "/api/students/1/comments", None),
+            (
+                Method::POST,
+                "/api/students/1/comments",
+                Some(json!({"text": "заметка"})),
+            ),
+            (Method::DELETE, "/api/comments/1", None),
+        ];
+        for (method, uri, body) in routes {
+            assert_eq!(
+                testing::call(&app.router, method.clone(), uri, None, body.clone()).await,
+                (StatusCode::UNAUTHORIZED, err(NO_AUTH)),
+                "{method} {uri}"
+            );
+            assert_eq!(
+                testing::call(&app.router, method.clone(), uri, Some(42), body.clone()).await,
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                "{method} {uri}"
+            );
+            assert_eq!(
+                testing::call(&app.router, method.clone(), uri, Some(55), body.clone()).await,
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                "{method} {uri}"
+            );
+            if body.is_some() {
+                assert_eq!(
+                    send(&app, method.clone(), uri, None).await,
+                    (StatusCode::BAD_REQUEST, err(BAD)),
+                    "{method} {uri}"
+                );
+            }
+        }
+        for (method, uri, body) in [
+            (Method::DELETE, "/api/parents/abc", None),
+            (Method::PUT, "/api/parents/1/children/abc", None),
+            (Method::DELETE, "/api/comments/abc", None),
+            (
+                Method::POST,
+                "/api/students/abc/comments",
+                Some(json!({"text": "заметка"})),
+            ),
+        ] {
+            assert_eq!(
+                send(&app, method, uri, body).await,
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{uri}"
+            );
+        }
     }
 }

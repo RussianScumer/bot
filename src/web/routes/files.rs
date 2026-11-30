@@ -277,6 +277,30 @@ pub async fn clear_works(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub struct WorkCommentBody {
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+/// Комментарий репетитора к работе: обрезка, пустое или null стирает.
+pub async fn set_work_comment(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<WorkCommentBody>,
+) -> Result<StatusCode, ApiError> {
+    service::homework::set_work_comment(
+        &state.bot,
+        &state.config,
+        &state.db,
+        id,
+        body.comment.as_deref(),
+    )
+    .await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Доступ к спискам урока: урок существует, ученику — только его урок.
 /// Возвращает ученика-вызывающего; `None` у репетитора.
 async fn list_access(
@@ -465,7 +489,7 @@ mod tests {
         storage,
         web::{
             auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, book, student, tomorrow, upload_body},
+            testing::{self, TUTOR_ID, book, parent, student, tomorrow, upload_body},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -1354,6 +1378,91 @@ mod tests {
         assert_eq!(
             post(&app, &format!("/api/lessons/{id}/materials/send"), Some(TUTOR_ID)).await,
             (StatusCode::OK, json!({"message": "Материалы отправлены"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn work_comment_set_and_clear() {
+        let app = testing::app("files-work-comment").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        state
+            .db
+            .add_work(id, ivan.id, MaterialKind::Text, None, Some("Решение"), now_utc(config))
+            .await
+            .unwrap();
+        let wid = state.db.works(id).await.unwrap()[0].id;
+        let uri = format!("/api/works/{wid}/comment");
+        let comment = || {
+            let state = state;
+            async move {
+                state.db.student_work_details(id, ivan.id).await.unwrap()[0].comment.clone()
+            }
+        };
+
+        assert_eq!(
+            post_json(&app, &uri, Some(TUTOR_ID), json!({"comment": "  Молодец  "})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(comment().await, Some("Молодец".into()));
+        assert_eq!(
+            post_json(&app, &uri, Some(TUTOR_ID), json!({"comment": "Исправлено"})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(comment().await, Some("Исправлено".into()));
+        assert_eq!(
+            post_json(&app, &uri, Some(TUTOR_ID), json!({"comment": null})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(comment().await, None);
+        // Пустое после обрезки стирает комментарий.
+        assert_eq!(
+            post_json(&app, &uri, Some(TUTOR_ID), json!({"comment": "   "})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(comment().await, None);
+        assert_eq!(
+            post_json(&app, &uri, Some(TUTOR_ID), json!({"comment": "Текст"})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        // Отсутствие поля тоже снимает комментарий.
+        assert_eq!(
+            post_json(&app, &uri, Some(TUTOR_ID), json!({})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(comment().await, None);
+        assert_eq!(
+            post_json(&app, &uri, Some(TUTOR_ID), json!({"comment": 5})).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            post_json(
+                &app,
+                &format!("/api/works/{}/comment", wid + 1000),
+                Some(TUTOR_ID),
+                json!({"comment": "Текст"})
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err("Работа не найдена"))
+        );
+
+        // Роли и битый путь.
+        parent(&state.db, 55, "Ольга").await;
+        let valid = json!({"comment": "Текст"});
+        for (user, status, text) in [
+            (Some(42), StatusCode::FORBIDDEN, TUTOR_ONLY),
+            (Some(55), StatusCode::FORBIDDEN, TUTOR_ONLY),
+            (None, StatusCode::UNAUTHORIZED, NO_AUTH),
+        ] {
+            assert_eq!(
+                testing::call(&app.router, Method::POST, &uri, user, Some(valid.clone())).await,
+                (status, err(text))
+            );
+        }
+        assert_eq!(
+            post_json(&app, "/api/works/abc/comment", Some(TUTOR_ID), valid).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
         );
     }
 }

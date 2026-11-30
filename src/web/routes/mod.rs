@@ -44,6 +44,7 @@ pub fn api() -> Router<AppState> {
         .route("/lessons/{id}/swap/check", post(lessons::swap_check))
         .route("/lessons/{id}/swap", post(lessons::swap))
         .route("/lessons/{id}/cancel", post(lessons::cancel))
+        .route("/lessons/{id}/attendance", post(lessons::set_attendance))
         .route(
             "/lessons/{id}/materials/start",
             post(lessons::start_materials),
@@ -84,10 +85,15 @@ pub fn api() -> Router<AppState> {
         )
         .route("/lessons/{id}/homework/works/text", post(files::text_work))
         .route("/lessons/{id}/homework/works/clear", post(files::clear_works))
+        .route("/works/{id}/comment", post(files::set_work_comment))
         .route("/files/{source}/{id}", get(files::download))
         .route("/students", get(people::students).post(people::add_student))
         .route("/students/{id}", delete(people::remove_student))
         .route("/students/{id}/password", post(people::reset_password))
+        .route(
+            "/students/{id}/comments",
+            get(people::student_comments).post(people::add_comment),
+        )
         .route("/students/{id}/price", put(payments::set_price))
         .route(
             "/students/{id}/payments",
@@ -99,6 +105,14 @@ pub fn api() -> Router<AppState> {
             put(payments::update).delete(payments::remove),
         )
         .route("/web-students", post(people::add_web_student))
+        .route("/parents", get(people::parents).post(people::add_web_parent))
+        .route("/parents/{id}", delete(people::remove_parent))
+        .route("/parents/{id}/password", post(people::reset_parent_password))
+        .route(
+            "/parents/{id}/children/{student}",
+            put(people::link_child).delete(people::unlink_child),
+        )
+        .route("/comments/{id}", delete(people::delete_comment))
         .route("/invites", post(people::create_invite))
         .route("/groups", get(people::groups).post(people::add_group))
         .route("/groups/{id}/members/{student}", put(people::set_member))
