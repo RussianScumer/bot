@@ -287,6 +287,7 @@ async fn list_access(
     let student = match caller.role {
         Role::Tutor => None,
         Role::Student(student) => Some(student),
+        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     if state.db.lesson(id).await?.is_none() {
@@ -372,6 +373,10 @@ pub async fn download(
     caller: Caller,
     ApiPath((source, id)): ApiPath<(String, i64)>,
 ) -> Result<Response, ApiError> {
+    // Родителю файлы пока закрыты: if let ниже не покрывает Parent, отказываем явно.
+    if matches!(caller.role, Role::Parent(_)) {
+        return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY));
+    }
     let row = match source.as_str() {
         "materials" => state.db.material_file(id).await?,
         "homework" => state.db.homework_file(id).await?,
@@ -459,7 +464,7 @@ mod tests {
         service::now_utc,
         storage,
         web::{
-            auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
+            auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
             testing::{self, TUTOR_ID, book, student, tomorrow, upload_body},
         },
     };
@@ -982,6 +987,50 @@ mod tests {
             get(&app, &format!("/api/lessons/{id}/materials"), None).await,
             (StatusCode::UNAUTHORIZED, err(NO_AUTH))
         );
+    }
+
+    #[tokio::test]
+    async fn parent_rejected() {
+        let app = testing::app("files-parent").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        testing::parent(&state.db, 55, "Ольга").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let now = now_utc(config);
+        state
+            .db
+            .add_material(id, MaterialKind::Text, None, Some("Читать гл. 1"), now)
+            .await
+            .unwrap();
+        state
+            .db
+            .add_homework(id, MaterialKind::Text, None, Some("Задача 1"), now)
+            .await
+            .unwrap();
+        state
+            .db
+            .add_work(id, ivan.id, MaterialKind::Text, None, Some("Решение"), now)
+            .await
+            .unwrap();
+        let read_only = (StatusCode::FORBIDDEN, err(PARENT_READ_ONLY));
+        for uri in [
+            format!("/api/lessons/{id}/materials"),
+            format!("/api/lessons/{id}/homework"),
+            format!("/api/lessons/{id}/homework/works"),
+        ] {
+            assert_eq!(get(&app, &uri, Some(55)).await, read_only);
+        }
+        // Отдача файлов: отказ по роли раньше поиска файла.
+        let mid = state.db.materials(id).await.unwrap()[0].id;
+        let hid = state.db.homework(id).await.unwrap()[0].id;
+        let wid = state.db.works(id).await.unwrap()[0].id;
+        for uri in [
+            format!("/api/files/materials/{mid}"),
+            format!("/api/files/homework/{hid}"),
+            format!("/api/files/works/{wid}"),
+        ] {
+            assert_eq!(get(&app, &uri, Some(55)).await, read_only);
+        }
     }
 
     #[tokio::test]

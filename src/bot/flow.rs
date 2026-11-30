@@ -3,6 +3,7 @@
 //! Всё состояние диалога лежит в `callback_data` нажатой кнопки, а не в памяти бота,
 //! поэтому кнопки старого сообщения работают и после перезапуска.
 
+use super::commands::PARENT_HINT;
 use super::groups;
 use super::homework;
 use super::keyboards::{button, menu, none};
@@ -78,7 +79,7 @@ pub async fn on_callback(
 
     // Все права здесь: репетитор может всё, ученик — «не смогу прийти», материалы
     // и ДЗ своих уроков (что урок его, проверяют `cant_come`, `materials::show`
-    // и `homework`), остальные ничего.
+    // и `homework`), родитель — только подсказка про /children, остальные ничего.
     match (role, action) {
         // Материалы приходят новыми сообщениями, а нажатое остаётся как было.
         (Role::Tutor, Action::ShowMaterials { lesson_id }) => {
@@ -178,6 +179,12 @@ pub async fn on_callback(
         (Role::Student(student), Action::CantCome { lesson_id }) => {
             let reply = lessons::cant_come(&bot, &config, &db, &student, lesson_id).await;
             answer(&bot, &q, Some(reply_or_log(reply, action).as_str())).await;
+            Ok(())
+        }
+        // Родителю действий в боте нет: временная подсказка до команды /children.
+        (Role::Parent(_), action) => {
+            log::warn!("Нажатие {action} от родителя {}", q.from.id);
+            answer(&bot, &q, Some(PARENT_HINT)).await;
             Ok(())
         }
         (Role::Student(_) | Role::Stranger, action) => {

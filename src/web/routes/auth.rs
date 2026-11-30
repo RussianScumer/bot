@@ -830,6 +830,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_login_parent() {
+        let app = testing::app("auth-password-parent").await;
+        let web = app
+            .state
+            .db
+            .create_web_parent("Ольга", "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(web.login, "79991234567");
+        assert_eq!(web.parent.user_id, -1);
+
+        let (status, headers, bytes) =
+            post_password(&app.router, "+7 (999) 123-45-67", &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        let token = session_token(&headers);
+        assert_eq!(
+            headers["set-cookie"].to_str().unwrap(),
+            auth::session_cookie(&token)
+        );
+
+        // Выданная cookie: роль parent, ученические маршруты закрыты.
+        let cookie = format!("session={token}");
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let me = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(me["role"], "parent");
+        assert_eq!(me["name"], "Ольга");
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/my",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": auth::STUDENT_ONLY })
+        );
+
+        // Мягкое удаление: сессия остаётся, но роль закрывает доступ.
+        assert!(
+            app.state
+                .db
+                .deactivate_parent(web.parent.user_id)
+                .await
+                .unwrap()
+        );
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+
+        // Парольный вход деактивированного родителя — посторонний, без сессии.
+        let (status, headers, bytes) =
+            post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+    }
+
+    #[tokio::test]
     async fn password_login_without_site_url() {
         let app = testing::app("auth-password-nosite").await;
         let web = app

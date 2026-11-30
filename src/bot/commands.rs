@@ -140,6 +140,8 @@ pub(super) const STUDENT_HINT: &str = "Ваши ближайшие уроки и
 /// Подсказка незнакомцу: как попасть к репетитору.
 pub(super) const STRANGER_HINT: &str =
     "Чтобы записаться к репетитору, попросите у него ссылку-приглашение";
+/// Временная подсказка родителю: команда /children появится в следующем срезе.
+pub(super) const PARENT_HINT: &str = "Дети: /children";
 
 /// Кнопка, открывающая веб-приложение.
 const OPEN_WEBAPP: &str = "Открыть приложение";
@@ -168,6 +170,10 @@ fn welcome(role: &Role, monday: NaiveDate) -> flow::Screen {
         ),
         Role::Student(student) => flow::Screen::new(
             format!("Здравствуйте, {}! {STUDENT_HINT}", student.name),
+            keyboards::none(),
+        ),
+        Role::Parent(parent) => flow::Screen::new(
+            format!("Здравствуйте, {}! {PARENT_HINT}", parent.name),
             keyboards::none(),
         ),
         Role::Stranger => {
@@ -380,6 +386,7 @@ async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
                 log::error!("Не удалось получить уроки на сегодня: {err:#}");
                 failed()
             }),
+        Role::Parent(_) => flow::Screen::new(PARENT_HINT, keyboards::none()),
         Role::Stranger => flow::Screen::new("Вы пока не записаны к репетитору", keyboards::none()),
     }
 }
@@ -472,6 +479,7 @@ async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -
                 .to_string();
         }
         Ok(Role::Student(_)) => return "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
+        Ok(Role::Parent(_)) => return format!("Вы уже в списке родителей. {PARENT_HINT}"),
         Ok(Role::Stranger) => {}
         Err(err) => {
             log::error!("Не удалось найти ученика {user_id}: {err:#}");
@@ -610,6 +618,8 @@ fn users_text(users: &[User]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Parent;
+    use crate::web::testing;
     use teloxide::types::InlineKeyboardButtonKind;
 
     fn buttons(screen: &flow::Screen) -> Vec<(String, String)> {
@@ -687,6 +697,18 @@ mod tests {
             "Здравствуйте, Иван! Ваши ближайшие уроки и кнопка «Не смогу» — в /my"
         );
         assert!(buttons(&student).is_empty());
+
+        let parent = welcome(
+            &Role::Parent(Parent {
+                id: 1,
+                user_id: 2001,
+                name: "Ольга".to_string(),
+                active: true,
+            }),
+            monday,
+        );
+        assert_eq!(parent.text, "Здравствуйте, Ольга! Дети: /children");
+        assert!(buttons(&parent).is_empty());
 
         let stranger = welcome(&Role::Stranger, monday);
         assert_eq!(
@@ -1025,6 +1047,35 @@ mod tests {
         assert!(lines[1].starts_with("Логин: "));
         assert_eq!(db.active_students().await.unwrap().len(), 3);
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn my_parent_hint() {
+        let (db, path) = open("my-parent").await;
+        let config = config();
+        testing::parent(&db, 55, "Ольга").await;
+        let msg = text_message(55, "/my");
+        let screen = my(&config, &db, &msg).await;
+        assert_eq!(screen.text, "Дети: /children");
+        assert!(screen.keyboard.inline_keyboard.is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_rejects_parent() {
+        let (db, path) = open("join-parent").await;
+        let config = config();
+        testing::parent(&db, 55, "Ольга").await;
+        // Отказ по роли случается до приглашения и до сети: токен любой, Bot не ходит в API.
+        let bot = Bot::new("123456:test-token");
+        let msg = text_message(55, "/start any-token");
+        assert_eq!(
+            join(&bot, &config, &db, &msg, "any-token").await,
+            "Вы уже в списке родителей. Дети: /children"
+        );
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

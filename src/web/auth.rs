@@ -1,6 +1,6 @@
 //! Вход в API: проверка подписи initData от Telegram и извлечение роли вызывающего.
 use super::{AppState, error::ApiError};
-use crate::{bot::role::Role, db::Db, models::Student};
+use crate::{bot::role::Role, db::Db, models::{Parent, Student}};
 use axum::{extract::FromRequestParts, http::request::Parts};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
@@ -17,6 +17,8 @@ pub const EXPIRED: &str = "Сессия устарела. Откройте пр�
 pub const STRANGER: &str = "Вы пока не записаны к репетитору";
 pub const TUTOR_ONLY: &str = "Это доступно только репетитору";
 pub const STUDENT_ONLY: &str = "Это доступно только ученикам";
+pub const PARENT_ONLY: &str = "Это доступно только родителям";
+pub const PARENT_READ_ONLY: &str = "Родителю доступно только чтение";
 
 /// Сколько дней живёт браузерная сессия; Max-Age cookie — 2592000 секунд.
 pub const SESSION_DAYS: i64 = 30;
@@ -234,7 +236,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<InitUser, ApiEr
     Ok(InitUser { id: user.id, first_name: user.name, last_name: None })
 }
 
-/// Любой допустимый вызывающий: репетитор или активный ученик.
+/// Любой допустимый вызывающий: репетитор, активный ученик или активный родитель.
 pub struct Caller {
     pub user: InitUser,
     /// Никогда не `Role::Stranger`.
@@ -291,6 +293,26 @@ impl FromRequestParts<AppState> for StudentCaller {
         match Role::of(&state.config, &state.db, user.id).await? {
             Role::Student(student) => Ok(StudentCaller(student)),
             Role::Tutor => Err(ApiError::Forbidden(STUDENT_ONLY)),
+            Role::Parent(_) => Err(ApiError::Forbidden(STUDENT_ONLY)),
+            Role::Stranger => Err(ApiError::Forbidden(STRANGER)),
+        }
+    }
+}
+
+/// Только активный родитель.
+pub struct ParentCaller(pub Parent);
+
+impl FromRequestParts<AppState> for ParentCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let user = authenticate(parts, state).await?;
+        match Role::of(&state.config, &state.db, user.id).await? {
+            Role::Parent(parent) => Ok(ParentCaller(parent)),
+            Role::Tutor | Role::Student(_) => Err(ApiError::Forbidden(PARENT_ONLY)),
             Role::Stranger => Err(ApiError::Forbidden(STRANGER)),
         }
     }
@@ -560,6 +582,7 @@ mod tests {
             .await
             .unwrap();
         state.db.add_student(42, "Маша", None).await.unwrap();
+        testing::parent(&state.db, 44, "Ольга").await;
         let router = Router::new()
             .route(
                 "/t",
@@ -568,6 +591,10 @@ mod tests {
             .route(
                 "/s",
                 get(|s: StudentCaller| async move { Json(json!({"id": s.0.user_id})) }),
+            )
+            .route(
+                "/p",
+                get(|p: ParentCaller| async move { Json(json!({"id": p.0.user_id})) }),
             )
             .with_state(state.clone());
         let err = |text: &str| json!({ "error": text });
@@ -584,6 +611,19 @@ mod tests {
         assert_eq!((status.as_u16(), body), (403, err(STRANGER)));
         let (status, body) = testing::call(&router, Method::GET, "/t", None, None).await;
         assert_eq!((status.as_u16(), body), (401, err(NO_AUTH)));
+        let (status, body) = testing::call(&router, Method::GET, "/p", Some(44), None).await;
+        assert_eq!((status.as_u16(), body), (200, json!({"id": 44})));
+        let (status, body) = testing::call(&router, Method::GET, "/p", Some(TUTOR_ID), None).await;
+        assert_eq!((status.as_u16(), body), (403, err(PARENT_ONLY)));
+        let (status, body) = testing::call(&router, Method::GET, "/p", Some(42), None).await;
+        assert_eq!((status.as_u16(), body), (403, err(PARENT_ONLY)));
+        let (status, body) = testing::call(&router, Method::GET, "/p", Some(777), None).await;
+        assert_eq!((status.as_u16(), body), (403, err(STRANGER)));
+        // Родитель не ученик и не репетитор.
+        let (status, body) = testing::call(&router, Method::GET, "/s", Some(44), None).await;
+        assert_eq!((status.as_u16(), body), (403, err(STUDENT_ONLY)));
+        let (status, body) = testing::call(&router, Method::GET, "/t", Some(44), None).await;
+        assert_eq!((status.as_u16(), body), (403, err(TUTOR_ONLY)));
     }
 
     #[test]

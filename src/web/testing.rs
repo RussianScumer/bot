@@ -3,7 +3,7 @@ use super::{AppState, auth};
 use crate::{
     config::Config,
     db::Db,
-    models::{Student, User, Who},
+    models::{InviteKind, Parent, Student, User, Who},
     service,
 };
 use axum::{
@@ -12,7 +12,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, SubsecRound};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 use teloxide::Bot;
@@ -251,6 +251,30 @@ pub async fn student(db: &Db, user_id: i64, name: &str) -> Student {
     .await
     .unwrap();
     db.add_student(user_id, name, None).await.unwrap()
+}
+
+/// Активный родитель с Telegram id: приглашение kind=parent принимается сразу.
+pub async fn parent(db: &Db, user_id: i64, name: &str) -> Parent {
+    db.upsert_user(&User {
+        id: user_id,
+        username: None,
+        name: name.into(),
+    })
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().trunc_subsecs(0);
+    let token = crate::invite::new_token();
+    db.create_invite(
+        &token,
+        name,
+        None,
+        InviteKind::Parent,
+        now,
+        crate::invite::expires_at(now),
+    )
+    .await
+    .unwrap();
+    db.accept_parent_invite(&token, user_id, now).await.unwrap().unwrap()
 }
 
 pub fn tomorrow(config: &Config, h: u32) -> NaiveDateTime {

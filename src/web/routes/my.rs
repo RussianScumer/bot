@@ -78,6 +78,7 @@ pub async fn send_materials(
     let student = match &caller.role {
         Role::Tutor => None,
         Role::Student(student) => Some(student),
+        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let reply =
@@ -103,6 +104,7 @@ pub async fn send_homework(
     let student = match &caller.role {
         Role::Tutor => None,
         Role::Student(student) => Some(student),
+        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let reply =
@@ -156,6 +158,7 @@ pub async fn finish_homework(
             })
             .into_response())
         }
+        Role::Parent(_) => Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => Err(ApiError::Forbidden(auth::STRANGER)),
     }
 }
@@ -168,6 +171,7 @@ pub async fn send_works(
     let student = match &caller.role {
         Role::Tutor => None,
         Role::Student(student) => Some(student),
+        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let reply =
@@ -192,7 +196,7 @@ mod tests {
         models::{DraftKind, MaterialKind, Who},
         service::now_utc,
         web::{
-            auth::{NO_AUTH, STRANGER, STUDENT_ONLY},
+            auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY},
             testing::{self, TUTOR_ID, book, iso, student, tomorrow},
         },
     };
@@ -695,6 +699,47 @@ mod tests {
         assert_eq!(
             get(Some(42)).await,
             (StatusCode::OK, json!({"payment": null}))
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_rejections() {
+        let app = testing::app("my-parent").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        testing::parent(&state.db, 55, "Ольга").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let router = &app.router;
+        let call = |method: Method, uri: String| async move {
+            testing::call(router, method, &uri, Some(55), None).await
+        };
+        let student_only = (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}));
+        let read_only = (StatusCode::FORBIDDEN, json!({"error": PARENT_READ_ONLY}));
+        assert_eq!(call(Method::GET, "/api/my".into()).await, student_only);
+        assert_eq!(call(Method::GET, "/api/my/payments".into()).await, student_only);
+        assert_eq!(
+            call(Method::POST, format!("/api/lessons/{id}/cant-come")).await,
+            student_only
+        );
+        assert_eq!(
+            call(Method::POST, format!("/api/lessons/{id}/homework/submit")).await,
+            student_only
+        );
+        assert_eq!(
+            call(Method::POST, format!("/api/lessons/{id}/materials/send")).await,
+            read_only
+        );
+        assert_eq!(
+            call(Method::POST, format!("/api/lessons/{id}/homework/send")).await,
+            read_only
+        );
+        assert_eq!(
+            call(Method::POST, format!("/api/lessons/{id}/homework/finish")).await,
+            read_only
+        );
+        assert_eq!(
+            call(Method::POST, format!("/api/lessons/{id}/homework/works/send")).await,
+            read_only
         );
     }
 }

@@ -23,6 +23,7 @@ pub async fn me(State(state): State<AppState>, caller: Caller) -> Json<Me> {
     let (role, name) = match caller.role {
         Role::Tutor => ("tutor", caller.user.full_name()),
         Role::Student(student) => ("student", student.name),
+        Role::Parent(parent) => ("parent", parent.name),
         Role::Stranger => unreachable!("Caller не пропускает посторонних"),
     };
     let config = &state.config;
@@ -97,6 +98,18 @@ mod tests {
         app.state.db.deactivate_student(42).await.unwrap();
         assert_eq!(
             get(Some(42)).await,
+            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+        );
+
+        // Родитель: роль parent, имя из parents.name; неактивный — посторонний.
+        testing::parent(&app.state.db, 55, "Ольга").await;
+        let (status, body) = get(Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "parent");
+        assert_eq!(body["name"], "Ольга");
+        app.state.db.deactivate_parent(55).await.unwrap();
+        assert_eq!(
+            get(Some(55)).await,
             (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
         );
     }

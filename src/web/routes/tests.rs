@@ -368,6 +368,7 @@ pub async fn assignment(
     let student = match &caller.role {
         Role::Tutor => None,
         Role::Student(student) => Some(student),
+        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let Some(assignment) = state.db.assignment(id).await? else {
@@ -506,6 +507,10 @@ pub async fn download(
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, ApiError> {
+    // Родителю файлы пока закрыты: if let ниже не покрывает Parent, отказываем явно.
+    if matches!(caller.role, Role::Parent(_)) {
+        return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY));
+    }
     let Some(upload) = state.db.upload(id).await? else {
         return Err(Refusal::NotFound("Файл не найден").into());
     };
@@ -549,6 +554,7 @@ pub async fn lesson_tests(
     let student = match &caller.role {
         Role::Tutor => None,
         Role::Student(student) => Some(student.id),
+        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let infos = state.db.assignments_for_lesson(id, student).await?;
@@ -596,7 +602,7 @@ mod tests {
         models::Who,
         storage,
         web::{
-            auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
+            auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
             testing::{self, TUTOR_ID, book, multipart_body, student, tomorrow},
         },
     };
@@ -1428,5 +1434,86 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn parent_rejected() {
+        let app = testing::app("tests-parent").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        testing::parent(&state.db, 55, "Ольга").await;
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let id = create_test(&app).await;
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}, "lesson_id": lesson})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let read_only = (StatusCode::FORBIDDEN, json!({"error": PARENT_READ_ONLY}));
+        let student_only = (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}));
+        assert_eq!(
+            testing::call(router, Method::GET, &format!("/api/assignments/{assignment}"), Some(55), None).await,
+            read_only
+        );
+        assert_eq!(
+            testing::call(router, Method::GET, &format!("/api/lessons/{lesson}/tests"), Some(55), None).await,
+            read_only
+        );
+        assert_eq!(
+            testing::call(router, Method::GET, "/api/my/tests", Some(55), None).await,
+            student_only
+        );
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                &format!("/api/assignments/{assignment}/submit"),
+                Some(55),
+                Some(json!({"answers": data()})),
+            )
+            .await,
+            student_only
+        );
+        // Загрузка файла ответа родителю закрыта (StudentCaller).
+        let (content_type, bytes) =
+            multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf-data");
+        let (status, _, bytes) = testing::call_raw(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/upload"),
+            Some(55),
+            Some(&content_type),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error": STUDENT_ONLY})
+        );
+        // Отдача файла ученика: родителю отказ по роли раньше поиска файла.
+        let (content_type, bytes) =
+            multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf-data");
+        let (status, _, bytes) = testing::call_raw(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/upload"),
+            Some(42),
+            Some(&content_type),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let upload: Value = serde_json::from_slice(&bytes).unwrap();
+        let upload_id = upload["id"].as_i64().unwrap();
+        assert_eq!(
+            testing::call(router, Method::GET, &format!("/api/uploads/{upload_id}"), Some(55), None).await,
+            read_only
+        );
     }
 }

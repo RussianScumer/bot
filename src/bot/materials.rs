@@ -5,7 +5,7 @@
 //! прикрепляется к этому уроку. Какой урок сейчас пополняется, лежит в базе
 //! (`material_drafts`): текст и файлы в `callback_data` не помещаются.
 
-use super::commands::{STRANGER_HINT, STUDENT_HINT};
+use super::commands::{PARENT_HINT, STRANGER_HINT, STUDENT_HINT};
 use super::flow::Screen;
 use super::keyboards::button;
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
@@ -152,6 +152,7 @@ fn hint(role: &Role) -> &'static str {
     match role {
         Role::Tutor => "Сообщение не прикреплено ни к одному уроку. Команды: /help",
         Role::Student(_) => STUDENT_HINT,
+        Role::Parent(_) => PARENT_HINT,
         Role::Stranger => STRANGER_HINT,
     }
 }
@@ -246,6 +247,7 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Parent;
 
     #[test]
     fn hint_by_role() {
@@ -265,6 +267,13 @@ mod tests {
             hint(&Role::Student(student)),
             "Ваши ближайшие уроки и кнопка «Не смогу» — в /my"
         );
+        let parent = Parent {
+            id: 1,
+            user_id: 2001,
+            name: "Ольга".to_string(),
+            active: true,
+        };
+        assert_eq!(hint(&Role::Parent(parent)), "Дети: /children");
         assert_eq!(
             hint(&Role::Stranger),
             "Чтобы записаться к репетитору, попросите у него ссылку-приглашение"
