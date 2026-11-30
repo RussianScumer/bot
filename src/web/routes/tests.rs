@@ -602,7 +602,7 @@ mod tests {
         models::Who,
         storage,
         web::{
-            auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
+            auth::{NO_AUTH, PARENT_READ_ONLY, STUDENT_ONLY, TUTOR_ONLY},
             testing::{self, TUTOR_ID, book, multipart_body, student, tomorrow},
         },
     };
