@@ -1,8 +1,9 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    AssignmentInfo, DraftKind, Group, Invite, InviteKind, Lesson, LessonDetails, Material,
-    MaterialKind, Parent, Payment, PaymentReminder, PaymentStats, SeriesOption, Student, Test,
-    TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who, Work,
+    AssignmentInfo, Attendance, DraftKind, Group, Invite, InviteKind, Lesson, LessonDetails,
+    Material, MaterialKind, Parent, Payment, PaymentReminder, PaymentStats, SeriesOption, Student,
+    StudentComment, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User,
+    WebLogin, Who, Work,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
@@ -622,6 +623,47 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Новая заметка репетитора об ученике в ленте. Текст хранится как передан:
+    /// trim и проверка непустоты — на сервисе. Возвращает сохранённую заметку.
+    pub async fn add_student_comment(
+        &self,
+        student_id: i64,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> Result<StudentComment> {
+        let comment = sqlx::query_as::<_, StudentComment>(
+            "INSERT INTO student_comments (student_id, text, created_at) VALUES (?, ?, ?)
+             RETURNING id, student_id, text, created_at",
+        )
+        .bind(student_id)
+        .bind(text)
+        .bind(now.trunc_subsecs(0))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(comment)
+    }
+
+    /// Лента заметок об ученике: новые сверху.
+    pub async fn student_comments(&self, student_id: i64) -> Result<Vec<StudentComment>> {
+        let comments = sqlx::query_as::<_, StudentComment>(
+            "SELECT id, student_id, text, created_at FROM student_comments
+             WHERE student_id = ? ORDER BY id DESC",
+        )
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(comments)
+    }
+
+    /// Удаляет заметку. `false`, если такой заметки нет.
+    pub async fn delete_student_comment(&self, id: i64) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM student_comments WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn student_by_id(&self, id: i64) -> Result<Option<Student>> {
         let student = sqlx::query_as::<_, Student>(
             "SELECT id, user_id, name, note, active, price FROM students WHERE id = ?",
@@ -919,6 +961,19 @@ impl Db {
         .bind(id)
         .execute(&self.pool)
         .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Отметка репетитора о посещении: `None` снимает отметку.
+    /// Меняет только активный урок; `false`, если урока нет или он отменён.
+    /// Проверку «урок уже прошёл» делает сервис, не база.
+    pub async fn set_attendance(&self, lesson_id: i64, mark: Option<Attendance>) -> Result<bool> {
+        let result =
+            sqlx::query("UPDATE lessons SET attendance = ? WHERE id = ? AND status = 'active'")
+                .bind(mark)
+                .bind(lesson_id)
+                .execute(&self.pool)
+                .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -1321,6 +1376,43 @@ impl Db {
         let works = sqlx::query_as::<_, Material>(
             "SELECT id, kind, file_id, text, path, filename, mime, size FROM homework_works
              WHERE lesson_id = ? AND student_id = ? ORDER BY id",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(works)
+    }
+
+    /// Комментарий репетитора к работе; `None` стирает. Текст хранится как передан:
+    /// trim и «пустое → None» — на сервисе. `false`, если работы с таким id нет.
+    pub async fn set_work_comment(&self, work_id: i64, comment: Option<&str>) -> Result<bool> {
+        let result = sqlx::query("UPDATE homework_works SET comment = ? WHERE id = ?")
+            .bind(comment)
+            .bind(work_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Id ученика, сдавшего работу; `None`, если работы нет. Для проверки «чья работа».
+    pub async fn work_student(&self, work_id: i64) -> Result<Option<i64>> {
+        let student_id =
+            sqlx::query_scalar::<_, i64>("SELECT student_id FROM homework_works WHERE id = ?")
+                .bind(work_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(student_id)
+    }
+
+    /// Работы одного ученика к уроку с именем и комментарием, в порядке добавления.
+    /// В отличие от `student_works` (материалы для отправки ботом) отдаёт полные `Work`.
+    pub async fn student_work_details(&self, lesson_id: i64, student_id: i64) -> Result<Vec<Work>> {
+        let works = sqlx::query_as::<_, Work>(
+            "SELECT w.id, w.kind, w.file_id, w.text, w.path, w.filename, w.mime, w.size,
+                    s.name AS student_name, w.comment
+             FROM homework_works w JOIN students s ON s.id = w.student_id
+             WHERE w.lesson_id = ? AND w.student_id = ? ORDER BY w.id",
         )
         .bind(lesson_id)
         .bind(student_id)
@@ -2287,7 +2379,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Attendance;
     use crate::models::SubmissionStatus;
     use chrono::{SubsecRound, TimeDelta};
 
@@ -5548,6 +5639,267 @@ mod tests {
                 .as_deref(),
             Some("Хорошо")
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn attendance_set_change_clear_and_guard() {
+        let (db, path) = parent_db("attendance-set").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let active_id = lessons[0].id;
+        let cancelled_id = lessons[1].id;
+        assert!(db.cancel_lesson(cancelled_id).await.unwrap());
+
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(g.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let group_id = group[0].id;
+
+        // До отметки её нет.
+        assert_eq!(db.lesson(active_id).await.unwrap().unwrap().attendance, None);
+
+        // Постановка, смена и снятие отметки на активном уроке.
+        assert!(
+            db.set_attendance(active_id, Some(Attendance::Attended))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.lesson(active_id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Attended)
+        );
+        assert!(
+            db.set_attendance(active_id, Some(Attendance::Absent))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.lesson(active_id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Absent)
+        );
+        assert!(db.set_attendance(active_id, None).await.unwrap());
+        assert_eq!(db.lesson(active_id).await.unwrap().unwrap().attendance, None);
+
+        // Отменённый урок не отмечается, несуществующий тоже.
+        assert!(
+            !db.set_attendance(cancelled_id, Some(Attendance::Attended))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.lesson(cancelled_id).await.unwrap().unwrap().attendance,
+            None
+        );
+        assert!(
+            !db.set_attendance(999, Some(Attendance::Attended))
+                .await
+                .unwrap()
+        );
+
+        // Групповой урок отмечается так же, как урок ученика.
+        assert!(
+            db.set_attendance(group_id, Some(Attendance::Absent))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.lesson(group_id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Absent)
+        );
+        let mine = db
+            .student_lessons_from(ivan.id, at(0, 1).start)
+            .await
+            .unwrap();
+        assert_eq!(mine.len(), 2);
+        let marks: Vec<_> = mine.iter().map(|l| l.attendance).collect();
+        assert_eq!(marks, [None, Some(Attendance::Absent)]);
+
+        // CHECK: неизвестная отметка не сохраняется.
+        let bad = sqlx::query("UPDATE lessons SET attendance = 'late' WHERE id = ?")
+            .bind(active_id)
+            .execute(&db.pool)
+            .await;
+        assert!(bad.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_comments_feed_newest_first() {
+        use chrono::TimeZone;
+
+        let (db, path) = parent_db("comments").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+
+        let first = db.add_student_comment(ivan.id, "Первая", now).await.unwrap();
+        assert_eq!(first.student_id, ivan.id);
+        assert_eq!(first.text, "Первая");
+        assert_eq!(first.created_at, now);
+        assert!(first.id > 0);
+        let second = db
+            .add_student_comment(ivan.id, "Вторая", now + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        db.add_student_comment(maria.id, "Чужая", now).await.unwrap();
+
+        // Лента: новые сверху, только заметки своего ученика.
+        let feed = db.student_comments(ivan.id).await.unwrap();
+        assert_eq!(feed.len(), 2);
+        let texts: Vec<_> = feed.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Вторая", "Первая"]);
+        let ids: Vec<_> = feed.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [second.id, first.id]);
+        let times: Vec<_> = feed.iter().map(|c| c.created_at).collect();
+        assert_eq!(times, [now + TimeDelta::hours(1), now]);
+        let feed = db.student_comments(maria.id).await.unwrap();
+        let texts: Vec<_> = feed.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Чужая"]);
+        assert!(db.student_comments(999).await.unwrap().is_empty());
+
+        // Удаление: повторное и несуществующее дают false, чужая лента не задета.
+        assert!(db.delete_student_comment(first.id).await.unwrap());
+        assert!(!db.delete_student_comment(first.id).await.unwrap());
+        let feed = db.student_comments(ivan.id).await.unwrap();
+        let texts: Vec<_> = feed.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Вторая"]);
+        let feed = db.student_comments(maria.id).await.unwrap();
+        let texts: Vec<_> = feed.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Чужая"]);
+        assert!(!db.delete_student_comment(999).await.unwrap());
+
+        // Текст хранится как передан: trim — на сервисе.
+        let spaced = db
+            .add_student_comment(ivan.id, "  с пробелами  ", now)
+            .await
+            .unwrap();
+        assert_eq!(spaced.text, "  с пробелами  ");
+
+        // Внешний ключ: заметки о несуществующем ученике нет.
+        assert!(db.add_student_comment(999, "x", now).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn work_comment_and_student_details() {
+        use chrono::TimeZone;
+
+        let (db, path) = parent_db("work-details").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let petr = pupil(&db, 2, "Пётр").await;
+
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        db.toggle_member(g.id, petr.id).await.unwrap();
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Group(g.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+
+        db.add_work(
+            lesson_id,
+            ivan.id,
+            MaterialKind::Text,
+            None,
+            Some("Решение Ивана"),
+            now,
+        )
+        .await
+        .unwrap();
+        db.add_work(lesson_id, ivan.id, MaterialKind::Document, Some("WORK"), None, now)
+            .await
+            .unwrap();
+        db.add_work(
+            lesson_id,
+            petr.id,
+            MaterialKind::Text,
+            None,
+            Some("Решение Петра"),
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Id работ берём из works(): порядок по имени ученика, затем по id.
+        let all = db.works(lesson_id).await.unwrap();
+        assert_eq!(all.len(), 3);
+
+        // Чья работа: без JOIN, работает и для несуществующей.
+        assert_eq!(db.work_student(all[0].id).await.unwrap(), Some(ivan.id));
+        assert_eq!(db.work_student(all[2].id).await.unwrap(), Some(petr.id));
+        assert_eq!(db.work_student(999).await.unwrap(), None);
+
+        // Только свои работы, с именем, без комментария, в порядке добавления.
+        let mine = db.student_work_details(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(mine.len(), 2);
+        let ids: Vec<_> = mine.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [all[0].id, all[1].id]);
+        assert!(mine.iter().all(|w| w.student_name == "Иван"));
+        assert!(mine.iter().all(|w| w.comment.is_none()));
+        assert_eq!(mine[0].text.as_deref(), Some("Решение Ивана"));
+        assert_eq!(mine[1].file_id.as_deref(), Some("WORK"));
+        let others = db.student_work_details(lesson_id, petr.id).await.unwrap();
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].student_name, "Пётр");
+        assert_eq!(others[0].comment, None);
+
+        // Постановка комментария: только у указанной работы.
+        assert!(db.set_work_comment(all[0].id, Some("Молодец")).await.unwrap());
+        let mine = db.student_work_details(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(mine[0].comment.as_deref(), Some("Молодец"));
+        assert_eq!(mine[1].comment, None);
+        let others = db.student_work_details(lesson_id, petr.id).await.unwrap();
+        assert_eq!(others[0].comment, None);
+
+        // Смена и снятие.
+        assert!(db.set_work_comment(all[0].id, Some("Хорошо")).await.unwrap());
+        let mine = db.student_work_details(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(mine[0].comment.as_deref(), Some("Хорошо"));
+        assert!(db.set_work_comment(all[0].id, None).await.unwrap());
+        let mine = db.student_work_details(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(mine[0].comment, None);
+
+        // Несуществующая работа не комментируется.
+        assert!(!db.set_work_comment(999, Some("x")).await.unwrap());
+
+        // Пустая строка хранится как есть: «пустое → null» — на сервисе.
+        assert!(db.set_work_comment(all[0].id, Some("")).await.unwrap());
+        let mine = db.student_work_details(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(mine[0].comment.as_deref(), Some(""));
+
+        // Пустые выдачи: чужой ученик и несуществующий урок.
+        assert!(db.student_work_details(lesson_id, 999).await.unwrap().is_empty());
+        assert!(db.student_work_details(999, ivan.id).await.unwrap().is_empty());
+
+        // student_works не изменилась: по-прежнему Material в порядке id.
+        let materials = db.student_works(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(materials.len(), 2);
+        assert_eq!(materials[0].id, all[0].id);
+        assert_eq!(materials[1].id, all[1].id);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
