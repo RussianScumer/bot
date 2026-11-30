@@ -4,5 +4,5 @@ withDefaults(defineProps<{ to: RouteLocationRaw; label?: string }>(), { label: '
 </script>
 
 <template>
-  <RouterLink :to="to" class="btn btn-outline-secondary btn-sm">« {{ label }}</RouterLink>
+  <RouterLink :to="to" class="btn btn-link btn-sm">« {{ label }}</RouterLink>
 </template>
