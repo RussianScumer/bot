@@ -351,6 +351,7 @@ mod tests {
             digest_time: None,
             timezone: chrono_tz::UTC,
             reminders: Vec::new(),
+            payment_reminders: Vec::new(),
             day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
             day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
             step_minutes: 60,

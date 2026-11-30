@@ -11,6 +11,8 @@ pub struct Config {
     pub timezone: Tz,
     /// За сколько минут до урока напоминать, по возрастанию, без повторов.
     pub reminders: Vec<u64>,
+    /// За сколько дней до срока оплаты напоминать ученику, по возрастанию, без повторов.
+    pub payment_reminders: Vec<u64>,
     pub day_start: NaiveTime,
     pub day_end: NaiveTime,
     pub step_minutes: u64,
@@ -84,6 +86,15 @@ impl Config {
                     )
                 })?,
                 None => vec![5, 30, 24 * 60],
+            },
+            payment_reminders: match read_optional("PAYMENT_REMINDER_DAYS")? {
+                Some(value) => parse_minutes_list(&value).with_context(|| {
+                    format!(
+                        "PAYMENT_REMINDER_DAYS должен быть списком дней больше нуля через запятую, \
+                         например 3,1, а получено «{value}»"
+                    )
+                })?,
+                None => vec![1, 3],
             },
             database_url: read_optional("DATABASE_URL")?
                 .unwrap_or_else(|| "sqlite://bot.db".to_string()),
@@ -204,6 +215,17 @@ mod tests {
         assert_eq!(parse_minutes_list("30,,5"), None);
         assert_eq!(parse_minutes_list("30,0"), None);
         assert_eq!(parse_minutes_list("полчаса"), None);
+    }
+
+    #[test]
+    fn payment_reminder_days_list() {
+        assert_eq!(parse_minutes_list("3,1"), Some(vec![1, 3]));
+        assert_eq!(parse_minutes_list(" 1 , 3,1"), Some(vec![1, 3]));
+        assert_eq!(parse_minutes_list("7"), Some(vec![7]));
+        assert_eq!(parse_minutes_list(""), None);
+        assert_eq!(parse_minutes_list("3,,1"), None);
+        assert_eq!(parse_minutes_list("3,0"), None);
+        assert_eq!(parse_minutes_list("день"), None);
     }
 
     #[test]
