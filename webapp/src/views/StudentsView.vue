@@ -5,12 +5,15 @@ import { api, errorText } from '../api'
 import { moment } from '../format'
 import { confirm, haptic, openTelegramLink } from '../telegram'
 import BackLink from '../components/BackLink.vue'
-import type { Invite, Student } from '../types'
+import type { Invite, Student, StudentComment } from '../types'
 
 type Note = { text: string; ok: boolean }
 
 // Данные входа, которые показываются один раз (создание или сброс пароля).
 type Creds = { name: string; login: string; password: string }
+
+// Лента заметок ученика: раскрывается кнопкой, грузится при первом открытии.
+type Feed = { items: StudentComment[] | null; error: string | null; note: Note | null; text: string }
 
 const students = ref<Student[] | null>(null)
 const error = ref<string | null>(null)
@@ -31,6 +34,9 @@ const webNoteText = ref('')
 const webNote = ref<Note | null>(null)
 const creds = ref<Creds | null>(null)
 const credsCopyNote = ref<Note | null>(null)
+
+const feeds = ref<Record<number, Feed>>({})
+const feedOpen = ref<Record<number, boolean>>({})
 
 async function load(): Promise<void> {
   error.value = null
@@ -142,6 +148,69 @@ async function resetPassword(s: Student): Promise<void> {
   if (!ok) await load()
 }
 
+async function loadComments(studentId: number): Promise<void> {
+  const feed = feeds.value[studentId]
+  feed.error = null
+  try {
+    feed.items = (await api.studentComments(studentId)).comments
+  } catch (err) {
+    feed.error = errorText(err)
+  }
+}
+
+async function toggleComments(s: Student): Promise<void> {
+  if (feedOpen.value[s.id]) {
+    feedOpen.value[s.id] = false
+    return
+  }
+  feeds.value[s.id] ??= { items: null, error: null, note: null, text: '' }
+  feedOpen.value[s.id] = true
+  const feed = feeds.value[s.id]
+  if (feed.items === null && feed.error === null) await loadComments(s.id)
+}
+
+// Зеркало run() выше, но пишет в note ленты (поле объекта, не Ref).
+async function runFeed(feed: Feed, call: () => Promise<string>): Promise<boolean> {
+  if (busy.value) return false
+  busy.value = true
+  try {
+    feed.note = { text: await call(), ok: true }
+    haptic('success')
+    return true
+  } catch (err) {
+    feed.note = { text: errorText(err), ok: false }
+    haptic('error')
+    return false
+  } finally {
+    busy.value = false
+  }
+}
+
+async function addComment(s: Student): Promise<void> {
+  const feed = feeds.value[s.id]
+  const text = feed.text.trim()
+  if (!text) return
+  const ok = await runFeed(feed, async () => {
+    const added = await api.addStudentComment(s.id, text)
+    feed.items = [added, ...(feed.items ?? [])]
+    feed.text = ''
+    return 'Заметка добавлена'
+  })
+  if (!ok) await loadComments(s.id)
+}
+
+async function deleteComment(s: Student, c: StudentComment): Promise<void> {
+  if (busy.value) return
+  if (!(await confirm(`Удалить заметку об ученике ${s.name}?`))) return
+  const feed = feeds.value[s.id]
+  const ok = await runFeed(feed, async () => {
+    await api.deleteComment(c.id)
+    feed.items = (feed.items ?? []).filter((x) => x.id !== c.id)
+    return 'Заметка удалена'
+  })
+  if (!ok) await loadComments(s.id)
+}
+
 async function copyCreds(value: string): Promise<void> {
   try {
     await navigator.clipboard.writeText(value)
@@ -187,14 +256,43 @@ function share(): void {
     <p v-if="listNote" class="mb-2" :class="listNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ listNote.text }}</p>
     <p v-if="students && students.length === 0" class="text-body-secondary">Учеников пока нет</p>
     <ul v-else-if="students" class="list-group">
-      <li v-for="s in students" :key="s.id" class="list-group-item d-flex justify-content-between align-items-center gap-2">
-        <div>
-          <div>{{ s.name }}</div>
-          <div class="text-body-secondary">{{ s.login ?? s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
+      <li v-for="s in students" :key="s.id" class="list-group-item">
+        <div class="d-flex justify-content-between align-items-center gap-2">
+          <div>
+            <div>{{ s.name }}</div>
+            <div class="text-body-secondary">{{ s.login ?? s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
+          </div>
+          <div class="d-flex gap-2 flex-shrink-0">
+            <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="toggleComments(s)">Заметки</button>
+            <button v-if="s.login !== null" type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="resetPassword(s)">Сбросить пароль</button>
+            <button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="remove(s)">Убрать</button>
+          </div>
         </div>
-        <div class="d-flex gap-2 flex-shrink-0">
-          <button v-if="s.login !== null" type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="resetPassword(s)">Сбросить пароль</button>
-          <button type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="remove(s)">Убрать</button>
+        <div v-if="feedOpen[s.id]" class="mt-2">
+          <template v-if="feeds[s.id].items !== null">
+            <p v-if="feeds[s.id].items?.length === 0" class="text-body-secondary small mb-2">Заметок пока нет</p>
+            <ul v-else class="list-group mb-2">
+              <li v-for="c in feeds[s.id].items" :key="c.id" class="list-group-item px-2 py-1">
+                <div class="d-flex justify-content-between align-items-start gap-2">
+                  <div>
+                    <div class="small text-body-secondary">{{ moment(c.created_at) }}</div>
+                    <div class="text-break" style="white-space: pre-wrap">{{ c.text }}</div>
+                  </div>
+                  <button type="button" class="btn btn-outline-danger btn-sm flex-shrink-0" :disabled="busy" @click="deleteComment(s, c)">Удалить</button>
+                </div>
+              </li>
+            </ul>
+          </template>
+          <p v-else-if="feeds[s.id].error === null" class="text-body-secondary small mb-2">Загрузка…</p>
+          <template v-if="feeds[s.id].error !== null">
+            <p class="alert alert-danger mb-2">{{ feeds[s.id].error }}</p>
+            <button type="button" class="btn btn-outline-danger btn-sm mb-2" @click="loadComments(s.id)">Повторить</button>
+          </template>
+          <form class="vstack gap-2" @submit.prevent="addComment(s)">
+            <textarea v-model="feeds[s.id].text" rows="2" class="form-control form-control-sm" placeholder="Новая заметка об ученике"></textarea>
+            <button type="submit" class="btn btn-primary btn-sm" :disabled="busy || !feeds[s.id].text.trim()">Добавить заметку</button>
+          </form>
+          <p v-if="feeds[s.id].note" class="small mt-2 mb-0" :class="feeds[s.id].note?.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ feeds[s.id].note?.text }}</p>
         </div>
       </li>
     </ul>

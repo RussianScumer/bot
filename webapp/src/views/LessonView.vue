@@ -4,14 +4,16 @@ import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
 import FilesBlock from '../components/FilesBlock.vue'
 import BackLink from '../components/BackLink.vue'
+import { useSessionStore } from '../stores/session'
 import { dayOf, mondayOf, moment, time } from '../format'
 import { confirm, inTelegram, openLink } from '../telegram'
-import type { LessonCard, Message } from '../types'
+import type { Attendance, DateTimeStr, LessonCard, Message } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
 // Вне Telegram файлы загружаются прямо здесь, в Telegram — шлются боту в чат.
 const telegram = inTelegram()
+const session = useSessionStore()
 
 const card = ref<LessonCard | null>(null)
 const error = ref<string | null>(null)
@@ -44,6 +46,25 @@ watch(
 )
 
 const lesson = computed(() => card.value?.lesson ?? null)
+
+// «Сейчас» в поясе репетитора строкой формата API: устройство может быть в другом
+// поясе, поэтому берём пояс из /api/me и сравниваем строки, как бэкенд (end <= now).
+function nowInTz(tz: string): DateTimeStr {
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: tz,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23',
+  }).format(new Date()).replace(' ', 'T')
+}
+
+// Урок прошёл: end <= now в поясе репетитора. Не lesson.locked: тот считает
+// «прошёл» от начала урока (starts_at), а отметка ставится только после конца.
+const past = computed(() => {
+  const l = lesson.value
+  const tz = session.me?.tz
+  return l !== null && tz !== undefined && l.end <= nowInTz(tz)
+})
 
 // Ссылка «К неделе»: неделя урока, а пока урок не загружен — текущая неделя.
 const weekTo = computed(() =>
@@ -88,6 +109,13 @@ async function clearHomework(): Promise<void> {
 function showWorks(): Promise<void> {
   return run(() => api.sendWorks(id.value))
 }
+
+function markAttendance(mark: Attendance | null): Promise<void> {
+  return run(() => api.setAttendance(id.value, mark), () => {
+    note.value = { text: 'Отметка сохранена', ok: true }
+    void load()
+  })
+}
 </script>
 
 <template>
@@ -111,6 +139,20 @@ function showWorks(): Promise<void> {
       <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
       <section class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
+      </section>
+      <!-- Отметка посещаемости: только репетитору, у прошедшего активного урока -->
+      <section v-if="session.isTutor && lesson.status === 'active' && past" class="mt-3">
+        <p class="mb-2">
+          Посещение:
+          <template v-if="lesson.attendance === 'attended'">✅ был</template>
+          <template v-else-if="lesson.attendance === 'absent'">❌ пропустил</template>
+          <template v-else>не отмечено</template>
+        </p>
+        <div class="d-flex flex-wrap gap-2">
+          <button v-if="lesson.attendance !== 'attended'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('attended')">✅ Был</button>
+          <button v-if="lesson.attendance !== 'absent'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('absent')">❌ Пропустил</button>
+          <button v-if="lesson.attendance !== null" type="button" class="btn btn-outline-danger" :disabled="pending" @click="markAttendance(null)">✖ Снять</button>
+        </div>
       </section>
       <FilesBlock
         v-if="!telegram"

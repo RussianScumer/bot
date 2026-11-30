@@ -4,6 +4,7 @@ import {
   api, errorText, openFile, saveFile, uploadHomework, uploadMaterial, uploadWork,
 } from '../api'
 import { confirm } from '../telegram'
+import { useSessionStore } from '../stores/session'
 import type { FileAdded, FileItem, FileSource, WorkItem } from '../types'
 
 const props = defineProps<{
@@ -15,6 +16,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{ changed: [] }>()
 
+const session = useSessionStore()
+
 const items = ref<(FileItem | WorkItem)[] | null>(null)
 const listError = ref<string | null>(null)
 // Последний ответ блока (добавление, готово, очистка, открытие файла)
@@ -24,6 +27,10 @@ const file = ref<File | null>(null)
 const caption = ref('')
 const text = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
+
+// Комментарий к работе: раскрытая форма и черновик текста на каждую работу.
+const commentOpen = ref<Record<number, boolean>>({})
+const commentDraft = ref<Record<number, string>>({})
 
 // Номер запроса: ответ про прежний урок не перекрывает новый.
 let seq = 0
@@ -184,6 +191,32 @@ async function save(item: FileItem | WorkItem): Promise<void> {
   }
 }
 
+function editComment(item: WorkItem): void {
+  commentDraft.value[item.id] = item.comment ?? ''
+  commentOpen.value[item.id] = true
+}
+
+function cancelComment(item: WorkItem): void {
+  commentOpen.value[item.id] = false
+}
+
+async function saveComment(item: WorkItem): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const value = commentDraft.value[item.id].trim() || null
+    await api.setWorkComment(item.id, value)
+    item.comment = value
+    commentOpen.value[item.id] = false
+    note.value = { text: 'Комментарий сохранён', ok: true }
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+    await load()
+  } finally {
+    busy.value = false
+  }
+}
+
 function sizeText(size: number | null): string {
   if (size === null) return ''
   if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
@@ -208,6 +241,24 @@ function sizeText(size: number | null): string {
               <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open(item)">Открыть</button>
               <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save(item)">Скачать</button>
             </div>
+          </template>
+          <!-- Комментарий к работе: виден всем, кому видна работа; правит только репетитор -->
+          <template v-if="source === 'works' && 'comment' in item">
+            <p v-if="item.comment !== null" class="mb-0 mt-2 text-break" style="white-space: pre-wrap">💬 {{ item.comment }}</p>
+            <template v-if="session.isTutor">
+              <div v-if="!commentOpen[item.id]" class="mt-2">
+                <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="editComment(item)">
+                  {{ item.comment !== null ? 'Изменить комментарий' : '💬 Комментарий' }}
+                </button>
+              </div>
+              <div v-else class="vstack gap-2 mt-2">
+                <textarea v-model="commentDraft[item.id]" rows="2" class="form-control form-control-sm" placeholder="Комментарий к работе"></textarea>
+                <div class="d-flex flex-wrap gap-2">
+                  <button type="button" class="btn btn-primary btn-sm" :disabled="busy" @click="saveComment(item)">Сохранить</button>
+                  <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="cancelComment(item)">Отмена</button>
+                </div>
+              </div>
+            </template>
           </template>
         </li>
       </ul>
