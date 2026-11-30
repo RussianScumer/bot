@@ -234,6 +234,15 @@ h1, h2, h3, h4,
   outline-offset: 2px;
 }
 
+// Ripple-fix (slice 2 task 2): ссылки вне .btn/.nav-link/полей (строки-ссылки WeekView,
+// stream-ссылка LessonView) Bootstrap не стилизует под фокус — остаётся синий UA-ринг.
+// §4: единственное кольцо фокуса — чернила 2px; §5: без синих акцентов. Для ссылок-кнопок
+// (BackLink) .btn:focus-visible (0,2,0) сильнее и совпадает по значению.
+a:focus-visible {
+  outline: 2px solid var(--island-ink);
+  outline-offset: 2px;
+}
+
 // Контурные кнопки: прозрачный фон, текст-чернила, волосяная рамка.
 // Active-переменные наследуются из секции 3 (tg-кнопка); здесь только вид.
 .btn-outline-primary {
