@@ -5,6 +5,7 @@ pub mod booking;
 pub mod homework;
 pub mod lessons;
 pub mod moving;
+pub mod payments;
 pub mod people;
 pub mod swapping;
 pub mod tests;
