@@ -65,6 +65,7 @@ pub fn parse_args(args: &str) -> Result<(&str, Option<&str>), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::InviteKind;
     use chrono::TimeZone;
 
     #[test]
@@ -83,6 +84,7 @@ mod tests {
             token: "abc".to_string(),
             name: "Маша".to_string(),
             note: None,
+            kind: InviteKind::Student,
             created_at,
             expires_at: expires_at(created_at),
             used_by,

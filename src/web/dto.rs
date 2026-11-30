@@ -273,6 +273,7 @@ mod tests {
             group_id: None,
             title: "Иван".into(),
             stream_url: Some("https://meet.example/x".into()),
+            attendance: None,
         };
         let value = serde_json::to_value(LessonDto::new(&config, &lesson, 2, 0, 0, 0)).unwrap();
         assert_eq!(

@@ -1,8 +1,8 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    AssignmentInfo, DraftKind, Group, Invite, Lesson, LessonDetails, Material, MaterialKind,
-    Payment, PaymentReminder, PaymentStats, SeriesOption, Student, Test, TestAssignment,
-    TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who, Work,
+    AssignmentInfo, DraftKind, Group, Invite, InviteKind, Lesson, LessonDetails, Material,
+    MaterialKind, Parent, Payment, PaymentReminder, PaymentStats, SeriesOption, Student, Test,
+    TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who, Work,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
@@ -34,6 +34,15 @@ pub enum Booking {
 #[derive(Debug, Clone)]
 pub struct WebStudent {
     pub student: Student,
+    pub login: String,
+    pub password: String,
+}
+
+/// Итог `create_web_parent`: родитель и его вход по паролю. `password` — открытый
+/// пароль, показывается один раз (ответ создания/сброса или сообщение бота) и не логируется.
+#[derive(Debug, Clone)]
+pub struct WebParent {
+    pub parent: Parent,
     pub login: String,
     pub password: String,
 }
@@ -82,7 +91,7 @@ macro_rules! assignment_info_sql {
         concat!(
             "SELECT a.id, a.test_id, a.student_id, a.lesson_id, t.title, s.name AS student_name,
                     t.allow_retakes, l.starts_at AS lesson_start, a.created_at,
-                    sub.status, sub.auto_score, sub.auto_total, sub.grade, sub.submitted_at
+                    sub.status, sub.auto_score, sub.auto_total, sub.grade, sub.comment, sub.submitted_at
              FROM test_assignments a
              JOIN tests t ON t.id = a.test_id
              JOIN students s ON s.id = a.student_id
@@ -99,7 +108,7 @@ macro_rules! target_lessons_sql {
         concat!(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -194,20 +203,35 @@ impl Db {
         token: &str,
         name: &str,
         note: Option<&str>,
+        kind: InviteKind,
         created_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<Invite> {
         let invite = sqlx::query_as::<_, Invite>(
-            "INSERT INTO invites (token, name, note, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?)
-             RETURNING id, token, name, note, created_at, expires_at, used_by",
+            "INSERT INTO invites (token, name, note, kind, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             RETURNING id, token, name, note, kind, created_at, expires_at, used_by",
         )
         .bind(token)
         .bind(name)
         .bind(note)
+        .bind(kind)
         .bind(created_at)
         .bind(expires_at)
         .fetch_one(&self.pool)
+        .await?;
+        Ok(invite)
+    }
+
+    /// Приглашение по токену; `None`, если такого нет.
+    /// Kind нужен вызывающей стороне, чтобы выбрать способ принятия (ученик или родитель).
+    pub async fn invite_by_token(&self, token: &str) -> Result<Option<Invite>> {
+        let invite = sqlx::query_as::<_, Invite>(
+            "SELECT id, token, name, note, kind, created_at, expires_at, used_by
+             FROM invites WHERE token = ?",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
         .await?;
         Ok(invite)
     }
@@ -226,7 +250,7 @@ impl Db {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let invite = sqlx::query_as::<_, Invite>(
-            "SELECT id, token, name, note, created_at, expires_at, used_by
+            "SELECT id, token, name, note, kind, created_at, expires_at, used_by
              FROM invites WHERE token = ?",
         )
         .bind(token)
@@ -235,6 +259,10 @@ impl Db {
         let Some(invite) = invite else {
             return Ok(Err(InviteError::NotFound));
         };
+        // Родительское приглашение принимается только через accept_parent_invite.
+        if invite.kind != InviteKind::Student {
+            return Ok(Err(InviteError::NotFound));
+        }
         if let Err(err) = invite::check(&invite, now) {
             return Ok(Err(err));
         }
@@ -253,6 +281,53 @@ impl Db {
 
         tx.commit().await?;
         Ok(Ok(student))
+    }
+
+    /// Принимает родительское приглашение: делает пользователя родителем с именем
+    /// из приглашения и помечает приглашение использованным.
+    ///
+    /// Внешний `Result` — сбой базы, внутренний — причина отказа. Как `accept_invite`:
+    /// `BEGIN IMMEDIATE`, условие `used_by IS NULL` и `rows_affected` не дают принять
+    /// одно приглашение дважды. Повторное принятие тем же пользователем реактивирует
+    /// запись с тем же id и новым именем (как `add_student`).
+    pub async fn accept_parent_invite(
+        &self,
+        token: &str,
+        user_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Result<Parent, InviteError>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let invite = sqlx::query_as::<_, Invite>(
+            "SELECT id, token, name, note, kind, created_at, expires_at, used_by
+             FROM invites WHERE token = ?",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(invite) = invite else {
+            return Ok(Err(InviteError::NotFound));
+        };
+        // Ученическое приглашение принимается только через accept_invite.
+        if invite.kind != InviteKind::Parent {
+            return Ok(Err(InviteError::NotFound));
+        }
+        if let Err(err) = invite::check(&invite, now) {
+            return Ok(Err(err));
+        }
+
+        let marked = sqlx::query("UPDATE invites SET used_by = ? WHERE id = ? AND used_by IS NULL")
+            .bind(user_id)
+            .bind(invite.id)
+            .execute(&mut *tx)
+            .await?;
+        if marked.rows_affected() == 0 {
+            return Ok(Err(InviteError::Used));
+        }
+        let parent = add_parent(&mut *tx, user_id, &invite.name, now).await?;
+
+        tx.commit().await?;
+        Ok(Ok(parent))
     }
 
     /// Сохраняет браузерную сессию: в базе только хеш токена, не сам токен.
@@ -413,6 +488,63 @@ impl Db {
         Ok(Ok(WebStudent { student, login, password }))
     }
 
+    /// Создаёт родителя без Telegram: синтетический отрицательный id (общая
+    /// последовательность с веб-учениками), активная запись родителя и вход
+    /// по нормализованному телефону. Всё в одной транзакции `BEGIN IMMEDIATE`:
+    /// отказ не оставляет строк. Логин остаётся занятым навсегда, даже после
+    /// деактивации родителя. Пароль возвращается один раз.
+    ///
+    /// Внешний `Result` — сбой базы, внутренний — причина отказа.
+    pub async fn create_web_parent(
+        &self,
+        name: &str,
+        phone: &str,
+    ) -> Result<Result<WebParent, WebAccountError>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let Some(login) = web_account::normalize_phone(phone) else {
+            return Ok(Err(WebAccountError::BadPhone));
+        };
+        let taken = sqlx::query_scalar::<_, i64>("SELECT user_id FROM web_accounts WHERE login = ?")
+            .bind(&login)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if taken.is_some() {
+            return Ok(Err(WebAccountError::LoginTaken));
+        }
+
+        // Общая последовательность с веб-учениками: считаем внутри транзакции,
+        // чтобы два параллельных создания не взяли один id.
+        let user_id = sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MIN(id), 0) - 1 FROM users WHERE id < 0",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (?, NULL, ?)")
+            .bind(user_id)
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        let parent = add_parent(&mut *tx, user_id, name, Utc::now().trunc_subsecs(0)).await?;
+
+        let password = web_account::new_password();
+        let password_hash = web_account::hash_password(&password)?;
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(user_id)
+        .bind(&login)
+        .bind(&password_hash)
+        .bind(Utc::now().trunc_subsecs(0))
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Ok(WebParent { parent, login, password }))
+    }
+
     /// Новый пароль для существующего входа: в базе меняется только хеш.
     /// `None` — у пользователя нет входа по паролю. Новый пароль возвращается один раз.
     pub async fn reset_web_password(&self, user_id: i64) -> Result<Option<String>> {
@@ -509,6 +641,99 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(student)
+    }
+
+    /// Родитель по Telegram id пользователя, активный или нет.
+    pub async fn parent_by_user_id(&self, user_id: i64) -> Result<Option<Parent>> {
+        let parent = sqlx::query_as::<_, Parent>(
+            "SELECT id, user_id, name, active FROM parents WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(parent)
+    }
+
+    pub async fn parent_by_id(&self, id: i64) -> Result<Option<Parent>> {
+        let parent = sqlx::query_as::<_, Parent>(
+            "SELECT id, user_id, name, active FROM parents WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(parent)
+    }
+
+    pub async fn active_parents(&self) -> Result<Vec<Parent>> {
+        let parents = sqlx::query_as::<_, Parent>(
+            "SELECT id, user_id, name, active FROM parents WHERE active = 1 ORDER BY name",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(parents)
+    }
+
+    /// Мягкое удаление: строка остаётся, чтобы на неё могли ссылаться связки.
+    /// Ищет по Telegram id пользователя, как `deactivate_student`.
+    /// Возвращает `false`, если такого активного родителя нет.
+    pub async fn deactivate_parent(&self, user_id: i64) -> Result<bool> {
+        let result = sqlx::query("UPDATE parents SET active = 0 WHERE user_id = ? AND active = 1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Привязывает ученика к родителю. Идемпотентно: повторная привязка ничего не меняет.
+    /// Проверки «родитель активен / ученик активен» — на сервисе; несуществующие id
+    /// отсекает внешний ключ.
+    pub async fn link_child(&self, parent_id: i64, student_id: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(parent_id)
+        .bind(student_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Отвязывает ученика от родителя. Идемпотентно: отсутствие связки — не ошибка.
+    pub async fn unlink_child(&self, parent_id: i64, student_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM parent_students WHERE parent_id = ? AND student_id = ?")
+            .bind(parent_id)
+            .bind(student_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Активные ученики родителя, по имени.
+    pub async fn children_of_parent(&self, parent_id: i64) -> Result<Vec<Student>> {
+        let students = sqlx::query_as::<_, Student>(
+            "SELECT s.id, s.user_id, s.name, s.note, s.active, s.price
+             FROM parent_students ps JOIN students s ON s.id = ps.student_id
+             WHERE ps.parent_id = ? AND s.active = 1 ORDER BY s.name",
+        )
+        .bind(parent_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(students)
+    }
+
+    /// Telegram id активных родителей ученика: получатели уведомлений о ребёнке.
+    pub async fn parents_of_student(&self, student_id: i64) -> Result<Vec<i64>> {
+        let ids = sqlx::query_scalar(
+            "SELECT p.user_id
+             FROM parent_students ps JOIN parents p ON p.id = ps.parent_id
+             WHERE ps.student_id = ? AND p.active = 1
+             ORDER BY p.name, p.id",
+        )
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
     }
 
     /// Занятые интервалы: активные уроки, пересекающиеся с `[from, to)`.
@@ -627,7 +852,7 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -651,7 +876,7 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -674,7 +899,7 @@ impl Db {
         let lesson = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -727,7 +952,7 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -1081,7 +1306,7 @@ impl Db {
     pub async fn works(&self, lesson_id: i64) -> Result<Vec<Work>> {
         let works = sqlx::query_as::<_, Work>(
             "SELECT w.id, w.kind, w.file_id, w.text, w.path, w.filename, w.mime, w.size,
-                    s.name AS student_name
+                    s.name AS student_name, w.comment
              FROM homework_works w JOIN students s ON s.id = w.student_id
              WHERE w.lesson_id = ? ORDER BY s.name, w.id",
         )
@@ -1986,6 +2211,33 @@ where
     Ok(student)
 }
 
+/// Upsert родителя для любого executor: и пула, и открытой транзакции.
+/// Повторная запись тем же user_id реактивирует строку с тем же id и новым именем;
+/// `created_at` сохраняется.
+async fn add_parent<'e, E>(
+    executor: E,
+    user_id: i64,
+    name: &str,
+    now: DateTime<Utc>,
+) -> Result<Parent>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let parent = sqlx::query_as::<_, Parent>(
+        "INSERT INTO parents (user_id, name, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE
+             SET name = excluded.name,
+                 active = 1
+         RETURNING id, user_id, name, active",
+    )
+    .bind(user_id)
+    .bind(name)
+    .bind(now.trunc_subsecs(0))
+    .fetch_one(executor)
+    .await?;
+    Ok(parent)
+}
+
 /// `busy_lessons` без id.
 async fn busy_intervals<'e, E>(
     executor: E,
@@ -2035,6 +2287,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Attendance;
     use crate::models::SubmissionStatus;
     use chrono::{SubsecRound, TimeDelta};
 
@@ -3023,6 +3276,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_parent_accounts_on_existing_db() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-parents-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема до родительских аккаунтов (payments включительно).
+        sqlx::migrate!("./migrations")
+            .run_to(20261130000001, &pool)
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Иван')",
+            "INSERT INTO students (id, user_id, name) VALUES (3, 1, 'Иван')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO invites (token, name, created_at, expires_at) VALUES ('old', 'Маша', ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO lessons (id, student_id, starts_at, ends_at) VALUES (7, 3, ?, ?)")
+            .bind(now)
+            .bind(now + TimeDelta::hours(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_works (lesson_id, student_id, kind, text, created_at)
+             VALUES (7, 3, 'text', 'Решение', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        // Старые строки получили значения по умолчанию.
+        assert_eq!(
+            db.invite_by_token("old").await.unwrap().unwrap().kind,
+            InviteKind::Student
+        );
+        assert_eq!(db.lesson(7).await.unwrap().unwrap().attendance, None);
+        let works = db.works(7).await.unwrap();
+        assert_eq!(works.len(), 1);
+        assert_eq!(works[0].comment, None);
+
+        // Новые таблицы на месте и пусты.
+        assert!(db.active_parents().await.unwrap().is_empty());
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM student_comments")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+
+        // CHECK новых колонок: неизвестные значения не сохраняются.
+        let bad_kind = sqlx::query(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at)
+             VALUES ('bad', 'X', 'teacher', ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&db.pool)
+        .await;
+        assert!(bad_kind.is_err());
+        let bad_mark = sqlx::query("UPDATE lessons SET attendance = 'late' WHERE id = 7")
+            .execute(&db.pool)
+            .await;
+        assert!(bad_mark.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn groups_upsert_and_membership() {
         let path = std::env::temp_dir().join(format!("bot-test-groups-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -3718,15 +4068,15 @@ mod tests {
 
         let now = Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap();
         let week = now + TimeDelta::days(7);
-        db.create_invite("tokenA", "Маша", Some("9 класс"), now, week)
+        db.create_invite("tokenA", "Маша", Some("9 класс"), InviteKind::Student, now, week)
             .await
             .unwrap();
-        db.create_invite("tokenB", "Пётр", None, now, now + TimeDelta::hours(1))
+        db.create_invite("tokenB", "Пётр", None, InviteKind::Student, now, now + TimeDelta::hours(1))
             .await
             .unwrap();
         // Токен уникален.
         assert!(
-            db.create_invite("tokenA", "Другой", None, now, week)
+            db.create_invite("tokenA", "Другой", None, InviteKind::Student, now, week)
                 .await
                 .is_err()
         );
@@ -4277,6 +4627,17 @@ mod tests {
         (db, path)
     }
 
+    /// Свежая база для тестов домена родителей.
+    async fn parent_db(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-parents-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
     async fn pupil(db: &Db, id: i64, name: &str) -> Student {
         db.upsert_user(&user(id, None, name)).await.unwrap();
         db.add_student(id, name, None).await.unwrap()
@@ -4574,6 +4935,620 @@ mod tests {
         assert_eq!(db.web_account_by_login("70000000000").await.unwrap(), None);
         db.upsert_user(&user(1, None, "Иван")).await.unwrap();
         assert_eq!(db.login_by_user_id(1).await.unwrap(), None);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parent_invite_accept_once_and_reactivate() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let (db, path) = parent_db("invite").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let week = now + TimeDelta::days(7);
+        db.upsert_user(&user(1, Some("mama"), "Мария"))
+            .await
+            .unwrap();
+        db.upsert_user(&user(2, None, "Пётр")).await.unwrap();
+
+        let created = db
+            .create_invite(
+                "tokenP",
+                "Мама Ивана",
+                Some("мама Ивана"),
+                InviteKind::Parent,
+                now,
+                week,
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.kind, InviteKind::Parent);
+        db.create_invite("tokenS", "Маша", None, InviteKind::Student, now, week)
+            .await
+            .unwrap();
+
+        // Поиск по токену: kind виден вызывающей стороне.
+        let found = db.invite_by_token("tokenP").await.unwrap().unwrap();
+        assert_eq!(found.kind, InviteKind::Parent);
+        assert_eq!(found.name, "Мама Ивана");
+        assert!(db.invite_by_token("nope").await.unwrap().is_none());
+
+        assert_eq!(
+            db.accept_parent_invite("nope", 1, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::NotFound
+        );
+
+        // Чужой kind не принимается, и приглашение остаётся неиспользованным.
+        assert_eq!(
+            db.accept_parent_invite("tokenS", 1, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::NotFound
+        );
+        assert!(db.parent_by_user_id(1).await.unwrap().is_none());
+        assert_eq!(
+            db.invite_by_token("tokenS").await.unwrap().unwrap().used_by,
+            None
+        );
+        assert_eq!(
+            db.accept_invite("tokenP", 1, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::NotFound
+        );
+        assert!(db.student_by_user_id(1).await.unwrap().is_none());
+        assert_eq!(
+            db.invite_by_token("tokenP").await.unwrap().unwrap().used_by,
+            None
+        );
+
+        // Принятие: имя из приглашения, поиск по обоим id.
+        let mama = db
+            .accept_parent_invite("tokenP", 1, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mama.name, "Мама Ивана");
+        assert_eq!(mama.user_id, 1);
+        assert!(mama.active);
+        assert_eq!(db.parent_by_user_id(1).await.unwrap().unwrap().id, mama.id);
+        assert_eq!(
+            db.parent_by_id(mama.id).await.unwrap().unwrap().name,
+            "Мама Ивана"
+        );
+        assert!(db.parent_by_id(999).await.unwrap().is_none());
+
+        // Вторым по той же ссылке нельзя, и родителя не появляется.
+        assert_eq!(
+            db.accept_parent_invite("tokenP", 2, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Used
+        );
+        assert!(db.parent_by_user_id(2).await.unwrap().is_none());
+
+        // Просроченное не принимается и остаётся неиспользованным.
+        db.create_invite(
+            "tokenLate",
+            "Папа",
+            None,
+            InviteKind::Parent,
+            now,
+            now + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.accept_parent_invite("tokenLate", 2, now + TimeDelta::hours(1))
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Expired
+        );
+        assert!(db.parent_by_user_id(2).await.unwrap().is_none());
+        assert_eq!(
+            db.invite_by_token("tokenLate").await.unwrap().unwrap().used_by,
+            None
+        );
+
+        // Мягкое удаление: пропадает из списка, повторное — false.
+        assert!(db.deactivate_parent(1).await.unwrap());
+        assert!(!db.deactivate_parent(1).await.unwrap());
+        assert!(!db.parent_by_user_id(1).await.unwrap().unwrap().active);
+        assert!(db.active_parents().await.unwrap().is_empty());
+
+        // Реактивация новым приглашением: тот же id, новое имя.
+        db.create_invite(
+            "tokenAgain",
+            "Мама Ивана Петрова",
+            None,
+            InviteKind::Parent,
+            now,
+            week,
+        )
+        .await
+        .unwrap();
+        let back = db
+            .accept_parent_invite("tokenAgain", 1, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.id, mama.id);
+        assert_eq!(back.name, "Мама Ивана Петрова");
+        assert!(back.active);
+        assert_eq!(db.active_parents().await.unwrap().len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_parent_created_with_negative_id() {
+        let (db, path) = open_web("parent-create").await;
+        // Положительный Telegram id не сдвигает последовательность синтетических id.
+        db.upsert_user(&user(100, Some("ivan"), "Иван"))
+            .await
+            .unwrap();
+
+        // Общая последовательность с веб-учениками: сначала -1, затем -2.
+        let ws = db
+            .create_web_student("Маша", None, "89991112233")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ws.student.user_id, -1);
+
+        let wp = db
+            .create_web_parent("Мама", "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wp.parent.user_id, -2);
+        assert!(wp.parent.active);
+        assert_eq!(wp.parent.name, "Мама");
+        assert_eq!(wp.login, "79991234567");
+        assert_eq!(wp.password.len(), 10);
+
+        let u = db.user_by_id(-2).await.unwrap().unwrap();
+        assert_eq!(u.username, None);
+        assert_eq!(u.name, "Мама");
+
+        let (id, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, -2);
+        assert!(web_account::verify_password(&wp.password, &hash));
+        assert_eq!(
+            db.login_by_user_id(-2).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+        assert_eq!(
+            db.parent_by_user_id(-2).await.unwrap().unwrap().id,
+            wp.parent.id
+        );
+        assert!(
+            db.active_parents()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.name == "Мама")
+        );
+
+        let second = db
+            .create_web_parent("Папа", "89991234568")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.parent.user_id, -3);
+
+        // Сброс пароля — общий механизм с веб-учениками.
+        let new = db.reset_web_password(-2).await.unwrap().unwrap();
+        assert_ne!(new, wp.password);
+        let (_, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(web_account::verify_password(&new, &hash));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_parent_refusals_leave_no_rows() {
+        let (db, path) = open_web("parent-refusals").await;
+
+        let bad = db.create_web_parent("Мама", "123").await.unwrap();
+        assert_eq!(bad.unwrap_err(), WebAccountError::BadPhone);
+        assert!(db.users().await.unwrap().is_empty());
+        assert!(db.active_parents().await.unwrap().is_empty());
+
+        db.create_web_parent("Мама", "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        // Тот же номер в другом формате: логин занят, откат не оставляет строк.
+        let taken = db
+            .create_web_parent("Другая", "8 (999) 123-45-67")
+            .await
+            .unwrap();
+        assert_eq!(taken.unwrap_err(), WebAccountError::LoginTaken);
+        assert_eq!(db.users().await.unwrap().len(), 1);
+        assert_eq!(db.active_parents().await.unwrap().len(), 1);
+
+        // Логин общий с веб-учениками.
+        db.create_web_student("Маша", None, "89991112233")
+            .await
+            .unwrap()
+            .unwrap();
+        let taken = db
+            .create_web_parent("Ещё", "8 (999) 111-22-33")
+            .await
+            .unwrap();
+        assert_eq!(taken.unwrap_err(), WebAccountError::LoginTaken);
+        assert_eq!(db.users().await.unwrap().len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parent_children_links() {
+        use chrono::{SubsecRound, TimeDelta};
+
+        let (db, path) = parent_db("links").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let week = now + TimeDelta::days(7);
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let petr = pupil(&db, 3, "Пётр").await;
+
+        db.upsert_user(&user(10, None, "Мама")).await.unwrap();
+        db.upsert_user(&user(11, None, "Папа")).await.unwrap();
+        db.create_invite("mama", "Мама", None, InviteKind::Parent, now, week)
+            .await
+            .unwrap();
+        db.create_invite("papa", "Папа", None, InviteKind::Parent, now, week)
+            .await
+            .unwrap();
+        let mama = db
+            .accept_parent_invite("mama", 10, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let papa = db
+            .accept_parent_invite("papa", 11, now)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(db.children_of_parent(mama.id).await.unwrap().is_empty());
+        assert!(db.parents_of_student(ivan.id).await.unwrap().is_empty());
+
+        // Привязка идемпотентна; у ученика может быть несколько родителей.
+        db.link_child(mama.id, ivan.id).await.unwrap();
+        db.link_child(mama.id, ivan.id).await.unwrap();
+        db.link_child(mama.id, maria.id).await.unwrap();
+        db.link_child(papa.id, ivan.id).await.unwrap();
+
+        let names: Vec<_> = db
+            .children_of_parent(mama.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["Иван", "Мария"]);
+        assert_eq!(db.parents_of_student(ivan.id).await.unwrap(), vec![10, 11]);
+        assert_eq!(db.parents_of_student(maria.id).await.unwrap(), vec![10]);
+        assert!(db.parents_of_student(petr.id).await.unwrap().is_empty());
+
+        // Только активные ученики.
+        db.deactivate_student(maria.user_id).await.unwrap();
+        let names: Vec<_> = db
+            .children_of_parent(mama.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, ["Иван"]);
+
+        // Отвязка идемпотентна.
+        db.unlink_child(mama.id, ivan.id).await.unwrap();
+        db.unlink_child(mama.id, ivan.id).await.unwrap();
+        assert_eq!(db.parents_of_student(ivan.id).await.unwrap(), vec![11]);
+
+        // Неактивный родитель не получатель.
+        db.deactivate_parent(11).await.unwrap();
+        assert!(db.parents_of_student(ivan.id).await.unwrap().is_empty());
+
+        // Несуществующие id отсекает внешний ключ.
+        assert!(db.link_child(999, ivan.id).await.is_err());
+        assert!(db.link_child(mama.id, 999).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn attendance_column_in_all_lesson_reads() {
+        let (db, path) = parent_db("attendance").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+
+        let Booking::Added(series) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let sid = series[0].series_id.unwrap();
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(g.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+
+        // До отметок все шесть выдач LessonDetails дают None.
+        assert_eq!(
+            db.lesson(series[0].id).await.unwrap().unwrap().attendance,
+            None
+        );
+        for lessons in [
+            db.lessons_between(at(9, 10).start, at(16, 17).start)
+                .await
+                .unwrap(),
+            db.student_lessons_from(ivan.id, at(0, 1).start)
+                .await
+                .unwrap(),
+            db.series_lessons_from(sid, at(0, 1).start).await.unwrap(),
+            db.target_lessons_from(Who::Student(ivan.id), at(0, 1).start)
+                .await
+                .unwrap(),
+            db.target_lessons_from(Who::Group(g.id), at(0, 1).start)
+                .await
+                .unwrap(),
+        ] {
+            assert!(lessons.iter().all(|l| l.attendance.is_none()));
+        }
+
+        // Отметки raw SQL: метод set_attendance появится в следующей задаче.
+        sqlx::query("UPDATE lessons SET attendance = 'attended' WHERE id = ?")
+            .bind(series[0].id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE lessons SET attendance = 'absent' WHERE id = ?")
+            .bind(group[0].id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.lesson(series[0].id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Attended)
+        );
+        assert_eq!(
+            db.lesson(group[0].id).await.unwrap().unwrap().attendance,
+            Some(Attendance::Absent)
+        );
+
+        let week = db
+            .lessons_between(at(9, 10).start, at(16, 17).start)
+            .await
+            .unwrap();
+        let marks: Vec<_> = week.iter().map(|l| l.attendance).collect();
+        assert_eq!(
+            marks,
+            [Some(Attendance::Attended), None, Some(Attendance::Absent)]
+        );
+
+        let mine = db
+            .student_lessons_from(ivan.id, at(0, 1).start)
+            .await
+            .unwrap();
+        assert_eq!(mine.len(), 3);
+        let marks: Vec<_> = mine.iter().map(|l| l.attendance).collect();
+        assert_eq!(
+            marks,
+            [Some(Attendance::Attended), None, Some(Attendance::Absent)]
+        );
+
+        let s = db.series_lessons_from(sid, at(0, 1).start).await.unwrap();
+        let marks: Vec<_> = s.iter().map(|l| l.attendance).collect();
+        assert_eq!(marks, [Some(Attendance::Attended), None]);
+
+        let t = db
+            .target_lessons_from(Who::Student(ivan.id), at(0, 1).start)
+            .await
+            .unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].attendance, Some(Attendance::Attended));
+        let t = db
+            .target_lessons_from(Who::Group(g.id), at(0, 1).start)
+            .await
+            .unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].attendance, Some(Attendance::Absent));
+
+        // CHECK: неизвестная отметка не сохраняется.
+        let bad = sqlx::query("UPDATE lessons SET attendance = 'late' WHERE id = ?")
+            .bind(series[0].id)
+            .execute(&db.pool)
+            .await;
+        assert!(bad.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn work_comment_in_works() {
+        use chrono::TimeZone;
+
+        let (db, path) = parent_db("work-comment").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+
+        db.add_work(
+            lesson_id,
+            ivan.id,
+            MaterialKind::Text,
+            None,
+            Some("Решение"),
+            now,
+        )
+        .await
+        .unwrap();
+        db.add_work(lesson_id, ivan.id, MaterialKind::Text, None, Some("Ещё"), now)
+            .await
+            .unwrap();
+
+        let works = db.works(lesson_id).await.unwrap();
+        assert_eq!(works.len(), 2);
+        assert!(works.iter().all(|w| w.comment.is_none()));
+
+        // Комментарий raw SQL: метод set_work_comment появится в следующей задаче.
+        sqlx::query("UPDATE homework_works SET comment = 'Молодец' WHERE id = ?")
+            .bind(works[0].id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let works = db.works(lesson_id).await.unwrap();
+        assert_eq!(works[0].comment.as_deref(), Some("Молодец"));
+        assert_eq!(works[0].student_name, "Иван");
+        assert_eq!(works[1].comment, None);
+
+        // student_works по-прежнему отдаёт Material без комментария.
+        assert_eq!(db.student_works(lesson_id, ivan.id).await.unwrap().len(), 2);
+
+        // Снятие комментария.
+        sqlx::query("UPDATE homework_works SET comment = NULL WHERE id = ?")
+            .bind(works[0].id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(db.works(lesson_id).await.unwrap()[0].comment, None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn assignment_comment_in_infos() {
+        use chrono::{SubsecRound, TimeDelta};
+
+        let (db, path) = test_db("comment").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let ivan = pupil(&db, 1, "Иван").await;
+        let start = now + TimeDelta::days(1);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let test = db.create_test("Тест", "{}", "{}", false, now).await.unwrap();
+        let assignments = db
+            .assign_test(test.id, &[ivan.id], Some(lesson_id), "{}", "{}", now)
+            .await
+            .unwrap();
+        let a = assignments[0].id;
+
+        // Без сдачи комментария нет во всех четырёх выдачах.
+        assert_eq!(db.assignments_for_test(test.id).await.unwrap()[0].comment, None);
+        assert_eq!(
+            db.assignments_for_student(ivan.id).await.unwrap()[0].comment,
+            None
+        );
+        assert_eq!(
+            db.assignments_for_lesson(lesson_id, None).await.unwrap()[0].comment,
+            None
+        );
+        assert_eq!(
+            db.assignments_for_lesson(lesson_id, Some(ivan.id)).await.unwrap()[0].comment,
+            None
+        );
+
+        // Сдано, но не проверено: комментария всё ещё нет.
+        let first = db.add_submission(a, "{}", None, None, now).await.unwrap();
+        assert_eq!(
+            db.assignments_for_student(ivan.id).await.unwrap()[0].comment,
+            None
+        );
+
+        // Проверка: комментарий последней сдачи виден во всех выдачах.
+        db.review_submission(first.id, "5", Some("Молодец"), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.assignments_for_test(test.id).await.unwrap()[0]
+                .comment
+                .as_deref(),
+            Some("Молодец")
+        );
+        assert_eq!(
+            db.assignments_for_student(ivan.id).await.unwrap()[0]
+                .comment
+                .as_deref(),
+            Some("Молодец")
+        );
+        assert_eq!(
+            db.assignments_for_lesson(lesson_id, None).await.unwrap()[0]
+                .comment
+                .as_deref(),
+            Some("Молодец")
+        );
+        assert_eq!(
+            db.assignments_for_lesson(lesson_id, Some(ivan.id)).await.unwrap()[0]
+                .comment
+                .as_deref(),
+            Some("Молодец")
+        );
+
+        // Пересдача: последняя сдача новая, без комментария, пока не проверена.
+        let second = db.add_submission(a, "{}", None, None, now).await.unwrap();
+        assert_eq!(
+            db.assignments_for_student(ivan.id).await.unwrap()[0].comment,
+            None
+        );
+        db.review_submission(second.id, "4", Some("Хорошо"), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.assignments_for_student(ivan.id).await.unwrap()[0]
+                .comment
+                .as_deref(),
+            Some("Хорошо")
+        );
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

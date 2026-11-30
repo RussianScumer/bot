@@ -4,7 +4,7 @@
 use super::{Refusal, now_utc};
 use crate::config::Config;
 use crate::db::{Db, WebStudent};
-use crate::models::{Group, Student, User, Who};
+use crate::models::{Group, InviteKind, Student, User, Who};
 use crate::{invite, notify, text, web_account::WebAccountError};
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
@@ -264,7 +264,7 @@ async fn store_invite(
     let now = now_utc(config);
     let token = invite::new_token();
     let created = db
-        .create_invite(&token, name, note, now, invite::expires_at(now))
+        .create_invite(&token, name, note, InviteKind::Student, now, invite::expires_at(now))
         .await
         .context("Не удалось сохранить приглашение")?;
     Ok(NewInvite {

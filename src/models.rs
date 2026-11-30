@@ -19,12 +19,30 @@ pub struct Student {
     pub price: Option<i64>,
 }
 
+/// Родитель: зеркало ученика без заметки и цены.
+#[derive(Debug, Clone, FromRow)]
+pub struct Parent {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub active: bool,
+}
+
 /// Отменённый урок остаётся в базе, но не занимает время.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]
 pub enum LessonStatus {
     Active,
     Cancelled,
+}
+
+/// Отметка репетитора о посещении урока: был или пропустил.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum Attendance {
+    Attended,
+    Absent,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -86,6 +104,16 @@ pub struct LessonDetails {
     pub title: String,
     /// Ссылка на трансляцию ученика или группы урока.
     pub stream_url: Option<String>,
+    /// Отметка о посещении; `None`, пока репетитор не отметил.
+    pub attendance: Option<Attendance>,
+}
+
+/// Кем делает принявшего приглашение: учеником или родителем.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum InviteKind {
+    Student,
+    Parent,
 }
 
 /// Приглашение по ссылке `t.me/<бот>?start=<token>`.
@@ -93,9 +121,11 @@ pub struct LessonDetails {
 pub struct Invite {
     pub id: i64,
     pub token: String,
-    /// Имя и заметка для карточки будущего ученика.
+    /// Имя и заметка для карточки будущего ученика или родителя.
     pub name: String,
     pub note: Option<String>,
+    /// Кем делает принявшего: учеником или родителем.
+    pub kind: InviteKind,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     /// Telegram id того, кто принял приглашение; `None`, пока не принято.
@@ -156,6 +186,8 @@ pub struct Work {
     pub mime: Option<String>,
     pub size: Option<i64>,
     pub student_name: String,
+    /// Комментарий репетитора к работе; `None`, пока не оставлен.
+    pub comment: Option<String>,
 }
 
 impl From<&Work> for Material {
@@ -271,7 +303,18 @@ pub struct AssignmentInfo {
     pub auto_score: Option<i64>,
     pub auto_total: Option<i64>,
     pub grade: Option<String>,
+    /// Комментарий проверки последней сдачи; `None`, если не оставлен.
+    pub comment: Option<String>,
     pub submitted_at: Option<DateTime<Utc>>,
+}
+
+/// Заметка репетитора об ученике в ленте комментариев.
+#[derive(Debug, Clone, FromRow)]
+pub struct StudentComment {
+    pub id: i64,
+    pub student_id: i64,
+    pub text: String,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Счёт за пакет занятий: ручная запись репетитора об оплате.
