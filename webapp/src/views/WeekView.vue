@@ -83,6 +83,7 @@ function go(monday?: DateStr): void {
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary">👥 Ученики</RouterLink>
         <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary">Группы</RouterLink>
+        <RouterLink :to="{ name: 'parents' }" class="btn btn-outline-secondary">Родители</RouterLink>
         <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary">🧪 Тесты</RouterLink>
       </nav>
     </template>

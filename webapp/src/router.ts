@@ -6,6 +6,7 @@ import LessonView from './views/LessonView.vue'
 import MoveView from './views/MoveView.vue'
 import BookView from './views/BookView.vue'
 import StudentsView from './views/StudentsView.vue'
+import ParentsView from './views/ParentsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import GroupView from './views/GroupView.vue'
 import TestsView from './views/TestsView.vue'
@@ -41,6 +42,7 @@ export const router = createRouter({
     { name: 'move', path: '/lesson/:id(\\d+)/move', component: MoveView },
     { name: 'book', path: '/book', component: BookView },
     { name: 'students', path: '/students', component: StudentsView },
+    { name: 'parents', path: '/parents', component: ParentsView },
     { name: 'groups', path: '/groups', component: GroupsView },
     { name: 'group', path: '/groups/:id(\\d+)', component: GroupView },
     { name: 'tests', path: '/tests', component: TestsView, meta: { root: true } },
@@ -61,6 +63,8 @@ export const router = createRouter({
 const STUDENT_ROUTES = ['my', 'my-tests', 'test-take', 'lesson-tests']
 // Экраны только ученика: репетитору там делать нечего.
 const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
+// Экраны только репетитора: ученику и родителю туда нельзя.
+const TUTOR_ONLY = ['parents']
 
 // Роль решает, куда пускать: ученик — только своё, репетитор — всё, кроме ученицкого.
 router.beforeEach(async (to) => {
@@ -70,5 +74,6 @@ router.beforeEach(async (to) => {
   if (to.name === 'home' || to.name === 'login' || to.name === 'login-link') return { name: root, replace: true }
   if (me.role === 'student' && !STUDENT_ROUTES.includes(String(to.name))) return { name: 'my', replace: true }
   if (me.role === 'tutor' && STUDENT_ONLY.includes(String(to.name))) return { name: 'week', replace: true }
+  if (me.role !== 'tutor' && TUTOR_ONLY.includes(String(to.name))) return { name: root, replace: true }
   return true
 })

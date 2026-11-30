@@ -1,12 +1,14 @@
 // Единственное место, где приложение ходит на сервер.
 import { initData } from './telegram'
 import type {
-  AddedStudent, AssignBody, Assigned, AssignmentDetail, AuthInfo, Booked, BookingCheck,
+  AddedStudent, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked, BookingCheck,
   BookingChecked, BookingRequest, Cancelled, DateStr, FileAdded, FileItem, FileSource, Group,
   Invite, LessonCard, LessonTests, Me, Membership, Message, MoveCheck, MoveChecked, Moved,
-  MoveRequest, MyLessons, MyTests, NewInvite, NewStudent, NewWebStudent, PasswordReset, ReviewBody,
-  Slots, Student, StreamUrl, Submission, TargetLessons, TestBody, TestFull, TestListItem,
-  TestResults, Uploaded, WebStudent, Week, Who, WidgetUser, WorkItem,
+  MoveRequest, MyLessons, MyTests, NewInvite, NewStudent, NewWebParent, NewWebStudent,
+  ParentChildren, ParentHomework, ParentLessons, ParentTests, Parents, PasswordReset, ReviewBody,
+  Slots, Student, StudentComment, StudentComments, StreamUrl, Submission, TargetLessons, TestBody,
+  TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser,
+  WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -170,6 +172,28 @@ export const api = {
   setStreamUrl: (who: Who, url: string | null) =>
     request<StreamUrl>('PUT', '/stream-url', { who, url }),
 
+  // репетитор: родители
+  parents: () => request<Parents>('GET', '/parents'),
+  addWebParent: (body: NewWebParent) => request<WebParent>('POST', '/parents', body),
+  removeParent: (parentId: number) => request<void>('DELETE', `/parents/${parentId}`),
+  resetParentPassword: (parentId: number) =>
+    request<PasswordReset>('POST', `/parents/${parentId}/password`),
+  linkChild: (parentId: number, studentId: number) =>
+    request<void>('PUT', `/parents/${parentId}/children/${studentId}`),
+  unlinkChild: (parentId: number, studentId: number) =>
+    request<void>('DELETE', `/parents/${parentId}/children/${studentId}`),
+
+  // репетитор: посещаемость и комментарии
+  setAttendance: (lessonId: number, attendance: Attendance | null) =>
+    request<void>('POST', `/lessons/${lessonId}/attendance`, { attendance }),
+  studentComments: (studentId: number) =>
+    request<StudentComments>('GET', `/students/${studentId}/comments`),
+  addStudentComment: (studentId: number, text: string) =>
+    request<StudentComment>('POST', `/students/${studentId}/comments`, { text }),
+  deleteComment: (commentId: number) => request<void>('DELETE', `/comments/${commentId}`),
+  setWorkComment: (workId: number, comment: string | null) =>
+    request<void>('POST', `/works/${workId}/comment`, { comment }),
+
   // репетитор: тесты
   tests: () => request<TestListItem[]>('GET', '/tests'),
   test: (id: number) => request<TestFull>('GET', `/tests/${id}`),
@@ -194,6 +218,17 @@ export const api = {
   myTests: () => request<MyTests>('GET', '/my/tests'),
   submitTest: (id: number, answers: Record<string, unknown>) =>
     request<Submission>('POST', `/assignments/${id}/submit`, { answers }),
+
+  // родитель: только чтение о своих детях
+  parentChildren: () => request<ParentChildren>('GET', '/parent/children'),
+  parentLessons: (childId: number, from?: DateStr) =>
+    request<ParentLessons>('GET', `/parent/children/${childId}/lessons`, undefined, { from }),
+  parentHomework: (childId: number, from?: DateStr) =>
+    request<ParentHomework>('GET', `/parent/children/${childId}/homework`, undefined, { from }),
+  parentTests: (childId: number) =>
+    request<ParentTests>('GET', `/parent/children/${childId}/tests`),
+  parentComments: (childId: number) =>
+    request<StudentComments>('GET', `/parent/children/${childId}/comments`),
 }
 
 /** Заголовок подписи для запросов с телом не-JSON (загрузка файлов). */

@@ -5,7 +5,7 @@ export type DateStr = string
 /** "YYYY-MM-DDTHH:MM:SS" */
 export type DateTimeStr = string
 
-export type Role = 'tutor' | 'student'
+export type Role = 'tutor' | 'student' | 'parent'
 
 export interface Me {
   role: Role
@@ -27,6 +27,8 @@ export interface Who {
 
 export type LessonStatus = 'active' | 'cancelled'
 
+export type Attendance = 'attended' | 'absent'
+
 export interface Lesson {
   id: number
   start: DateTimeStr
@@ -37,6 +39,8 @@ export interface Lesson {
   student_id: number | null
   group_id: number | null
   stream_url: string | null
+  /** Отметка о посещении; null, пока репетитор не отметил. */
+  attendance: Attendance | null
   /** число материалов */
   materials: number
   /** число заданий ДЗ */
@@ -176,6 +180,73 @@ export interface PasswordReset {
   password: string
 }
 
+// Родители (зеркало src/web/routes/people.rs и parent.rs).
+
+/** Ребёнок родителя в списках: только id и имя. */
+export interface Child {
+  id: number
+  name: string
+}
+
+export interface Parent {
+  id: number
+  user_id: number
+  name: string
+  /** Логин входа по паролю; null — родитель только через Telegram. */
+  login: string | null
+  children: Child[]
+}
+
+export interface Parents {
+  parents: Parent[]
+}
+
+/** Тело POST /api/parents: родитель без Telegram (заметки у родителя нет). */
+export interface NewWebParent {
+  name: string
+  phone: string
+}
+
+/** Ответ создания (201): поля родителя плюс пароль, который показывается один раз. */
+export interface WebParent extends Parent {
+  password: string
+}
+
+/** Заметка репетитора об ученике; время — местное репетитора. */
+export interface StudentComment {
+  id: number
+  text: string
+  created_at: DateTimeStr
+}
+
+export interface StudentComments {
+  comments: StudentComment[]
+}
+
+/** Родитель: привязанные активные дети. */
+export interface ParentChildren {
+  children: Child[]
+}
+
+export interface ParentLessons {
+  lessons: Lesson[]
+}
+
+/** Урок с заданием и работами ребёнка: карточка ДЗ родителя. */
+export interface ParentHomeworkItem {
+  lesson: Lesson
+  homework: FileItem[]
+  works: WorkItem[]
+}
+
+export interface ParentHomework {
+  items: ParentHomeworkItem[]
+}
+
+export interface ParentTests {
+  tests: Assignment[]
+}
+
 export interface NewInvite {
   name: string
   note: string | null
@@ -248,6 +319,8 @@ export interface Assignment {
   auto_score: number | null
   auto_total: number | null
   grade: string | null
+  /** Комментарий проверки последней сдачи; null, если не оставлен. */
+  comment: string | null
   created_at: DateTimeStr
   submitted_at: DateTimeStr | null
 }
@@ -381,9 +454,11 @@ export interface FileItem {
   url: string | null
 }
 
-/** Работа ученика: файл плюс имя ученика. */
+/** Работа ученика: файл, имя ученика и комментарий репетитора. */
 export interface WorkItem extends FileItem {
   student_name: string
+  /** Комментарий репетитора к работе; null, пока не оставлен. */
+  comment: string | null
 }
 
 /** Ответ на успешное добавление файла или текста (201). */
