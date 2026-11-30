@@ -4,7 +4,7 @@ use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
 use crate::invite::{self, InviteError};
-use crate::models::{Student, User, Who};
+use crate::models::{InviteKind, Parent, Student, User, Who};
 use crate::notify;
 use crate::schedule::week_start;
 use crate::service::people::{self, StudentRef, parse_student_ref};
@@ -46,6 +46,16 @@ pub enum Command {
     Invite(String),
     /// Добавить ученика без Telegram: имя, телефон, заметка
     InvitePhone(String),
+    /// Список детей родителя
+    Children,
+    /// Ссылка-приглашение для родителя: имя, заметка
+    InviteParent(String),
+    /// Добавить родителя без Telegram: имя, телефон, заметка
+    ParentPhone(String),
+    /// Показать всех родителей
+    Parents,
+    /// Удалить родителя: @username или id
+    DelParent(String),
 }
 
 impl Command {
@@ -62,6 +72,10 @@ impl Command {
                 | Command::Users
                 | Command::Invite(_)
                 | Command::InvitePhone(_)
+                | Command::InviteParent(_)
+                | Command::ParentPhone(_)
+                | Command::Parents
+                | Command::DelParent(_)
         )
     }
 
@@ -70,6 +84,14 @@ impl Command {
         Command::bot_commands()
             .into_iter()
             .filter(|c| Command::parse(&c.command, "").is_ok_and(|cmd| !cmd.is_tutor_only()))
+            .collect()
+    }
+
+    /// Команды родителя: только /help и /children.
+    pub fn parent_commands() -> Vec<BotCommand> {
+        Command::public_commands()
+            .into_iter()
+            .filter(|c| matches!(c.command.as_str(), "/help" | "/children"))
             .collect()
     }
 
@@ -118,9 +140,49 @@ pub fn parse_invite_phone(args: &str) -> Result<(&str, &str, Option<&str>), &'st
     Ok((name, phone, note))
 }
 
+/// Разбирает аргументы `/inviteparent <имя>[, заметка]` (как /invite).
+pub fn parse_invite_parent(args: &str) -> Result<(&str, Option<&str>), &'static str> {
+    const USAGE: &str = "Использование: /inviteparent <имя>[, заметка], например /inviteparent Ольга, мама Маши";
+
+    let (name, note) = match args.split_once(',') {
+        Some((name, note)) => (name, Some(note)),
+        None => (args, None),
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(USAGE);
+    }
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
+    Ok((name, note))
+}
+
+/// Разбирает аргументы `/parentphone <имя>, <телефон>[, заметка]` (как /invitephone).
+pub fn parse_parent_phone(args: &str) -> Result<(&str, &str, Option<&str>), &'static str> {
+    const USAGE: &str = "Использование: /parentphone <имя>, <телефон>[, заметка], например /parentphone Ольга, +7 999 123-45-67, мама Маши";
+
+    let (name, rest) = args.split_once(',').ok_or(USAGE)?;
+    let (phone, note) = match rest.split_once(',') {
+        Some((phone, note)) => (phone, Some(note)),
+        None => (rest, None),
+    };
+    let name = name.trim();
+    let phone = phone.trim();
+    if name.is_empty() || phone.is_empty() {
+        return Err(USAGE);
+    }
+    let note = note.map(str::trim).filter(|note| !note.is_empty());
+    Ok((name, phone, note))
+}
+
 /// Разбирает аргумент `/delstudent <@username|id>`.
 pub fn parse_del_student(args: &str) -> Result<StudentRef<'_>, &'static str> {
     const USAGE: &str = "Использование: /delstudent @username или /delstudent <id>";
+    parse_student_ref(args.trim()).ok_or(USAGE)
+}
+
+/// Разбирает аргумент `/delparent <@username|id>`.
+pub fn parse_del_parent(args: &str) -> Result<StudentRef<'_>, &'static str> {
+    const USAGE: &str = "Использование: /delparent @username или /delparent <id>";
     parse_student_ref(args.trim()).ok_or(USAGE)
 }
 
@@ -140,8 +202,10 @@ pub(super) const STUDENT_HINT: &str = "Ваши ближайшие уроки и
 /// Подсказка незнакомцу: как попасть к репетитору.
 pub(super) const STRANGER_HINT: &str =
     "Чтобы записаться к репетитору, попросите у него ссылку-приглашение";
-/// Временная подсказка родителю: команда /children появится в следующем срезе.
+/// Подсказка родителю: где смотреть данные детей.
 pub(super) const PARENT_HINT: &str = "Дети: /children";
+/// Подсказка не-родителю на /children.
+pub(super) const CHILDREN_HINT: &str = "Это команда для родителей: список их детей";
 
 /// Кнопка, открывающая веб-приложение.
 const OPEN_WEBAPP: &str = "Открыть приложение";
@@ -253,6 +317,8 @@ pub async fn answer(
         Command::Help => {
             let commands = if is_admin {
                 Command::bot_commands()
+            } else if is_parent(&config, &db, &msg).await {
+                Command::parent_commands()
             } else {
                 Command::public_commands()
             };
@@ -330,8 +396,41 @@ pub async fn answer(
             let text = invite_phone(&config, &db, &args).await;
             bot.send_message(msg.chat.id, text).await?;
         }
+        Command::Children => {
+            let screen = children(&config, &db, &msg).await;
+            bot.send_message(msg.chat.id, screen.text)
+                .reply_markup(screen.keyboard)
+                .await?;
+        }
+        Command::InviteParent(args) => {
+            let text = invite_parent(&bot, &config, &db, &args).await;
+            bot.send_message(msg.chat.id, text).await?;
+        }
+        Command::ParentPhone(args) => {
+            let text = parent_phone(&config, &db, &args).await;
+            bot.send_message(msg.chat.id, text).await?;
+        }
+        Command::Parents => {
+            let text = parents_list(&db).await;
+            bot.send_message(msg.chat.id, text).await?;
+        }
+        Command::DelParent(args) => {
+            let text = del_parent(&db, &args).await;
+            bot.send_message(msg.chat.id, text).await?;
+        }
     }
     Ok(())
+}
+
+/// Родитель ли отправитель: для фильтра /help. При ошибке базы — false (публичный список).
+async fn is_parent(config: &Config, db: &Db, msg: &Message) -> bool {
+    let Some(user) = &msg.from else {
+        return false;
+    };
+    matches!(
+        Role::of(config, db, user.id.0 as i64).await,
+        Ok(Role::Parent(_))
+    )
 }
 
 /// Выполняет /addgroup: находит или создаёт группу и показывает первый экран записи.
@@ -386,9 +485,50 @@ async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
                 log::error!("Не удалось получить уроки на сегодня: {err:#}");
                 failed()
             }),
-        Role::Parent(_) => flow::Screen::new(PARENT_HINT, keyboards::none()),
+        Role::Parent(_) => with_webapp(flow::Screen::new(PARENT_HINT, keyboards::none()), webapp),
         Role::Stranger => flow::Screen::new("Вы пока не записаны к репетитору", keyboards::none()),
     }
+}
+
+/// Выполняет /children: родителю список его детей, остальным подсказка.
+async fn children(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
+    let failed = || flow::Screen::new("Не удалось получить список детей", keyboards::none());
+    let webapp = config.webapp_url.as_ref().filter(|_| msg.chat.is_private());
+    let Some(user) = &msg.from else {
+        return flow::Screen::new(CHILDREN_HINT, keyboards::none());
+    };
+    let role = match Role::of(config, db, user.id.0 as i64).await {
+        Ok(role) => role,
+        Err(err) => {
+            log::error!("Не удалось найти родителя {}: {err:#}", user.id);
+            return failed();
+        }
+    };
+    let Role::Parent(parent) = role else {
+        return flow::Screen::new(CHILDREN_HINT, keyboards::none());
+    };
+    match db.children_of_parent(parent.id).await {
+        Ok(children) => with_webapp(
+            flow::Screen::new(children_text(&children), keyboards::none()),
+            webapp,
+        ),
+        Err(err) => {
+            log::error!("Не удалось получить детей родителя {}: {err:#}", parent.id);
+            failed()
+        }
+    }
+}
+
+fn children_text(children: &[Student]) -> String {
+    if children.is_empty() {
+        return "Пока нет привязанных учеников. Попросите репетитора привязать детей".to_string();
+    }
+    let names = children
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Ваши дети: {names}. Занятия, ДЗ и тесты — в приложении")
 }
 
 /// Выполняет /addstudent, уведомляет ученика и возвращает текст ответа.
@@ -430,6 +570,23 @@ async fn create_invite(bot: &Bot, config: &Config, db: &Db, args: &str) -> Strin
     }
 }
 
+/// Выполняет /inviteparent и возвращает текст ответа со ссылкой.
+async fn invite_parent(bot: &Bot, config: &Config, db: &Db, args: &str) -> String {
+    let (name, note) = match parse_invite_parent(args) {
+        Ok(parsed) => parsed,
+        Err(usage) => return usage.to_string(),
+    };
+
+    match people::create_parent_invite(bot, config, db, name, note).await {
+        Ok(Ok(invite)) => invite.done_text(),
+        Ok(Err(refusal)) => refusal.text(),
+        Err(err) => {
+            log::error!("{err:#}");
+            "Не удалось создать приглашение".to_string()
+        }
+    }
+}
+
 /// Выполняет /invitephone и возвращает текст ответа с логином и паролем.
 async fn invite_phone(config: &Config, db: &Db, args: &str) -> String {
     let (name, phone, note) = match parse_invite_phone(args) {
@@ -460,6 +617,50 @@ async fn invite_phone(config: &Config, db: &Db, args: &str) -> String {
     }
 }
 
+/// Выполняет /parentphone и возвращает текст ответа с логином и паролем.
+/// Заметка показывается последней строкой, но не хранится: в `parents` нет колонки note.
+async fn parent_phone(config: &Config, db: &Db, args: &str) -> String {
+    let (name, phone, note) = match parse_parent_phone(args) {
+        Ok(parsed) => parsed,
+        Err(usage) => return usage.to_string(),
+    };
+    match people::create_web_parent(db, name, phone).await {
+        Ok(Ok(web)) => {
+            let address = config
+                .site_url
+                .as_ref()
+                .or(config.webapp_url.as_ref())
+                .map(|url| url.as_str().trim_end_matches('/'));
+            let mut lines = vec![format!("Родитель без Telegram добавлен: {}", web.parent.name)];
+            if let Some(address) = address {
+                lines.push(format!("Вход в браузере: {address}"));
+            }
+            lines.push(format!("Логин: {}", web.login));
+            lines.push(format!("Пароль: {}", web.password));
+            lines.push("Пароль показывается один раз — передайте его родителю.".to_string());
+            if let Some(note) = note {
+                lines.push(format!("Заметка: {note}"));
+            }
+            lines.join("\n")
+        }
+        Ok(Err(refusal)) => refusal.text(),
+        Err(err) => {
+            log::error!("Не удалось добавить родителя {name}: {err:#}");
+            "Не удалось добавить родителя".to_string()
+        }
+    }
+}
+
+/// Текст отказа приглашения: причина и просьба прислать новую ссылку.
+fn invite_refusal(reason: InviteError, ask_new: &str) -> String {
+    let reason = match reason {
+        InviteError::NotFound => "Приглашение не найдено.",
+        InviteError::Used => "Это приглашение уже использовано.",
+        InviteError::Expired => "Срок действия приглашения истёк.",
+    };
+    format!("{reason} {ask_new}")
+}
+
 /// Принимает приглашение из `/start <токен>`, уведомляет репетитора
 /// и возвращает текст ответа открывшему ссылку.
 async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -> String {
@@ -471,12 +672,28 @@ async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -
     };
     let user_id = user.id.0 as i64;
 
+    // Kind определяет, кем станет принявший; неизвестный токен обрабатывается как
+    // ученический (accept_invite вернёт «не найдено»).
+    let kind = match db.invite_by_token(token).await {
+        Ok(Some(invite)) => invite.kind,
+        Ok(None) => InviteKind::Student,
+        Err(err) => {
+            log::error!("Не удалось найти приглашение {token}: {err:#}");
+            return FAILED.to_string();
+        }
+    };
+
     // Приглашение тратится только на нового человека.
     match Role::of(config, db, user_id).await {
         Ok(Role::Tutor) => {
-            return "Это ссылка для ученика: перешлите её ему. \
+            return match kind {
+                InviteKind::Student => "Это ссылка для ученика: перешлите её ему. \
                     Сами вы по ней в ученики не попадёте"
-                .to_string();
+                    .to_string(),
+                InviteKind::Parent => "Это ссылка для родителя: перешлите её ему. \
+                    Сами вы по ней в родители не попадёте"
+                    .to_string(),
+            };
         }
         Ok(Role::Student(_)) => return "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
         Ok(Role::Parent(_)) => return format!("Вы уже в списке родителей. {PARENT_HINT}"),
@@ -488,37 +705,58 @@ async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -
     }
 
     let now = config.now().with_timezone(&Utc);
-    let student = match db.accept_invite(token, user_id, now).await {
-        Ok(Ok(student)) => student,
-        Ok(Err(reason)) => {
-            let reason = match reason {
-                InviteError::NotFound => "Приглашение не найдено.",
-                InviteError::Used => "Это приглашение уже использовано.",
-                InviteError::Expired => "Срок действия приглашения истёк.",
+    match kind {
+        InviteKind::Parent => {
+            let parent = match db.accept_parent_invite(token, user_id, now).await {
+                Ok(Ok(parent)) => parent,
+                Ok(Err(reason)) => return invite_refusal(reason, ASK_NEW),
+                Err(err) => {
+                    log::error!("Не удалось принять приглашение для {user_id}: {err:#}");
+                    return FAILED.to_string();
+                }
             };
-            return format!("{reason} {ASK_NEW}");
+            let who = match &user.username {
+                Some(username) => format!("{} (@{username})", parent.name),
+                None => parent.name.clone(),
+            };
+            notify::send(
+                bot,
+                config.id,
+                format!("Новый родитель по приглашению: {who}"),
+            )
+            .await;
+            format!(
+                "Готово, {}, вы в списке родителей. Здесь будут приходить уведомления о детях, \
+                 а их занятия всегда можно посмотреть командой /children",
+                parent.name
+            )
         }
-        Err(err) => {
-            log::error!("Не удалось принять приглашение для {user_id}: {err:#}");
-            return FAILED.to_string();
+        InviteKind::Student => {
+            let student = match db.accept_invite(token, user_id, now).await {
+                Ok(Ok(student)) => student,
+                Ok(Err(reason)) => return invite_refusal(reason, ASK_NEW),
+                Err(err) => {
+                    log::error!("Не удалось принять приглашение для {user_id}: {err:#}");
+                    return FAILED.to_string();
+                }
+            };
+            let who = match &user.username {
+                Some(username) => format!("{} (@{username})", student.name),
+                None => student.name.clone(),
+            };
+            notify::send(
+                bot,
+                config.id,
+                format!("Новый ученик по приглашению: {who}"),
+            )
+            .await;
+            format!(
+                "Готово, {}, вы в списке учеников. Здесь будут приходить напоминания \
+                 об уроках, а ваши уроки всегда можно посмотреть командой /my",
+                student.name
+            )
         }
-    };
-
-    let who = match &user.username {
-        Some(username) => format!("{} (@{username})", student.name),
-        None => student.name.clone(),
-    };
-    notify::send(
-        bot,
-        config.id,
-        format!("Новый ученик по приглашению: {who}"),
-    )
-    .await;
-    format!(
-        "Готово, {}, вы в списке учеников. Здесь будут приходить напоминания \
-         об уроках, а ваши уроки всегда можно посмотреть командой /my",
-        student.name
-    )
+    }
 }
 
 /// `/start weblogin`: одноразовая ссылка для входа в браузере.
@@ -575,6 +813,26 @@ async fn del_student(db: &Db, args: &str) -> String {
     }
 }
 
+/// Выполняет /delparent и возвращает текст ответа. Ищет по Telegram id пользователя.
+async fn del_parent(db: &Db, args: &str) -> String {
+    let who = match parse_del_parent(args) {
+        Ok(who) => who,
+        Err(usage) => return usage.to_string(),
+    };
+    let user = match find_user(db, &who).await {
+        Ok(user) => user,
+        Err(text) => return text,
+    };
+    match db.deactivate_parent(user.id).await {
+        Ok(true) => format!("Родитель убран: {}", user.name),
+        Ok(false) => format!("{} сейчас не в списке родителей", user.name),
+        Err(err) => {
+            log::error!("Не удалось убрать родителя {}: {err:#}", user.id);
+            "Не удалось убрать родителя".to_string()
+        }
+    }
+}
+
 /// Ищет пользователя среди тех, кто писал боту. В `Err` — готовый ответ репетитору.
 async fn find_user(db: &Db, who: &StudentRef<'_>) -> Result<User, String> {
     match people::find_user(db, who).await {
@@ -601,6 +859,52 @@ fn students_text(students: &[Student]) -> String {
         .join("\n")
 }
 
+/// Выполняет /parents: активные родители с детьми и логинами, по имени.
+async fn parents_list(db: &Db) -> String {
+    let parents = match db.active_parents().await {
+        Ok(parents) => parents,
+        Err(err) => {
+            log::error!("Не удалось получить список родителей: {err:#}");
+            return "Не удалось получить список родителей".to_string();
+        }
+    };
+    if parents.is_empty() {
+        return "Родителей пока нет".to_string();
+    }
+    let mut lines = Vec::new();
+    for parent in &parents {
+        let children = match db.children_of_parent(parent.id).await {
+            Ok(children) => children.into_iter().map(|s| s.name).collect::<Vec<_>>(),
+            Err(err) => {
+                log::error!("Не удалось получить детей родителя {}: {err:#}", parent.id);
+                Vec::new()
+            }
+        };
+        let login = match db.login_by_user_id(parent.user_id).await {
+            Ok(login) => login,
+            Err(err) => {
+                log::error!("Не удалось получить вход родителя {}: {err:#}", parent.id);
+                None
+            }
+        };
+        lines.push(parent_line(parent, &children, login.as_deref()));
+    }
+    lines.join("\n")
+}
+
+fn parent_line(parent: &Parent, children: &[String], login: Option<&str>) -> String {
+    let kids = if children.is_empty() {
+        "дети: нет".to_string()
+    } else {
+        format!("дети: {}", children.join(", "))
+    };
+    let mut line = format!("{} — {}; {}", parent.name, parent.user_id, kids);
+    if let Some(login) = login {
+        line.push_str(&format!("; вход: {login}"));
+    }
+    line
+}
+
 fn users_text(users: &[User]) -> String {
     if users.is_empty() {
         return "Пока никто не писал боту".to_string();
@@ -618,7 +922,6 @@ fn users_text(users: &[User]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Parent;
     use crate::web::testing;
     use teloxide::types::InlineKeyboardButtonKind;
 
@@ -749,6 +1052,83 @@ mod tests {
     }
 
     #[test]
+    fn parse_invite_parent_args() {
+        assert_eq!(parse_invite_parent("Ольга"), Ok(("Ольга", None)));
+        assert_eq!(
+            parse_invite_parent(" Ольга , мама Маши "),
+            Ok(("Ольга", Some("мама Маши")))
+        );
+        // Запятые внутри заметки сохраняются.
+        assert_eq!(
+            parse_invite_parent("Ольга, мама Маши, тётя"),
+            Ok(("Ольга", Some("мама Маши, тётя")))
+        );
+        // Пустая заметка после запятой — то же, что её нет.
+        assert_eq!(parse_invite_parent("Ольга,   "), Ok(("Ольга", None)));
+        assert!(parse_invite_parent("").is_err());
+        assert!(parse_invite_parent("   ").is_err());
+        assert!(parse_invite_parent(", мама Маши").is_err());
+        assert_eq!(
+            parse_invite_parent(""),
+            Err("Использование: /inviteparent <имя>[, заметка], например /inviteparent Ольга, мама Маши")
+        );
+    }
+
+    #[test]
+    fn parse_parent_phone_args() {
+        // Имя, телефон и заметка; запятые внутри заметки сохраняются.
+        assert_eq!(
+            parse_parent_phone("Ольга, +7 999 123-45-67, мама Маши"),
+            Ok(("Ольга", "+7 999 123-45-67", Some("мама Маши")))
+        );
+        assert_eq!(
+            parse_parent_phone("Ольга, +7 999 123-45-67, мама Маши, тётя"),
+            Ok(("Ольга", "+7 999 123-45-67", Some("мама Маши, тётя")))
+        );
+        // Пробелы по краям имени, телефона и заметки убираются.
+        assert_eq!(
+            parse_parent_phone("  Ольга ,  +7 999 123-45-67 ,  мама Маши  "),
+            Ok(("Ольга", "+7 999 123-45-67", Some("мама Маши")))
+        );
+        // Заметки нет: весь остаток после первой запятой — телефон.
+        assert_eq!(
+            parse_parent_phone("Ольга, +7 999 123-45-67"),
+            Ok(("Ольга", "+7 999 123-45-67", None))
+        );
+        // Пустая заметка после запятой — то же, что её нет.
+        assert_eq!(
+            parse_parent_phone("Ольга, +7 999 123-45-67,   "),
+            Ok(("Ольга", "+7 999 123-45-67", None))
+        );
+        assert!(parse_parent_phone("").is_err());
+        assert!(parse_parent_phone("   ").is_err());
+        assert!(parse_parent_phone("Ольга").is_err());
+        assert!(parse_parent_phone("Ольга,").is_err());
+        assert!(parse_parent_phone("Ольга,  ").is_err());
+        assert!(parse_parent_phone(", +7 999 123-45-67").is_err());
+        assert!(parse_parent_phone("Ольга,, мама Маши").is_err());
+        assert_eq!(
+            parse_parent_phone("Ольга"),
+            Err("Использование: /parentphone <имя>, <телефон>[, заметка], например /parentphone Ольга, +7 999 123-45-67, мама Маши")
+        );
+    }
+
+    #[test]
+    fn parse_del_parent_args() {
+        assert_eq!(
+            parse_del_parent(" @olga "),
+            Ok(StudentRef::Username("olga"))
+        );
+        assert_eq!(parse_del_parent("55"), Ok(StudentRef::Id(55)));
+        assert!(parse_del_parent("").is_err());
+        assert!(parse_del_parent("@olga Ольга").is_err());
+        assert_eq!(
+            parse_del_parent("ольга"),
+            Err("Использование: /delparent @username или /delparent <id>")
+        );
+    }
+
+    #[test]
     fn parse_add_group_args() {
         assert_eq!(parse_add_group("  Python  "), Ok("Python"));
         assert_eq!(parse_add_group("Английский B1"), Ok("Английский B1"));
@@ -762,7 +1142,40 @@ mod tests {
             .into_iter()
             .map(|c| c.command)
             .collect();
-        assert_eq!(names, ["/start", "/help", "/my"]);
+        assert_eq!(names, ["/start", "/help", "/my", "/children"]);
+    }
+
+    #[test]
+    fn parent_commands_only_help_and_children() {
+        let names: Vec<_> = Command::parent_commands()
+            .into_iter()
+            .map(|c| c.command)
+            .collect();
+        assert_eq!(names, ["/help", "/children"]);
+    }
+
+    #[test]
+    fn new_commands_tutor_only() {
+        assert!(Command::InviteParent(String::new()).is_tutor_only());
+        assert!(Command::ParentPhone(String::new()).is_tutor_only());
+        assert!(Command::Parents.is_tutor_only());
+        assert!(Command::DelParent(String::new()).is_tutor_only());
+        // /children публичная.
+        assert!(!Command::Children.is_tutor_only());
+        // Command не реализует Debug, поэтому сравнение через PartialEq.
+        assert!(
+            Command::parse("/inviteparent Ольга", "").unwrap()
+                == Command::InviteParent("Ольга".to_string())
+        );
+        assert!(
+            Command::parse("/parentphone Ольга, +7 999 123-45-67", "").unwrap()
+                == Command::ParentPhone("Ольга, +7 999 123-45-67".to_string())
+        );
+        assert!(Command::parse("/parents", "").unwrap() == Command::Parents);
+        assert!(
+            Command::parse("/delparent 55", "").unwrap() == Command::DelParent("55".to_string())
+        );
+        assert!(Command::parse("/children", "").unwrap() == Command::Children);
     }
 
     fn config() -> Config {
@@ -807,6 +1220,17 @@ mod tests {
             "text": text,
         }))
         .unwrap()
+    }
+
+    /// Как `answer`: каждый, кто пишет боту, сохраняется в users до обработки.
+    async fn user(db: &Db, id: i64, name: &str) {
+        db.upsert_user(&User {
+            id,
+            username: None,
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
     }
 
     /// Токен из ответа бота: после `/#/login/`, до конца строки.
@@ -1052,6 +1476,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inviteparent_success_reply() {
+        let (db, path) = open("inviteparent").await;
+        let config = config();
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::telegram_stub().await);
+
+        let text = invite_parent(&bot, &config, &db, "Ольга, мама Маши").await;
+        assert!(text.contains("Приглашение для родителя «Ольга»"));
+        let link = format!("https://t.me/{}?start=", testing::BOT_USERNAME);
+        assert!(text.contains(&link));
+        // Токен из ссылки реально создаёт родителя (kind=parent).
+        let token = text.split("?start=").nth(1).unwrap().trim();
+        let now = config.now().with_timezone(&Utc);
+        user(&db, 777, "Ольга").await;
+        let parent = db
+            .accept_parent_invite(token, 777, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parent.name, "Ольга");
+        assert_eq!(parent.user_id, 777);
+        assert!(parent.active);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parentphone_success_reply() {
+        let (db, path) = open("parentphone").await;
+        let config = config();
+
+        let text = parent_phone(&config, &db, "Ольга, +7 999 123-45-67, мама Маши").await;
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0], "Родитель без Telegram добавлен: Ольга");
+        assert_eq!(lines[1], "Вход в браузере: https://site.example.ru");
+        assert_eq!(lines[2], "Логин: 79991234567");
+        // Пароль случайный: проверяем только длину, не значение.
+        let password = lines[3].strip_prefix("Пароль: ").unwrap();
+        assert_eq!(password.chars().count(), 10);
+        assert_eq!(
+            lines[4],
+            "Пароль показывается один раз — передайте его родителю."
+        );
+        assert_eq!(lines[5], "Заметка: мама Маши");
+
+        // Родитель создан: имя сохранено, id отрицательный (без Telegram).
+        // Заметка только показана в ответе: в Parent нет поля note.
+        let parents = db.active_parents().await.unwrap();
+        assert_eq!(parents.len(), 1);
+        assert_eq!(parents[0].name, "Ольга");
+        assert!(parents[0].user_id < 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parentphone_refusals() {
+        let (db, path) = open("parentphone-refusals").await;
+        let config = config();
+
+        // Плохой телефон отказывает и ничего не создаёт.
+        assert_eq!(
+            parent_phone(&config, &db, "Ольга, abc").await,
+            "Укажите телефон: от 10 до 15 цифр"
+        );
+        assert!(db.active_parents().await.unwrap().is_empty());
+
+        // Дубль номера в другой записи (8… нормализуется в тот же 7…).
+        let text = parent_phone(&config, &db, "Ольга, +7 999 123-45-67").await;
+        assert_eq!(text.lines().count(), 5);
+        assert_eq!(
+            parent_phone(&config, &db, "Дубль, 89991234567").await,
+            "Этот номер уже используется для входа"
+        );
+
+        // Плохие аргументы — точный текст использования.
+        assert_eq!(
+            parent_phone(&config, &db, "Ольга").await,
+            "Использование: /parentphone <имя>, <телефон>[, заметка], например /parentphone Ольга, +7 999 123-45-67, мама Маши"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parents_list_text() {
+        let (db, path) = open("parents-list").await;
+        assert_eq!(parents_list(&db).await, "Родителей пока нет");
+
+        testing::parent(&db, 55, "Ольга").await;
+        let web = people::create_web_parent(&db, "Пётр", "+7 999 000-00-01")
+            .await
+            .unwrap()
+            .unwrap();
+        let student = testing::student(&db, 42, "Маша").await;
+        db.link_child(web.parent.id, student.id).await.unwrap();
+
+        let text = parents_list(&db).await;
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        // Порядок по имени: Ольга раньше Петра.
+        assert_eq!(lines[0], "Ольга — 55; дети: нет");
+        assert_eq!(lines[1], "Пётр — -1; дети: Маша; вход: 79990000001");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn del_parent_reply() {
+        let (db, path) = open("del-parent").await;
+        testing::parent(&db, 55, "Ольга").await;
+
+        assert_eq!(del_parent(&db, "55").await, "Родитель убран: Ольга");
+        assert_eq!(
+            del_parent(&db, "55").await,
+            "Ольга сейчас не в списке родителей"
+        );
+        assert_eq!(
+            del_parent(&db, "").await,
+            "Использование: /delparent @username или /delparent <id>"
+        );
+        // Пользователь не писал боту — отказ find_user.
+        assert!(
+            del_parent(&db, "999")
+                .await
+                .starts_with("999 ещё не писал боту")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn my_parent_hint() {
         let (db, path) = open("my-parent").await;
         let config = config();
@@ -1060,6 +1621,100 @@ mod tests {
         let screen = my(&config, &db, &msg).await;
         assert_eq!(screen.text, "Дети: /children");
         assert!(screen.keyboard.inline_keyboard.is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn my_parent_webapp() {
+        let (db, path) = open("my-parent-webapp").await;
+        let config = Config {
+            webapp_url: Some(Url::parse("https://app.example.ru").unwrap()),
+            ..config()
+        };
+        testing::parent(&db, 55, "Ольга").await;
+        let screen = my(&config, &db, &text_message(55, "/my")).await;
+        assert_eq!(screen.text, "Дети: /children");
+        let rows = &screen.keyboard.inline_keyboard;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[0][0].text, "Открыть приложение");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn children_screen() {
+        let (db, path) = open("children").await;
+        let url = Url::parse("https://app.example.ru").unwrap();
+        let with_app = Config {
+            webapp_url: Some(url.clone()),
+            ..config()
+        };
+        let config = config();
+        let parent = testing::parent(&db, 55, "Ольга").await;
+
+        // Детей пока нет.
+        let screen = children(&config, &db, &text_message(55, "/children")).await;
+        assert_eq!(
+            screen.text,
+            "Пока нет привязанных учеников. Попросите репетитора привязать детей"
+        );
+
+        let student = testing::student(&db, 42, "Маша").await;
+        db.link_child(parent.id, student.id).await.unwrap();
+        let screen = children(&config, &db, &text_message(55, "/children")).await;
+        assert_eq!(
+            screen.text,
+            "Ваши дети: Маша. Занятия, ДЗ и тесты — в приложении"
+        );
+        assert!(screen.keyboard.inline_keyboard.is_empty());
+
+        // С включённым webapp в личке — кнопка «Открыть приложение».
+        let screen = children(&with_app, &db, &text_message(55, "/children")).await;
+        let rows = &screen.keyboard.inline_keyboard;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[0][0].text, "Открыть приложение");
+        assert_eq!(
+            rows[0][0].kind,
+            InlineKeyboardButtonKind::WebApp(WebAppInfo { url })
+        );
+
+        // Ученик и посторонний получают подсказку.
+        assert_eq!(
+            children(&config, &db, &text_message(42, "/children"))
+                .await
+                .text,
+            CHILDREN_HINT
+        );
+        assert_eq!(
+            children(&config, &db, &text_message(777, "/children"))
+                .await
+                .text,
+            CHILDREN_HINT
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn help_parent_filtered() {
+        let (db, path) = open("help-parent").await;
+        let config = config();
+        testing::parent(&db, 55, "Ольга").await;
+        testing::student(&db, 42, "Маша").await;
+
+        assert!(is_parent(&config, &db, &text_message(55, "/help")).await);
+        assert!(!is_parent(&config, &db, &text_message(42, "/help")).await);
+        assert!(!is_parent(&config, &db, &text_message(777, "/help")).await);
+        let names: Vec<_> = Command::parent_commands()
+            .into_iter()
+            .map(|c| c.command)
+            .collect();
+        assert_eq!(names, ["/help", "/children"]);
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -1076,6 +1731,101 @@ mod tests {
             join(&bot, &config, &db, &msg, "any-token").await,
             "Вы уже в списке родителей. Дети: /children"
         );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_parent_invite() {
+        let (db, path) = open("join-parent-invite").await;
+        let config = config();
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::telegram_stub().await);
+        let now = config.now().with_timezone(&Utc);
+
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Ольга",
+            None,
+            InviteKind::Parent,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+
+        // Stranger принимает родительское приглашение.
+        user(&db, 777, "Ольга").await;
+        let text = join(&bot, &config, &db, &text_message(777, "/start"), &token).await;
+        assert_eq!(
+            text,
+            "Готово, Ольга, вы в списке родителей. Здесь будут приходить уведомления о детях, \
+             а их занятия всегда можно посмотреть командой /children"
+        );
+        let parent = db.parent_by_user_id(777).await.unwrap().unwrap();
+        assert_eq!(parent.name, "Ольга");
+        assert!(parent.active);
+
+        // Тот же токен второму Stranger — уже использовано.
+        user(&db, 778, "Дубль").await;
+        assert_eq!(
+            join(&bot, &config, &db, &text_message(778, "/start"), &token).await,
+            "Это приглашение уже использовано. Попросите репетитора прислать новую ссылку"
+        );
+
+        // Отказы по роли случаются до траты приглашения.
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Пётр",
+            None,
+            InviteKind::Parent,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+        // Репетитор (config.id == 1).
+        assert_eq!(
+            join(&bot, &config, &db, &text_message(1, "/start"), &token).await,
+            "Это ссылка для родителя: перешлите её ему. Сами вы по ней в родители не попадёте"
+        );
+        testing::student(&db, 42, "Маша").await;
+        assert_eq!(
+            join(&bot, &config, &db, &text_message(42, "/start"), &token).await,
+            "Вы уже в списке учеников. Ваши уроки: /my"
+        );
+        testing::parent(&db, 55, "Ольга").await;
+        assert_eq!(
+            join(&bot, &config, &db, &text_message(55, "/start"), &token).await,
+            "Вы уже в списке родителей. Дети: /children"
+        );
+        // Приглашение не потрачено: другой Stranger всё ещё может принять.
+        user(&db, 779, "Пётр").await;
+        let text = join(&bot, &config, &db, &text_message(779, "/start"), &token).await;
+        assert!(text.starts_with("Готово, Пётр, вы в списке родителей"));
+
+        // Регресс: ученическое приглашение по-прежнему создаёт ученика с прежним текстом.
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Маша",
+            None,
+            InviteKind::Student,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+        user(&db, 888, "Маша").await;
+        let text = join(&bot, &config, &db, &text_message(888, "/start"), &token).await;
+        assert_eq!(
+            text,
+            "Готово, Маша, вы в списке учеников. Здесь будут приходить напоминания \
+             об уроках, а ваши уроки всегда можно посмотреть командой /my"
+        );
+        assert!(db.student_by_user_id(888).await.unwrap().unwrap().active);
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

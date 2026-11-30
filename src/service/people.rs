@@ -3,8 +3,8 @@
 
 use super::{Refusal, now_utc};
 use crate::config::Config;
-use crate::db::{Db, WebStudent};
-use crate::models::{Group, InviteKind, Student, User, Who};
+use crate::db::{Db, WebParent, WebStudent};
+use crate::models::{Group, InviteKind, Parent, Student, User, Who};
 use crate::{invite, notify, text, web_account::WebAccountError};
 use anyhow::{Context, Result};
 use chrono::NaiveDateTime;
@@ -26,6 +26,11 @@ pub const BAD_PHONE: &str = "Укажите телефон: от 10 до 15 ци
 pub const PHONE_TAKEN: &str = "Этот номер уже используется для входа";
 /// У ученика нет входа по паролю. HTTP 404.
 pub const NO_WEB_ACCOUNT: &str = "У ученика нет входа по паролю";
+/// Родителя нет или он не активен. HTTP 404.
+pub const PARENT_GONE: &str = "Родителя нет в списке";
+/// У родителя нет входа по паролю. HTTP 404.
+pub const NO_PARENT_WEB_ACCOUNT: &str = "У родителя нет входа по паролю";
+const NO_PARENT_NAME: &str = "Укажите имя родителя";
 
 /// Кто ученик: по @username или по числовому Telegram id.
 #[derive(Debug, PartialEq)]
@@ -87,12 +92,18 @@ pub struct NewInvite {
     pub link: String,
     /// Местное время.
     pub expires: NaiveDateTime,
+    /// Кем делает принявшего: учеником или родителем.
+    pub kind: InviteKind,
 }
 
 impl NewInvite {
     pub fn done_text(&self) -> String {
+        let who = match self.kind {
+            InviteKind::Student => "ученика",
+            InviteKind::Parent => "родителя",
+        };
         format!(
-            "Приглашение для ученика «{}» действует до {}. Перешлите ему ссылку:\n{}",
+            "Приглашение для {who} «{}» действует до {}. Перешлите ему ссылку:\n{}",
             self.name,
             text::moment(self.expires),
             self.link
@@ -200,6 +211,17 @@ pub async fn remove_student(db: &Db, student_id: i64) -> Result<Result<Student, 
     Ok(Ok(student))
 }
 
+/// Убирает родителя по `parents.id` (в отличие от `/delparent`, где id пользователя Telegram).
+pub async fn remove_parent(db: &Db, parent_id: i64) -> Result<Result<Parent, Refusal>> {
+    let Some(parent) = db.parent_by_id(parent_id).await?.filter(|p| p.active) else {
+        return Ok(Err(Refusal::NotFound(PARENT_GONE)));
+    };
+    if !db.deactivate_parent(parent.user_id).await? {
+        return Ok(Err(Refusal::NotFound(PARENT_GONE)));
+    }
+    Ok(Ok(parent))
+}
+
 /// Добавляет ученика без Telegram: вход по нормализованному телефону, пароль один раз.
 /// Сообщений в Telegram нет: у такого ученика нет чата с ботом.
 pub async fn create_web_student(
@@ -220,6 +242,19 @@ pub async fn create_web_student(
     }
 }
 
+/// Добавляет родителя без Telegram: вход по телефону, пароль один раз. Сообщений в Telegram нет.
+pub async fn create_web_parent(db: &Db, name: &str, phone: &str) -> Result<Result<WebParent, Refusal>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(Err(Refusal::Invalid(NO_PARENT_NAME.to_string())));
+    }
+    match db.create_web_parent(name, phone).await? {
+        Ok(web) => Ok(Ok(web)),
+        Err(WebAccountError::BadPhone) => Ok(Err(Refusal::Invalid(BAD_PHONE.to_string()))),
+        Err(WebAccountError::LoginTaken) => Ok(Err(Refusal::Invalid(PHONE_TAKEN.to_string()))),
+    }
+}
+
 /// Новый пароль входа ученика без Telegram; возвращается один раз.
 /// Ищет по `students.id`, как `remove_student`.
 pub async fn reset_password(db: &Db, student_id: i64) -> Result<Result<String, Refusal>> {
@@ -229,6 +264,17 @@ pub async fn reset_password(db: &Db, student_id: i64) -> Result<Result<String, R
     match db.reset_web_password(student.user_id).await? {
         Some(password) => Ok(Ok(password)),
         None => Ok(Err(Refusal::NotFound(NO_WEB_ACCOUNT))),
+    }
+}
+
+/// Новый пароль входа родителя без Telegram; возвращается один раз. Ищет по `parents.id`.
+pub async fn reset_parent_password(db: &Db, parent_id: i64) -> Result<Result<String, Refusal>> {
+    let Some(parent) = db.parent_by_id(parent_id).await?.filter(|p| p.active) else {
+        return Ok(Err(Refusal::NotFound(PARENT_GONE)));
+    };
+    match db.reset_web_password(parent.user_id).await? {
+        Some(password) => Ok(Ok(password)),
+        None => Ok(Err(Refusal::NotFound(NO_PARENT_WEB_ACCOUNT))),
     }
 }
 
@@ -247,7 +293,25 @@ pub async fn create_invite(
     // Имя бота для ссылки берём у Telegram: так ссылка не устареет при переименовании.
     let me = bot.get_me().await.context("Не удалось узнать имя бота")?;
     Ok(Ok(
-        store_invite(config, db, me.username(), name, note).await?
+        store_invite(config, db, me.username(), name, note, InviteKind::Student).await?
+    ))
+}
+
+/// Создаёт приглашение для родителя со ссылкой (kind=parent).
+pub async fn create_parent_invite(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    name: &str,
+    note: Option<&str>,
+) -> Result<Result<NewInvite, Refusal>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(Err(Refusal::Invalid(NO_PARENT_NAME.to_string())));
+    }
+    let me = bot.get_me().await.context("Не удалось узнать имя бота")?;
+    Ok(Ok(
+        store_invite(config, db, me.username(), name, note, InviteKind::Parent).await?
     ))
 }
 
@@ -258,19 +322,21 @@ async fn store_invite(
     bot_username: &str,
     name: &str,
     note: Option<&str>,
+    kind: InviteKind,
 ) -> Result<NewInvite> {
     let note = note.map(str::trim).filter(|n| !n.is_empty());
 
     let now = now_utc(config);
     let token = invite::new_token();
     let created = db
-        .create_invite(&token, name, note, InviteKind::Student, now, invite::expires_at(now))
+        .create_invite(&token, name, note, kind, now, invite::expires_at(now))
         .await
         .context("Не удалось сохранить приглашение")?;
     Ok(NewInvite {
         name: created.name,
         link: invite::link(bot_username, &created.token),
         expires: config.local(created.expires_at),
+        kind,
     })
 }
 
@@ -365,6 +431,28 @@ pub async fn set_member(
     Ok(Ok(change(bot, config, db, &group, student).await?))
 }
 
+/// Привязывает (`linked=true`) или отвязывает ученика от родителя. Родитель и ученик
+/// должны быть активны; повторное действие ничего не меняет.
+pub async fn set_child(
+    db: &Db,
+    parent_id: i64,
+    student_id: i64,
+    linked: bool,
+) -> Result<Result<(), Refusal>> {
+    let Some(parent) = db.parent_by_id(parent_id).await?.filter(|p| p.active) else {
+        return Ok(Err(Refusal::NotFound(PARENT_GONE)));
+    };
+    let Some(_student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    };
+    if linked {
+        db.link_child(parent.id, student_id).await?;
+    } else {
+        db.unlink_child(parent.id, student_id).await?;
+    }
+    Ok(Ok(()))
+}
+
 /// Сохраняет или (при `None`) убирает ссылку на трансляцию. Возвращает сохранённую ссылку.
 pub async fn set_stream_url(
     db: &Db,
@@ -410,6 +498,7 @@ fn upcoming_summary(lessons: &[(Option<i64>, NaiveDateTime)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::testing;
     use chrono::NaiveTime;
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
@@ -569,7 +658,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let stored = store_invite(&config, &db, "b", "Маша", Some("  9 класс "))
+        let stored = store_invite(&config, &db, "b", "Маша", Some("  9 класс "), InviteKind::Student)
             .await
             .unwrap();
         assert_eq!(stored.name, "Маша");
@@ -581,6 +670,7 @@ mod tests {
             name: "Маша".into(),
             link: "https://t.me/b?start=t".into(),
             expires,
+            kind: InviteKind::Student,
         };
         assert_eq!(
             invite.done_text(),
@@ -782,6 +872,201 @@ mod tests {
                 .unwrap()
                 .unwrap_err(),
             Refusal::Invalid(PHONE_TAKEN.to_string())
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parent_invite_kind_and_name() {
+        let (db, path) = open("parent-invite").await;
+        let config = config();
+        let bot = bot();
+        assert_eq!(
+            create_parent_invite(&bot, &config, &db, "  ", None)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid("Укажите имя родителя".to_string())
+        );
+        assert!(
+            create_parent_invite(&bot, &config, &db, "Ольга", Some("мама Маши"))
+                .await
+                .is_err()
+        );
+        let stored = store_invite(
+            &config,
+            &db,
+            "b",
+            "Ольга",
+            Some("  мама Маши "),
+            InviteKind::Parent,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored.name, "Ольга");
+        assert_eq!(stored.kind, InviteKind::Parent);
+        assert!(stored.link.starts_with("https://t.me/b?start="));
+        assert!(
+            stored
+                .done_text()
+                .contains("Приглашение для родителя «Ольга»")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_parent_create_and_refusals() {
+        let (db, path) = open("web-parent-create").await;
+        assert_eq!(
+            create_web_parent(&db, "   ", "+7 999 123-45-67")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid("Укажите имя родителя".to_string())
+        );
+        for phone in ["abc", "123", ""] {
+            assert_eq!(
+                create_web_parent(&db, "Ольга", phone)
+                    .await
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::Invalid(BAD_PHONE.to_string())
+            );
+        }
+        let web = create_web_parent(&db, "  Ольга ", "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(web.parent.name, "Ольга");
+        assert_eq!(web.parent.user_id, -1);
+        assert!(web.parent.active);
+        assert_eq!(web.login, "79991234567");
+        assert_eq!(web.password.len(), 10);
+        // Тот же номер в форме «8» нормализуется в тот же логин — отказ.
+        assert_eq!(
+            create_web_parent(&db, "Дубль", "89991234567")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(PHONE_TAKEN.to_string())
+        );
+        // Второй синтетический id — -2.
+        let second = create_web_parent(&db, "Пётр", "+7 999 000-00-00")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.parent.user_id, -2);
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn reset_parent_password_needs_web_account() {
+        let (db, path) = open("web-parent-reset").await;
+        assert_eq!(
+            reset_parent_password(&db, 999).await.unwrap().unwrap_err(),
+            Refusal::NotFound(PARENT_GONE)
+        );
+        // Родитель только через Telegram: входа по паролю нет.
+        let telegram = testing::parent(&db, 1001, "Ольга").await;
+        assert_eq!(
+            reset_parent_password(&db, telegram.id)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(NO_PARENT_WEB_ACCOUNT)
+        );
+        let web = create_web_parent(&db, "Ольга", "+7 999 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = reset_parent_password(&db, web.parent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.len(), 10);
+        assert_ne!(fresh, web.password);
+        // В базе теперь хеш нового пароля: старый не подходит.
+        let (_, hash) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
+        assert!(crate::web_account::verify_password(&fresh, &hash));
+        assert!(!crate::web_account::verify_password(&web.password, &hash));
+        // Деактивированный родитель: сброс недоступен, логин остаётся занятым навсегда.
+        db.deactivate_parent(web.parent.user_id).await.unwrap();
+        assert_eq!(
+            reset_parent_password(&db, web.parent.id)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(PARENT_GONE)
+        );
+        assert_eq!(
+            create_web_parent(&db, "Снова", "+7 999 123-45-67")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(PHONE_TAKEN.to_string())
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn remove_parent_and_set_child() {
+        let (db, path) = open("parent-children").await;
+        let web = create_web_parent(&db, "Ольга", "+7 999 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        let pid = web.parent.id;
+        let student = testing::student(&db, 42, "Маша").await;
+        let sid = student.id;
+
+        set_child(&db, pid, sid, true).await.unwrap().unwrap();
+        let children = db.children_of_parent(pid).await.unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, "Маша");
+        // Повторная привязка и отвязка ничего не меняют.
+        set_child(&db, pid, sid, true).await.unwrap().unwrap();
+        set_child(&db, pid, sid, false).await.unwrap().unwrap();
+        assert!(db.children_of_parent(pid).await.unwrap().is_empty());
+        set_child(&db, pid, sid, false).await.unwrap().unwrap();
+
+        // Несуществующие родитель и ученик.
+        assert_eq!(
+            set_child(&db, pid + 100, sid, true)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(PARENT_GONE)
+        );
+        assert_eq!(
+            set_child(&db, pid, sid + 100, true)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+        // Неактивный ученик.
+        db.deactivate_student(student.user_id).await.unwrap();
+        assert_eq!(
+            set_child(&db, pid, sid, true).await.unwrap().unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+
+        let removed = remove_parent(&db, pid).await.unwrap().unwrap();
+        assert_eq!(removed.id, pid);
+        for id in [pid, pid + 100] {
+            assert_eq!(
+                remove_parent(&db, id).await.unwrap().unwrap_err(),
+                Refusal::NotFound(PARENT_GONE)
+            );
+        }
+        // Убранный (неактивный) родитель: привязка недоступна.
+        assert_eq!(
+            set_child(&db, pid, sid, true).await.unwrap().unwrap_err(),
+            Refusal::NotFound(PARENT_GONE)
         );
         let _ = std::fs::remove_file(&path);
     }
