@@ -1,6 +1,6 @@
 // ============================================================================
 // main.scss — единственный источник дизайна мини-приложения (14islands).
-// Секции 1–5 заполнены (slice 1); секцию 6 заполняет slice 4 task 1.
+// Секции 1–6 заполнены (slice 1 + slice 4 task 1).
 // ============================================================================
 
 // ============================================================================
@@ -589,5 +589,88 @@ a {
 }
 
 // ============================================================================
-// 6. SurveyJS override layer — ПУСТО: заполняет slice 4 task 1 (outline §7)
+// 6. SurveyJS override layer (outline §7)
 // ============================================================================
+
+// ----------------------------------------------------------------------------
+// 6.1 Переопределение токенов SurveyJS (outline §7). survey-core.css объявляет
+// все --sjs2-* под :where(.sd-theme-root) (специфичность 0); обычный класс
+// .sd-theme-root (0,1,0) побеждает независимо от порядка ленивой инъекции.
+// Корневой элемент несёт sd-root-modern sd-theme-root sjs-theme-overrides.
+// ВАЖНО: .sd-root-modern переобъявляет --sjs2-spacing-large/medium-* и
+// --sd-*-padding на том же элементе — эти семь токенов здесь НЕ трогаем;
+// мобильные отступы правим layout-токенами, которые есть только под :where().
+// Каскад: компонентные токены (radio/checkbox/formbox/action/message/...)
+// наследуются от семантических источников ниже — правим источники, не ~100
+// производных. Никаких не-токенных правил: вся видимая тема токенная.
+// ----------------------------------------------------------------------------
+
+.sd-theme-root {
+  // Геометрия (§4): радиус 4px каскадится во все --sjs2-radius-xNNN
+  // (поля 4px, чекбоксы 2px, радио — круглые).
+  --sjs2-base-unit-radius: 4px;
+
+  // Типографика (§3): системный body-стек; все компонентные font-family
+  // наследуются от этого токена. Размеры штатные: базовая единица 8px даёт
+  // 16px текст / 24px строку — совпадает с телом приложения.
+  --sjs2-typography-font-family-text: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+  // Мобильные отступы (§3): горизонтальные поля задаёт контейнер (20px) и
+  // обёртка предпросмотра (p-3); штатные 40px сверху / 80px снизу у .sd-body
+  // убираем — ритмом владеют утилиты вида (py-3, mb-3, mt-3). Межвопросный
+  // зазор 24px (spacing-x300) сохраняем — он совпадает с ритмом mt-4.
+  --sjs2-layout-component-page-content-area-padding-horizontal: 0px;
+  --sjs2-layout-component-survey-box-gap-vertical: 0px;
+  --sjs2-layout-component-survey-box-padding-bottom: 0px;
+
+  // Бренд (§5): штатный зелёный #19B394 → tg-кнопка/чернила. От этого одного
+  // токена происходят brand-400/700/800 (hsl-производные), bg/border/fg-brand-*,
+  // заливка выбранных radio/checkbox, рамка фокуса полей и кнопка навигации.
+  --sjs2-color-project-brand-600: var(--island-btn-bg);
+  // Текст/иконка на брендовой заливке: в тёмной схеме заливка светлая —
+  // штатный белый стал бы невидим (пары btn-bg/btn-text как в §4.5).
+  --sjs2-color-fg-brand-on-primary: var(--island-btn-text);
+
+  // Нейтральные primary-действия: та же tg-пары (защита тёмной схемы).
+  --sjs2-color-bg-neutral-primary: var(--island-btn-bg);
+  --sjs2-color-fg-neutral-on-primary: var(--island-btn-text);
+
+  // Базовые поверхности: поля (formbox), невыбранные пункты, readonly-боксы
+  // и навигационные кнопки tertiary-surface получают island-поверхность;
+  // hover невыбранных пунктов — лёгкий оттенок чернил (не заливка).
+  --sjs2-color-bg-basic-primary: var(--island-surface);
+  --sjs2-color-bg-basic-secondary: var(--island-surface);
+  --sjs2-color-bg-basic-secondary-dim: color-mix(in srgb, var(--island-ink) 6%, transparent);
+
+  // Текст: чернила; secondary/tertiary/disabled происходят через rgba(from ...)
+  // на 60/40/20% и автоматически следуют tg-цвету текста.
+  --sjs2-color-fg-basic-primary: var(--island-ink);
+
+  // Рамки: волосяная линия (§4) — поля, невыбранные пункты, пунктирная рамка
+  // файлового вопроса и рамка кнопки навигации (utility-shadow-trigger-default
+  // читает border-basic-secondary).
+  --sjs2-color-border-basic-secondary: var(--island-line);
+  --sjs2-color-border-basic-secondary-disabled: var(--island-line);
+
+  // Источники семантической палитры (§5): семейства alert/note/positive/warning
+  // (фоны-оттенки, текст, рамки) происходят от этих восьми токенов. Красный —
+  // единственное исключение: состояния ошибок сохраняют destructive-цвет.
+  --sjs2-palette-red-600: var(--island-danger);
+  --sjs2-palette-red-700: var(--island-danger);
+  --sjs2-palette-green-600: var(--island-ink);
+  --sjs2-palette-green-700: var(--island-ink);
+  --sjs2-palette-blue-600: var(--island-ink);
+  --sjs2-palette-blue-700: var(--island-ink);
+  --sjs2-palette-yellow-600: var(--island-soft);
+  --sjs2-palette-yellow-700: var(--island-soft);
+
+  // Фон корня опроса: прозрачный — прохождение/результат лежат на плоскости,
+  // предпросмотр конструктора — на поверхности своей обёртки (§4: простые
+  // секции прозрачны). Штатный белый (#fff) перекрывал плоскость.
+  --sjs2-color-utility-body: transparent;
+
+  // Кольцо фокуса (§4, доступность): штатные 4px синего → 2px на основе
+  // чернил, как единственное разрешённое кольцо. Фокус НЕ убираем.
+  --sjs2-border-width-a11y: 2px;
+  --sjs2-color-utility-a11y: color-mix(in srgb, var(--island-ink) 60%, transparent);
+}

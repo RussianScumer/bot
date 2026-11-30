@@ -186,7 +186,7 @@ async function save(): Promise<void> {
           {{ preview ? 'Скрыть предпросмотр' : 'Предпросмотр' }}
         </button>
       </div>
-      <div v-if="previewSurvey" class="border rounded p-3 mb-3 bg-body">
+      <div v-if="previewSurvey" class="rounded p-3 mb-3 bg-body-tertiary">
         <SurveyComponent :survey="previewSurvey" />
       </div>
 
