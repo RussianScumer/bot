@@ -318,7 +318,8 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": id, "user_id": 77, "name": "Маша", "note": null,
-                "stream_url": null, "login": null, "delivered": false})
+                "stream_url": null, "login": null, "price": null, "payment": null,
+                "delivered": false})
         );
         let (status, again) = send(
             &app,
@@ -333,7 +334,8 @@ mod tests {
         let (_, list) = send(&app, Method::GET, "/api/students", None).await;
         assert_eq!(
             list,
-            json!([{"id": id, "user_id": 77, "name": "Мария", "note": null, "stream_url": null, "login": null}])
+            json!([{"id": id, "user_id": 77, "name": "Мария", "note": null,
+                "stream_url": null, "login": null, "price": null, "payment": null}])
         );
 
         assert_eq!(
@@ -663,14 +665,16 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
-                "stream_url": null, "login": "79991234567", "password": password})
+                "stream_url": null, "login": "79991234567", "price": null, "payment": null,
+                "password": password})
         );
         assert_eq!(
             send(&app, Method::GET, "/api/students", None).await,
             (
                 StatusCode::OK,
                 json!([{"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
-                    "stream_url": null, "login": "79991234567"}])
+                    "stream_url": null, "login": "79991234567",
+                    "price": null, "payment": null}])
             )
         );
         // Тот же телефон в форме «8» нормализуется в тот же логин.

@@ -13,6 +13,7 @@ pub mod files;
 pub mod lessons;
 pub mod me;
 pub mod my;
+pub mod payments;
 pub mod people;
 pub mod slots;
 pub mod tests;
@@ -29,6 +30,7 @@ pub fn api() -> Router<AppState> {
         .route("/auth/info", get(auth::info))
         .route("/me", get(me::me))
         .route("/my", get(my::lessons))
+        .route("/my/payments", get(my::payments))
         .route("/lessons/{id}/cant-come", post(my::cant_come))
         .route("/lessons/{id}/materials/send", post(my::send_materials))
         .route("/week", get(lessons::week))
@@ -86,6 +88,16 @@ pub fn api() -> Router<AppState> {
         .route("/students", get(people::students).post(people::add_student))
         .route("/students/{id}", delete(people::remove_student))
         .route("/students/{id}/password", post(people::reset_password))
+        .route("/students/{id}/price", put(payments::set_price))
+        .route(
+            "/students/{id}/payments",
+            get(payments::list).post(payments::create),
+        )
+        .route("/payments/stats", get(payments::stats))
+        .route(
+            "/payments/{id}",
+            put(payments::update).delete(payments::remove),
+        )
         .route("/web-students", post(people::add_web_student))
         .route("/invites", post(people::create_invite))
         .route("/groups", get(people::groups).post(people::add_group))

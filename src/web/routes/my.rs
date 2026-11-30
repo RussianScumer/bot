@@ -5,7 +5,7 @@ use crate::{
     web::{
         AppState,
         auth::{self, Caller, StudentCaller},
-        dto::LessonDto,
+        dto::{LessonDto, PaymentDto},
         error::ApiError,
         extract::ApiPath,
     },
@@ -23,6 +23,12 @@ pub struct MyLessons {
     lessons: Vec<LessonDto>,
 }
 
+/// Ответ `GET /api/my/payments`: последний неоплаченный счёт или `null`.
+#[derive(Serialize)]
+pub struct MyPayments {
+    payment: Option<PaymentDto>,
+}
+
 #[derive(Serialize)]
 pub struct Message {
     message: &'static str,
@@ -38,6 +44,17 @@ pub async fn lessons(
         .await?;
     let lessons = LessonDto::load_all(&state.config, &state.db, &lessons, Some(&student)).await?;
     Ok(Json(MyLessons { lessons }))
+}
+
+/// Последний неоплаченный счёт ученика для баннера; `null`, если долгов нет.
+pub async fn payments(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+) -> Result<Json<MyPayments>, ApiError> {
+    let history = state.db.payments_for_student(student.id).await?;
+    let payment =
+        service::payments::last_unpaid(&history).map(|p| PaymentDto::new(&state.config, p));
+    Ok(Json(MyPayments { payment }))
 }
 
 pub async fn cant_come(
@@ -171,7 +188,7 @@ pub async fn send_works(
 #[cfg(test)]
 mod tests {
     use crate::{
-        db::{Booking, UtcInterval},
+        db::{Booking, PaymentPatch, UtcInterval},
         models::{DraftKind, MaterialKind, Who},
         service::now_utc,
         web::{
@@ -624,5 +641,60 @@ mod tests {
         assert_eq!(post(uri, Some(TUTOR_ID)).await, sent);
         assert_eq!(state.db.student_work_count(id, ivan.id).await.unwrap(), 1);
         assert_eq!(state.db.student_work_count(id, petr.id).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn my_payments() {
+        let app = testing::app("my-payments").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let get = |id| testing::call(&app.router, Method::GET, "/api/my/payments", id, None);
+        assert_eq!(
+            get(None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+        assert_eq!(
+            get(Some(TUTOR_ID)).await,
+            (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}))
+        );
+        assert_eq!(
+            get(Some(777)).await,
+            (StatusCode::FORBIDDEN, json!({"error": STRANGER}))
+        );
+        let ivan = student(&state.db, 42, "Иван").await;
+        assert_eq!(
+            get(Some(42)).await,
+            (StatusCode::OK, json!({"payment": null}))
+        );
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let p1 = state.db.add_payment(ivan.id, None, 4, 6000, due, now_utc(config)).await.unwrap();
+        let p2 = state.db.add_payment(ivan.id, None, 1, 1500, due, now_utc(config)).await.unwrap();
+        // Баннер — последний неоплаченный, точная форма.
+        assert_eq!(
+            get(Some(42)).await,
+            (StatusCode::OK, json!({"payment": {
+                "id": p2.id, "student_id": ivan.id, "series_id": null,
+                "lessons": 1, "amount": 1500, "due": "2026-12-15",
+                "paid": false, "paid_at": null,
+                "created_at": iso(config.local(p2.created_at)),
+            }}))
+        );
+        // Оплата последнего возвращает баннеру предыдущий долг.
+        state
+            .db
+            .update_payment(p2.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now_utc(config))
+            .await
+            .unwrap();
+        let (_, body) = get(Some(42)).await;
+        assert_eq!(body["payment"]["id"], p1.id);
+        // Все оплачены — баннера нет.
+        state
+            .db
+            .update_payment(p1.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now_utc(config))
+            .await
+            .unwrap();
+        assert_eq!(
+            get(Some(42)).await,
+            (StatusCode::OK, json!({"payment": null}))
+        );
     }
 }

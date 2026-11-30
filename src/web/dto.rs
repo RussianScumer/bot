@@ -2,10 +2,10 @@
 use crate::{
     config::Config,
     db::Db,
-    models::{Group, LessonDetails, LessonStatus, Student, Who},
+    models::{Group, LessonDetails, LessonStatus, Payment, Student, Who},
     service::locked,
 };
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +92,79 @@ impl LessonDto {
     }
 }
 
+/// Счёт за пакет занятий; время — в местном поясе репетитора.
+#[derive(Debug, Clone, Serialize)]
+pub struct PaymentDto {
+    pub id: i64,
+    pub student_id: i64,
+    pub series_id: Option<i64>,
+    pub lessons: i64,
+    pub amount: i64,
+    pub due: NaiveDate,
+    pub paid: bool,
+    pub paid_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+}
+
+impl PaymentDto {
+    pub fn new(config: &Config, payment: &Payment) -> Self {
+        PaymentDto {
+            id: payment.id,
+            student_id: payment.student_id,
+            series_id: payment.series_id,
+            lessons: payment.lessons,
+            amount: payment.amount,
+            due: payment.due,
+            paid: payment.paid,
+            paid_at: payment.paid_at.map(|at| config.local(at)),
+            created_at: config.local(payment.created_at),
+        }
+    }
+}
+
+/// Сводка текущего счёта для столбца в списке учеников.
+#[derive(Debug, Clone, Serialize)]
+pub struct PaymentSummary {
+    pub id: i64,
+    pub lessons: i64,
+    pub amount: i64,
+    pub due: NaiveDate,
+    pub paid: bool,
+}
+
+impl From<&Payment> for PaymentSummary {
+    fn from(payment: &Payment) -> Self {
+        PaymentSummary {
+            id: payment.id,
+            lessons: payment.lessons,
+            amount: payment.amount,
+            due: payment.due,
+            paid: payment.paid,
+        }
+    }
+}
+
+/// Серия для формы создания счёта; `first` уже местная дата
+/// (`service::payments::series` переводит её сам).
+#[derive(Debug, Clone, Serialize)]
+pub struct SeriesDto {
+    pub series_id: i64,
+    pub title: String,
+    pub lessons: i64,
+    pub first: NaiveDate,
+}
+
+impl From<crate::service::payments::Series> for SeriesDto {
+    fn from(series: crate::service::payments::Series) -> Self {
+        SeriesDto {
+            series_id: series.series_id,
+            title: series.title,
+            lessons: series.lessons,
+            first: series.first,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StudentDto {
     pub id: i64,
@@ -101,6 +174,10 @@ pub struct StudentDto {
     pub stream_url: Option<String>,
     /// Логин входа по паролю; `null` — ученик только через Telegram.
     pub login: Option<String>,
+    /// Цена занятия в целых рублях; `null` — не задана.
+    pub price: Option<i64>,
+    /// Текущий счёт: последний неоплаченный, иначе последний вообще.
+    pub payment: Option<PaymentSummary>,
 }
 
 impl StudentDto {
@@ -112,6 +189,12 @@ impl StudentDto {
             note: student.note.clone(),
             stream_url: db.stream_url(Who::Student(student.id)).await?,
             login: db.login_by_user_id(student.user_id).await?,
+            price: student.price,
+            payment: db
+                .current_payment(student.id)
+                .await?
+                .as_ref()
+                .map(PaymentSummary::from),
         })
     }
 }
@@ -257,13 +340,29 @@ mod tests {
         assert_eq!(
             value,
             json!({"id": student.id, "user_id": 5, "name": "Иван", "note": null,
-                "stream_url": "https://zoom.us/j/1", "login": null})
+                "stream_url": "https://zoom.us/j/1", "login": null,
+                "price": null, "payment": null})
         );
         let value = serde_json::to_value(GroupDto::load(db, &group).await.unwrap()).unwrap();
         assert_eq!(
             value,
             json!({"id": group.id, "name": "Python", "stream_url": null,
                 "member_ids": [student.id]})
+        );
+        // Цена и текущий счёт видны в сводке ученика.
+        db.set_student_price(student.id, Some(1500)).await.unwrap();
+        let student = db.student_by_id(student.id).await.unwrap().unwrap();
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let payment = db
+            .add_payment(student.id, None, 4, 6000, due, chrono::Utc::now())
+            .await
+            .unwrap();
+        let value = serde_json::to_value(StudentDto::load(db, &student).await.unwrap()).unwrap();
+        assert_eq!(value["price"], 1500);
+        assert_eq!(
+            value["payment"],
+            json!({"id": payment.id, "lessons": 4, "amount": 6000,
+                "due": "2026-12-15", "paid": false})
         );
         let web = db
             .create_web_student("Оля", None, "+7 999 111-22-33")
@@ -275,7 +374,8 @@ mod tests {
         assert_eq!(
             value,
             json!({"id": web.student.id, "user_id": -1, "name": "Оля", "note": null,
-                "stream_url": null, "login": "79991112233"})
+                "stream_url": null, "login": "79991112233",
+                "price": null, "payment": null})
         );
     }
 }
