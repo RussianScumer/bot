@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::FromRow;
 
 #[derive(Debug, Clone, FromRow)]
@@ -272,4 +272,62 @@ pub struct AssignmentInfo {
     pub auto_total: Option<i64>,
     pub grade: Option<String>,
     pub submitted_at: Option<DateTime<Utc>>,
+}
+
+/// Счёт за пакет занятий: ручная запись репетитора об оплате.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct Payment {
+    pub id: i64,
+    pub student_id: i64,
+    /// Серия уроков, к которой привязан счёт; `None` — без серии.
+    pub series_id: Option<i64>,
+    /// Число занятий в пакете.
+    pub lessons: i64,
+    /// Сумма в целых рублях.
+    pub amount: i64,
+    /// Срок оплаты: локальная дата репетитора.
+    pub due: NaiveDate,
+    pub paid: bool,
+    /// Когда отметили оплаченным (UTC); `None`, пока не оплачен.
+    pub paid_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Статистика оплат: оплачено за месяц `paid_at` (границы в UTC передаёт сервис)
+/// и не оплачено сейчас, без периода. Убранные из списка ученики тоже считаются.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PaymentStats {
+    pub paid_count: i64,
+    pub paid_amount: i64,
+    pub unpaid_count: i64,
+    pub unpaid_amount: i64,
+}
+
+/// Серия уроков для формы создания счёта: только активные уроки.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct SeriesOption {
+    pub series_id: i64,
+    /// Имя ученика или `👥 <группа>`.
+    pub title: String,
+    /// Число активных уроков серии, прошлых и будущих.
+    pub lessons: i64,
+    /// Начало самого раннего активного урока (UTC); местную дату берёт сервис.
+    pub first: DateTime<Utc>,
+}
+
+/// Счёт, о котором, возможно, пора напомнить: поля счёта, Telegram id ученика
+/// и самое близкое к сроку уже отправленное напоминание, в днях.
+#[derive(Debug, Clone, FromRow)]
+pub struct PaymentReminder {
+    pub id: i64,
+    pub student_id: i64,
+    pub series_id: Option<i64>,
+    pub lessons: i64,
+    pub amount: i64,
+    pub due: NaiveDate,
+    pub paid: bool,
+    pub paid_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub user_id: i64,
+    pub sent_days: Option<i64>,
 }

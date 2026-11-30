@@ -1,14 +1,14 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
     AssignmentInfo, DraftKind, Group, Invite, Lesson, LessonDetails, Material, MaterialKind,
-    Student, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who,
-    Work,
+    Payment, PaymentReminder, PaymentStats, SeriesOption, Student, Test, TestAssignment,
+    TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who, Work,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
 use crate::web_login::{self, WebLoginError};
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
+use chrono::{DateTime, NaiveDate, SubsecRound, TimeDelta, Utc};
 use sqlx::{
     Executor, FromRow, Row, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -52,6 +52,15 @@ pub struct LessonMove {
     /// Начало, которое было у урока, когда репетитор выбирал время.
     pub from: DateTime<Utc>,
     pub to: UtcInterval,
+}
+
+/// Частичная правка счёта: `None` — поле не меняется.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PaymentPatch {
+    pub paid: Option<bool>,
+    pub amount: Option<i64>,
+    pub due: Option<NaiveDate>,
+    pub lessons: Option<i64>,
 }
 
 /// Итог `move_lessons`.
@@ -1727,6 +1736,213 @@ impl Db {
             .await?;
         Ok(lessons)
     }
+
+    /// Новый счёт за пакет занятий. `now` — момент создания (UTC); доли секунды
+    /// отбрасываются, как у всех времён в базе. Проверки сумм и серии — на сервисе;
+    /// здесь отрицательная сумма, нулевое число занятий или несуществующий ученик
+    /// дают ошибку базы (CHECK и внешний ключ).
+    pub async fn add_payment(
+        &self,
+        student_id: i64,
+        series_id: Option<i64>,
+        lessons: i64,
+        amount: i64,
+        due: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<Payment> {
+        let payment = sqlx::query_as::<_, Payment>(
+            "INSERT INTO payments (student_id, series_id, lessons, amount, due, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             RETURNING id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at",
+        )
+        .bind(student_id)
+        .bind(series_id)
+        .bind(lessons)
+        .bind(amount)
+        .bind(due)
+        .bind(now.trunc_subsecs(0))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(payment)
+    }
+
+    /// Счета ученика, новые сверху (id по убыванию).
+    pub async fn payments_for_student(&self, student_id: i64) -> Result<Vec<Payment>> {
+        let payments = sqlx::query_as::<_, Payment>(
+            "SELECT id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at
+             FROM payments WHERE student_id = ? ORDER BY id DESC",
+        )
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(payments)
+    }
+
+    /// Счёт по id; `None`, если его нет.
+    pub async fn payment_by_id(&self, id: i64) -> Result<Option<Payment>> {
+        let payment = sqlx::query_as::<_, Payment>(
+            "SELECT id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at
+             FROM payments WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(payment)
+    }
+
+    /// Частичная правка счёта. Оплата ставит `paid_at` только при переходе
+    /// «не оплачен → оплачен», снятие оплаты очищает его; правка остальных полей
+    /// `paid_at` не трогает. `None` — счёта с таким id нет.
+    pub async fn update_payment(
+        &self,
+        id: i64,
+        patch: &PaymentPatch,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Payment>> {
+        // В CASE сравнивается СТАРОЕ значение paid: SQLite вычисляет правые части
+        // SET по строке до обновления, поэтому порядок присваиваний не важен.
+        let payment = sqlx::query_as::<_, Payment>(
+            "UPDATE payments SET
+                paid_at = CASE
+                    WHEN ? = 1 AND paid = 0 THEN ?
+                    WHEN ? = 0 THEN NULL
+                    ELSE paid_at
+                END,
+                paid = COALESCE(?, paid),
+                amount = COALESCE(?, amount),
+                due = COALESCE(?, due),
+                lessons = COALESCE(?, lessons)
+             WHERE id = ?
+             RETURNING id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at",
+        )
+        .bind(patch.paid)
+        .bind(now.trunc_subsecs(0))
+        .bind(patch.paid)
+        .bind(patch.paid)
+        .bind(patch.amount)
+        .bind(patch.due)
+        .bind(patch.lessons)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(payment)
+    }
+
+    /// Удаляет счёт вместе с отметками напоминаний. `false`, если счёта нет.
+    pub async fn delete_payment(&self, id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM payment_reminders_sent WHERE payment_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let result = sqlx::query("DELETE FROM payments WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Текущий счёт ученика: последний неоплаченный, а если все оплачены —
+    /// последний вообще. `None`, если счетов нет.
+    pub async fn current_payment(&self, student_id: i64) -> Result<Option<Payment>> {
+        let payment = sqlx::query_as::<_, Payment>(
+            "SELECT id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at
+             FROM payments WHERE student_id = ? ORDER BY paid, id DESC LIMIT 1",
+        )
+        .bind(student_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(payment)
+    }
+
+    /// Статистика оплат: оплачено за `[from, to)` по `paid_at` (границы месяца в UTC
+    /// считает сервис) и не оплачено сейчас, без периода. Убранные из списка ученики
+    /// тоже считаются: долг остаётся.
+    pub async fn payment_stats(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<PaymentStats> {
+        let stats = sqlx::query_as::<_, PaymentStats>(
+            "SELECT
+                COALESCE(SUM(CASE WHEN paid = 1 AND ? <= paid_at AND paid_at < ?
+                    THEN 1 ELSE 0 END), 0) AS paid_count,
+                COALESCE(SUM(CASE WHEN paid = 1 AND ? <= paid_at AND paid_at < ?
+                    THEN amount ELSE 0 END), 0) AS paid_amount,
+                COALESCE(SUM(CASE WHEN paid = 0 THEN 1 ELSE 0 END), 0) AS unpaid_count,
+                COALESCE(SUM(CASE WHEN paid = 0 THEN amount ELSE 0 END), 0) AS unpaid_amount
+             FROM payments",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(stats)
+    }
+
+    /// Серии ученика для формы создания счёта: свои уроки и уроки групп, где он
+    /// участник, только активные, с числом активных уроков и началом самого раннего.
+    /// `first` — в UTC; местную дату берёт сервис.
+    pub async fn student_series(&self, student_id: i64) -> Result<Vec<SeriesOption>> {
+        let series = sqlx::query_as::<_, SeriesOption>(
+            "SELECT l.series_id, COALESCE(s.name, '👥 ' || g.name) AS title,
+                    COUNT(*) AS lessons, MIN(l.starts_at) AS first
+             FROM lessons l
+             LEFT JOIN students s ON s.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status = 'active' AND l.series_id IS NOT NULL
+               AND (l.student_id = ?
+                    OR l.group_id IN (SELECT m.group_id FROM group_members m
+                                     WHERE m.student_id = ?))
+             GROUP BY l.series_id
+             ORDER BY first",
+        )
+        .bind(student_id)
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(series)
+    }
+
+    /// Неоплаченные счета активных учеников со сроком не позже `today + max_days`,
+    /// включая просроченные, вместе с Telegram id ученика и самой близкой уже
+    /// отправленной отметкой. Учеников без Telegram (user_id < 0) не отсеивает:
+    /// это делает notify::send.
+    pub async fn unpaid_payments_due(
+        &self,
+        today: NaiveDate,
+        max_days: u64,
+    ) -> Result<Vec<PaymentReminder>> {
+        let payments = sqlx::query_as::<_, PaymentReminder>(
+            "SELECT p.*, s.user_id,
+                    (SELECT MIN(r.days_before) FROM payment_reminders_sent r
+                     WHERE r.payment_id = p.id) AS sent_days
+             FROM payments p
+             JOIN students s ON s.id = p.student_id
+             WHERE p.paid = 0 AND s.active = 1 AND p.due <= ?
+             ORDER BY p.due, p.id",
+        )
+        .bind(today + TimeDelta::days(max_days as i64))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(payments)
+    }
+
+    /// Отмечает, что напоминание за `days_before` дней о счёте отправлено.
+    /// Повторная отметка ничего не меняет.
+    pub async fn mark_payment_reminded(&self, payment_id: i64, days_before: u64) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO payment_reminders_sent (payment_id, days_before) VALUES (?, ?)",
+        )
+        .bind(payment_id)
+        .bind(days_before as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 async fn assignment_infos(
@@ -1994,6 +2210,375 @@ mod tests {
         let back = db.add_student(1, "Иван", None).await.unwrap();
         assert_eq!(back.id, ivan.id);
         assert_eq!(back.price, Some(1500));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payments_crud_and_paid_transition() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("payments-crud").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+
+        // Создание без серии и с серией: поля как переданы, paid=0, paid_at пуст.
+        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
+        assert_eq!(p1.student_id, ivan.id);
+        assert_eq!(p1.series_id, None);
+        assert_eq!(p1.lessons, 4);
+        assert_eq!(p1.amount, 6000);
+        assert_eq!(p1.due, due);
+        assert!(!p1.paid);
+        assert_eq!(p1.paid_at, None);
+        assert_eq!(p1.created_at, now);
+        let p2 = db.add_payment(ivan.id, Some(777), 2, 3000, due, now).await.unwrap();
+        assert_eq!(p2.series_id, Some(777));
+        assert!(p2.id > p1.id);
+
+        // Чтение: по id, списком новые сверху, чужой список пуст.
+        assert_eq!(db.payment_by_id(p1.id).await.unwrap(), Some(p1.clone()));
+        assert!(db.payment_by_id(999).await.unwrap().is_none());
+        let ids: Vec<_> = db
+            .payments_for_student(ivan.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(ids, [p2.id, p1.id]);
+        assert!(db.payments_for_student(999).await.unwrap().is_empty());
+
+        // CHECK и внешний ключ: lessons > 0, amount >= 0, ученик существует.
+        assert!(db.add_payment(ivan.id, None, 0, 100, due, now).await.is_err());
+        assert!(db.add_payment(ivan.id, None, 1, -1, due, now).await.is_err());
+        assert!(db.add_payment(999, None, 1, 100, due, now).await.is_err());
+
+        // Правка полей без paid: paid_at не трогается, created_at не меняется.
+        let later = now + TimeDelta::hours(1);
+        let new_due = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let patch = PaymentPatch {
+            paid: None,
+            amount: Some(5000),
+            due: Some(new_due),
+            lessons: Some(5),
+        };
+        let edited = db.update_payment(p1.id, &patch, later).await.unwrap().unwrap();
+        assert_eq!(edited.amount, 5000);
+        assert_eq!(edited.due, new_due);
+        assert_eq!(edited.lessons, 5);
+        assert!(!edited.paid);
+        assert_eq!(edited.paid_at, None);
+        assert_eq!(edited.created_at, now);
+        // Пустая правка ничего не меняет.
+        assert_eq!(
+            db.update_payment(p1.id, &PaymentPatch::default(), later).await.unwrap(),
+            Some(edited.clone())
+        );
+
+        // Оплата ставит paid_at один раз; повторная оплата и правка суммы его не меняют.
+        let paid = db
+            .update_payment(
+                p1.id,
+                &PaymentPatch { paid: Some(true), ..Default::default() },
+                later,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(paid.paid);
+        assert_eq!(paid.paid_at, Some(later));
+        let again = db
+            .update_payment(
+                p1.id,
+                &PaymentPatch { paid: Some(true), ..Default::default() },
+                later + TimeDelta::hours(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.paid_at, Some(later));
+        let edited_paid = db
+            .update_payment(
+                p1.id,
+                &PaymentPatch { amount: Some(4500), ..Default::default() },
+                later + TimeDelta::hours(2),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited_paid.amount, 4500);
+        assert_eq!(edited_paid.paid_at, Some(later));
+
+        // Снятие оплаты очищает paid_at.
+        let unpaid = db
+            .update_payment(
+                p1.id,
+                &PaymentPatch { paid: Some(false), ..Default::default() },
+                later + TimeDelta::hours(3),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!unpaid.paid);
+        assert_eq!(unpaid.paid_at, None);
+
+        // Несуществующий счёт и нарушение CHECK при правке: строка не меняется.
+        assert!(db.update_payment(999, &PaymentPatch::default(), now).await.unwrap().is_none());
+        assert!(
+            db.update_payment(
+                p1.id,
+                &PaymentPatch { lessons: Some(0), ..Default::default() },
+                now,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(db.payment_by_id(p1.id).await.unwrap().unwrap().lessons, 5);
+
+        // Удаление.
+        assert!(db.delete_payment(p1.id).await.unwrap());
+        assert!(db.payment_by_id(p1.id).await.unwrap().is_none());
+        assert_eq!(db.payments_for_student(ivan.id).await.unwrap().len(), 1);
+        assert!(!db.delete_payment(p1.id).await.unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payments_current_and_stats() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("payments-stats").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let nov_from = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let dec_from = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+
+        // Пустая база: нули и никакого текущего счёта.
+        assert_eq!(
+            db.payment_stats(nov_from, dec_from).await.unwrap(),
+            PaymentStats { paid_count: 0, paid_amount: 0, unpaid_count: 0, unpaid_amount: 0 }
+        );
+        assert!(db.current_payment(ivan.id).await.unwrap().is_none());
+
+        let p1 = db.add_payment(ivan.id, None, 1, 1000, due, nov_from).await.unwrap();
+        let p2 = db.add_payment(ivan.id, None, 2, 2000, due, nov_from).await.unwrap();
+        // Текущий — последний неоплаченный.
+        assert_eq!(db.current_payment(ivan.id).await.unwrap().unwrap().id, p2.id);
+        let paid_at = Utc.with_ymd_and_hms(2026, 11, 15, 10, 0, 0).unwrap();
+        db.update_payment(p2.id, &PaymentPatch { paid: Some(true), ..Default::default() }, paid_at)
+            .await
+            .unwrap();
+        assert_eq!(db.current_payment(ivan.id).await.unwrap().unwrap().id, p1.id);
+        // Все оплачены: текущий — последний вообще.
+        db.update_payment(p1.id, &PaymentPatch { paid: Some(true), ..Default::default() }, paid_at)
+            .await
+            .unwrap();
+        assert_eq!(db.current_payment(ivan.id).await.unwrap().unwrap().id, p2.id);
+
+        // Месяц paid_at и неоплаченные без периода.
+        assert_eq!(
+            db.payment_stats(nov_from, dec_from).await.unwrap(),
+            PaymentStats { paid_count: 2, paid_amount: 3000, unpaid_count: 0, unpaid_amount: 0 }
+        );
+        db.add_payment(ivan.id, None, 1, 500, due, nov_from).await.unwrap();
+        let stats = db.payment_stats(nov_from, dec_from).await.unwrap();
+        assert_eq!(stats.paid_count, 2);
+        assert_eq!(stats.unpaid_count, 1);
+        assert_eq!(stats.unpaid_amount, 500);
+
+        // Границы месяца: полночь начала входит, полночь конца — нет.
+        let m1 = db.add_payment(maria.id, None, 1, 700, due, nov_from).await.unwrap();
+        db.update_payment(m1.id, &PaymentPatch { paid: Some(true), ..Default::default() }, nov_from)
+            .await
+            .unwrap();
+        let m2 = db.add_payment(maria.id, None, 1, 800, due, nov_from).await.unwrap();
+        db.update_payment(m2.id, &PaymentPatch { paid: Some(true), ..Default::default() }, dec_from)
+            .await
+            .unwrap();
+        let nov_stats = db.payment_stats(nov_from, dec_from).await.unwrap();
+        assert_eq!(nov_stats.paid_count, 3);
+        assert_eq!(nov_stats.paid_amount, 3700);
+        let jan_from = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap();
+        let dec_stats = db.payment_stats(dec_from, jan_from).await.unwrap();
+        assert_eq!(dec_stats.paid_count, 1);
+        assert_eq!(dec_stats.paid_amount, 800);
+
+        // Мягкое удаление ученика: долг и оплаты остаются в статистике.
+        db.deactivate_student(maria.user_id).await.unwrap();
+        db.add_payment(maria.id, None, 1, 900, due, nov_from).await.unwrap();
+        let stats = db.payment_stats(nov_from, dec_from).await.unwrap();
+        assert_eq!(stats.paid_count, 3);
+        assert_eq!(stats.unpaid_count, 2);
+        assert_eq!(stats.unpaid_amount, 1400);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_series_options() {
+        let (db, path) = test_db("payments-series").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        let others = db.upsert_group("Другие").await.unwrap();
+        db.toggle_member(others.id, maria.id).await.unwrap();
+
+        // Серия Ивана: три урока, средний отменён — считаем только активные.
+        let Booking::Added(own) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10), nov(17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.cancel_lesson(own[1].id).await.unwrap();
+        // Разовый урок и полностью отменённая серия в список не попадают.
+        db.add_lessons(Who::Student(ivan.id), &[nov(5)]).await.unwrap();
+        let Booking::Added(dead) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(6), nov(13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.cancel_series(dead[0].id, nov(1).start).await.unwrap();
+        // Серия группы Ивана и серия чужой группы.
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(python.id), &[nov(4), nov(11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(foreign) = db
+            .add_lessons(Who::Group(others.id), &[nov(7), nov(14)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+
+        // Только свои и групп-участника, по дате первого активного урока.
+        let series = db.student_series(ivan.id).await.unwrap();
+        assert_eq!(series.len(), 2);
+        assert_eq!(series[0].series_id, own[0].id);
+        assert_eq!(series[0].title, "Иван");
+        assert_eq!(series[0].lessons, 2);
+        assert_eq!(series[0].first, nov(3).start);
+        assert_eq!(series[1].series_id, group[0].id);
+        assert_eq!(series[1].title, "👥 Python");
+        assert_eq!(series[1].lessons, 2);
+        assert_eq!(series[1].first, nov(4).start);
+
+        // Мария состоит только в «Других»: видит лишь их серию.
+        let maria_series = db.student_series(maria.id).await.unwrap();
+        assert_eq!(maria_series.len(), 1);
+        assert_eq!(maria_series[0].series_id, foreign[0].id);
+        assert_eq!(maria_series[0].title, "👥 Другие");
+        assert_eq!(maria_series[0].lessons, 2);
+        // Ученик без уроков: пустой список.
+        let petr = pupil(&db, 3, "Пётр").await;
+        assert!(db.student_series(petr.id).await.unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_reminders_due_and_marks() {
+        let (db, path) = test_db("payments-remind").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let web = pupil(&db, -1, "Веб").await;
+        let today = NaiveDate::from_ymd_opt(2026, 11, 10).unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+
+        let overdue = db
+            .add_payment(
+                ivan.id,
+                None,
+                1,
+                1000,
+                NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
+                now,
+            )
+            .await
+            .unwrap();
+        let soon = db
+            .add_payment(
+                ivan.id,
+                None,
+                2,
+                2000,
+                NaiveDate::from_ymd_opt(2026, 11, 12).unwrap(),
+                now,
+            )
+            .await
+            .unwrap();
+        // Далёкий счёт (15.11) в окно 3 дня не попадает.
+        db.add_payment(
+            ivan.id,
+            None,
+            3,
+            3000,
+            NaiveDate::from_ymd_opt(2026, 11, 15).unwrap(),
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Окно включает просроченные; порядок по сроку; поля счёта и user_id на месте.
+        let due = db.unpaid_payments_due(today, 3).await.unwrap();
+        let ids: Vec<_> = due.iter().map(|r| r.id).collect();
+        assert_eq!(ids, [overdue.id, soon.id]);
+        assert_eq!(due[1].user_id, ivan.user_id);
+        assert_eq!(due[1].lessons, 2);
+        assert_eq!(due[1].amount, 2000);
+        assert_eq!(due[1].due, soon.due);
+        assert_eq!(due[1].sent_days, None);
+
+        // Отметки: повтор не ломает, sent_days — самая близкая (MIN).
+        db.mark_payment_reminded(soon.id, 3).await.unwrap();
+        db.mark_payment_reminded(soon.id, 3).await.unwrap();
+        db.mark_payment_reminded(soon.id, 1).await.unwrap();
+        let due = db.unpaid_payments_due(today, 3).await.unwrap();
+        let soon_row = due.iter().find(|r| r.id == soon.id).unwrap();
+        assert_eq!(soon_row.sent_days, Some(1));
+
+        // Оплата убирает счёт из напоминаний.
+        db.update_payment(soon.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now)
+            .await
+            .unwrap();
+        let due = db.unpaid_payments_due(today, 3).await.unwrap();
+        let ids: Vec<_> = due.iter().map(|r| r.id).collect();
+        assert_eq!(ids, [overdue.id]);
+
+        // Неактивный ученик выпадает; веб-ученик (user_id < 0) остаётся в выборке.
+        let m = db.add_payment(maria.id, None, 1, 100, today, now).await.unwrap();
+        let w = db.add_payment(web.id, None, 1, 100, today, now).await.unwrap();
+        assert!(db.unpaid_payments_due(today, 3).await.unwrap().iter().any(|r| r.id == m.id));
+        db.deactivate_student(maria.user_id).await.unwrap();
+        let due = db.unpaid_payments_due(today, 3).await.unwrap();
+        assert!(!due.iter().any(|r| r.id == m.id));
+        assert!(due.iter().any(|r| r.id == w.id && r.user_id == -1));
+
+        // Удаление счёта убирает и отметки, без ошибки внешнего ключа.
+        db.mark_payment_reminded(overdue.id, 3).await.unwrap();
+        assert!(db.delete_payment(overdue.id).await.unwrap());
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM payment_reminders_sent WHERE payment_id = ?",
+        )
+        .bind(overdue.id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marks, 0);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
