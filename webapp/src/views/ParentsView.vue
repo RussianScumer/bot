@@ -114,6 +114,12 @@ async function remove(p: Parent): Promise<void> {
   const ok = await run(listNote, async () => {
     await api.removeParent(p.id)
     parents.value = parents.value?.filter((x) => x.id !== p.id) ?? null
+    // Креды показываются только для родителей с логином (создание/сброс), логины уникальны.
+    if (creds.value && p.login !== null && creds.value.login === p.login) {
+      creds.value = null
+      credsCopyNote.value = null
+    }
+    webNote.value = null
     return `Родитель убран: ${p.name}`
   })
   if (!ok) await load()
