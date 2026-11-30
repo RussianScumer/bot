@@ -140,6 +140,7 @@ watch(childId, () => {
   testsError.value = null
   comments.value = null
   commentsError.value = null
+  fileError.value = null
   void init()
 }, { immediate: true })
 
