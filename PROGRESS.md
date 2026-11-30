@@ -1,10 +1,27 @@
 # Бот для репетитора: состояние проекта
 
-Состояние на 2026-11-24. Все 291 тестов проходят (`cargo test`).
+Состояние на 2026-11-30 (ветка `dev`, всё закоммичено). Все 315 тестов проходят (`cargo test`).
+
+## Текущие сессии (30.11.2026)
+
+Над проектом прямо сейчас работают две сессии OpenCode:
+
+1. **«Учет оплат занятий и уведомления»** — основной репозиторий `/home/ilia/ruststudy/bot`,
+   ветка `dev`. Оплаты: срезы 1–4 закоммичены (схема и Db `a44182c`, `32872c3`, сервис
+   `efc567d`, web API `ba6caac`, напоминания `6e5d5e4`) плюс типы и API-клиент webapp
+   (`03d990f`). Сейчас implementer делает экран платежей (`StudentPaymentsView.vue`);
+   дальше — цена/колонка оплат и статистика в `StudentsView.vue`, баннер оплаты в
+   `MyView.vue`, затем документация и запись в `RELEASES.md`.
+2. **«Родительский аккаунт с несколькими учениками»** — отдельный worktree
+   `~/.local/share/opencode/worktree/4a4e16/parent-accounts`, ветка `parent-accounts`
+   (от `6e5d5e4`). Outline согласован (8 срезов: схема родителей, `Role::Parent`,
+   команды бота, read-only web API, посещаемость, комментарии, уведомления родителям,
+   webapp). Сейчас designer пишет план первой задачи (схема и Db родителей).
+   В `dev` ничего не влито; основной репозиторий эта сессия не трогает.
 
 ## Стек
 
-Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chrono` + `chrono-tz`, `anyhow`, `rand` 0.10.
+Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача webapp), `sqlx` 0.9 (SQLite, миграции), `chrono` + `chrono-tz`, `anyhow`, `rand` 0.10, `argon2` 0.6 (пароли). Webapp: Vue 3 + TypeScript, pinia, vue-router, Bootstrap 5, SurveyJS, Vite (`webapp/`).
 
 ## Настройка (`.env`)
 
@@ -18,7 +35,11 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 | `LESSON_MINUTES` | нет | `60` | длина урока, больше нуля |
 | `DIGEST_TIME` | нет | — | время ежедневной сводки `ЧЧ:ММ`; без неё сводки нет |
 | `REMINDER_MINUTES` | нет | `1440,30,5` | за сколько минут до урока напоминать, через запятую |
+| `PAYMENT_REMINDER_DAYS` | нет | `3,1` | за сколько дней до срока оплаты напоминать ученику, через запятую |
 | `DATABASE_URL` | нет | `sqlite://bot.db` | база |
+| `WEBAPP_URL` | нет | — | адрес Mini App (https, например `https://app.vasiavoron.ru`); включает веб-сервер |
+| `HTTP_ADDR` | нет | `0.0.0.0:8080` | адрес веб-сервера |
+| `WEBAPP_DIR` | нет | `/app/webapp` | папка собранного webapp |
 | `UPLOADS_DIR` | нет | `uploads` (в образе `/data/uploads`) | папка загруженных файлов (ответы на тесты, материалы, ДЗ, работы) |
 | `SITE_URL` | нет | — | адрес сайта для входа из браузера (https, например `https://site.vasiavoron.ru`); без него вход по ссылке бота выключен |
 | `TELOXIDE_API_URL` | нет | — | свой адрес Bot API: заглушка `webapp/scripts/dev-bot-api.mjs` для разработки без Telegram |
@@ -54,14 +75,16 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 ### База (`src/db.rs`, `src/models.rs`, `migrations/`)
 - Таблицы `users`, `students`, `lessons`, `reminders_sent`, `invites`, `materials`,
   `material_drafts`, `digests_sent`, `groups`, `group_members`, `homework`, `homework_works`,
-  `tests`, `test_assignments`, `test_submissions`, `test_uploads`, `sessions`, `web_logins`, `web_accounts`;
+  `tests`, `test_assignments`, `test_submissions`, `test_uploads`, `sessions`, `web_logins`,
+  `web_accounts`, `releases_sent`, `payments`, `payment_reminders_sent`;
   миграции применяются при подключении. CHECK `material_drafts.kind` допускает `materials`,
-  `link`, `homework`, `submission`.
+  `link`, `homework`, `submission`. У `students` есть `price` (целые рубли, NULL — не задана)
+  и `stream_url`, у `groups` — `stream_url`.
 - Время уроков хранится в UTC, пояс репетитора применяется при показе и расчёте слотов.
 - `lessons.series_id` общий у уроков одной серии, `NULL` у разового.
 - Урок не удаляется, а получает статус `cancelled`.
 - Тесты: пользователи переживают перезапуск, мягкое удаление и возврат учеников, таблица уроков
-  совпадает с моделью.1
+  совпадает с моделью.
 
 ### Запись урока (`/add`, `src/bot/flow.rs`)
 - Экраны: ученик → день (ближайшие 14 дней, только со свободным временем) → время →
@@ -135,6 +158,18 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
   моменту обычно уже прошло. Уроки серии, оставшиеся на месте при переносе, после
   отмены остаются разовыми: их id в кнопку не влезают.
 
+### Обмен уроками (`src/service/swapping.rs`, `src/bot/reschedule.rs`, `webapp/src/views/MoveView.vue`)
+- Экран переноса показывает не только свободное время, но и занятое — кнопкой вида
+  «12:00 ⇄ Пётр» (`SwapConfirm`). Нажатие — экран подтверждения с обоими уроками и новым
+  временем (`DoSwap`), затем обмен: выбранный урок встаёт на время другого, тот — на его
+  старое, каждый сохраняет свою длительность.
+- Меняется всегда одно срабатывание, серия целиком в обмене не участвует. Оба обменённых
+  урока выходят из своих серий (`series_id = NULL`), как при отдельном переносе.
+- Обмен возможен между уроками разных учеников; групповые уроки в нём не участвуют.
+  Отдельной отмены нет: повторный обмен меняет уроки обратно. Оба ученика получают
+  обычное уведомление о переносе. Проверки и транзакция — те же, что у переноса
+  (`moving::prepare`, `Db::move_lessons`).
+
 ### Напоминания (`src/reminders.rs`)
 - Фоновая задача раз в минуту: ближайшие активные уроки активных учеников, ученику
   и репетитору уходит самое близкое к уроку напоминание из `REMINDER_MINUTES`, которое ещё не отправлялось.
@@ -172,6 +207,14 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
   материалы приходят сразу. Репетитору то же у прошедшего урока в карточке.
 - Ограничение: добавленные после последнего напоминания (за 5 минут) сами не уйдут,
   их можно открыть кнопкой. Альбом приходит отдельными сообщениями, каждое — отдельный материал.
+
+### Ссылка на трансляцию (`src/bot/stream.rs`)
+- Одна ссылка на онлайн-урок на ученика или группу, не на урок: колонки `stream_url`
+  в `students` и `groups` (NULL — ссылки нет).
+- «🔗 Ссылка на трансляцию» в карточке урока: следующее сообщение репетитора сохраняется
+  как ссылка ученика или группы этого урока. Режим «следующее сообщение» — тот же
+  `material_drafts`, вид `link`, 30 минут. Очистка — `ClearStreamLink`.
+- Ссылку показывают напоминания, `/my` и карточка урока.
 
 ### Домашнее задание (`src/service/homework.rs`, `src/bot/homework.rs`)
 - ДЗ — вторая часть урока помимо материалов: репетитор задаёт задание, ученик
@@ -382,6 +425,56 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 - Внутри Telegram файлы по-прежнему шлются боту в чат, браузерные блоки скрыты. Разработка
   не изменилась: `pnpm dev:auth`, vite-прокси `/api`, tma приоритетнее cookie.
 
+### Оплаты занятий (`src/service/payments.rs`, `src/web/routes/payments.rs`, `src/payment_reminders.rs`)
+- Ручной учёт: репетитор ставит ученику цену занятия (`students.price`, целые рубли,
+  NULL — не задана) и создаёт счета за пакеты (`payments`: число занятий, сумма, срок
+  оплаты `due` — локальная дата репетитора, флаг `paid`). Счёт может быть привязан к серии
+  уроков (`series_id`) или быть без серии. Автосоздания нет, сумма не пересчитывается
+  при отмене уроков; счета удалённых учеников остаются (долг не пропадает).
+- Миграции `20261130000000_add_students_price.sql`, `20261130000001_create_payments.sql`
+  (`payments` + `payment_reminders_sent (payment_id, days_before)`). Db: `set_student_price`,
+  `add_payment`, `payments_for_student` (id DESC), `update_payment` (частичный патч;
+  переход `paid` атомарно ставит/очищает `paid_at`), `delete_payment`, `current_payment`
+  (неоплаченный с наибольшим id, иначе последний), `payment_stats`, `student_series`
+  (свои уроки и уроки групп ученика, только активные), `unpaid_payments_due`,
+  `mark_payment_reminded`.
+- Сервис (`service::payments`): проверки цены/суммы/числа занятий, принадлежность серии
+  ученику, статистика за месяц (оплачено — по месяцу `paid_at` в поясе репетитора, границы
+  месяца в UTC; не оплачено — всё сразу). Отказы: `PAYMENT_GONE`, `SERIES_GONE`, `BAD_PRICE`,
+  `BAD_LESSONS`, `BAD_AMOUNT`, `BAD_MONTH`.
+- Web API (репетитор): `PUT /api/students/{id}/price`,
+  `GET/POST /api/students/{id}/payments` (GET отдаёт цену, счета и серии для формы),
+  `PUT/DELETE /api/payments/{id}`, `GET /api/payments/stats?month=YYYY-MM`.
+  Ученику: `GET /api/my/payments` — последний неоплаченный счёт (для баннера).
+  `StudentDto` дополнен `price` и `payment` (текущий счёт).
+- Напоминания (`src/payment_reminders.rs`, раз в минуту): неоплаченные счета активных
+  учеников, самое близкое к сроку окно из `PAYMENT_REMINDER_DAYS` (по умолчанию `3,1`),
+  отметка до отправки, перезапуск не дублирует. Просроченные попадают в самое маленькое
+  окно один раз. Текст: «Пора оплатить: 4 занятия, 6000 ₽, до 3.11». Только ученику;
+  без Telegram (`user_id < 0`) пропускается. Оплата останавливает напоминания.
+- Webapp: типы (`Payment`, `PaymentStats`, `SeriesOption`, …) и методы API
+  (`setStudentPrice`, `studentPayments`, `addPayment`, `updatePayment`, `deletePayment`,
+  `paymentStats`, `myPayments`) готовы. **В работе** (сессия «Учет оплат»): экран
+  `StudentPaymentsView.vue` (история и форма создания), цена/колонка оплат и статистика
+  в `StudentsView.vue`, баннер в `MyView.vue`; затем запись в `RELEASES.md`.
+- Новых команд бота нет.
+
+### Webapp (`webapp/`)
+- Vue 3 + TypeScript, pinia, vue-router (hash), Bootstrap 5; сборка `pnpm build`
+  (vue-tsc + vite). SurveyJS — только `survey-core` и `survey-vue3-ui` (MIT), ленивый chunk.
+- Один бэкенд, два адреса: Mini App `app.vasiavoron.ru` (tma-заголовок) и браузер
+  `site.vasiavoron.ru` (cookie-сессия); `app.*` в обычном браузере редиректится на `site.*`.
+- Экраны репетитора: неделя (`WeekView`), карточка урока (`LessonView`: материалы, ДЗ,
+  работы, тесты, ссылка), запись (`BookView`), перенос и обмен (`MoveView`), ученики
+  (`StudentsView`, включая вход без Telegram), группы (`GroupsView`, `GroupView`),
+  библиотека тестов, конструктор, назначение, результаты.
+- Экраны ученика: «Мои уроки» (`MyView`: материалы, ДЗ, сдача работ), «Мои тесты»
+  (`MyTestsView`), прохождение (`TestTakeView`), тесты урока (`LessonTestsView`).
+- Общий `FilesBlock.vue` — загрузка/просмотр файлов из браузера; `api.ts` — единый
+  клиент, `types.ts` — зеркало DTO, `format.ts` — русские даты и склонения.
+- Разработка: `pnpm dev:auth` (vite-прокси `/api`), `make`-цели для браузера репетитора
+  и ученика, `webapp/scripts/dev-seed.mjs`, `dev-init-data.mjs`, `dev-bot-api.mjs`.
+
 ### Ежедневная сводка (`src/digest.rs`)
 - В `DIGEST_TIME` репетитору приходит список уроков дня: время, ученик, «📎 N» или
   «без материалов», внизу «Без материалов: 1 из 2». Под текстом кнопка карточки на каждый урок.
@@ -461,6 +554,8 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 | `MovePickTime` | `mt:7:1:20261104` |
 | `MoveConfirm` | `mc:7:1:202611041800` |
 | `Reschedule` | `mv:7:1:202611041800:0` (`whole_series`, `skip_taken`) |
+| `SwapConfirm` | `sc:7:202611041800` (время занятого урока) |
+| `DoSwap` | `sw:7:202611041800` |
 | `UndoMove` | `un:7:202611031700:031705:42` (прежнее время, срок `ДДЧЧММ`, серия или пусто) |
 | `Week` | `wk:20261102` |
 | `CantCome` | `nc:7` |
@@ -475,6 +570,8 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 | `BeginSubmission` | `hb:7` |
 | `SubmissionDone` | `hd:7` |
 | `ShowWorks` | `hr:7` |
+| `StreamLink` | `sl:7` |
+| `ClearStreamLink` | `sx:7` |
 | `GroupMembers` | `gm:3` |
 | `ToggleMember` | `tg:3:42` (группа, ученик) |
 | `Abort` | `x` |
@@ -484,10 +581,13 @@ Rust 2024, `teloxide` 0.13, `tokio`, `sqlx` 0.9 (SQLite, миграции), `chr
 
 ## Заготовки (пустые файлы или WIP)
 
+- Оплаты: бэкенд и напоминания готовы, экраны webapp в работе (сессия «Учет оплат
+  занятий и уведомления»); записи в `RELEASES.md` про оплаты ещё нет.
+- Родительские аккаунты: только outline и планы в worktree `parent-accounts`
+  (сессия «Родительский аккаунт с несколькими учениками»), в `dev` кода нет.
 - Часть функций пока не вызывается, отсюда предупреждения `dead_code`.
 - Сборка webapp (`pnpm build`) предупреждает о chunk `survey-core` больше 500 КБ —
-  предупреждение существовало до браузерных функций (зависимость SurveyJS не менялась),
-  вне рамок WEB_BROWSER_PLAN.
+  предупреждение существовало до браузерных функций (зависимость SurveyJS не менялась).
 
 ## Что держать в голове
 
