@@ -1,7 +1,7 @@
 //! Тесты: библиотека и назначения репетитора, сдачи и файлы ученика.
 use crate::{
     bot::role::Role,
-    models::{AssignmentInfo, SubmissionStatus, Test, TestSubmission, TestUpload, Who},
+    models::{AssignmentInfo, Student, SubmissionStatus, Test, TestSubmission, TestUpload, Who},
     service::{self, Refusal, now_utc},
     storage,
     web::{
@@ -75,12 +75,14 @@ pub struct AssignmentDto {
     auto_score: Option<i64>,
     auto_total: Option<i64>,
     grade: Option<String>,
+    /// Комментарий проверки последней сдачи; null, если не оставлен.
+    comment: Option<String>,
     created_at: NaiveDateTime,
     submitted_at: Option<NaiveDateTime>,
 }
 
 impl AssignmentDto {
-    fn new(config: &crate::config::Config, info: &AssignmentInfo) -> Self {
+    pub fn new(config: &crate::config::Config, info: &AssignmentInfo) -> Self {
         AssignmentDto {
             id: info.id,
             test_id: info.test_id,
@@ -98,6 +100,7 @@ impl AssignmentDto {
             auto_score: info.auto_score,
             auto_total: info.auto_total,
             grade: info.grade.clone(),
+            comment: info.comment.clone(),
             created_at: config.local(info.created_at),
             submitted_at: info.submitted_at.map(|at| config.local(at)),
         }
@@ -358,25 +361,30 @@ pub async fn results(
     }))
 }
 
-/// Детали назначения: репетитору с правильными ответами, ученику только свои.
-/// Пояснения ученику видны только после сдачи.
+/// Детали назначения: репетитору с правильными ответами; ученику и родителю
+/// только назначения своих детей, без ключа; пояснения скрыты до сдачи.
 pub async fn assignment(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<AssignmentDetail>, ApiError> {
-    let student = match &caller.role {
-        Role::Tutor => None,
-        Role::Student(student) => Some(student),
-        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
+    let tutor = matches!(caller.role, Role::Tutor);
+    let allowed: Vec<i64> = match &caller.role {
+        Role::Tutor => Vec::new(),
+        Role::Student(student) => vec![student.id],
+        Role::Parent(parent) => state
+            .db
+            .children_of_parent(parent.id)
+            .await?
+            .iter()
+            .map(|c| c.id)
+            .collect(),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
     let Some(assignment) = state.db.assignment(id).await? else {
         return Err(Refusal::NotFound("Тест не найден").into());
     };
-    if let Some(student) = student
-        && assignment.student_id != student.id
-    {
+    if !tutor && !allowed.contains(&assignment.student_id) {
         return Err(Refusal::NotFound("Тест не найден").into());
     }
     let infos = state.db.assignments_for_test(assignment.test_id).await?;
@@ -387,17 +395,14 @@ pub async fn assignment(
     let submission = state.db.latest_submission(id).await?;
     let uploads = state.db.uploads_for_assignment(id).await?;
     let mut json: Value = serde_json::from_str(&assignment.json)?;
-    // До сдачи ученик не видит пояснения; после любой сдачи и репетитору — полный JSON.
-    if student.is_some() && submission.is_none() {
+    // До сдачи ученик и родитель не видят пояснения; после любой сдачи и репетитору — полный JSON.
+    if !tutor && submission.is_none() {
         service::tests::strip_explanations(&mut json);
     }
     Ok(Json(AssignmentDetail {
         assignment: AssignmentDto::new(&state.config, info),
         json,
-        answers: match student {
-            None => Some(serde_json::from_str(&assignment.answers)?),
-            Some(_) => None,
-        },
+        answers: if tutor { Some(serde_json::from_str(&assignment.answers)?) } else { None },
         submission: submission
             .as_ref()
             .map(|s| SubmissionDto::new(&state.config, s))
@@ -501,28 +506,35 @@ pub async fn upload(
     }))
 }
 
-/// Отдача файла: репетитору или ученику-владельцу, потоком с диска.
+/// Отдача файла: репетитору, ученику-владельцу или родителю ребёнка-владельца,
+/// потоком с диска.
 pub async fn download(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, ApiError> {
-    // Родителю файлы пока закрыты: if let ниже не покрывает Parent, отказываем явно.
-    if matches!(caller.role, Role::Parent(_)) {
-        return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY));
-    }
     let Some(upload) = state.db.upload(id).await? else {
         return Err(Refusal::NotFound("Файл не найден").into());
     };
-    if let Role::Student(student) = &caller.role {
-        let owns = state
+    let allowed = match &caller.role {
+        Role::Tutor => true,
+        Role::Student(student) => state
             .db
             .assignment(upload.assignment_id)
             .await?
-            .is_some_and(|a| a.student_id == student.id);
-        if !owns {
-            return Err(Refusal::NotFound("Файл не найден").into());
+            .is_some_and(|a| a.student_id == student.id),
+        Role::Parent(parent) => {
+            let children = state.db.children_of_parent(parent.id).await?;
+            state
+                .db
+                .assignment(upload.assignment_id)
+                .await?
+                .is_some_and(|a| children.iter().any(|c| c.id == a.student_id))
         }
+        Role::Stranger => false, // Caller не пропускает посторонних
+    };
+    if !allowed {
+        return Err(Refusal::NotFound("Файл не найден").into());
     }
     let path = storage::path(&state.config.uploads_dir, &upload.path);
     let file = tokio::fs::File::open(&path)
@@ -542,7 +554,8 @@ pub async fn download(
     Ok(response)
 }
 
-/// Тесты урока: репетитору все назначения, ученику только свои.
+/// Тесты урока: репетитору все назначения, ученику только свои,
+/// родителю — назначения всех его детей, получателей урока.
 pub async fn lesson_tests(
     State(state): State<AppState>,
     caller: Caller,
@@ -551,13 +564,28 @@ pub async fn lesson_tests(
     let Some(lesson) = state.db.lesson(id).await? else {
         return Err(Refusal::NotFound("Урок не найден").into());
     };
-    let student = match &caller.role {
-        Role::Tutor => None,
-        Role::Student(student) => Some(student.id),
-        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
+    let infos = match &caller.role {
+        Role::Tutor => state.db.assignments_for_lesson(id, None).await?,
+        Role::Student(student) => state.db.assignments_for_lesson(id, Some(student.id)).await?,
+        Role::Parent(parent) => {
+            let recipients = state.db.lesson_recipients(id).await?;
+            let children: Vec<Student> = state
+                .db
+                .children_of_parent(parent.id)
+                .await?
+                .into_iter()
+                .filter(|c| recipients.contains(&c.user_id))
+                .collect();
+            if children.is_empty() {
+                return Err(Refusal::NotFound("Урок не найден").into());
+            }
+            let ids: Vec<i64> = children.iter().map(|c| c.id).collect();
+            let mut infos = state.db.assignments_for_lesson(id, None).await?;
+            infos.retain(|info| ids.contains(&info.student_id));
+            infos
+        }
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
-    let infos = state.db.assignments_for_lesson(id, student).await?;
     Ok(Json(LessonTests {
         title: lesson.title,
         start: state.config.local(lesson.starts_at),
@@ -602,8 +630,8 @@ mod tests {
         models::Who,
         storage,
         web::{
-            auth::{NO_AUTH, PARENT_READ_ONLY, STUDENT_ONLY, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, book, multipart_body, student, tomorrow},
+            auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
+            testing::{self, TUTOR_ID, book, multipart_body, parent, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -1437,55 +1465,208 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parent_rejected() {
+    async fn parent_read_access() {
         let app = testing::app("tests-parent").await;
         let (state, config) = (&app.state, &app.state.config);
         let router = &app.router;
         let ivan = student(&state.db, 42, "Иван").await;
-        testing::parent(&state.db, 55, "Ольга").await;
-        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
-        let id = create_test(&app).await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let l = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let lf = book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+
+        // Тест с пояснениями; назначения Ивану и Петру с их уроками.
+        let mut body = test_body();
+        body["json"] = explained_survey();
+        let (status, body) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let tid = body["id"].as_i64().unwrap();
         let (_, body) = testing::call(
             router,
             Method::POST,
-            &format!("/api/tests/{id}/assign"),
+            &format!("/api/tests/{tid}/assign"),
             Some(TUTOR_ID),
-            Some(json!({"who": {"kind": "student", "id": ivan.id}, "lesson_id": lesson})),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}, "lesson_id": l})),
         )
         .await;
-        let assignment = body["assignment_ids"][0].as_i64().unwrap();
-        let read_only = (StatusCode::FORBIDDEN, json!({"error": PARENT_READ_ONLY}));
-        let student_only = (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}));
+        let aid = body["assignment_ids"][0].as_i64().unwrap();
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": petr.id}, "lesson_id": lf})),
+        )
+        .await;
+        let bid = body["assignment_ids"][0].as_i64().unwrap();
+
+        // Родителю назначение своего ребёнка: без ключа, пояснения скрыты до сдачи.
+        let uri = format!("/api/assignments/{aid}");
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(55), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("answers").is_none());
+        assert_eq!(body["json"], survey());
+        assert!(body["submission"].is_null());
+        assert_eq!(body["assignment"]["status"], "assigned");
+        assert!(body["assignment"]["comment"].is_null());
+        // Чужое назначение и несуществующее — одинаковый 404.
         assert_eq!(
-            testing::call(router, Method::GET, &format!("/api/assignments/{assignment}"), Some(55), None).await,
-            read_only
+            testing::call(
+                router,
+                Method::GET,
+                &format!("/api/assignments/{bid}"),
+                Some(55),
+                None
+            )
+            .await,
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
         );
         assert_eq!(
-            testing::call(router, Method::GET, &format!("/api/lessons/{lesson}/tests"), Some(55), None).await,
-            read_only
+            testing::call(router, Method::GET, "/api/assignments/9999", Some(55), None).await,
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
         );
         assert_eq!(
-            testing::call(router, Method::GET, "/api/my/tests", Some(55), None).await,
-            student_only
+            testing::call(router, Method::GET, &uri, None, None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+
+        // Тесты урока: только назначения детей родителя; чужой урок — 404.
+        let (status, body) =
+            testing::call(router, Method::GET, &format!("/api/lessons/{l}/tests"), Some(55), None)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tests"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tests"][0]["student_name"], "Иван");
+        assert_eq!(
+            testing::call(
+                router,
+                Method::GET,
+                &format!("/api/lessons/{lf}/tests"),
+                Some(55),
+                None
+            )
+            .await,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
         );
         assert_eq!(
             testing::call(
                 router,
+                Method::GET,
+                &format!("/api/lessons/{}/tests", l + 1000),
+                Some(55),
+                None
+            )
+            .await,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
+        );
+
+        // Файлы ответов загружаются до сдачи: родителю файлы своего ребёнка, чужие — 404.
+        let (content_type, bytes) =
+            multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf-data");
+        let (status, _, bytes) = testing::call_raw(
+            router,
+            Method::POST,
+            &format!("{uri}/upload"),
+            Some(42),
+            Some(&content_type),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let upload: Value = serde_json::from_slice(&bytes).unwrap();
+        let upload_id = upload["id"].as_i64().unwrap();
+        let (status, _, bytes) = testing::call_raw(
+            router,
+            Method::GET,
+            &format!("/api/uploads/{upload_id}"),
+            Some(55),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"pdf-data");
+        let (content_type, bytes) =
+            multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf-data");
+        let (status, _, bytes) = testing::call_raw(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{bid}/upload"),
+            Some(43),
+            Some(&content_type),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let upload: Value = serde_json::from_slice(&bytes).unwrap();
+        let uid2 = upload["id"].as_i64().unwrap();
+        let (status, _, bytes) = testing::call_raw(
+            router,
+            Method::GET,
+            &format!("/api/uploads/{uid2}"),
+            Some(55),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error": "Файл не найден"})
+        );
+
+        // После сдачи пояснения открываются, ключ по-прежнему скрыт.
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/submit"),
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(55), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["json"], explained_survey());
+        assert!(body.get("answers").is_none());
+        assert_eq!(body["submission"]["status"], "submitted");
+
+        // Проверка репетитора: комментарий виден родителю в назначении и сдаче.
+        testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "5", "comment": "Отлично"})),
+        )
+        .await;
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(55), None).await;
+        assert_eq!(body["assignment"]["comment"], "Отлично");
+        assert_eq!(body["assignment"]["status"], "reviewed");
+        assert_eq!(body["assignment"]["grade"], "5");
+        assert_eq!(body["submission"]["comment"], "Отлично");
+
+        // Отказы на запись родителю сохранены.
+        let student_only = (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}));
+        assert_eq!(
+            testing::call(
+                router,
                 Method::POST,
-                &format!("/api/assignments/{assignment}/submit"),
+                &format!("{uri}/submit"),
                 Some(55),
                 Some(json!({"answers": data()})),
             )
             .await,
             student_only
         );
-        // Загрузка файла ответа родителю закрыта (StudentCaller).
         let (content_type, bytes) =
             multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf-data");
         let (status, _, bytes) = testing::call_raw(
             router,
             Method::POST,
-            &format!("/api/assignments/{assignment}/upload"),
+            &format!("{uri}/upload"),
             Some(55),
             Some(&content_type),
             bytes,
@@ -1496,24 +1677,68 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"error": STUDENT_ONLY})
         );
-        // Отдача файла ученика: родителю отказ по роли раньше поиска файла.
-        let (content_type, bytes) =
-            multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf-data");
-        let (status, _, bytes) = testing::call_raw(
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                &format!("{uri}/review"),
+                Some(55),
+                Some(json!({"grade": "5"})),
+            )
+            .await,
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+        assert_eq!(
+            testing::call(router, Method::GET, "/api/my/tests", Some(55), None).await,
+            student_only
+        );
+
+        // Привязка второго ребёнка открывает его назначения и файлы.
+        state.db.link_child(olga.id, petr.id).await.unwrap();
+        let (status, body) =
+            testing::call(router, Method::GET, &format!("/api/assignments/{bid}"), Some(55), None)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("answers").is_none());
+        let (status, body) = testing::call(
             router,
-            Method::POST,
-            &format!("/api/assignments/{assignment}/upload"),
-            Some(42),
-            Some(&content_type),
-            bytes,
+            Method::GET,
+            &format!("/api/lessons/{lf}/tests"),
+            Some(55),
+            None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let upload: Value = serde_json::from_slice(&bytes).unwrap();
-        let upload_id = upload["id"].as_i64().unwrap();
+        assert_eq!(body["tests"].as_array().unwrap().len(), 1);
         assert_eq!(
-            testing::call(router, Method::GET, &format!("/api/uploads/{upload_id}"), Some(55), None).await,
-            read_only
+            testing::call_raw(
+                router,
+                Method::GET,
+                &format!("/api/uploads/{uid2}"),
+                Some(55),
+                None,
+                Vec::new(),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Отвязка и деактивация родителя закрывают доступ.
+        state.db.unlink_child(olga.id, ivan.id).await.unwrap();
+        assert_eq!(
+            testing::call(router, Method::GET, &uri, Some(55), None).await,
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
+        );
+        assert_eq!(
+            testing::call(router, Method::GET, &format!("/api/lessons/{l}/tests"), Some(55), None)
+                .await,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
+        );
+        state.db.deactivate_parent(55).await.unwrap();
+        assert_eq!(
+            testing::call(router, Method::GET, &uri, Some(55), None).await,
+            (StatusCode::FORBIDDEN, json!({"error": STRANGER}))
         );
     }
 }

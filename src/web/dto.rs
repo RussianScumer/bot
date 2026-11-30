@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     db::Db,
-    models::{Group, LessonDetails, LessonStatus, Payment, Student, Who},
+    models::{Attendance, Group, LessonDetails, LessonStatus, Payment, Student, Who},
     service::locked,
 };
 use chrono::{NaiveDate, NaiveDateTime};
@@ -19,6 +19,8 @@ pub struct LessonDto {
     pub student_id: Option<i64>,
     pub group_id: Option<i64>,
     pub stream_url: Option<String>,
+    /// Отметка о посещении: "attended" | "absent"; null, пока репетитор не отметил.
+    pub attendance: Option<Attendance>,
     pub materials: i64,
     pub homework: i64,
     /// Работы: репетитору всего, ученику его собственных.
@@ -50,6 +52,7 @@ impl LessonDto {
             student_id: lesson.student_id,
             group_id: lesson.group_id,
             stream_url: lesson.stream_url.clone(),
+            attendance: lesson.attendance,
             materials,
             homework,
             works,
@@ -288,6 +291,7 @@ mod tests {
                 "student_id": 3,
                 "group_id": null,
                 "stream_url": "https://meet.example/x",
+                "attendance": null,
                 "materials": 2,
                 "homework": 0,
                 "works": 0,
@@ -303,6 +307,13 @@ mod tests {
         let value = serde_json::to_value(LessonDto::new(&config, &cancelled, 0, 0, 0, 0)).unwrap();
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["locked"], "Урок отменён");
+
+        let marked = LessonDetails { attendance: Some(Attendance::Absent), ..lesson.clone() };
+        let value = serde_json::to_value(LessonDto::new(&config, &marked, 0, 0, 0, 0)).unwrap();
+        assert_eq!(value["attendance"], "absent");
+        let attended = LessonDetails { attendance: Some(Attendance::Attended), ..lesson.clone() };
+        let value = serde_json::to_value(LessonDto::new(&config, &attended, 0, 0, 0, 0)).unwrap();
+        assert_eq!(value["attendance"], "attended");
 
         let past = LessonDetails {
             starts_at: start - TimeDelta::days(5),

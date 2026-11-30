@@ -1,12 +1,13 @@
 //! Репетитор: неделя, карточка урока, перенос, отмена, материалы и ДЗ.
 use crate::{
-    models::Attendance,
+    bot::role::Role,
+    models::{Attendance, Student},
     schedule::{Move, week_start},
     service::{self, Refusal},
     text,
     web::{
         AppState,
-        auth::Tutor,
+        auth::{self, Caller, Tutor},
         dto::LessonDto,
         error::ApiError,
         extract::{ApiJson, ApiPath, ApiQuery, near_date},
@@ -78,11 +79,17 @@ pub async fn week(
     }))
 }
 
+/// Карточка урока: репетитору любая, родителю — уроки его детей
+/// (счётчики работ и тестов — по его детям), ученику по-прежнему закрыта.
 pub async fn lesson(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Card>, ApiError> {
+    // Ученику отказываем до поиска урока, как раньше отказывал экстрактор Tutor.
+    if matches!(caller.role, Role::Student(_)) {
+        return Err(ApiError::Forbidden(auth::TUTOR_ONLY));
+    }
     let Some(lesson) = state.db.lesson(id).await? else {
         return Err(Refusal::NotFound("Урок не найден").into());
     };
@@ -90,8 +97,34 @@ pub async fn lesson(
         Some(group_id) => service::member_names(&state.db, group_id).await?,
         None => Vec::new(),
     };
-    let lesson = LessonDto::load(&state.config, &state.db, &lesson, None).await?;
-    Ok(Json(Card { lesson, members }))
+    let dto = match &caller.role {
+        Role::Tutor => LessonDto::load(&state.config, &state.db, &lesson, None).await?,
+        Role::Parent(parent) => {
+            let recipients = state.db.lesson_recipients(id).await?;
+            let children: Vec<Student> = state
+                .db
+                .children_of_parent(parent.id)
+                .await?
+                .into_iter()
+                .filter(|c| recipients.contains(&c.user_id))
+                .collect();
+            if children.is_empty() {
+                return Err(Refusal::NotFound("Урок не найден").into());
+            }
+            let materials = state.db.material_count(id).await?;
+            let homework = state.db.homework_count(id).await?;
+            let mut works = 0;
+            let mut tests = 0;
+            for child in &children {
+                works += state.db.student_work_count(id, child.id).await?;
+                tests += state.db.student_lesson_test_count(id, child.id).await?;
+            }
+            LessonDto::new(&state.config, &lesson, materials, homework, works, tests)
+        }
+        Role::Student(_) => unreachable!("отказ ученику выше"),
+        Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
+    };
+    Ok(Json(Card { lesson: dto, members }))
 }
 
 #[derive(Deserialize)]
@@ -341,7 +374,7 @@ mod tests {
         schedule::week_start,
         service::now_utc,
         web::{
-            auth::{NO_AUTH, TUTOR_ONLY},
+            auth::{NO_AUTH, STRANGER, TUTOR_ONLY},
             testing::{self, CHANGED, TUTOR_ID, book, iso, lesson_ids, parent, student, tomorrow},
         },
     };
@@ -403,6 +436,7 @@ mod tests {
                 "student_id": ivan.id,
                 "group_id": null,
                 "stream_url": null,
+                "attendance": null,
                 "materials": 0,
                 "homework": 0,
                 "works": 0,
@@ -499,6 +533,7 @@ mod tests {
                 "student_id": ivan.id,
                 "group_id": null,
                 "stream_url": null,
+                "attendance": null,
                 "materials": 0,
                 "homework": 0,
                 "works": 0,
@@ -524,6 +559,133 @@ mod tests {
         assert_eq!(
             get(format!("/api/lessons/{own}"), Some(42)).await,
             (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_lesson_card() {
+        let app = testing::app("lessons-parent-card").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+
+        // Прошедший урок с отметкой о посещении.
+        let now = chrono::Utc::now();
+        let past = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[past])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let past_id = lessons[0].id;
+        state.db.set_attendance(past_id, Some(Attendance::Absent)).await.unwrap();
+
+        let g = book(state, Who::Group(group.id), tomorrow(config, 12)).await;
+        let f = book(state, Who::Student(petr.id), tomorrow(config, 14)).await;
+        let c = book(state, Who::Student(ivan.id), tomorrow(config, 16)).await;
+        state.db.cancel_lesson(c).await.unwrap();
+
+        // Работы в групповом уроке: одна Ивана, две Петра.
+        state
+            .db
+            .add_work(g, ivan.id, MaterialKind::Text, None, Some("Решение Ивана"), now_utc(config))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            state
+                .db
+                .add_work(g, petr.id, MaterialKind::Text, None, Some("Решение Петра"), now_utc(config))
+                .await
+                .unwrap();
+        }
+        // Тест урока: назначения обоим участникам группы.
+        let survey = json!({"pages":[{"name":"p","elements":[
+            {"type":"radiogroup","name":"q1","title":"Столица?","isRequired":true,
+             "choices":[{"value":"a","text":"Париж"},{"value":"b","text":"Лондон"}]}]}]});
+        let (status, body) = post(
+            &app,
+            "/api/tests",
+            json!({"title": "Контрольная", "json": survey, "answers": {"q1": "a"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let tid = body["id"].as_i64().unwrap();
+        let (status, body) = post(
+            &app,
+            &format!("/api/tests/{tid}/assign"),
+            json!({"who": {"kind": "group", "id": group.id}, "lesson_id": g}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["assignment_ids"].as_array().unwrap().len(), 2);
+
+        let router = &app.router;
+        let get = |uri: String, id| async move {
+            testing::call(router, Method::GET, &uri, id, None).await
+        };
+
+        // Прошедший урок своего ребёнка: отметка и блокировка видны.
+        let (status, body) = get(format!("/api/lessons/{past_id}"), Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["attendance"], "absent");
+        assert_eq!(body["lesson"]["locked"], "Урок уже прошёл");
+        assert_eq!(body["members"], json!([]));
+
+        // Счётчики работ и тестов — сумма по детям-получателям, не по всему уроку.
+        let (status, body) = get(format!("/api/lessons/{g}"), Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["works"], 1);
+        assert_eq!(body["lesson"]["tests"], 1);
+        assert_eq!(body["members"], json!(["Иван", "Пётр"]));
+        let (_, body) = get(format!("/api/lessons/{g}"), Some(TUTOR_ID)).await;
+        assert_eq!(body["lesson"]["works"], 3);
+        assert_eq!(body["lesson"]["tests"], 2);
+
+        // Второй ребёнок в группе: счётчики растут до уроковых.
+        state.db.link_child(olga.id, petr.id).await.unwrap();
+        let (_, body) = get(format!("/api/lessons/{g}"), Some(55)).await;
+        assert_eq!(body["lesson"]["works"], 3);
+        assert_eq!(body["lesson"]["tests"], 2);
+        state.db.unlink_child(olga.id, petr.id).await.unwrap();
+        assert_eq!(
+            get(format!("/api/lessons/{f}"), Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(
+            get(format!("/api/lessons/{}", g + 1000), Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+
+        // Отменённый урок своего ребёнка виден со статусом cancelled.
+        let (status, body) = get(format!("/api/lessons/{c}"), Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["status"], "cancelled");
+        assert_eq!(body["lesson"]["locked"], "Урок отменён");
+
+        // Роли: ученику по-прежнему отказ до поиска урока.
+        assert_eq!(
+            get(format!("/api/lessons/{past_id}"), Some(42)).await,
+            (StatusCode::FORBIDDEN, err(TUTOR_ONLY))
+        );
+        assert_eq!(
+            get(format!("/api/lessons/{past_id}"), Some(777)).await,
+            (StatusCode::FORBIDDEN, err(STRANGER))
+        );
+        assert_eq!(
+            get(format!("/api/lessons/{past_id}"), None).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
+        );
+        assert_eq!(
+            get("/api/lessons/abc".into(), Some(55)).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
         );
     }
 

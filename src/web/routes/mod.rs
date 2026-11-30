@@ -13,6 +13,7 @@ pub mod files;
 pub mod lessons;
 pub mod me;
 pub mod my;
+pub mod parent;
 pub mod payments;
 pub mod people;
 pub mod slots;
@@ -138,6 +139,11 @@ pub fn api() -> Router<AppState> {
         .route("/my/tests", get(tests::my_tests))
         .route("/lessons/{id}/tests", get(tests::lesson_tests))
         .route("/lessons", get(tests::target_lessons))
+        .route("/parent/children", get(parent::children))
+        .route("/parent/children/{id}/lessons", get(parent::lessons))
+        .route("/parent/children/{id}/homework", get(parent::homework))
+        .route("/parent/children/{id}/tests", get(parent::tests))
+        .route("/parent/children/{id}/comments", get(parent::comments))
         .fallback(not_found)
 }
 

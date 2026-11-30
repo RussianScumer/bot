@@ -2,7 +2,7 @@
 //! добавления, списки, очистка и отдача файлов (с диска потоком, из Telegram прокси).
 use crate::{
     bot::role::Role,
-    models::{Material, MaterialKind, Student},
+    models::{Material, MaterialKind, Student, Work},
     service::{self, Refusal},
     storage,
     web::{
@@ -39,7 +39,7 @@ pub struct FileItem {
 }
 
 impl FileItem {
-    fn new(source: &str, m: &Material) -> Self {
+    pub fn new(source: &str, m: &Material) -> Self {
         FileItem {
             id: m.id,
             kind: m.kind,
@@ -53,12 +53,24 @@ impl FileItem {
     }
 }
 
-/// Работа ученика: файл плюс имя ученика.
+/// Работа ученика: файл, имя ученика и комментарий репетитора.
 #[derive(Serialize)]
 pub struct WorkItem {
     #[serde(flatten)]
     item: FileItem,
     student_name: String,
+    /// Комментарий репетитора к работе; null, пока не оставлен.
+    comment: Option<String>,
+}
+
+impl From<&Work> for WorkItem {
+    fn from(w: &Work) -> Self {
+        WorkItem {
+            item: FileItem::new("works", &Material::from(w)),
+            student_name: w.student_name.clone(),
+            comment: w.comment.clone(),
+        }
+    }
 }
 
 /// Ответ на успешное добавление: id строки и адрес отдачи файла (у текста null).
@@ -301,32 +313,44 @@ pub async fn set_work_comment(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Доступ к спискам урока: урок существует, ученику — только его урок.
-/// Возвращает ученика-вызывающего; `None` у репетитора.
-async fn list_access(
-    state: &AppState,
-    caller: Caller,
-    id: i64,
-) -> Result<Option<Student>, ApiError> {
-    let student = match caller.role {
-        Role::Tutor => None,
-        Role::Student(student) => Some(student),
-        Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
-        Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
-    };
+/// Чьи работы видны в списках урока: репетитору все, ученику свои,
+/// родителю — всех его детей, получателей урока.
+enum ListView {
+    Tutor,
+    Student(Student),
+    Parent(Vec<Student>),
+}
+
+/// Доступ к спискам урока: урок существует; ученику — только его урок,
+/// родителю — урок хотя бы одного его ребёнка. Чужой урок выглядит как 404.
+async fn list_access(state: &AppState, caller: Caller, id: i64) -> Result<ListView, ApiError> {
     if state.db.lesson(id).await?.is_none() {
         return Err(Refusal::NotFound("Урок не найден").into());
     }
-    if let Some(student) = &student
-        && !state
-            .db
-            .lesson_recipients(id)
-            .await?
-            .contains(&student.user_id)
-    {
-        return Err(Refusal::NotFound("Урок не найден").into());
+    match caller.role {
+        Role::Tutor => Ok(ListView::Tutor),
+        Role::Student(student) => {
+            if !state.db.lesson_recipients(id).await?.contains(&student.user_id) {
+                return Err(Refusal::NotFound("Урок не найден").into());
+            }
+            Ok(ListView::Student(student))
+        }
+        Role::Parent(parent) => {
+            let recipients = state.db.lesson_recipients(id).await?;
+            let children: Vec<Student> = state
+                .db
+                .children_of_parent(parent.id)
+                .await?
+                .into_iter()
+                .filter(|c| recipients.contains(&c.user_id))
+                .collect();
+            if children.is_empty() {
+                return Err(Refusal::NotFound("Урок не найден").into());
+            }
+            Ok(ListView::Parent(children))
+        }
+        Role::Stranger => Err(ApiError::Forbidden(auth::STRANGER)),
     }
-    Ok(student)
 }
 
 /// Материалы урока: репетитору и ученикам урока.
@@ -358,49 +382,35 @@ pub async fn list_homework(
     }))
 }
 
-/// Работы урока: репетитору все с именами учеников, ученику только свои.
+/// Работы урока: репетитору все с именами и комментариями, ученику только свои,
+/// родителю — работы всех его детей в этом уроке.
 pub async fn list_works(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Works>, ApiError> {
-    let student = list_access(&state, caller, id).await?;
-    let works = match student {
-        None => state
-            .db
-            .works(id)
-            .await?
-            .iter()
-            .map(|w| WorkItem {
-                item: FileItem::new("works", &Material::from(w)),
-                student_name: w.student_name.clone(),
-            })
-            .collect(),
-        Some(student) => state
-            .db
-            .student_works(id, student.id)
-            .await?
-            .iter()
-            .map(|m| WorkItem {
-                item: FileItem::new("works", m),
-                student_name: student.name.clone(),
-            })
-            .collect(),
+    let works = match list_access(&state, caller, id).await? {
+        ListView::Tutor => state.db.works(id).await?,
+        ListView::Student(student) => state.db.student_work_details(id, student.id).await?,
+        ListView::Parent(children) => {
+            let mut works = Vec::new();
+            for child in &children {
+                works.extend(state.db.student_work_details(id, child.id).await?);
+            }
+            works
+        }
     };
-    Ok(Json(Works { works }))
+    Ok(Json(Works { works: works.iter().map(WorkItem::from).collect() }))
 }
 
 /// Отдача файла: с диска потоком, из Telegram — прокси через get_file.
-/// Репетитору можно всё; ученику — материалы и ДЗ его уроков и только свои работы.
+/// Репетитору можно всё; ученику — материалы и ДЗ его уроков и только свои работы;
+/// родителю — материалы и ДЗ уроков детей и работы всех детей.
 pub async fn download(
     State(state): State<AppState>,
     caller: Caller,
     ApiPath((source, id)): ApiPath<(String, i64)>,
 ) -> Result<Response, ApiError> {
-    // Родителю файлы пока закрыты: if let ниже не покрывает Parent, отказываем явно.
-    if matches!(caller.role, Role::Parent(_)) {
-        return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY));
-    }
     let row = match source.as_str() {
         "materials" => state.db.material_file(id).await?,
         "homework" => state.db.homework_file(id).await?,
@@ -410,18 +420,27 @@ pub async fn download(
     let Some((owner_id, material)) = row else {
         return Err(Refusal::NotFound("Файл не найден").into());
     };
-    if let Role::Student(student) = &caller.role {
-        let allowed = match source.as_str() {
+    let allowed = match &caller.role {
+        Role::Tutor => true,
+        Role::Student(student) => match source.as_str() {
             "works" => owner_id == student.id,
-            _ => state
-                .db
-                .lesson_recipients(owner_id)
-                .await?
-                .contains(&student.user_id),
-        };
-        if !allowed {
-            return Err(Refusal::NotFound("Файл не найден").into());
+            _ => state.db.lesson_recipients(owner_id).await?.contains(&student.user_id),
+        },
+        Role::Parent(parent) => {
+            let children = state.db.children_of_parent(parent.id).await?;
+            match source.as_str() {
+                // У работы owner_id — id ученика, у материала/ДЗ — id урока.
+                "works" => children.iter().any(|c| c.id == owner_id),
+                _ => {
+                    let recipients = state.db.lesson_recipients(owner_id).await?;
+                    children.iter().any(|c| recipients.contains(&c.user_id))
+                }
+            }
         }
+        Role::Stranger => false, // Caller не пропускает посторонних
+    };
+    if !allowed {
+        return Err(Refusal::NotFound("Файл не найден").into());
     }
     if let Some(name) = &material.path {
         // Файл на диске: поток с заголовками из базы, как у файлов ответов тестов.
@@ -488,7 +507,7 @@ mod tests {
         service::now_utc,
         storage,
         web::{
-            auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
+            auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
             testing::{self, TUTOR_ID, book, parent, student, tomorrow, upload_body},
         },
     };
@@ -1014,47 +1033,309 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parent_rejected() {
+    async fn parent_lists_and_works() {
         let app = testing::app("files-parent").await;
         let (state, config) = (&app.state, &app.state.config);
         let ivan = student(&state.db, 42, "Иван").await;
-        testing::parent(&state.db, 55, "Ольга").await;
-        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let g = book(state, Who::Group(group.id), tomorrow(config, 12)).await;
+        let p = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let f = book(state, Who::Student(petr.id), tomorrow(config, 14)).await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
         let now = now_utc(config);
-        state
-            .db
-            .add_material(id, MaterialKind::Text, None, Some("Читать гл. 1"), now)
-            .await
-            .unwrap();
-        state
-            .db
-            .add_homework(id, MaterialKind::Text, None, Some("Задача 1"), now)
-            .await
-            .unwrap();
-        state
-            .db
-            .add_work(id, ivan.id, MaterialKind::Text, None, Some("Решение"), now)
-            .await
-            .unwrap();
-        let read_only = (StatusCode::FORBIDDEN, err(PARENT_READ_ONLY));
-        for uri in [
-            format!("/api/lessons/{id}/materials"),
-            format!("/api/lessons/{id}/homework"),
-            format!("/api/lessons/{id}/homework/works"),
-        ] {
-            assert_eq!(get(&app, &uri, Some(55)).await, read_only);
+        for id in [g, p] {
+            state
+                .db
+                .add_material(id, MaterialKind::Text, None, Some("Читать гл. 1"), now)
+                .await
+                .unwrap();
+            state
+                .db
+                .add_homework(id, MaterialKind::Text, None, Some("Задача 1"), now)
+                .await
+                .unwrap();
         }
-        // Отдача файлов: отказ по роли раньше поиска файла.
-        let mid = state.db.materials(id).await.unwrap()[0].id;
-        let hid = state.db.homework(id).await.unwrap()[0].id;
-        let wid = state.db.works(id).await.unwrap()[0].id;
-        for uri in [
-            format!("/api/files/materials/{mid}"),
-            format!("/api/files/homework/{hid}"),
-            format!("/api/files/works/{wid}"),
+        for (id, pupil, text) in [
+            (g, ivan.id, "Решение Ивана"),
+            (g, petr.id, "Решение Петра"),
+            (p, ivan.id, "Решение"),
         ] {
-            assert_eq!(get(&app, &uri, Some(55)).await, read_only);
+            state
+                .db
+                .add_work(id, pupil, MaterialKind::Text, None, Some(text), now)
+                .await
+                .unwrap();
         }
+        let iwid = state
+            .db
+            .works(g)
+            .await
+            .unwrap()
+            .iter()
+            .find(|w| w.student_name == "Иван")
+            .unwrap()
+            .id;
+        state.db.set_work_comment(iwid, Some("Молодец")).await.unwrap();
+
+        // Списки уроков детей открыты, чужой и несуществующий — как 404.
+        for uri in [
+            format!("/api/lessons/{g}/materials"),
+            format!("/api/lessons/{g}/homework"),
+            format!("/api/lessons/{p}/materials"),
+        ] {
+            let (status, body) = get(&app, &uri, Some(55)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let key = if uri.ends_with("/materials") { "materials" } else { "homework" };
+            assert!(!body[key].as_array().unwrap().is_empty());
+        }
+        assert_eq!(
+            get(&app, &format!("/api/lessons/{f}/materials"), Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(
+            get(&app, &format!("/api/lessons/{}/materials", g + 1000), Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+
+        // Работы: родителю только работы его детей, с комментариями.
+        let works_uri = format!("/api/lessons/{g}/homework/works");
+        let (status, body) = get(&app, &works_uri, Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["works"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["student_name"], "Иван");
+        assert_eq!(items[0]["text"], "Решение Ивана");
+        assert_eq!(items[0]["comment"], "Молодец");
+        let (status, body) =
+            get(&app, &format!("/api/lessons/{p}/homework/works"), Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["works"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["comment"], Value::Null);
+        assert_eq!(
+            get(&app, &format!("/api/lessons/{f}/homework/works"), Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        // Ученику комментарий его работы теперь тоже виден.
+        let (status, body) = get(&app, &works_uri, Some(42)).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["works"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["comment"], "Молодец");
+        let (status, body) = get(&app, &works_uri, Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["works"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["student_name"], "Иван");
+        assert_eq!(items[0]["comment"], "Молодец");
+        assert_eq!(items[1]["student_name"], "Пётр");
+        assert_eq!(items[1]["comment"], Value::Null);
+
+        // Второй ребёнок в группе: его работы и уроки тоже открываются.
+        state.db.link_child(olga.id, petr.id).await.unwrap();
+        let (status, body) = get(&app, &works_uri, Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        let names: Vec<&str> = body["works"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["student_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["Иван", "Пётр"]);
+        assert_eq!(
+            get(&app, &format!("/api/lessons/{f}/materials"), Some(55)).await.0,
+            StatusCode::OK
+        );
+        state.db.unlink_child(olga.id, petr.id).await.unwrap();
+        assert_eq!(
+            get(&app, &works_uri, Some(55)).await.1["works"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            get(&app, &format!("/api/lessons/{f}/materials"), Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+
+        // Отказы на запись родителю сохранены.
+        assert_eq!(
+            post(&app, &format!("/api/lessons/{p}/materials/start"), Some(55)).await,
+            (StatusCode::FORBIDDEN, err(TUTOR_ONLY))
+        );
+        assert_eq!(
+            post(&app, &format!("/api/lessons/{g}/homework/works/clear"), Some(55)).await,
+            (StatusCode::FORBIDDEN, err(STUDENT_ONLY))
+        );
+        assert_eq!(
+            upload(
+                &app,
+                &format!("/api/lessons/{g}/homework/works/upload"),
+                Some(55),
+                png()
+            )
+            .await,
+            (StatusCode::FORBIDDEN, err(STUDENT_ONLY))
+        );
+        assert_eq!(
+            post_json(
+                &app,
+                &format!("/api/works/{iwid}/comment"),
+                Some(55),
+                json!({"comment": "x"})
+            )
+            .await,
+            (StatusCode::FORBIDDEN, err(TUTOR_ONLY))
+        );
+
+        // Неактивный ребёнок выпадает из доступа родителя.
+        state.db.deactivate_student(42).await.unwrap();
+        assert_eq!(
+            get(&app, &format!("/api/lessons/{p}/materials"), Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(
+            get(&app, &works_uri, Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_download_permissions() {
+        let app = testing::app("files-parent-download").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let g = book(state, Who::Group(group.id), tomorrow(config, 12)).await;
+        let p = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let now = now_utc(config);
+
+        let material = storage::save(&config.uploads_dir, b"material-data").await.unwrap();
+        let mid = state
+            .db
+            .add_material_file(
+                p,
+                MaterialKind::Document,
+                "материал.pdf",
+                "application/pdf",
+                material.size as i64,
+                &material.name,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let homework = storage::save(&config.uploads_dir, b"homework-data").await.unwrap();
+        let hid = state
+            .db
+            .add_homework_file(
+                p,
+                MaterialKind::Document,
+                "задание.pdf",
+                "application/pdf",
+                homework.size as i64,
+                &homework.name,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let work = storage::save(&config.uploads_dir, b"work-data").await.unwrap();
+        let iwid = state
+            .db
+            .add_work_file(
+                g,
+                ivan.id,
+                MaterialKind::Photo,
+                "решение.png",
+                "image/png",
+                work.size as i64,
+                &work.name,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let petr_work = storage::save(&config.uploads_dir, b"petr-data").await.unwrap();
+        let pwid = state
+            .db
+            .add_work_file(
+                g,
+                petr.id,
+                MaterialKind::Photo,
+                "решение.png",
+                "image/png",
+                petr_work.size as i64,
+                &petr_work.name,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+
+        let download = |uri: String, user: Option<i64>| {
+            let router = app.router.clone();
+            async move {
+                testing::call_raw(&router, Method::GET, &uri, user, None, Vec::new()).await
+            }
+        };
+        for (uri, data) in [
+            (format!("/api/files/materials/{mid}"), &b"material-data"[..]),
+            (format!("/api/files/homework/{hid}"), &b"homework-data"[..]),
+            (format!("/api/files/works/{iwid}"), &b"work-data"[..]),
+        ] {
+            let (status, _, bytes) = download(uri.clone(), Some(55)).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(&bytes[..], data);
+        }
+        // Работа непривязанного ребёнка выглядит как несуществующий файл.
+        let (status, _, bytes) =
+            download(format!("/api/files/works/{pwid}"), Some(55)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            err("Файл не найден")
+        );
+        state.db.link_child(olga.id, petr.id).await.unwrap();
+        let (status, _, bytes) =
+            download(format!("/api/files/works/{pwid}"), Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"petr-data");
+        state.db.unlink_child(olga.id, petr.id).await.unwrap();
+        assert_eq!(
+            download(format!("/api/files/works/{pwid}"), Some(55)).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let (status, _, bytes) =
+            download(format!("/api/files/materials/{}", mid + 1000), Some(55)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            err("Файл не найден")
+        );
+        assert_eq!(
+            get(&app, &format!("/api/files/materials/{mid}"), Some(777)).await,
+            (StatusCode::FORBIDDEN, err(STRANGER))
+        );
+        assert_eq!(
+            get(&app, &format!("/api/files/materials/{mid}"), None).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
+        );
+
+        // Неактивный ребёнок: его файлы родителю закрыты.
+        state.db.deactivate_student(42).await.unwrap();
+        assert_eq!(
+            download(format!("/api/files/works/{iwid}"), Some(55)).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
