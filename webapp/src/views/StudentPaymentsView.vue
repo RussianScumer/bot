@@ -1,14 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { Ref } from 'vue'
 import { useRoute } from 'vue-router'
+import { useAction, whole } from '../action'
+import type { Note } from '../action'
 import { api, errorText } from '../api'
 import { count, date, shortMoment } from '../format'
-import { confirm, haptic } from '../telegram'
+import { confirm } from '../telegram'
 import BackLink from '../components/BackLink.vue'
 import type { Payment, PaymentPatch, SeriesOption } from '../types'
-
-type Note = { text: string; ok: boolean }
 
 const LESSONS: [string, string, string] = ['занятие', 'занятия', 'занятий']
 const DUE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -21,7 +20,7 @@ const price = ref<number | null>(null)
 const payments = ref<Payment[] | null>(null)
 const series = ref<SeriesOption[]>([])
 const error = ref<string | null>(null)
-const busy = ref(false)
+const { busy, run } = useAction()
 const listNote = ref<Note | null>(null)
 const addNote = ref<Note | null>(null)
 
@@ -38,30 +37,6 @@ async function load(): Promise<void> {
   }
 }
 load()
-
-// Одно действие за раз; вернёт false, если запрос не удался (текст ошибки уже в note).
-async function run(note: Ref<Note | null>, call: () => Promise<string>): Promise<boolean> {
-  if (busy.value) return false
-  busy.value = true
-  try {
-    note.value = { text: await call(), ok: true }
-    haptic('success')
-    return true
-  } catch (err) {
-    note.value = { text: errorText(err), ok: false }
-    haptic('error')
-    return false
-  } finally {
-    busy.value = false
-  }
-}
-
-// Целое из поля ввода; null — пусто или не целое.
-function whole(text: string): number | null {
-  if (text.trim() === '') return null
-  const n = Number(text)
-  return Number.isInteger(n) ? n : null
-}
 
 function replace(p: Payment): void {
   if (!payments.value) return

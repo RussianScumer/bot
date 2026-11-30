@@ -1,20 +1,19 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import type { Ref } from 'vue'
+import { useAction, whole } from '../action'
+import type { Note } from '../action'
 import { api, errorText } from '../api'
 import { addMonths, count, date, moment, monthName } from '../format'
 import { confirm, haptic, openTelegramLink } from '../telegram'
 import BackLink from '../components/BackLink.vue'
 import type { Invite, PaymentStats, Student } from '../types'
 
-type Note = { text: string; ok: boolean }
-
 // Данные входа, которые показываются один раз (создание или сброс пароля).
 type Creds = { name: string; login: string; password: string }
 
 const students = ref<Student[] | null>(null)
 const error = ref<string | null>(null)
-const busy = ref(false)
+const { busy, run } = useAction()
 const listNote = ref<Note | null>(null)
 const addNote = ref<Note | null>(null)
 const inviteNote = ref<Note | null>(null)
@@ -56,23 +55,6 @@ async function load(): Promise<void> {
 }
 load()
 
-// Одно действие за раз; вернёт false, если запрос не удался (текст ошибки уже в note).
-async function run(note: Ref<Note | null>, call: () => Promise<string>): Promise<boolean> {
-  if (busy.value) return false
-  busy.value = true
-  try {
-    note.value = { text: await call(), ok: true }
-    haptic('success')
-    return true
-  } catch (err) {
-    note.value = { text: errorText(err), ok: false }
-    haptic('error')
-    return false
-  } finally {
-    busy.value = false
-  }
-}
-
 // Номер запроса: медленный ответ про старый месяц не затирает новый (как в WeekView).
 let statsSeq = 0
 
@@ -92,16 +74,15 @@ function shift(delta: number): void {
   month.value = addMonths(month.value, delta)
 }
 
-// Целое из поля ввода; null — пусто или не целое.
-function whole(text: string): number | null {
-  if (text.trim() === '') return null
-  const n = Number(text)
-  return Number.isInteger(n) ? n : null
-}
-
 // Цена сохраняется по change (blur/Enter): пусто — убрать, целое >= 0 — задать.
 async function savePrice(s: Student): Promise<void> {
-  if (busy.value) return
+  if (busy.value) {
+    // Правка во время другого действия не теряется молча: черновик возвращаем и подсказываем.
+    priceText.value[s.id] = s.price === null ? '' : String(s.price)
+    listNote.value = { text: 'Цена не сохранена: сейчас выполняется другое действие — повторите ввод', ok: false }
+    haptic('error')
+    return
+  }
   const text = priceText.value[s.id] ?? ''
   const value = whole(text)
   if (text.trim() !== '' && (value === null || value < 0)) {
