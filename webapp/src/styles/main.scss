@@ -534,6 +534,22 @@ fieldset:disabled .btn.active {
 
 // text-danger-emphasis уже следует --island-danger через мост (секция 3).
 
+// Ripple-fix (slice 3 fix wave): зацепка `placeholder` (PlaceholderView.vue:9,
+// home/catch-all) совпадает с компонентом-скелетоном Bootstrap (_placeholders.scss):
+// inline-block, cursor wait, opacity .5, фон currentColor — экран выглядел
+// полупрозрачным чернильным блоком. Компонент в webapp/src не используется
+// (grep: только зацепка, атрибуты placeholder и ::placeholder полей) — гасим
+// его свойства: прозрачная блочная секция на плоскости (§4). Специфичность
+// равна штатной (0,1,0), блок после полного импорта Bootstrap — побеждает по порядку.
+.placeholder {
+  display: block;
+  min-height: 0;
+  vertical-align: baseline;
+  cursor: auto;
+  background-color: transparent;
+  opacity: 1;
+}
+
 // ============================================================================
 // 5. Motion layer (outline §4)
 // ============================================================================
