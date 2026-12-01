@@ -2,6 +2,7 @@
 import ErrorScreen from './components/ErrorScreen.vue'
 import LoginView from './views/LoginView.vue'
 import ThemeToggle from './components/ThemeToggle.vue'
+import PixelSnow from './components/PixelSnow.vue'
 import { watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useSessionStore } from './stores/session'
@@ -18,6 +19,33 @@ async function logout(): Promise<void> {
 </script>
 
 <template>
+  <!-- Снег — фон всего приложения: фиксированный слой под контентом.
+       z-index: -1 рисует его над фоном body, но под всеми экранами;
+       pointer-events: none отдаёт клики контенту, а курсор снег всё равно
+       чувствует — компонент слушает pointermove на window.
+       Параметры частиц — конфиг владельца (#85ced1), один для обеих схем. -->
+  <div class="app-snow" aria-hidden="true">
+    <PixelSnow
+      color="#85ced1"
+      variant="snowflake"
+      :density="0.9"
+      :speed="0.4"
+      :wind="0.55"
+      :flake-size="0.65"
+      :pixel-size="2"
+      :glow="0.85"
+      :mouse-interaction="true"
+      :sway="0.45"
+      :twinkle="0.3"
+      :accumulate="true"
+      :depth="0.55"
+      :brightness="1.2"
+      :fade="0"
+      :opacity="1"
+      :intro="true"
+      :light-mode="false"
+    />
+  </div>
   <!-- Переключатель темы вне v-if-цепочки: виден во всех четырёх состояниях
        (ошибка, вход, загрузка, роутер), внутри и вне Telegram. -->
   <ThemeToggle />
@@ -31,3 +59,15 @@ async function logout(): Promise<void> {
     </div>
   </template>
 </template>
+
+<style scoped>
+/* Фон-плоскость снега: на весь viewport, под контентом (z-index: -1 — выше
+   фона body, ниже всех экранов; ThemeToggle z-30 и диалоги Bootstrap выше).
+   Клики проходят сквозь слой к контенту. */
+.app-snow {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+</style>
