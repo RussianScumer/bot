@@ -48,7 +48,7 @@ tutor:
 # Сторона ученика: initData печатается в env процесса и имеет приоритет
 # над webapp/.env.development.local репетитора.
 student:
-	cd webapp && VITE_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(STUDENT_ID) "$(STUDENT_NAME)") pnpm dev --port $(STUDENT_PORT) --strictPort
+	cd webapp && pnpm i && VITE_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(STUDENT_ID) "$(STUDENT_NAME)") pnpm dev --port $(STUDENT_PORT) --strictPort
 
 test:
 	cargo test
