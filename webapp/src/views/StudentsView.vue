@@ -333,6 +333,7 @@ function share(): void {
         <div class="d-flex justify-content-between align-items-center gap-2">
           <div>
             <RouterLink :to="{ name: 'student-payments', params: { id: s.id } }">{{ s.name }}</RouterLink>
+            <RouterLink :to="{ name: 'student-payments', params: { id: s.id } }" class="btn btn-outline-secondary btn-sm ms-2" aria-label="Открыть счета ученика"><i class="bi bi-cash-coin" aria-hidden="true"></i></RouterLink>
             <div class="text-body-secondary">{{ s.login ?? s.user_id }}<template v-if="s.note"> · {{ s.note }}</template></div>
           </div>
           <div class="d-flex gap-2 flex-shrink-0">
