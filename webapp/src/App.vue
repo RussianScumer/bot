@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import ErrorScreen from './components/ErrorScreen.vue'
 import LoginView from './views/LoginView.vue'
+import ThemeToggle from './components/ThemeToggle.vue'
 import { watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useSessionStore } from './stores/session'
@@ -17,6 +18,9 @@ async function logout(): Promise<void> {
 </script>
 
 <template>
+  <!-- Переключатель темы вне v-if-цепочки: виден во всех четырёх состояниях
+       (ошибка, вход, загрузка, роутер), внутри и вне Telegram. -->
+  <ThemeToggle />
   <ErrorScreen v-if="session.fatal" :text="session.fatal" />
   <LoginView v-else-if="session.needLogin" />
   <p v-else-if="!session.me" class="text-body-secondary text-center p-4">Загрузка…</p>
