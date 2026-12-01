@@ -188,7 +188,7 @@ async function add(): Promise<void> {
         </li>
       </ul>
 
-      <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Добавить счёт</h2>
+      <h2 class="h6 text-uppercase mt-4 mb-2">Добавить счёт</h2>
       <p class="text-body-secondary mb-2">Цена занятия: {{ price === null ? 'не задана (задаётся в списке учеников)' : `${price} ₽` }}</p>
       <form class="vstack gap-2" @submit.prevent="add">
         <select class="form-select" v-model="seriesId" aria-label="Серия занятий">

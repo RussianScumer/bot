@@ -194,7 +194,7 @@ const telegram = inTelegram()
 
     <fieldset v-if="lesson && !locked && !done" class="border-0 p-0 m-0" :disabled="committing">
       <template v-if="lesson.series_id !== null">
-        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Какие уроки перенести?</h2>
+        <h2 class="h6 text-uppercase mt-4 mb-2">Какие уроки перенести?</h2>
         <div class="d-flex flex-wrap gap-2 my-2">
           <button type="button" class="btn btn-outline-primary" :class="{ active: wholeSeries === false }" :aria-pressed="wholeSeries === false" @click="wholeSeries = false">
             Только этот
@@ -206,7 +206,7 @@ const telegram = inTelegram()
       </template>
 
       <template v-if="wholeSeries !== null">
-        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Когда?</h2>
+        <h2 class="h6 text-uppercase mt-4 mb-2">Когда?</h2>
         <p v-if="wholeSeries" class="text-body-secondary mb-2">Следующие уроки серии сдвинутся так же.</p>
         <p v-if="!slots && !slotsError" class="text-body-secondary mb-2">Загрузка…</p>
         <template v-if="slotsError">

@@ -72,7 +72,7 @@ async function create(): Promise<void> {
       </RouterLink>
     </div>
 
-    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Новая группа</h2>
+    <h2 class="h6 text-uppercase mt-4 mb-2">Новая группа</h2>
     <form class="input-group" @submit.prevent="create">
       <input class="form-control" v-model="newName" placeholder="Название">
       <button type="submit" class="btn btn-primary" :disabled="busy || !newName.trim()">Создать</button>

@@ -175,7 +175,7 @@ const telegram = inTelegram()
     <p v-if="done && note" class="note mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
 
     <fieldset v-if="!done" class="border-0 p-0 m-0" :disabled="committing">
-      <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Кого записать?</h2>
+      <h2 class="h6 text-uppercase mt-4 mb-2">Кого записать?</h2>
       <p v-if="!(students && groups) && !peopleError" class="text-body-secondary mb-2">Загрузка…</p>
       <template v-if="peopleError">
         <p class="alert alert-danger mb-2">{{ peopleError }}</p>
@@ -202,7 +202,7 @@ const telegram = inTelegram()
       </template>
 
       <template v-if="who">
-        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Когда?</h2>
+        <h2 class="h6 text-uppercase mt-4 mb-2">Когда?</h2>
         <p v-if="!slots && !slotsError" class="text-body-secondary mb-2">Загрузка…</p>
         <template v-if="slotsError">
           <p class="alert alert-danger mb-2">{{ slotsError }}</p>
@@ -217,7 +217,7 @@ const telegram = inTelegram()
       </template>
 
       <template v-if="who && start">
-        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Повторять?</h2>
+        <h2 class="h6 text-uppercase mt-4 mb-2">Повторять?</h2>
         <div class="d-flex flex-wrap gap-2 my-2">
           <button
             v-for="w in REPEATS"

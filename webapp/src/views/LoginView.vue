@@ -160,7 +160,7 @@ onUnmounted(() => {
       <p v-if="info !== null && info.bot_username === null" class="text-body-secondary">Вход в браузере пока не настроен</p>
       <button v-if="info?.bot_username" type="button" class="btn btn-outline-primary" @click="openBot">Войти через бота</button>
       <template v-if="browser">
-        <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Вход по паролю</h2>
+        <h2 class="h6 text-uppercase mt-4 mb-2">Вход по паролю</h2>
         <form class="vstack gap-2" @submit.prevent="loginByPassword">
           <input class="form-control" v-model="loginPhone" placeholder="Телефон (логин)" autocomplete="username" inputmode="tel">
           <input class="form-control" type="password" v-model="loginPassword" placeholder="Пароль" autocomplete="current-password">

@@ -102,4 +102,16 @@ function go(monday?: DateStr): void {
 h2.today {
   color: var(--bs-link-color);
 }
+
+/* Список уроков недели — непрозрачный «остров» на поверхности над фоновым
+   снегом (как кнопки и карточки). Оттенок hover/active мешаем ПОВЕРХ
+   поверхности, чтобы строка не становилась прозрачной при наведении. */
+.week .list-group {
+  --bs-list-group-bg: var(--island-surface);
+  --bs-list-group-border-radius: var(--island-radius-md);
+  --bs-list-group-item-padding-x: 1rem;
+  --bs-list-group-action-hover-bg: color-mix(in srgb, var(--island-ink) 4%, var(--island-surface));
+  --bs-list-group-action-active-bg: color-mix(in srgb, var(--island-ink) 8%, var(--island-surface));
+  overflow: hidden;
+}
 </style>

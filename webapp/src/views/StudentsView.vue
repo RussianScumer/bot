@@ -383,7 +383,7 @@ function share(): void {
       </li>
     </ul>
 
-    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Добавить ученика</h2>
+    <h2 class="h6 text-uppercase mt-4 mb-2">Добавить ученика</h2>
     <form class="vstack gap-2" @submit.prevent="add">
       <input class="form-control" v-model="user" placeholder="@username или id" autocomplete="off">
       <input class="form-control" v-model="name" placeholder="Имя (необязательно)">
@@ -392,7 +392,7 @@ function share(): void {
     <p class="text-body-secondary mt-2 mb-2">Ученик должен сначала написать боту /start. Если не писал — отправьте приглашение.</p>
     <p v-if="addNote" class="mb-0" :class="addNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ addNote.text }}</p>
 
-    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Приглашение</h2>
+    <h2 class="h6 text-uppercase mt-4 mb-2">Приглашение</h2>
     <form class="vstack gap-2" @submit.prevent="createInvite">
       <input class="form-control" v-model="inviteName" placeholder="Имя ученика">
       <input class="form-control" v-model="inviteNoteText" placeholder="Заметка (необязательно)">
@@ -409,7 +409,7 @@ function share(): void {
       <p v-if="copyNote" class="mt-2 mb-0" :class="copyNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ copyNote.text }}</p>
     </div>
 
-    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Ученик без Telegram</h2>
+    <h2 class="h6 text-uppercase mt-4 mb-2">Ученик без Telegram</h2>
     <form class="vstack gap-2" @submit.prevent="addWeb">
       <input class="form-control" v-model="webName" placeholder="Имя ученика">
       <input class="form-control" v-model="webPhone" placeholder="Телефон, например +7 999 123-45-67" autocomplete="off" inputmode="tel">

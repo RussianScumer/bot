@@ -186,7 +186,7 @@ function selectAll(e: FocusEvent): void {
       </li>
     </ul>
 
-    <h2 class="h6 text-uppercase text-body-secondary mt-4 mb-2">Родитель без Telegram</h2>
+    <h2 class="h6 text-uppercase mt-4 mb-2">Родитель без Telegram</h2>
     <form class="vstack gap-2" @submit.prevent="addWeb">
       <input class="form-control" v-model="webName" placeholder="Имя родителя">
       <input class="form-control" v-model="webPhone" placeholder="Телефон, например +7 999 123-45-67" autocomplete="off" inputmode="tel">
