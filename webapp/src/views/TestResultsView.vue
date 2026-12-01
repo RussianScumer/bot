@@ -189,8 +189,8 @@ async function unassign(row: Assignment): Promise<void> {
                       'text-danger-emphasis': isGiven(el, c.value) && !isCorrect(el, c.value),
                     }"
                   >
-                    <template v-if="isGiven(el, c.value)"><i v-if="isCorrect(el, c.value)" class="bi bi-check-circle text-success" aria-hidden="true"></i><i v-else class="bi bi-x-circle text-danger" aria-hidden="true"></i></template>
-                    <template v-else-if="isCorrect(el, c.value)"><i class="bi bi-check-lg text-success" aria-hidden="true"></i></template>
+                    <template v-if="isGiven(el, c.value)"><i v-if="isCorrect(el, c.value)" class="bi bi-check-circle text-success" aria-hidden="true"></i><i v-else class="bi bi-x-circle text-danger" aria-hidden="true"></i><span class="visually-hidden">{{ isCorrect(el, c.value) ? 'верно' : 'неверно' }}</span></template>
+                    <template v-else-if="isCorrect(el, c.value)"><i class="bi bi-check-lg text-success" aria-hidden="true"></i><span class="visually-hidden">верный ответ</span></template>
                     <template v-else>·</template>
                     {{ c.text }}
                   </p>

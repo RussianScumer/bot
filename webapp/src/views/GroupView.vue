@@ -86,6 +86,7 @@ async function toggle(s: Student): Promise<void> {
             type="button"
             class="btn btn-outline-primary"
             :class="{ active: isMember(s) }"
+            :aria-pressed="isMember(s)"
             :disabled="pending !== null"
             @click="toggle(s)"
           ><i v-if="isMember(s)" class="bi bi-check-circle text-success" aria-hidden="true"></i> {{ s.name }}</button>
