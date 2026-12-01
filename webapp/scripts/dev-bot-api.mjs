@@ -39,10 +39,13 @@ const server = createServer((req, res) => {
       case 'setmycommands':
       case 'setchatmenubutton':
         return ok(res, true)
-      case 'getupdates':
-        // Long polling: держим запрос, обновлений нет.
-        setTimeout(() => ok(res, []), 25_000)
+      case 'getupdates': {
+        // Long polling: держим запрос, обновлений нет. Уважаем timeout из запроса
+        // (teloxide шлёт 10 с; его HTTP-клиент обрывает запрос на 17 с).
+        const hold = Math.min(Number(params.timeout) || 10, 15) * 1000
+        setTimeout(() => ok(res, []), hold)
         return
+      }
       case 'sendmessage':
         console.log(`[notify → ${params.chat_id}] ${params.text}`)
         if (params.reply_markup) console.log(`  buttons: ${JSON.stringify(params.reply_markup)}`)
