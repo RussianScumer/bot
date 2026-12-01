@@ -6,6 +6,7 @@ import { router } from './router'
 import { setAuthFailureHandler } from './api'
 import { useSessionStore } from './stores/session'
 import { inTelegram, initTelegram, launchedFromTelegram } from './telegram'
+import { initTheme } from './theme'
 
 // Виджет входа привязан к site.*: app.* в обычном браузере перенаправляем туда,
 // сохраняя hash-путь. Запуск из Telegram виден по адресу или по сохранённым
@@ -16,6 +17,9 @@ if (!inTelegram() && !launchedFromTelegram() && location.hostname === 'app.vasia
 } else {
   const app = createApp(App).use(createPinia()).use(router)
   setAuthFailureHandler((err) => useSessionStore().fail(err))
+  // Тема до mount: сохранённый выбор или OS-схема красят страницу сразу;
+  // внутри Telegram без выбора тему применит setup() после загрузки SDK.
+  initTheme(inTelegram() || launchedFromTelegram())
   // До mount, чтобы afterEach увидел первую навигацию.
   initTelegram(router)
   app.mount('#app')

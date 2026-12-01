@@ -1,6 +1,7 @@
 import { onScopeDispose, readonly, ref, toValue, watchEffect } from 'vue'
 import type { MaybeRefOrGetter, Ref } from 'vue'
 import type { Router } from 'vue-router'
+import { setEffectiveTheme, storedTheme } from './theme'
 
 type WebApp = Window['Telegram']['WebApp']
 
@@ -100,14 +101,38 @@ function captureLaunchParams(): void {
 }
 captureLaunchParams()
 
-// Переносит themeParams в CSS-переменные --tg-theme-* и выставляет схему Bootstrap (data-bs-theme).
+// Ключи --tg-theme-*, записанные applyTheme. При расхождении сохранённого
+// выбора с темой Telegram убираем только их: SDK-переменные (например,
+// --tg-viewport-stable-height, читается в main.scss) трогать нельзя.
+const writtenThemeKeys = new Set<string>()
+
+// Переносит themeParams в CSS-переменные --tg-theme-* и выставляет схему
+// Bootstrap. Сохранённый выбор (theme.ts) главнее темы Telegram: при
+// расхождении убираем записанные --tg-theme-*, чтобы island-запасные
+// выбранной схемы из main.scss §3 победили; иначе пишем как раньше.
 function applyTheme(app: WebApp): void {
-  for (const [key, value] of Object.entries(app.themeParams)) {
-    if (typeof value === 'string') {
-      document.documentElement.style.setProperty('--tg-theme-' + key.replaceAll('_', '-'), value)
+  const override = storedTheme()
+  const style = document.documentElement.style
+  if (override !== null && override !== app.colorScheme) {
+    for (const prop of writtenThemeKeys) style.removeProperty(prop)
+    writtenThemeKeys.clear()
+  } else {
+    for (const [key, value] of Object.entries(app.themeParams)) {
+      if (typeof value === 'string') {
+        const prop = '--tg-theme-' + key.replaceAll('_', '-')
+        style.setProperty(prop, value)
+        writtenThemeKeys.add(prop)
+      }
     }
   }
-  document.documentElement.dataset.bsTheme = app.colorScheme
+  setEffectiveTheme(override ?? app.colorScheme)
+}
+
+// Повторный прогон моста после ручного переключения (toggleTheme):
+// вне Telegram или до загрузки SDK делать нечего.
+export function refreshTheme(): void {
+  const app = tg()
+  if (app) applyTheme(app)
 }
 
 // Сколько ждём async-скрипт SDK при запуске из Telegram, прежде чем уйти
