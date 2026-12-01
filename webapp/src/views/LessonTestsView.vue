@@ -65,7 +65,7 @@ const tests = computed(() => data.value?.tests ?? null)
       <BackLink :to="backTo" :label="backLabel" />
     </nav>
     <template v-if="data && tests">
-      <h1 class="h4 mb-1">🧪 Тесты урока</h1>
+      <h1 class="h4 mb-1"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты урока</h1>
       <p class="text-body-secondary mb-3">{{ data.title }} · {{ moment(data.start) }}</p>
       <p v-if="tests.length === 0" class="text-body-secondary">К уроку тестов нет</p>
       <ul v-else class="list-group">

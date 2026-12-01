@@ -189,8 +189,8 @@ async function unassign(row: Assignment): Promise<void> {
                       'text-danger-emphasis': isGiven(el, c.value) && !isCorrect(el, c.value),
                     }"
                   >
-                    <template v-if="isGiven(el, c.value)">{{ isCorrect(el, c.value) ? '✅' : '❌' }}</template>
-                    <template v-else-if="isCorrect(el, c.value)">✔</template>
+                    <template v-if="isGiven(el, c.value)"><i v-if="isCorrect(el, c.value)" class="bi bi-check-circle text-success" aria-hidden="true"></i><i v-else class="bi bi-x-circle text-danger" aria-hidden="true"></i></template>
+                    <template v-else-if="isCorrect(el, c.value)"><i class="bi bi-check-lg text-success" aria-hidden="true"></i></template>
                     <template v-else>·</template>
                     {{ c.text }}
                   </p>
@@ -198,7 +198,7 @@ async function unassign(row: Assignment): Promise<void> {
                 <template v-else-if="el.type === 'comment'">
                   <p class="mb-1 small" style="white-space: pre-wrap">{{ commentAnswer(el.name) }}</p>
                   <p v-for="u in uploadsFor(el.name + '_file')" :key="u.id" class="mb-0 small">
-                    📎 <a href="#" @click.prevent="download(u.id)">{{ u.filename }}</a>
+                    <i class="bi bi-paperclip" aria-hidden="true"></i> <a href="#" @click.prevent="download(u.id)">{{ u.filename }}</a>
                     <span class="text-body-secondary"> ({{ Math.ceil(u.size / 1024) }} КБ)</span>
                   </p>
                 </template>

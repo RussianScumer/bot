@@ -39,7 +39,7 @@ loadPeople()
 
 const people = computed<Person[]>(() => [
   ...(students.value ?? []).map((s): Person => ({ who: { kind: 'student', id: s.id }, label: s.name })),
-  ...(groups.value ?? []).map((g): Person => ({ who: { kind: 'group', id: g.id }, label: '👥 ' + g.name })),
+  ...(groups.value ?? []).map((g): Person => ({ who: { kind: 'group', id: g.id }, label: g.name })),
 ])
 
 // Свободное время.
@@ -196,7 +196,7 @@ const telegram = inTelegram()
             :aria-pressed="isWho(p)"
             @click="pickWho(p)"
           >
-            {{ p.label }}
+            <i v-if="p.who.kind === 'group'" class="bi bi-people" aria-hidden="true"></i> {{ p.label }}
           </button>
         </div>
       </template>

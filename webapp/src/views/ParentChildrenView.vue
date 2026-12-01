@@ -37,7 +37,7 @@ load()
         class="list-group-item list-group-item-action d-flex justify-content-between gap-2"
       >
         <span>{{ c.name }}</span>
-        <span class="text-body-secondary">→</span>
+        <span class="text-body-secondary"><i class="bi bi-arrow-right" aria-hidden="true"></i></span>
       </RouterLink>
     </div>
   </main>

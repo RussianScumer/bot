@@ -174,7 +174,7 @@ function selectAll(e: FocusEvent): void {
             :disabled="busy"
             title="Отвязать"
             @click="unlink(p, c)"
-          >{{ c.name }} ✕</button>
+          >{{ c.name }} <i class="bi bi-x-lg" aria-hidden="true"></i></button>
         </div>
         <div v-if="candidates(p).length > 0" class="input-group input-group-sm mt-2">
           <select class="form-select" v-model="pick[p.id]">

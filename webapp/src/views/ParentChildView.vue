@@ -197,8 +197,8 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
           <li v-for="l in lessons" :key="l.id" class="list-group-item">
             <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
               <span>{{ line(l) }}</span>
-              <span v-if="l.attendance === 'attended'" class="text-nowrap">✅ был</span>
-              <span v-else-if="l.attendance === 'absent'" class="text-nowrap">❌ пропустил</span>
+              <span v-if="l.attendance === 'attended'" class="text-nowrap"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> был</span>
+              <span v-else-if="l.attendance === 'absent'" class="text-nowrap"><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> пропустил</span>
             </div>
             <RouterLink :to="{ name: 'lesson', params: { id: l.id }, query: { child: childId } }" class="btn btn-outline-secondary btn-sm mt-2">Открыть</RouterLink>
           </li>
@@ -215,7 +215,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
           <li v-for="item in homework" :key="item.lesson.id" class="list-group-item">
             <p class="mb-1">{{ line(item.lesson) }}</p>
             <template v-if="item.homework.length > 0">
-              <h3 class="h6 mt-2 mb-1">📝 Задано</h3>
+              <h3 class="h6 mt-2 mb-1"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задано</h3>
               <ul class="list-group">
                 <li v-for="f in item.homework" :key="f.id" class="list-group-item px-2 py-1">
                   <p v-if="f.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ f.text }}</p>
@@ -234,7 +234,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
             </template>
             <p v-else class="text-body-secondary small mb-1">Задания нет</p>
             <template v-if="item.works.length > 0">
-              <h3 class="h6 mt-2 mb-1">📥 Сдано</h3>
+              <h3 class="h6 mt-2 mb-1"><i class="bi bi-inbox" aria-hidden="true"></i> Сдано</h3>
               <ul class="list-group">
                 <li v-for="w in item.works" :key="w.id" class="list-group-item px-2 py-1">
                   <p v-if="w.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ w.text }}</p>
@@ -248,7 +248,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
                       <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save('works', w)">Скачать</button>
                     </div>
                   </template>
-                  <p v-if="w.comment !== null" class="mb-0 mt-2 text-break" style="white-space: pre-wrap">💬 {{ w.comment }}</p>
+                  <p v-if="w.comment !== null" class="mb-0 mt-2 text-break" style="white-space: pre-wrap"><i class="bi bi-chat-left-text" aria-hidden="true"></i> {{ w.comment }}</p>
                 </li>
               </ul>
             </template>
@@ -276,7 +276,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
             </p>
             <p v-if="scoreText(t.auto_score, t.auto_total)" class="small mb-1">Баллы: {{ scoreText(t.auto_score, t.auto_total) }}</p>
             <p v-if="t.grade" class="small mb-1">Оценка: {{ t.grade }}</p>
-            <p v-if="t.comment" class="small mb-1 text-break" style="white-space: pre-wrap">💬 {{ t.comment }}</p>
+            <p v-if="t.comment" class="small mb-1 text-break" style="white-space: pre-wrap"><i class="bi bi-chat-left-text" aria-hidden="true"></i> {{ t.comment }}</p>
             <RouterLink v-if="t.status !== 'assigned'" :to="{ name: 'test-take', params: { assignmentId: t.id }, query: { child: childId } }" class="btn btn-outline-secondary btn-sm">Открыть</RouterLink>
           </li>
         </ul>

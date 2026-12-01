@@ -145,13 +145,13 @@ function markAttendance(mark: Attendance | null): Promise<void> {
         {{ card.members.length ? `Участники: ${card.members.join(', ')}` : 'Участников пока нет' }}
       </p>
       <p v-if="lesson.stream_url" class="mb-2 text-break">
-        🔗 <a :href="lesson.stream_url" @click.prevent="openLink(lesson.stream_url)">{{ lesson.stream_url }}</a>
+        <i class="bi bi-link-45deg" aria-hidden="true"></i> <a :href="lesson.stream_url" @click.prevent="openLink(lesson.stream_url)">{{ lesson.stream_url }}</a>
       </p>
-      <p v-if="lesson.materials > 0" class="mb-2">📎 Материалов: {{ lesson.materials }}</p>
-      <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2">📝 Задание: {{ lesson.homework }}</p>
+      <p v-if="lesson.materials > 0" class="mb-2"><i class="bi bi-paperclip" aria-hidden="true"></i> Материалов: {{ lesson.materials }}</p>
+      <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задание: {{ lesson.homework }}</p>
       <!-- Работы сохраняются и у отменённого урока -->
-      <p v-if="lesson.works > 0" class="mb-2">📥 Работы: {{ lesson.works }}</p>
-      <p v-if="lesson.tests > 0" class="mb-2">🧪 Тесты: {{ lesson.tests }}</p>
+      <p v-if="lesson.works > 0" class="mb-2"><i class="bi bi-inbox" aria-hidden="true"></i> Работы: {{ lesson.works }}</p>
+      <p v-if="lesson.tests > 0" class="mb-2"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты: {{ lesson.tests }}</p>
       <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
       <section class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="session.isTutor && lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
@@ -160,14 +160,14 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       <section v-if="(session.isTutor || session.isParent) && lesson.status === 'active' && past" class="mt-3">
         <p class="mb-2">
           Посещение:
-          <template v-if="lesson.attendance === 'attended'">✅ был</template>
-          <template v-else-if="lesson.attendance === 'absent'">❌ пропустил</template>
+          <template v-if="lesson.attendance === 'attended'"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> был</template>
+          <template v-else-if="lesson.attendance === 'absent'"><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> пропустил</template>
           <template v-else>не отмечено</template>
         </p>
         <div v-if="session.isTutor" class="d-flex flex-wrap gap-2">
-          <button v-if="lesson.attendance !== 'attended'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('attended')">✅ Был</button>
-          <button v-if="lesson.attendance !== 'absent'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('absent')">❌ Пропустил</button>
-          <button v-if="lesson.attendance !== null" type="button" class="btn btn-outline-danger" :disabled="pending" @click="markAttendance(null)">✖ Снять</button>
+          <button v-if="lesson.attendance !== 'attended'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('attended')"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> Был</button>
+          <button v-if="lesson.attendance !== 'absent'" type="button" class="btn btn-outline-secondary" :disabled="pending" @click="markAttendance('absent')"><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> Пропустил</button>
+          <button v-if="lesson.attendance !== null" type="button" class="btn btn-outline-danger" :disabled="pending" @click="markAttendance(null)"><i class="bi bi-x-lg" aria-hidden="true"></i> Снять</button>
         </div>
       </section>
       <FilesBlock
@@ -182,7 +182,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
         <template v-if="telegram && !session.isParent">
           <section class="d-flex flex-wrap gap-2 mt-3">
             <button v-if="lesson.homework > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showHomework">Показать ДЗ</button>
-            <button v-if="lesson.works > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showWorks">📥 Работы: {{ lesson.works }}</button>
+            <button v-if="lesson.works > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showWorks"><i class="bi bi-inbox" aria-hidden="true"></i> Работы: {{ lesson.works }}</button>
           </section>
         </template>
         <FilesBlock
@@ -194,7 +194,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
         />
         <section class="d-flex flex-wrap gap-2 mt-3">
           <RouterLink :to="testsTo" class="btn btn-outline-secondary">
-            🧪 Тесты<template v-if="lesson.tests > 0">: {{ lesson.tests }}</template>
+            <i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты<template v-if="lesson.tests > 0">: {{ lesson.tests }}</template>
           </RouterLink>
           <RouterLink v-if="session.isTutor" :to="{ name: 'tests', query: { lesson: lesson.id } }" class="btn btn-outline-secondary">Назначить тест</RouterLink>
         </section>
@@ -210,7 +210,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="session.isTutor && lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">
-          👥 Состав
+          <i class="bi bi-people" aria-hidden="true"></i> Состав
         </RouterLink>
       </nav>
     </template>

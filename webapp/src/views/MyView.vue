@@ -78,7 +78,7 @@ function join(l: Lesson): void {
   <main class="my container py-3">
     <h1 class="h4 mb-3">Мои уроки</h1>
     <nav class="mb-3">
-      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary btn-sm">🧪 Мои тесты</RouterLink>
+      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary btn-sm"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</RouterLink>
     </nav>
     <p v-if="payment !== null" class="alert alert-warning">Пора оплатить: {{ count(payment.lessons, ['занятие', 'занятия', 'занятий']) }}, {{ payment.amount }} ₽, до {{ date(payment.due) }}</p>
     <p v-if="lessons === null && error === null" class="text-body-secondary">Загрузка…</p>
@@ -96,16 +96,16 @@ function join(l: Lesson): void {
           </button>
           <template v-if="telegram">
             <button v-if="l.materials > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendMaterials(l)">
-              📎 Материалы
+              <i class="bi bi-paperclip" aria-hidden="true"></i> Материалы
             </button>
             <button v-if="l.homework > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendHomework(l)">
-              📝 ДЗ
+              <i class="bi bi-pencil-square" aria-hidden="true"></i> ДЗ
             </button>
             <button v-if="l.works > 0" class="btn btn-outline-secondary btn-sm" :disabled="pending !== null" @click="sendWorks(l)">
               Домашнее задание
             </button>
           </template>
-          <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)">🎥 Подключиться</button>
+          <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)"><i class="bi bi-camera-video" aria-hidden="true"></i> Подключиться</button>
         </div>
         <p v-if="l.locked" class="text-body-secondary mt-2 mb-0">{{ l.locked }}</p>
         <p v-if="notes[l.id]" class="mt-2 mb-0" :class="notes[l.id].ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ notes[l.id].text }}</p>

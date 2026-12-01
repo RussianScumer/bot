@@ -244,11 +244,11 @@ function sizeText(size: number | null): string {
           </template>
           <!-- Комментарий к работе: виден всем, кому видна работа; правит только репетитор -->
           <template v-if="source === 'works' && 'comment' in item">
-            <p v-if="item.comment !== null" class="mb-0 mt-2 text-break" style="white-space: pre-wrap">💬 {{ item.comment }}</p>
+            <p v-if="item.comment !== null" class="mb-0 mt-2 text-break" style="white-space: pre-wrap"><i class="bi bi-chat-left-text" aria-hidden="true"></i> {{ item.comment }}</p>
             <template v-if="session.isTutor">
               <div v-if="!commentOpen[item.id]" class="mt-2">
                 <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="editComment(item)">
-                  {{ item.comment !== null ? 'Изменить комментарий' : '💬 Комментарий' }}
+                  <template v-if="item.comment !== null">Изменить комментарий</template><template v-else><i class="bi bi-chat-left-text" aria-hidden="true"></i> Комментарий</template>
                 </button>
               </div>
               <div v-else class="vstack gap-2 mt-2">

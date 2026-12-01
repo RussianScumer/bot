@@ -138,9 +138,9 @@ async function save(): Promise<void> {
               <option v-for="(label, type) in TYPE_LABELS" :key="type" :value="type">{{ label }}</option>
             </select>
             <div class="ms-auto d-flex gap-1">
-              <button class="btn btn-outline-secondary btn-sm" :disabled="i === 0" title="Выше" @click="move(i, -1)">↑</button>
-              <button class="btn btn-outline-secondary btn-sm" :disabled="i === questions.length - 1" title="Ниже" @click="move(i, 1)">↓</button>
-              <button class="btn btn-outline-danger btn-sm" title="Удалить вопрос" @click="removeQuestion(i)">✕</button>
+              <button class="btn btn-outline-secondary btn-sm" :disabled="i === 0" title="Выше" aria-label="Выше" @click="move(i, -1)"><i class="bi bi-arrow-up" aria-hidden="true"></i></button>
+              <button class="btn btn-outline-secondary btn-sm" :disabled="i === questions.length - 1" title="Ниже" aria-label="Ниже" @click="move(i, 1)"><i class="bi bi-arrow-down" aria-hidden="true"></i></button>
+              <button class="btn btn-outline-danger btn-sm" title="Удалить вопрос" aria-label="Удалить вопрос" @click="removeQuestion(i)"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
             </div>
           </div>
           <textarea v-model="q.title" class="form-control mb-2" rows="2" placeholder="Текст вопроса"></textarea>
@@ -165,7 +165,7 @@ async function save(): Promise<void> {
                 @change="markCorrect(q, o.value, ($event.target as HTMLInputElement).checked)"
               />
               <input v-model="o.text" class="form-control form-control-sm" placeholder="Вариант ответа" />
-              <button class="btn btn-outline-danger btn-sm" :disabled="q.options.length <= 2" @click="q.options = q.options.filter((x) => x.value !== o.value); q.correct = q.correct.filter((v) => v !== o.value)">✕</button>
+              <button class="btn btn-outline-danger btn-sm" :disabled="q.options.length <= 2" @click="q.options = q.options.filter((x) => x.value !== o.value); q.correct = q.correct.filter((v) => v !== o.value)" aria-label="Удалить вариант"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
             </div>
             <button class="btn btn-outline-secondary btn-sm mt-1" @click="q.options.push(newOption())">Добавить вариант</button>
           </template>
@@ -181,7 +181,7 @@ async function save(): Promise<void> {
       </div>
 
       <div class="d-flex flex-wrap gap-2 mb-3">
-        <button class="btn btn-outline-primary" @click="addQuestion">➕ Добавить вопрос</button>
+        <button class="btn btn-outline-primary" @click="addQuestion"><i class="bi bi-plus-lg" aria-hidden="true"></i> Добавить вопрос</button>
         <button class="btn btn-outline-secondary" @click="preview = !preview">
           {{ preview ? 'Скрыть предпросмотр' : 'Предпросмотр' }}
         </button>

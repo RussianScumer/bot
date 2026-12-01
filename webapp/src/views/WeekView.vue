@@ -68,7 +68,7 @@ function go(monday?: DateStr): void {
             class="list-group-item list-group-item-action"
             :class="{ 'text-body-secondary': l.locked !== null }"
           >
-            {{ time(l.start) }} {{ l.title }}<template v-if="l.series_id !== null"> ↻</template>
+            {{ time(l.start) }} {{ l.title }}<template v-if="l.series_id !== null"> <i class="bi bi-arrow-repeat" aria-hidden="true"></i></template>
           </RouterLink>
         </div>
       </section>
@@ -78,13 +78,13 @@ function go(monday?: DateStr): void {
         <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, 7))">След. неделя »</button>
       </nav>
       <nav class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink :to="{ name: 'book' }" class="btn btn-primary">➕ Записать</RouterLink>
+        <RouterLink :to="{ name: 'book' }" class="btn btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i> Записать</RouterLink>
       </nav>
       <nav class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary">👥 Ученики</RouterLink>
+        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i> Ученики</RouterLink>
         <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary">Группы</RouterLink>
         <RouterLink :to="{ name: 'parents' }" class="btn btn-outline-secondary">Родители</RouterLink>
-        <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary">🧪 Тесты</RouterLink>
+        <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</RouterLink>
       </nav>
     </template>
     <p v-else-if="!error" class="text-body-secondary">Загрузка…</p>

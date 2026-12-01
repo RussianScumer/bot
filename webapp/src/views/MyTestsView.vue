@@ -22,7 +22,7 @@ load()
 <template>
   <main class="my-tests container py-3">
     <nav class="mb-3"><BackLink :to="{ name: 'my' }" label="Мои уроки" /></nav>
-    <h1 class="h4 mb-3">🧪 Мои тесты</h1>
+    <h1 class="h4 mb-3"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</h1>
     <p v-if="tests === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">
       <p class="alert alert-danger mb-2">{{ error }}</p>

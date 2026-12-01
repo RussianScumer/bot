@@ -350,8 +350,8 @@ function share(): void {
               <span class="badge" :class="s.payment.paid ? 'text-bg-success' : 'text-bg-secondary'">{{ s.payment.paid ? 'Оплачен' : 'Не оплачен' }}</span>
             </template>
             <span v-else class="text-body-secondary">Счетов нет</span>
-            <button type="button" class="btn btn-outline-success btn-sm" :disabled="busy || !s.payment || s.payment.paid" aria-label="Отметить оплаченным" @click="togglePaid(s, true)">+</button>
-            <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !s.payment || !s.payment.paid" aria-label="Вернуть в неоплаченные" @click="togglePaid(s, false)">−</button>
+            <button type="button" class="btn btn-outline-success btn-sm" :disabled="busy || !s.payment || s.payment.paid" aria-label="Отметить оплаченным" @click="togglePaid(s, true)"><i class="bi bi-plus-lg" aria-hidden="true"></i></button>
+            <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !s.payment || !s.payment.paid" aria-label="Вернуть в неоплаченные" @click="togglePaid(s, false)"><i class="bi bi-dash-lg" aria-hidden="true"></i></button>
           </div>
         </div>
         <div v-if="feedOpen[s.id]" class="mt-2">

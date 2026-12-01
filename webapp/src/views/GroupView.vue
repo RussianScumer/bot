@@ -73,10 +73,10 @@ async function toggle(s: Student): Promise<void> {
       <button type="button" class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
     <template v-if="group">
-      <h1 class="h4 mb-3">👥 {{ group.name }}: состав группы</h1>
+      <h1 class="h4 mb-3"><i class="bi bi-people" aria-hidden="true"></i> {{ group.name }}: состав группы</h1>
       <template v-if="students.length === 0">
         <p class="text-body-secondary">Учеников пока нет</p>
-        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary">👥 Ученики</RouterLink>
+        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i> Ученики</RouterLink>
       </template>
       <p v-else class="text-body-secondary">Нажмите на ученика, чтобы добавить или убрать</p>
       <p v-if="note" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'" class="note">{{ note.text }}</p>
@@ -88,7 +88,7 @@ async function toggle(s: Student): Promise<void> {
             :class="{ active: isMember(s) }"
             :disabled="pending !== null"
             @click="toggle(s)"
-          >{{ isMember(s) ? '✅ ' : '' }}{{ s.name }}</button>
+          ><i v-if="isMember(s)" class="bi bi-check-circle text-success" aria-hidden="true"></i> {{ s.name }}</button>
         </li>
       </ul>
     </template>
