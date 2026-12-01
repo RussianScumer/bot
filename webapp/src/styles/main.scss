@@ -163,7 +163,9 @@ body {
   --bs-btn-hover-color: var(--island-danger);
   --bs-btn-hover-bg: transparent;
   --bs-btn-hover-border-color: var(--island-danger);
-  --bs-btn-active-color: #fff;
+  // Нажатый текст — из инвертированной пары btn-bg/btn-text (аудит WCAG AA):
+  // штатный белый на тёмном --island-danger даёт 3.70:1 < 4.5:1.
+  --bs-btn-active-color: var(--island-btn-text);
   --bs-btn-active-bg: var(--island-danger);
   --bs-btn-active-border-color: var(--island-danger);
   --bs-btn-disabled-color: var(--island-danger);
@@ -667,9 +669,12 @@ a {
   --sjs2-color-bg-basic-secondary: var(--island-surface);
   --sjs2-color-bg-basic-secondary-dim: color-mix(in srgb, var(--island-ink) 6%, transparent);
 
-  // Текст: чернила; secondary/tertiary/disabled происходят через rgba(from ...)
-  // на 60/40/20% и автоматически следуют tg-цвету текста.
+  // Текст: чернила; secondary/disabled происходят через rgba(from ...) на 60/20%
+  // и следуют tg-цвету текста. Tertiary (40%) закреплён за --island-soft в обеих
+  // схемах (как --bs-secondary-color приложения): в тёмной схеме 40% светлых
+  // чернил на поверхности дают ~3.5:1 < 4.5:1, soft даёт 6.09:1 (аудит WCAG AA).
   --sjs2-color-fg-basic-primary: var(--island-ink);
+  --sjs2-color-fg-basic-tertiary: var(--island-soft);
 
   // Рамки: волосяная линия (§4) — поля, невыбранные пункты, пунктирная рамка
   // файлового вопроса и рамка кнопки навигации (utility-shadow-trigger-default
