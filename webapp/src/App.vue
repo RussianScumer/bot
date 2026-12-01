@@ -3,14 +3,26 @@ import ErrorScreen from './components/ErrorScreen.vue'
 import LoginView from './views/LoginView.vue'
 import ThemeToggle from './components/ThemeToggle.vue'
 import PixelSnow from './components/PixelSnow.vue'
-import { watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useSessionStore } from './stores/session'
 import { inTelegram, suppressBackButton } from './telegram'
+import { effectiveTheme } from './theme'
 
 const session = useSessionStore()
 const router = useRouter()
 watch(() => session.fatal, (fatal) => suppressBackButton(!!fatal), { immediate: true })
+
+// Тёмная схема — конфиг владельца: бирюзовое свечение #85ced1. Светлая схема —
+// сплошные чернильные пиксели (lightMode): бирюзовое свечение на светлом фоне
+// почти не видно, а серые пиксели читаются. Цвет чернил берём из body — мост
+// Telegram может перекрасить чернила, литерал за ним не поспеет.
+const isLight = computed(() => effectiveTheme.value === 'light')
+const snowColor = ref('#85ced1')
+watch(effectiveTheme, () => {
+  snowColor.value = isLight.value ? getComputedStyle(document.body).color : '#85ced1'
+}, { immediate: true, flush: 'post' })
+const snowOpacity = computed(() => (isLight.value ? 0.4 : 1))
 
 async function logout(): Promise<void> {
   await session.logout()
@@ -23,10 +35,11 @@ async function logout(): Promise<void> {
        z-index: -1 рисует его над фоном body, но под всеми экранами;
        pointer-events: none отдаёт клики контенту, а курсор снег всё равно
        чувствует — компонент слушает pointermove на window.
-       Параметры частиц — конфиг владельца (#85ced1), один для обеих схем. -->
+       Параметры частиц — конфиг владельца; светлая схема рисует чернильные
+       пиксели (lightMode) для читаемости на светлом фоне. -->
   <div class="app-snow" aria-hidden="true">
     <PixelSnow
-      color="#85ced1"
+      :color="snowColor"
       variant="snowflake"
       :density="0.9"
       :speed="0.4"
@@ -41,9 +54,9 @@ async function logout(): Promise<void> {
       :depth="0.55"
       :brightness="1.2"
       :fade="0"
-      :opacity="1"
+      :opacity="snowOpacity"
       :intro="true"
-      :light-mode="false"
+      :light-mode="isLight"
     />
   </div>
   <!-- Переключатель темы вне v-if-цепочки: виден во всех четырёх состояниях

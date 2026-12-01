@@ -214,10 +214,11 @@ h1, h2, h3, h4,
 }
 
 // ----------------------------------------------------------------------------
-// 4.2 Кнопки (§4): финальный вид поверх tg-семантики секции 3. Hover контурных
-// кнопок — оттенок чернил ≤4%, НЕ заливка: залипший на тач-экране hover не
-// делает невыбранный переключатель похожим на выбранный (§6.2). Выбранный
-// (.active / btn-check:checked) — полная заливка btn-bg/btn-text.
+// 4.2 Кнопки (§4): финальный вид поверх tg-семантики секции 3. Контурные кнопки
+// несут фон-поверхность (--island-surface) — непрозрачные «острова» над фоновым
+// снегом. Hover — оттенок чернил ≤4% ПОВЕРХ поверхности, НЕ заливка: залипший на
+// тач-экране hover не делает невыбранный переключатель похожим на выбранный (§6.2).
+// Выбранный (.active / btn-check:checked) — полная заливка btn-bg/btn-text.
 // ----------------------------------------------------------------------------
 
 // Все focus-тени кнопок гасятся одним значением: каждый focus-путь Bootstrap
@@ -245,15 +246,17 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
-// Контурные кнопки: прозрачный фон, текст-чернила, волосяная рамка.
+// Контурные кнопки: фон-поверхность, текст-чернила, волосяная рамка.
 // Active-переменные наследуются из секции 3 (tg-кнопка); здесь только вид.
 .btn-outline-primary {
+  --bs-btn-bg: var(--island-surface);
   --bs-btn-color: var(--island-ink);
   --bs-btn-border-color: var(--island-line);
   --bs-btn-hover-color: var(--island-ink);
-  --bs-btn-hover-bg: color-mix(in srgb, var(--island-ink) 4%, transparent);
+  --bs-btn-hover-bg: color-mix(in srgb, var(--island-ink) 4%, var(--island-surface));
   --bs-btn-hover-border-color: var(--island-line);
   --bs-btn-disabled-color: var(--island-soft);
+  --bs-btn-disabled-bg: var(--island-surface);
   --bs-btn-disabled-border-color: var(--island-line);
 }
 
@@ -261,22 +264,25 @@ a:focus-visible {
 // ЗАЛИВАЕТ (mixins/_buttons.scss) — задаём полный набор переменных.
 .btn-outline-secondary,
 .btn-outline-success {
+  --bs-btn-bg: var(--island-surface);
   --bs-btn-color: var(--island-ink);
   --bs-btn-border-color: var(--island-line);
   --bs-btn-hover-color: var(--island-ink);
-  --bs-btn-hover-bg: color-mix(in srgb, var(--island-ink) 4%, transparent);
+  --bs-btn-hover-bg: color-mix(in srgb, var(--island-ink) 4%, var(--island-surface));
   --bs-btn-hover-border-color: var(--island-line);
   --bs-btn-active-color: var(--island-btn-text);
   --bs-btn-active-bg: var(--island-btn-bg);
   --bs-btn-active-border-color: var(--island-btn-bg);
   --bs-btn-disabled-color: var(--island-soft);
-  --bs-btn-disabled-bg: transparent;
+  --bs-btn-disabled-bg: var(--island-surface);
   --bs-btn-disabled-border-color: var(--island-line);
 }
 
-// Danger-контур сохраняет --island-danger из секции 3; добавляем только оттенок.
+// Danger-контур сохраняет --island-danger из секции 3; фон-поверхность + оттенок.
 .btn-outline-danger {
-  --bs-btn-hover-bg: color-mix(in srgb, var(--island-danger) 4%, transparent);
+  --bs-btn-bg: var(--island-surface);
+  --bs-btn-hover-bg: color-mix(in srgb, var(--island-danger) 4%, var(--island-surface));
+  --bs-btn-disabled-bg: var(--island-surface);
 }
 
 // §6.3: выбранный переключатель остаётся залитым, пока форма занята. Секция 3
