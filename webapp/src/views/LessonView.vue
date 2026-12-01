@@ -6,12 +6,12 @@ import FilesBlock from '../components/FilesBlock.vue'
 import BackLink from '../components/BackLink.vue'
 import { useSessionStore } from '../stores/session'
 import { dayOf, mondayOf, moment, time } from '../format'
-import { confirm, inTelegram, openLink } from '../telegram'
+import { inTelegram, openLink } from '../telegram'
 import type { Attendance, DateTimeStr, LessonCard, Message } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
-// Вне Telegram файлы загружаются прямо здесь, в Telegram — шлются боту в чат.
+// Файлы загружаются прямо здесь; в Telegram их можно также получить в чате бота.
 const telegram = inTelegram()
 const session = useSessionStore()
 
@@ -118,18 +118,8 @@ async function run(call: () => Promise<Message | void>, after?: () => void): Pro
   }
 }
 
-function startHomework(): Promise<void> {
-  return run(() => api.startHomework(id.value), () => {
-    note.value = { text: 'Пришлите задание боту в чат, затем нажмите «Готово» в чате', ok: true }
-  })
-}
-
 function showHomework(): Promise<void> {
   return run(() => api.sendHomework(id.value))
-}
-
-async function clearHomework(): Promise<void> {
-  if (await confirm('Удалить задание к этому уроку?')) await run(() => api.clearHomework(id.value), load)
 }
 
 function showWorks(): Promise<void> {
@@ -181,10 +171,9 @@ function markAttendance(mark: Attendance | null): Promise<void> {
         </div>
       </section>
       <FilesBlock
-        v-if="!telegram || session.isParent"
         :lesson-id="lesson.id"
         source="materials"
-        :mode="session.isParent || lesson.locked !== null ? 'view' : 'edit'"
+        :mode="session.isTutor && lesson.locked === null ? 'edit' : 'view'"
         title="Материалы"
         @changed="load"
       />
@@ -192,17 +181,14 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       <template v-if="lesson.status !== 'cancelled'">
         <template v-if="telegram && !session.isParent">
           <section class="d-flex flex-wrap gap-2 mt-3">
-            <button class="btn btn-outline-secondary" :disabled="pending" @click="startHomework">Добавить ДЗ</button>
             <button v-if="lesson.homework > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showHomework">Показать ДЗ</button>
-            <button v-if="lesson.homework > 0" class="btn btn-outline-danger" :disabled="pending" @click="clearHomework">Очистить</button>
             <button v-if="lesson.works > 0" class="btn btn-outline-secondary" :disabled="pending" @click="showWorks">📥 Работы: {{ lesson.works }}</button>
           </section>
         </template>
         <FilesBlock
-          v-if="!telegram || session.isParent"
           :lesson-id="lesson.id"
           source="homework"
-          :mode="session.isParent ? 'view' : 'edit'"
+          :mode="session.isTutor ? 'edit' : 'view'"
           title="Задание"
           @changed="load"
         />
@@ -215,7 +201,6 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       </template>
       <!-- Работы сохраняются и у отменённого урока -->
       <FilesBlock
-        v-if="!telegram || session.isParent"
         :lesson-id="lesson.id"
         source="works"
         mode="view"
