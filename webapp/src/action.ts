@@ -31,8 +31,10 @@ export function useAction() {
 }
 
 // Целое из поля ввода; null — пусто или не целое.
-export function whole(text: string): number | null {
-  if (text.trim() === '') return null
-  const n = Number(text)
+// v-model на <input type="number"> приводит ввод к number (пустое поле остаётся '').
+export function whole(value: string | number): number | null {
+  if (typeof value === 'number') return Number.isInteger(value) ? value : null
+  if (value.trim() === '') return null
+  const n = Number(value)
   return Number.isInteger(n) ? n : null
 }

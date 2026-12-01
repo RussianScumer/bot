@@ -89,7 +89,7 @@ async function savePrice(s: Student): Promise<void> {
     haptic('error')
     return
   }
-  const text = priceText.value[s.id] ?? ''
+  const text = String(priceText.value[s.id] ?? '')
   const value = whole(text)
   if (text.trim() !== '' && (value === null || value < 0)) {
     priceText.value[s.id] = s.price === null ? '' : String(s.price)
