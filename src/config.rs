@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{TimeDelta, prelude::*};
+use chrono::prelude::*;
 use chrono_tz::Tz;
 use std::{env, net::SocketAddr, path::PathBuf, str::FromStr};
 use url::Url;
@@ -133,12 +133,6 @@ impl Config {
     /// Время из базы (UTC) по местному времени репетитора.
     pub fn local(&self, at: DateTime<Utc>) -> NaiveDateTime {
         at.with_timezone(&self.timezone).naive_local()
-    }
-
-    /// Длительность урока.
-    pub fn lesson(&self) -> TimeDelta {
-        // Влезает: минуты из .env, а TimeDelta держит тысячи лет.
-        TimeDelta::minutes(self.lesson_minutes as i64)
     }
 }
 
