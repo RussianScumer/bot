@@ -208,7 +208,7 @@ const telegram = inTelegram()
             :aria-pressed="isWho(p)"
             @click="pickWho(p)"
           >
-            <i v-if="p.who.kind === 'group'" class="bi bi-person-wheelchair" aria-hidden="true"></i> {{ p.label }}
+            <i v-if="p.who.kind === 'group'" class="bi bi-people" aria-hidden="true"></i> {{ p.label }}
           </button>
         </div>
       </template>

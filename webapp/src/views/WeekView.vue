@@ -82,7 +82,7 @@ function go(monday?: DateStr): void {
       </nav>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-person-wheelchair"></i>Ученики</RouterLink>
-        <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary"><i class="bi bi-person-wheelchair" aria-hidden="true"></i>Группы</RouterLink>
+        <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i>Группы</RouterLink>
         <RouterLink :to="{ name: 'parents' }" class="btn btn-outline-secondary"><i class="bi bi-person-heart"></i>Родители</RouterLink>
         <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</RouterLink>
         <RouterLink :to="{ name: 'homework' }" class="btn btn-outline-secondary"><i class="bi bi-pencil-square" aria-hidden="true"></i> ДЗ</RouterLink>

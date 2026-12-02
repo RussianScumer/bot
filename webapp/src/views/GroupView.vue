@@ -119,7 +119,7 @@ async function saveMinutes(): Promise<void> {
       <button type="button" class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
     <template v-if="group">
-      <h1 class="h4 mb-3"><i class="bi bi-person-wheelchair" aria-hidden="true"></i> {{ group.name }}: состав группы</h1>
+      <h1 class="h4 mb-3"><i class="bi bi-people" aria-hidden="true"></i> {{ group.name }}: состав группы</h1>
       <input class="form-control form-control-sm mb-3" style="max-width: 11rem" v-model="minutesText" type="number" min="1" step="1" inputmode="numeric" placeholder="Длительность, мин" aria-label="Длительность занятия группы, мин" :disabled="pending !== null" @change="saveMinutes">
       <template v-if="students.length === 0">
         <p class="text-body-secondary">Учеников пока нет</p>
