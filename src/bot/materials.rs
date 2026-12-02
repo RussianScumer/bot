@@ -157,7 +157,7 @@ fn hint(role: &Role) -> &'static str {
     }
 }
 
-/// Сохраняет сообщение репетитора из черновика: материал, ссылку или задание ДЗ.
+/// Сохраняет сообщение репетитора из черновика: материал, ссылку, задание ДЗ или длительность урока.
 /// `None` — черновика нет, отвечать не нужно.
 async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen>> {
     let Some((lesson_id, kind)) = db.draft(config.id, now_utc(config)).await? else {
@@ -167,6 +167,11 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
         DraftKind::Link => return stream::save(config, db, lesson_id, msg).await.map(Some),
         DraftKind::Homework => {
             return super::homework::attach(config, db, lesson_id, msg).await;
+        }
+        DraftKind::Duration => {
+            return super::duration::save_minutes(config, db, lesson_id, msg)
+                .await
+                .map(Some);
         }
         // Черновик сдачи бывает только у ученика, не у репетитора.
         DraftKind::Submission => return Ok(None),

@@ -4,6 +4,7 @@
 //! поэтому кнопки старого сообщения работают и после перезапуска.
 
 use super::commands::PARENT_HINT;
+use super::duration;
 use super::groups;
 use super::homework;
 use super::keyboards::{button, menu, none};
@@ -259,6 +260,12 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
             start,
             skip_taken,
         } => reschedule::save(bot, config, db, lesson_id, whole_series, start, skip_taken).await,
+        Action::LessonDuration { lesson_id } => duration::input_screen(config, db, lesson_id).await,
+        Action::SaveDuration {
+            lesson_id,
+            minutes,
+            whole_series,
+        } => duration::save(bot, config, db, lesson_id, minutes, whole_series).await,
         Action::SwapConfirm { lesson_id, start } => {
             reschedule::swap_confirm_screen(config, db, lesson_id, start, None).await
         }
@@ -576,7 +583,7 @@ fn refused(who: Who, start: NaiveDateTime, refusal: Refusal) -> Screen {
 mod tests {
     use super::*;
     use crate::db::Booking;
-    use crate::models::{Attendance, Student, User};
+    use crate::models::{Attendance, DraftKind, Student, User};
     use crate::schedule::Interval;
     use crate::service::now_utc;
     use crate::web::testing;
@@ -885,6 +892,51 @@ mod tests {
         let buttons = edited_buttons(&edit.1);
         assert!(buttons.contains(&("✅ Был".to_string(), format!("at:{id}:attended"))));
         assert!(buttons.contains(&("❌ Пропустил".to_string(), format!("at:{id}:absent"))));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tutor_press_opens_duration_input() {
+        let (db, path) = open("duration-press").await;
+        let config = Arc::new(testing::config());
+        let ivan = student(&db, 2, "Иван").await;
+        let start = now_utc(&config) + TimeDelta::days(1);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        on_callback(
+            bot,
+            query(config.id, &format!("du:{id}"), true),
+            config.clone(),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((id, DraftKind::Duration))
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log[0].0, "answer");
+        let edit = log.iter().find(|(m, _)| m == "edit").unwrap();
+        assert!(
+            edit.1["text"]
+                .as_str()
+                .unwrap()
+                .contains("Пришлите длительность в минутах, например 90")
+        );
+        assert!(edited_buttons(&edit.1).contains(&("Готово".to_string(), format!("mf:{id}"))));
         let _ = std::fs::remove_file(&path);
     }
 }

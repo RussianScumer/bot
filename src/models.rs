@@ -211,7 +211,7 @@ impl From<&Work> for Material {
     }
 }
 
-/// Чем станет следующее сообщение: материал, ссылка, задание ДЗ или работа ученика.
+/// Чем станет следующее сообщение: материал, ссылка, задание ДЗ, работа ученика или длительность урока.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]
 pub enum DraftKind {
@@ -219,6 +219,7 @@ pub enum DraftKind {
     Link,
     Homework,
     Submission,
+    Duration,
 }
 
 /// Тест из библиотеки репетитора: SurveyJS JSON и правильные ответы отдельно.

@@ -3804,6 +3804,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_keeps_drafts_and_adds_duration_kind() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-duration-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема прямо до вида duration: все четыре прежних вида черновиков уже есть.
+        sqlx::migrate!("./migrations")
+            .run_to(20261202000001, &pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Иван')",
+            "INSERT INTO students (id, user_id, name) VALUES (3, 1, 'Иван')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status)
+             VALUES (7, 3, ?, ?, 'active')",
+        )
+        .bind(at(10, 11).start)
+        .bind(at(10, 11).end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (user_id, kind) in [
+            (1, "materials"),
+            (2, "link"),
+            (3, "homework"),
+            (4, "submission"),
+        ] {
+            sqlx::query(
+                "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+                 VALUES (?, 7, ?, ?)",
+            )
+            .bind(user_id)
+            .bind(kind)
+            .bind(at(20, 21).end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        // Черновики всех прежних видов пережили пересборку таблицы.
+        for (user_id, kind) in [
+            (1, DraftKind::Materials),
+            (2, DraftKind::Link),
+            (3, DraftKind::Homework),
+            (4, DraftKind::Submission),
+        ] {
+            assert_eq!(
+                db.draft(user_id, at(10, 11).start).await.unwrap(),
+                Some((7, kind))
+            );
+        }
+        // Новый вид проходит расширенный CHECK, неизвестный — нет.
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (5, 7, 'duration', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            db.draft(5, at(10, 11).start).await.unwrap(),
+            Some((7, DraftKind::Duration))
+        );
+        let bogus = sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (6, 7, 'bogus', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await;
+        assert!(bogus.is_err());
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        // Сирота с несуществующим уроком запрещена внешним ключом.
+        let orphan = sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (7, 999, 'duration', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await;
+        assert!(orphan.is_err());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn migration_parent_accounts_on_existing_db() {
         use chrono::{TimeDelta, TimeZone};
 
@@ -4924,6 +5031,18 @@ mod tests {
         assert_eq!(
             db.draft(1, now).await.unwrap(),
             Some((first, DraftKind::Link))
+        );
+        // Черновик длительности заменяет прежний и истекает так же.
+        db.start_draft(1, second, DraftKind::Duration, now + TimeDelta::minutes(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.draft(1, now).await.unwrap(),
+            Some((second, DraftKind::Duration))
+        );
+        assert_eq!(
+            db.draft(1, now + TimeDelta::minutes(30)).await.unwrap(),
+            None
         );
         db.end_draft(1).await.unwrap();
         assert_eq!(db.draft(1, now).await.unwrap(), None);

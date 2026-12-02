@@ -83,6 +83,14 @@ pub enum Action {
         start: NaiveDateTime,
         skip_taken: bool,
     },
+    /// Длительность: экран ввода минут сообщением.
+    LessonDuration { lesson_id: i64 },
+    /// Сохранить длительность; `whole_series` — вместе со всеми следующими уроками серии.
+    SaveDuration {
+        lesson_id: i64,
+        minutes: u64,
+        whole_series: bool,
+    },
     /// Обмен: выбрано время чужого урока, экран подтверждения обмена.
     SwapConfirm {
         lesson_id: i64,
@@ -278,6 +286,12 @@ impl fmt::Display for Action {
                 start.format(DATE_TIME),
                 u8::from(skip_taken)
             ),
+            Action::LessonDuration { lesson_id } => write!(f, "du:{lesson_id}"),
+            Action::SaveDuration {
+                lesson_id,
+                minutes,
+                whole_series,
+            } => write!(f, "ds:{lesson_id}:{minutes}:{}", u8::from(whole_series)),
             Action::SwapConfirm { lesson_id, start } => {
                 write!(f, "sc:{lesson_id}:{}", start.format(DATE_TIME))
             }
@@ -399,6 +413,14 @@ impl FromStr for Action {
                 start: moment(start)?,
                 skip_taken: flag(skip)?,
             },
+            ["du", id] => Action::LessonDuration {
+                lesson_id: number(id)?,
+            },
+            ["ds", id, minutes, whole] => Action::SaveDuration {
+                lesson_id: number(id)?,
+                minutes: number(minutes)?,
+                whole_series: flag(whole)?,
+            },
             ["sc", id, start] => Action::SwapConfirm {
                 lesson_id: number(id)?,
                 start: moment(start)?,
@@ -502,10 +524,10 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 40] = [
+const PREFIXES: [&str; 42] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "sc", "sw",
     "un", "wk", "nc", "am", "mf", "mz", "mw", "hw", "hf", "hz", "ho", "hb", "hd", "hr", "sl", "sx",
-    "gm", "tg", "x", "at", "hu", "ud", "ut", "ux",
+    "gm", "tg", "x", "at", "hu", "ud", "ut", "ux", "du", "ds",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -654,6 +676,25 @@ mod tests {
                 whole_series: false,
                 start: dt("2026-12-31 23:59"),
                 skip_taken: true,
+            },
+            Action::LessonDuration { lesson_id: 7 },
+            Action::SaveDuration {
+                lesson_id: 7,
+                minutes: 90,
+                whole_series: false,
+            },
+            Action::SaveDuration {
+                lesson_id: 7,
+                minutes: 90,
+                whole_series: true,
+            },
+            Action::LessonDuration {
+                lesson_id: i64::MIN,
+            },
+            Action::SaveDuration {
+                lesson_id: i64::MIN,
+                minutes: u64::MAX,
+                whole_series: true,
             },
             Action::Week {
                 monday: date("2026-11-02"),
@@ -874,6 +915,24 @@ mod tests {
                 start: dt("2026-12-10 18:00")
             })
         );
+        assert_eq!(Action::LessonDuration { lesson_id: 7 }.to_string(), "du:7");
+        assert_eq!(
+            Action::SaveDuration {
+                lesson_id: 7,
+                minutes: 90,
+                whole_series: true
+            }
+            .to_string(),
+            "ds:7:90:1"
+        );
+        assert_eq!(
+            "ds:7:90:0".parse::<Action>(),
+            Ok(Action::SaveDuration {
+                lesson_id: 7,
+                minutes: 90,
+                whole_series: false
+            })
+        );
     }
 
     #[test]
@@ -943,6 +1002,27 @@ mod tests {
         }
         for data in ["gm:g3", "tg:3:x"] {
             assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
+        }
+    }
+
+    #[test]
+    fn duration_actions_are_checked() {
+        for data in ["du", "du:7:1", "ds", "ds:7", "ds:7:90", "ds:7:90:1:0"] {
+            assert_eq!(rejected(data), ParseActionError::WrongFieldCount, "{data}");
+        }
+        for data in [
+            "du:x",
+            "ds:x:90:1",
+            "ds:7:-1:1",
+            "ds:7:+90:1",
+            "ds:7: 90:1",
+            "ds:7:90x:1",
+            "ds:7:18446744073709551616:1",
+        ] {
+            assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
+        }
+        for data in ["ds:7:90:2", "ds:7:90:true", "ds:7:90:"] {
+            assert_eq!(rejected(data), ParseActionError::BadFlag, "{data}");
         }
     }
 

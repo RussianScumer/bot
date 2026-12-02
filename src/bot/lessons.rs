@@ -230,6 +230,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
             }
             rows.push(vec![button("Перенести", Action::MoveLesson { lesson_id })]);
             rows.push(vec![button(
+                "Длительность",
+                Action::LessonDuration { lesson_id },
+            )]);
+            rows.push(vec![button(
                 "Отменить урок",
                 Action::AskCancel {
                     lesson_id,
@@ -1069,6 +1073,49 @@ mod tests {
         let screen = lesson_screen(&config, &db, id).await.unwrap();
         assert_eq!(screen.text.lines().nth(3).unwrap(), "Оплачено занятие");
         assert_eq!(screen.text.lines().nth(4).unwrap(), "Участники: Иван");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_card_offers_duration_only_unlocked() {
+        let (db, path) = open("card-duration").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Кнопка стоит сразу после «Перенести».
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        let buttons = rows(screen.keyboard.inline_keyboard);
+        let move_row = buttons
+            .iter()
+            .position(|row| row == &vec![("Перенести".to_string(), format!("mo:{id}"))])
+            .unwrap();
+        assert_eq!(
+            buttons[move_row + 1],
+            vec![("Длительность".to_string(), format!("du:{id}"))]
+        );
+
+        // У прошедшего и отменённого урока кнопки нет.
+        let past = past_lesson(&db, &ivan).await;
+        let screen = lesson_screen(&config, &db, past).await.unwrap();
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(_, data)| data.starts_with("du:"))
+        );
+        service::lessons::cancel(&bot(), &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(_, data)| data.starts_with("du:"))
+        );
         let _ = std::fs::remove_file(&path);
     }
 }
