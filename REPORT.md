@@ -40,7 +40,7 @@ plus the Vue webapp in `webapp/` (`pnpm build` = vue-tsc + vite).
 | `TIMEZONE` | no | `Europe/Moscow` | tutor's timezone |
 | `WORK_START` / `WORK_END` | no | `09:00` / `21:00` | working day |
 | `STEP_MINUTES` | no | `60` | slot step |
-| `LESSON_MINUTES` | no | `60` | lesson length |
+| `LESSON_MINUTES` | no | `60` | default lesson length; used when the student or group has no duration of its own; a per-lesson duration edit overrides it |
 | `REMINDER_MINUTES` | no | `1440,30,5` | lesson reminder offsets |
 | `PAYMENT_REMINDER_DAYS` | no | `3,1` | payment reminder offsets in days |
 | `DIGEST_TIME` | no | — | daily digest time `HH:MM`; unset disables it |

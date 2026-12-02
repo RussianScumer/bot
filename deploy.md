@@ -30,6 +30,10 @@ Settings come from environment variables (see `src/config.rs`):
 | `WEBAPP_DIR` | no | `/app/webapp` |
 | `UPLOADS_DIR` | no | `uploads` (the image sets `/data/uploads`) |
 
+`LESSON_MINUTES` is the default lesson length: it applies when the student or group has
+no lesson duration of its own (set in the web app); a per-lesson duration edit overrides
+it for the edited lessons.
+
 ## Web app
 
 The image builds the Vue app in `webapp/` in a Node stage (`pnpm build`) and puts the result in
