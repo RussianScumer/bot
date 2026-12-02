@@ -404,7 +404,7 @@ mod tests {
         let ivan = student(&state.db, 42, "Иван").await;
         let p = state
             .db
-            .add_payment(ivan.id, None, 4, 6000, due(), now_utc(config))
+            .add_payment(ivan.id, None, None, 4, 6000, due(), now_utc(config))
             .await
             .unwrap();
         let uri = format!("/api/payments/{}", p.id);

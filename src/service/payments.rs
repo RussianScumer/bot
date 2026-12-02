@@ -98,7 +98,7 @@ pub async fn create(
         }
     }
     let payment = db
-        .add_payment(student.id, series_id, lessons, amount, due, now_utc(config))
+        .add_payment(student.id, series_id, None, lessons, amount, due, now_utc(config))
         .await?;
     Ok(Ok(payment))
 }
@@ -320,7 +320,7 @@ mod tests {
 
     /// Счёт ученика; `paid` сразу отмечает оплату, как это делает репетитор.
     async fn invoice(db: &Db, student_id: i64, paid: bool) -> Payment {
-        let p = db.add_payment(student_id, None, 4, 6000, due(), Utc::now()).await.unwrap();
+        let p = db.add_payment(student_id, None, None, 4, 6000, due(), Utc::now()).await.unwrap();
         if paid {
             db.update_payment(p.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
                 .await
@@ -500,17 +500,17 @@ mod tests {
         let inside = Utc.with_ymd_and_hms(2026, 11, 15, 10, 0, 0).unwrap();
         let after = Utc.with_ymd_and_hms(2026, 11, 30, 21, 0, 0).unwrap();   // 01.12 00:00 МСК — декабрь
 
-        let p1 = db.add_payment(ivan.id, None, 1, 1000, d, start).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 1, 1000, d, start).await.unwrap();
         db.update_payment(p1.id, &PaymentPatch { paid: Some(true), ..Default::default() }, before)
             .await.unwrap();
-        let p2 = db.add_payment(ivan.id, None, 1, 2000, d, start).await.unwrap();
+        let p2 = db.add_payment(ivan.id, None, None, 1, 2000, d, start).await.unwrap();
         db.update_payment(p2.id, &PaymentPatch { paid: Some(true), ..Default::default() }, inside)
             .await.unwrap();
-        let p3 = db.add_payment(ivan.id, None, 1, 3000, d, start).await.unwrap();
+        let p3 = db.add_payment(ivan.id, None, None, 1, 3000, d, start).await.unwrap();
         db.update_payment(p3.id, &PaymentPatch { paid: Some(true), ..Default::default() }, after)
             .await.unwrap();
         // Неоплаченный счёт неактивного ученика тоже в долге.
-        db.add_payment(maria.id, None, 1, 500, d, start).await.unwrap();
+        db.add_payment(maria.id, None, None, 1, 500, d, start).await.unwrap();
         db.deactivate_student(maria.user_id).await.unwrap();
 
         let nov_stats = stats(&config, &db, 2026, 11).await.unwrap().unwrap();
@@ -575,6 +575,7 @@ mod tests {
             id,
             student_id: 1,
             series_id: None,
+            lesson_id: None,
             lessons: 1,
             amount: 100,
             due: due(),

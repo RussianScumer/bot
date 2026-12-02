@@ -504,7 +504,7 @@ mod tests {
         let student = db.student_by_id(student.id).await.unwrap().unwrap();
         let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let payment = db
-            .add_payment(student.id, None, 4, 6000, due, chrono::Utc::now())
+            .add_payment(student.id, None, None, 4, 6000, due, chrono::Utc::now())
             .await
             .unwrap();
         let value = serde_json::to_value(StudentDto::load(db, &student).await.unwrap()).unwrap();

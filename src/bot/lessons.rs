@@ -608,6 +608,7 @@ mod tests {
             .add_payment(
                 student_id,
                 None,
+                None,
                 4,
                 6000,
                 day("2026-12-15"),

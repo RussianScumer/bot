@@ -721,7 +721,7 @@ mod tests {
         let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let inv = state
             .db
-            .add_payment(ivan.id, None, 4, 6000, due, now)
+            .add_payment(ivan.id, None, None, 4, 6000, due, now)
             .await
             .unwrap();
         state
@@ -2190,12 +2190,12 @@ mod tests {
         let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let inv_ivan = state
             .db
-            .add_payment(ivan.id, None, 4, 6000, due, now_utc(config))
+            .add_payment(ivan.id, None, None, 4, 6000, due, now_utc(config))
             .await
             .unwrap();
         let inv_maria = state
             .db
-            .add_payment(maria.id, None, 4, 6000, due, now_utc(config))
+            .add_payment(maria.id, None, None, 4, 6000, due, now_utc(config))
             .await
             .unwrap();
         state
@@ -2288,7 +2288,7 @@ mod tests {
 
         let p1 = state
             .db
-            .add_payment(ivan.id, None, 4, 6000, due, now_utc(config))
+            .add_payment(ivan.id, None, None, 4, 6000, due, now_utc(config))
             .await
             .unwrap();
         let (_, body) = get(own).await;
@@ -2314,7 +2314,7 @@ mod tests {
         // Новый неоплаченный счёт важнее старого оплаченного.
         state
             .db
-            .add_payment(ivan.id, None, 1, 1500, due, now_utc(config))
+            .add_payment(ivan.id, None, None, 1, 1500, due, now_utc(config))
             .await
             .unwrap();
         let (_, body) = get(own).await;
@@ -2356,7 +2356,7 @@ mod tests {
         // Смесь: у Ивана оплаченный счёт, у Марии счёта нет.
         let p_ivan = state
             .db
-            .add_payment(ivan.id, None, 4, 6000, due, now_utc(config))
+            .add_payment(ivan.id, None, None, 4, 6000, due, now_utc(config))
             .await
             .unwrap();
         state
@@ -2377,7 +2377,7 @@ mod tests {
         // Все активные участники оплатили.
         let p_maria = state
             .db
-            .add_payment(maria.id, None, 4, 6000, due, now_utc(config))
+            .add_payment(maria.id, None, None, 4, 6000, due, now_utc(config))
             .await
             .unwrap();
         state
@@ -2398,7 +2398,7 @@ mod tests {
         // Новый неоплаченный счёт Марии снова делает группу неоплаченной.
         state
             .db
-            .add_payment(maria.id, None, 1, 1500, due, now_utc(config))
+            .add_payment(maria.id, None, None, 1, 1500, due, now_utc(config))
             .await
             .unwrap();
         let (_, body) = get(g).await;

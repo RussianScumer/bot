@@ -3,9 +3,10 @@ use crate::models::{
     AssignmentInfo, Attendance, Consumption, ConsumptionCandidate, ConsumptionHistory,
     ConsumptionReason, DraftKind, Group, HomeworkLesson, HomeworkOverdue, HomeworkReminder,
     HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails, LessonWarning, Material,
-    MaterialKind, Parent, Payment, PaymentMode, PaymentReminder, PaymentSettings, PaymentStats,
-    PendingConsumption, ReminderRecipient, SeriesOption, Student, StudentComment, Test,
-    TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who, Work,
+    MaterialKind, Parent, Payment, PaymentMode, PaymentReceipt, PaymentReminder, PaymentSettings,
+    PaymentStats, PendingConsumption, ReceiptRole, ReminderRecipient, SeriesOption, Student,
+    StudentComment, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User,
+    WebLogin, Who, Work,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
@@ -2411,23 +2412,26 @@ impl Db {
     /// Новый счёт за пакет занятий. `now` — момент создания (UTC); доли секунды
     /// отбрасываются, как у всех времён в базе. Проверки сумм и серии — на сервисе;
     /// здесь отрицательная сумма, нулевое число занятий или несуществующий ученик
-    /// дают ошибку базы (CHECK и внешний ключ).
+    /// дают ошибку базы (CHECK и внешний ключ). `lesson_id` — счёт за один урок
+    /// (per_lesson); проверки на сервисе.
     pub async fn add_payment(
         &self,
         student_id: i64,
         series_id: Option<i64>,
+        lesson_id: Option<i64>,
         lessons: i64,
         amount: i64,
         due: NaiveDate,
         now: DateTime<Utc>,
     ) -> Result<Payment> {
         let payment = sqlx::query_as::<_, Payment>(
-            "INSERT INTO payments (student_id, series_id, lessons, amount, due, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             RETURNING id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at",
+            "INSERT INTO payments (student_id, series_id, lesson_id, lessons, amount, due, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             RETURNING id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at",
         )
         .bind(student_id)
         .bind(series_id)
+        .bind(lesson_id)
         .bind(lessons)
         .bind(amount)
         .bind(due)
@@ -2440,7 +2444,7 @@ impl Db {
     /// Счета ученика, новые сверху (id по убыванию).
     pub async fn payments_for_student(&self, student_id: i64) -> Result<Vec<Payment>> {
         let payments = sqlx::query_as::<_, Payment>(
-            "SELECT id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at
+            "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
              FROM payments WHERE student_id = ? ORDER BY id DESC",
         )
         .bind(student_id)
@@ -2452,7 +2456,7 @@ impl Db {
     /// Счёт по id; `None`, если его нет.
     pub async fn payment_by_id(&self, id: i64) -> Result<Option<Payment>> {
         let payment = sqlx::query_as::<_, Payment>(
-            "SELECT id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at
+            "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
              FROM payments WHERE id = ?",
         )
         .bind(id)
@@ -2484,7 +2488,7 @@ impl Db {
                 due = COALESCE(?, due),
                 lessons = COALESCE(?, lessons)
              WHERE id = ?
-             RETURNING id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at",
+             RETURNING id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at",
         )
         .bind(patch.paid)
         .bind(now.trunc_subsecs(0))
@@ -2499,10 +2503,19 @@ impl Db {
         Ok(payment)
     }
 
-    /// Удаляет счёт вместе с отметками напоминаний. `false`, если счёта нет.
+    /// Удаляет счёт вместе с отметками напоминаний, чеками и строками журнала.
+    /// Файлы чеков на диске не трогает (это сервис). `false`, если счёта нет.
     pub async fn delete_payment(&self, id: i64) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM payment_reminders_sent WHERE payment_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM payment_receipts WHERE payment_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM payment_consumptions WHERE payment_id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -2518,7 +2531,7 @@ impl Db {
     /// последний вообще. `None`, если счетов нет.
     pub async fn current_payment(&self, student_id: i64) -> Result<Option<Payment>> {
         let payment = sqlx::query_as::<_, Payment>(
-            "SELECT id, student_id, series_id, lessons, amount, due, paid, paid_at, created_at
+            "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
              FROM payments WHERE student_id = ? ORDER BY paid, id DESC LIMIT 1",
         )
         .bind(student_id)
@@ -2545,8 +2558,8 @@ impl Db {
     /// `None`, если таких счетов нет.
     pub async fn fifo_payment(&self, student_id: i64) -> Result<Option<Payment>> {
         let payment = sqlx::query_as::<_, Payment>(
-            "SELECT p.id, p.student_id, p.series_id, p.lessons, p.amount, p.due, p.paid, p.paid_at,
-                    p.created_at
+            "SELECT p.id, p.student_id, p.series_id, p.lesson_id, p.lessons, p.amount, p.due, p.paid,
+                    p.paid_at, p.created_at
              FROM payments p
              WHERE p.student_id = ? AND p.paid = 1
                AND p.lessons + COALESCE((SELECT SUM(c.delta) FROM payment_consumptions c
@@ -2554,6 +2567,20 @@ impl Db {
              ORDER BY p.paid_at, p.id LIMIT 1",
         )
         .bind(student_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(payment)
+    }
+
+    /// Счёт за конкретный урок (per_lesson): последний созданный, оплаченный или нет.
+    /// None — такого счёта нет. Статус урока и получателей проверяет сервис.
+    pub async fn payment_for_lesson(&self, student_id: i64, lesson_id: i64) -> Result<Option<Payment>> {
+        let payment = sqlx::query_as::<_, Payment>(
+            "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
+             FROM payments WHERE student_id = ? AND lesson_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(student_id)
+        .bind(lesson_id)
         .fetch_optional(&self.pool)
         .await?;
         Ok(payment)
@@ -2936,6 +2963,72 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    /// Чек к счёту: файл на диске. Mime, права и принадлежность счёта проверяет сервис.
+    pub async fn add_receipt(
+        &self,
+        payment_id: i64,
+        path: &str,
+        filename: &str,
+        mime: &str,
+        size: i64,
+        uploader_role: ReceiptRole,
+        uploader_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<PaymentReceipt> {
+        let receipt = sqlx::query_as::<_, PaymentReceipt>(
+            "INSERT INTO payment_receipts
+                (payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             RETURNING id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at",
+        )
+        .bind(payment_id)
+        .bind(path)
+        .bind(filename)
+        .bind(mime)
+        .bind(size)
+        .bind(uploader_role)
+        .bind(uploader_id)
+        .bind(now.trunc_subsecs(0))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(receipt)
+    }
+
+    /// Чеки счёта, новые сверху (id DESC).
+    pub async fn receipts_for_payment(&self, payment_id: i64) -> Result<Vec<PaymentReceipt>> {
+        let receipts = sqlx::query_as::<_, PaymentReceipt>(
+            "SELECT id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at
+             FROM payment_receipts WHERE payment_id = ? ORDER BY id DESC",
+        )
+        .bind(payment_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(receipts)
+    }
+
+    /// Чек по id; None — нет.
+    pub async fn receipt_by_id(&self, id: i64) -> Result<Option<PaymentReceipt>> {
+        let receipt = sqlx::query_as::<_, PaymentReceipt>(
+            "SELECT id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at
+             FROM payment_receipts WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(receipt)
+    }
+
+    /// Число чеков счёта; 0, если чеков нет.
+    pub async fn receipt_count(&self, payment_id: i64) -> Result<i64> {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM payment_receipts WHERE payment_id = ?",
+        )
+        .bind(payment_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 }
 
@@ -3360,7 +3453,7 @@ mod tests {
         let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
 
         // Создание без серии и с серией: поля как переданы, paid=0, paid_at пуст.
-        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
         assert_eq!(p1.student_id, ivan.id);
         assert_eq!(p1.series_id, None);
         assert_eq!(p1.lessons, 4);
@@ -3369,7 +3462,7 @@ mod tests {
         assert!(!p1.paid);
         assert_eq!(p1.paid_at, None);
         assert_eq!(p1.created_at, now);
-        let p2 = db.add_payment(ivan.id, Some(777), 2, 3000, due, now).await.unwrap();
+        let p2 = db.add_payment(ivan.id, Some(777), None, 2, 3000, due, now).await.unwrap();
         assert_eq!(p2.series_id, Some(777));
         assert!(p2.id > p1.id);
 
@@ -3387,9 +3480,9 @@ mod tests {
         assert!(db.payments_for_student(999).await.unwrap().is_empty());
 
         // CHECK и внешний ключ: lessons > 0, amount >= 0, ученик существует.
-        assert!(db.add_payment(ivan.id, None, 0, 100, due, now).await.is_err());
-        assert!(db.add_payment(ivan.id, None, 1, -1, due, now).await.is_err());
-        assert!(db.add_payment(999, None, 1, 100, due, now).await.is_err());
+        assert!(db.add_payment(ivan.id, None, None, 0, 100, due, now).await.is_err());
+        assert!(db.add_payment(ivan.id, None, None, 1, -1, due, now).await.is_err());
+        assert!(db.add_payment(999, None, None, 1, 100, due, now).await.is_err());
 
         // Правка полей без paid: paid_at не трогается, created_at не меняется.
         let later = now + TimeDelta::hours(1);
@@ -3500,8 +3593,8 @@ mod tests {
         );
         assert!(db.current_payment(ivan.id).await.unwrap().is_none());
 
-        let p1 = db.add_payment(ivan.id, None, 1, 1000, due, nov_from).await.unwrap();
-        let p2 = db.add_payment(ivan.id, None, 2, 2000, due, nov_from).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 1, 1000, due, nov_from).await.unwrap();
+        let p2 = db.add_payment(ivan.id, None, None, 2, 2000, due, nov_from).await.unwrap();
         // Текущий — последний неоплаченный.
         assert_eq!(db.current_payment(ivan.id).await.unwrap().unwrap().id, p2.id);
         let paid_at = Utc.with_ymd_and_hms(2026, 11, 15, 10, 0, 0).unwrap();
@@ -3520,18 +3613,18 @@ mod tests {
             db.payment_stats(nov_from, dec_from).await.unwrap(),
             PaymentStats { paid_count: 2, paid_amount: 3000, unpaid_count: 0, unpaid_amount: 0 }
         );
-        db.add_payment(ivan.id, None, 1, 500, due, nov_from).await.unwrap();
+        db.add_payment(ivan.id, None, None, 1, 500, due, nov_from).await.unwrap();
         let stats = db.payment_stats(nov_from, dec_from).await.unwrap();
         assert_eq!(stats.paid_count, 2);
         assert_eq!(stats.unpaid_count, 1);
         assert_eq!(stats.unpaid_amount, 500);
 
         // Границы месяца: полночь начала входит, полночь конца — нет.
-        let m1 = db.add_payment(maria.id, None, 1, 700, due, nov_from).await.unwrap();
+        let m1 = db.add_payment(maria.id, None, None, 1, 700, due, nov_from).await.unwrap();
         db.update_payment(m1.id, &PaymentPatch { paid: Some(true), ..Default::default() }, nov_from)
             .await
             .unwrap();
-        let m2 = db.add_payment(maria.id, None, 1, 800, due, nov_from).await.unwrap();
+        let m2 = db.add_payment(maria.id, None, None, 1, 800, due, nov_from).await.unwrap();
         db.update_payment(m2.id, &PaymentPatch { paid: Some(true), ..Default::default() }, dec_from)
             .await
             .unwrap();
@@ -3545,7 +3638,7 @@ mod tests {
 
         // Мягкое удаление ученика: долг и оплаты остаются в статистике.
         db.deactivate_student(maria.user_id).await.unwrap();
-        db.add_payment(maria.id, None, 1, 900, due, nov_from).await.unwrap();
+        db.add_payment(maria.id, None, None, 1, 900, due, nov_from).await.unwrap();
         let stats = db.payment_stats(nov_from, dec_from).await.unwrap();
         assert_eq!(stats.paid_count, 3);
         assert_eq!(stats.unpaid_count, 2);
@@ -3639,6 +3732,7 @@ mod tests {
             .add_payment(
                 ivan.id,
                 None,
+                None,
                 1,
                 1000,
                 NaiveDate::from_ymd_opt(2026, 11, 5).unwrap(),
@@ -3650,6 +3744,7 @@ mod tests {
             .add_payment(
                 ivan.id,
                 None,
+                None,
                 2,
                 2000,
                 NaiveDate::from_ymd_opt(2026, 11, 12).unwrap(),
@@ -3660,6 +3755,7 @@ mod tests {
         // Далёкий счёт (15.11) в окно 3 дня не попадает.
         db.add_payment(
             ivan.id,
+            None,
             None,
             3,
             3000,
@@ -3696,8 +3792,8 @@ mod tests {
         assert_eq!(ids, [overdue.id]);
 
         // Неактивный ученик выпадает; веб-ученик (user_id < 0) остаётся в выборке.
-        let m = db.add_payment(maria.id, None, 1, 100, today, now).await.unwrap();
-        let w = db.add_payment(web.id, None, 1, 100, today, now).await.unwrap();
+        let m = db.add_payment(maria.id, None, None, 1, 100, today, now).await.unwrap();
+        let w = db.add_payment(web.id, None, None, 1, 100, today, now).await.unwrap();
         assert!(db.unpaid_payments_due(today, 3).await.unwrap().iter().any(|r| r.id == m.id));
         db.deactivate_student(maria.user_id).await.unwrap();
         let due = db.unpaid_payments_due(today, 3).await.unwrap();
@@ -3987,7 +4083,7 @@ mod tests {
         let (l1, l2) = (ls[0].id, ls[1].id);
         let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
         let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
-        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
         db.update_payment(
             p1.id,
             &PaymentPatch { paid: Some(true), ..Default::default() },
@@ -4138,10 +4234,10 @@ mod tests {
             panic!("свободное время должно записаться");
         };
         let (l1, l2, l3, l4) = (ls[0].id, ls[1].id, ls[2].id, ls[3].id);
-        let p1 = db.add_payment(ivan.id, None, 2, 3000, due, now).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 2, 3000, due, now).await.unwrap();
         // Два занятия: пара −1 ниже должна исчерпать счёт (остаток 0, FIFO уходит).
-        let p2 = db.add_payment(ivan.id, None, 2, 4500, due, now).await.unwrap();
-        let p3 = db.add_payment(ivan.id, None, 5, 7500, due, now).await.unwrap();
+        let p2 = db.add_payment(ivan.id, None, None, 2, 4500, due, now).await.unwrap();
+        let p3 = db.add_payment(ivan.id, None, None, 5, 7500, due, now).await.unwrap();
 
         // Неоплаченные счета не участвуют в FIFO, но остаток считается.
         assert!(db.fifo_payment(ivan.id).await.unwrap().is_none());
@@ -4255,8 +4351,8 @@ mod tests {
         let l2 = gr[0].id;
         let now = Utc.with_ymd_and_hms(2026, 11, 3, 16, 0, 0).unwrap();
         let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
-        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
-        let p2 = db.add_payment(ivan.id, None, 2, 3000, due, now).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
+        let p2 = db.add_payment(ivan.id, None, None, 2, 3000, due, now).await.unwrap();
         for p in [&p1, &p2] {
             db.update_payment(
                 p.id,
@@ -4422,7 +4518,7 @@ mod tests {
         db.set_attendance(ol, Some(Attendance::Attended)).await.unwrap();
         db.add_lesson_warning(gl2, ivan.id, now).await.unwrap();
         let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
-        let p1 = db.add_payment(ivan.id, None, 8, 12000, due, now).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 8, 12000, due, now).await.unwrap();
         db.update_payment(
             p1.id,
             &PaymentPatch { paid: Some(true), ..Default::default() },
@@ -4525,7 +4621,7 @@ mod tests {
         );
 
         let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
-        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
         db.update_payment(
             p1.id,
             &PaymentPatch { paid: Some(true), ..Default::default() },
@@ -4544,6 +4640,309 @@ mod tests {
             rows.iter().map(|r| (r.lesson_id, r.student_id)).collect::<Vec<_>>(),
             [(l3, ivan.id)]
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipts_add_list_count_and_guards() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("receipts").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        db.upsert_user(&user(10, None, "Мама")).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
+        let p2 = db.add_payment(ivan.id, None, None, 1, 1500, due, now).await.unwrap();
+
+        // Пустые чтения: чеков нет, чужой id не находится.
+        assert_eq!(db.receipt_count(p1.id).await.unwrap(), 0);
+        assert!(db.receipts_for_payment(p1.id).await.unwrap().is_empty());
+        assert_eq!(db.receipt_by_id(999).await.unwrap(), None);
+        assert_eq!(db.receipt_count(999).await.unwrap(), 0);
+
+        // Возвращается вся строка: поля как переданы, время без долей секунды.
+        let r1 = db
+            .add_receipt(p1.id, "rand1", "check1.png", "image/png", 2048, ReceiptRole::Student, ivan.user_id, now)
+            .await
+            .unwrap();
+        assert_eq!(r1.payment_id, p1.id);
+        assert_eq!(r1.path, "rand1");
+        assert_eq!(r1.filename, "check1.png");
+        assert_eq!(r1.mime, "image/png");
+        assert_eq!(r1.size, 2048);
+        assert_eq!(r1.uploader_role, ReceiptRole::Student);
+        assert_eq!(r1.uploader_id, ivan.user_id);
+        assert_eq!(r1.created_at, now);
+
+        // Второй чек того же счёта разрешён; связь родителя проверяет сервис, не база.
+        let r2 = db
+            .add_receipt(p1.id, "rand2", "check2.pdf", "application/pdf", 4096, ReceiptRole::Parent, 10, now + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        let r3 = db
+            .add_receipt(p2.id, "rand3", "check3.jpg", "image/jpeg", 1024, ReceiptRole::Student, ivan.user_id, now)
+            .await
+            .unwrap();
+
+        // Список новые сверху; счётчики и чтение по id.
+        let ids: Vec<_> = db.receipts_for_payment(p1.id).await.unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(ids, [r2.id, r1.id]);
+        let ids: Vec<_> = db.receipts_for_payment(p2.id).await.unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(ids, [r3.id]);
+        assert_eq!(db.receipt_count(p1.id).await.unwrap(), 2);
+        assert_eq!(db.receipt_count(p2.id).await.unwrap(), 1);
+        assert_eq!(db.receipt_by_id(r1.id).await.unwrap(), Some(r1.clone()));
+
+        // Загрузка чека не отмечает счёт оплаченным.
+        assert!(!db.payment_by_id(p1.id).await.unwrap().unwrap().paid);
+
+        // CHECK: роль только student/parent; NOT NULL: path обязателен.
+        let raw = "INSERT INTO payment_receipts
+                   (payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        assert!(
+            sqlx::query(raw)
+                .bind(p1.id)
+                .bind("rand4")
+                .bind("check4.png")
+                .bind("image/png")
+                .bind(1)
+                .bind("tutor")
+                .bind(ivan.user_id)
+                .bind(now)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query(raw)
+                .bind(p1.id)
+                .bind(Option::<String>::None)
+                .bind("check4.png")
+                .bind("image/png")
+                .bind(1)
+                .bind("student")
+                .bind(ivan.user_id)
+                .bind(now)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+
+        // Внешние ключи: счёт и загрузивший существуют.
+        assert!(
+            db.add_receipt(999, "rand5", "check5.png", "image/png", 1, ReceiptRole::Student, ivan.user_id, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.add_receipt(p1.id, "rand5", "check5.png", "image/png", 1, ReceiptRole::Student, 999, now)
+                .await
+                .is_err()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_lesson_id_round_trip() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("payment-lesson-id").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let l1 = ls[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+
+        // Создание: пакетный счёт без урока, per_lesson — с уроком и одним занятием.
+        let pack = db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
+        assert_eq!(pack.lesson_id, None);
+        let per = db.add_payment(ivan.id, None, Some(l1), 1, 1500, due, now).await.unwrap();
+        assert_eq!(per.lesson_id, Some(l1));
+        assert_eq!(per.lessons, 1);
+
+        // Все чтения несут lesson_id: по id, списком, текущий счёт.
+        assert_eq!(db.payment_by_id(per.id).await.unwrap().unwrap().lesson_id, Some(l1));
+        let list = db.payments_for_student(ivan.id).await.unwrap();
+        assert_eq!(list.iter().map(|p| p.id).collect::<Vec<_>>(), [per.id, pack.id]);
+        assert_eq!(list[0].lesson_id, Some(l1));
+        assert_eq!(list[1].lesson_id, None);
+        let current = db.current_payment(ivan.id).await.unwrap().unwrap();
+        assert_eq!(current.id, per.id);
+        assert_eq!(current.lesson_id, Some(l1));
+
+        // Правка не трогает lesson_id (SET без него), но RETURNING его несёт.
+        let edited = db
+            .update_payment(per.id, &PaymentPatch { amount: Some(1600), ..Default::default() }, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.amount, 1600);
+        assert_eq!(edited.lesson_id, Some(l1));
+
+        // Напоминания: p.* подхватывает новую колонку (PaymentReminder).
+        let rows = db.unpaid_payments_due(due, 3).await.unwrap();
+        let per_row = rows.iter().find(|r| r.id == per.id).unwrap();
+        assert_eq!(per_row.lesson_id, Some(l1));
+        let pack_row = rows.iter().find(|r| r.id == pack.id).unwrap();
+        assert_eq!(pack_row.lesson_id, None);
+
+        // FIFO несёт lesson_id; остаток = lessons + SUM(delta) не меняется.
+        db.update_payment(per.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now)
+            .await
+            .unwrap();
+        let fifo = db.fifo_payment(ivan.id).await.unwrap().unwrap();
+        assert_eq!(fifo.id, per.id);
+        assert_eq!(fifo.lesson_id, Some(l1));
+        db.update_payment(pack.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now)
+            .await
+            .unwrap();
+        assert!(
+            db.insert_consumption(per.id, Some(l1), ivan.id, -1, ConsumptionReason::Paid, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.payment_balance(per.id).await.unwrap(), Some(0));
+        let fifo = db.fifo_payment(ivan.id).await.unwrap().unwrap();
+        assert_eq!(fifo.id, pack.id);
+        assert_eq!(fifo.lesson_id, None);
+
+        // Внешний ключ урока и прежний CHECK занятий с новым порядком аргументов.
+        assert!(db.add_payment(ivan.id, None, Some(999), 1, 100, due, now).await.is_err());
+        assert!(db.add_payment(ivan.id, None, None, 0, 100, due, now).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_for_lesson_lookup() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("payment-for-lesson").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let Booking::Added(il) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2) = (il[0].id, il[1].id);
+        let Booking::Added(ml) = db
+            .add_lessons(Who::Student(maria.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        let Booking::Added(gl) = db
+            .add_lessons(Who::Group(g.id), &[at(16, 17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 18, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+
+        // Счетов ещё нет.
+        assert_eq!(db.payment_for_lesson(ivan.id, l1).await.unwrap(), None);
+
+        // Неоплаченный счёт тоже находится: бейдж unpaid берётся из него.
+        let a = db.add_payment(ivan.id, None, Some(l1), 1, 1500, due, now).await.unwrap();
+        assert_eq!(db.payment_for_lesson(ivan.id, l1).await.unwrap(), Some(a.clone()));
+
+        // Последний созданный важнее; оплата не меняет поиск.
+        let b = db.add_payment(ivan.id, None, Some(l1), 1, 1600, due, now).await.unwrap();
+        assert_eq!(db.payment_for_lesson(ivan.id, l1).await.unwrap(), Some(b.clone()));
+        db.update_payment(b.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now)
+            .await
+            .unwrap();
+        let found = db.payment_for_lesson(ivan.id, l1).await.unwrap().unwrap();
+        assert_eq!(found.id, b.id);
+        assert!(found.paid);
+
+        // Изоляция по уроку и ученику; пакетные счета не находятся.
+        assert_eq!(db.payment_for_lesson(ivan.id, l2).await.unwrap(), None);
+        assert_eq!(db.payment_for_lesson(maria.id, l1).await.unwrap(), None);
+        db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
+        assert_eq!(db.payment_for_lesson(ivan.id, l2).await.unwrap(), None);
+
+        // Групповой урок не отличается: у каждого участника свой счёт.
+        let gp = db.add_payment(ivan.id, None, Some(gl[0].id), 1, 1500, due, now).await.unwrap();
+        assert_eq!(db.payment_for_lesson(ivan.id, gl[0].id).await.unwrap(), Some(gp.clone()));
+        let mp = db.add_payment(maria.id, None, Some(ml[0].id), 1, 1500, due, now).await.unwrap();
+        assert_eq!(db.payment_for_lesson(maria.id, ml[0].id).await.unwrap(), Some(mp.clone()));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn delete_payment_cleans_receipts_and_ledger() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("payment-delete-children").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let l1 = ls[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let p1 = db.add_payment(ivan.id, None, None, 4, 6000, due, now).await.unwrap();
+        db.update_payment(p1.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now)
+            .await
+            .unwrap();
+        let r1 = db
+            .add_receipt(p1.id, "rand1", "check.png", "image/png", 2048, ReceiptRole::Student, ivan.user_id, now)
+            .await
+            .unwrap();
+        assert!(
+            db.insert_consumption(p1.id, Some(l1), ivan.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        db.mark_payment_reminded(p1.id, 3).await.unwrap();
+
+        // Удаление убирает все дочерние строки: напоминания, чеки, журнал.
+        assert!(db.delete_payment(p1.id).await.unwrap());
+        assert_eq!(db.receipt_count(p1.id).await.unwrap(), 0);
+        assert_eq!(db.receipt_by_id(r1.id).await.unwrap(), None);
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap(), None);
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_receipts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(receipts, 0);
+        let consumptions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_consumptions")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(consumptions, 0);
+        let marks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_reminders_sent")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(marks, 0);
+
+        // Повторное удаление — не ошибка. Файлы на диске база не трогает.
+        assert!(!db.delete_payment(p1.id).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

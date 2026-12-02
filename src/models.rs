@@ -356,6 +356,8 @@ pub struct Payment {
     pub student_id: i64,
     /// Серия уроков, к которой привязан счёт; `None` — без серии.
     pub series_id: Option<i64>,
+    /// Урок, за который выставлен счёт (per_lesson); None — пакетный счёт.
+    pub lesson_id: Option<i64>,
     /// Число занятий в пакете.
     pub lessons: i64,
     /// Сумма в целых рублях.
@@ -397,6 +399,8 @@ pub struct PaymentReminder {
     pub id: i64,
     pub student_id: i64,
     pub series_id: Option<i64>,
+    /// Урок, за который выставлен счёт (per_lesson); None — пакетный счёт.
+    pub lesson_id: Option<i64>,
     pub lessons: i64,
     pub amount: i64,
     pub due: NaiveDate,
@@ -405,6 +409,32 @@ pub struct PaymentReminder {
     pub created_at: DateTime<Utc>,
     pub user_id: i64,
     pub sent_days: Option<i64>,
+}
+
+/// Кто загрузил чек: ученик или родитель. DB/JSON: 'student' | 'parent'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptRole {
+    Student,
+    Parent,
+}
+
+/// Чек об оплате счёта: файл на диске, загруженный учеником или родителем.
+/// Чеков на счёт может быть несколько; загрузка не отмечает счёт оплаченным.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PaymentReceipt {
+    pub id: i64,
+    pub payment_id: i64,
+    /// Случайное имя файла на диске.
+    pub path: String,
+    /// Исходное имя файла из браузера.
+    pub filename: String,
+    pub mime: String,
+    pub size: i64,
+    pub uploader_role: ReceiptRole,
+    pub uploader_id: i64,
+    pub created_at: DateTime<Utc>,
 }
 
 /// Реквизиты репетитора для оплаты: телефон и QR-код на диске. Единственная

@@ -150,24 +150,24 @@ mod tests {
         let now = Utc::now().trunc_subsecs(0);
 
         let overdue = db.add_payment(
-            ivan.id, None, 1, 1000, today - TimeDelta::days(5), now,
+            ivan.id, None, None, 1, 1000, today - TimeDelta::days(5), now,
         ).await.unwrap();
         let soon = db.add_payment(
-            ivan.id, None, 2, 2000, today + TimeDelta::days(2), now,
+            ivan.id, None, None, 2, 2000, today + TimeDelta::days(2), now,
         ).await.unwrap();
         // Далёкий счёт в окно не попадает; оплаченный не напоминает.
         let far = db.add_payment(
-            ivan.id, None, 3, 3000, today + TimeDelta::days(10), now,
+            ivan.id, None, None, 3, 3000, today + TimeDelta::days(10), now,
         ).await.unwrap();
         let paid = db.add_payment(
-            ivan.id, None, 1, 500, today + TimeDelta::days(1), now,
+            ivan.id, None, None, 1, 500, today + TimeDelta::days(1), now,
         ).await.unwrap();
         db.update_payment(
             paid.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now,
         ).await.unwrap();
         // Ученик без Telegram: отметка ставится, отправка молча пропускается.
         let web_payment = db.add_payment(
-            web.id, None, 1, 700, today + TimeDelta::days(1), now,
+            web.id, None, None, 1, 700, today + TimeDelta::days(1), now,
         ).await.unwrap();
 
         send_due(&bot, &config, &db).await.unwrap();

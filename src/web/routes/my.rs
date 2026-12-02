@@ -674,8 +674,8 @@ mod tests {
             (StatusCode::OK, json!({"payment": null}))
         );
         let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
-        let p1 = state.db.add_payment(ivan.id, None, 4, 6000, due, now_utc(config)).await.unwrap();
-        let p2 = state.db.add_payment(ivan.id, None, 1, 1500, due, now_utc(config)).await.unwrap();
+        let p1 = state.db.add_payment(ivan.id, None, None, 4, 6000, due, now_utc(config)).await.unwrap();
+        let p2 = state.db.add_payment(ivan.id, None, None, 1, 1500, due, now_utc(config)).await.unwrap();
         // Баннер — последний неоплаченный, точная форма.
         assert_eq!(
             get(Some(42)).await,
