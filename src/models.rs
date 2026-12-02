@@ -19,6 +19,12 @@ pub struct Student {
     pub price: Option<i64>,
     /// Длительность занятия в целых минутах; `None` — глобальная длительность.
     pub lesson_minutes: Option<i64>,
+    /// Режим оплаты разовых занятий.
+    pub payment_mode_individual: PaymentMode,
+    /// Режим оплаты групповых занятий.
+    pub payment_mode_group: PaymentMode,
+    /// Получатель напоминаний об оплате.
+    pub payment_reminder_recipient: ReminderRecipient,
 }
 
 /// Родитель: зеркало ученика без заметки и цены.
@@ -45,6 +51,25 @@ pub enum LessonStatus {
 pub enum Attendance {
     Attended,
     Absent,
+}
+
+/// Режим оплаты занятий ученика: пакетом или поурочно.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentMode {
+    Package,
+    PerLesson,
+}
+
+/// Получатель напоминаний об оплате: ученик, ученик с родителем или родитель.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase")]
+pub enum ReminderRecipient {
+    Student,
+    Both,
+    Parent,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -380,6 +405,26 @@ pub struct PaymentReminder {
     pub created_at: DateTime<Utc>,
     pub user_id: i64,
     pub sent_days: Option<i64>,
+}
+
+/// Реквизиты репетитора для оплаты: телефон и QR-код на диске. Единственная
+/// строка `id = 1`; отсутствие строки читается как все поля `None`.
+/// QR-поля либо все `None`, либо все заданы (CHECK в базе).
+#[derive(Debug, Clone, Default, PartialEq, Eq, FromRow)]
+pub struct PaymentSettings {
+    pub phone: Option<String>,
+    pub qr_path: Option<String>,
+    pub qr_filename: Option<String>,
+    pub qr_mime: Option<String>,
+    pub qr_size: Option<i64>,
+}
+
+/// Предупреждение ученика «не смогу» об уроке; одно на пару (урок, ученик).
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct LessonWarning {
+    pub lesson_id: i64,
+    pub student_id: i64,
+    pub warned_at: DateTime<Utc>,
 }
 
 /// Сдача ДЗ одним активным получателем урока: `submitted_at` — `None`, пока не сдал.

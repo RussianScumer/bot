@@ -939,7 +939,7 @@ mod tests {
     use crate::web::testing;
     use teloxide::types::InlineKeyboardButtonKind;
     use crate::db::{Booking, UtcInterval};
-    use crate::models::MaterialKind;
+    use crate::models::{MaterialKind, PaymentMode, ReminderRecipient};
     use crate::service::now_utc;
     use crate::text;
     use chrono::TimeDelta;
@@ -1013,6 +1013,9 @@ mod tests {
                 active: true,
                 price: None,
                 lesson_minutes: None,
+                payment_mode_individual: PaymentMode::Package,
+                payment_mode_group: PaymentMode::Package,
+                payment_reminder_recipient: ReminderRecipient::Student,
             }),
             monday,
         );

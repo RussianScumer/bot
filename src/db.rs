@@ -2,9 +2,9 @@ use crate::invite::{self, InviteError};
 use crate::models::{
     AssignmentInfo, Attendance, DraftKind, Group, HomeworkLesson, HomeworkOverdue,
     HomeworkReminder, HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails,
-    Material, MaterialKind, Parent, Payment, PaymentReminder, PaymentStats, SeriesOption, Student,
-    StudentComment, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User,
-    WebLogin, Who, Work,
+    LessonWarning, Material, MaterialKind, Parent, Payment, PaymentMode, PaymentReminder,
+    PaymentSettings, PaymentStats, ReminderRecipient, SeriesOption, Student, StudentComment, Test,
+    TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who, Work,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
@@ -83,6 +83,14 @@ pub struct PaymentPatch {
     pub amount: Option<i64>,
     pub due: Option<NaiveDate>,
     pub lessons: Option<i64>,
+}
+
+/// Частичная правка настроек оплаты ученика: `None` — поле не меняется.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StudentPaymentPatch {
+    pub individual: Option<PaymentMode>,
+    pub group: Option<PaymentMode>,
+    pub recipient: Option<ReminderRecipient>,
 }
 
 /// Итог `move_lessons`.
@@ -596,7 +604,9 @@ impl Db {
 
     pub async fn active_students(&self) -> Result<Vec<Student>> {
         let students = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active, price, lesson_minutes FROM students WHERE active = 1 ORDER BY name",
+            "SELECT id, user_id, name, note, active, price, lesson_minutes,
+                    payment_mode_individual, payment_mode_group, payment_reminder_recipient
+             FROM students WHERE active = 1 ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -646,6 +656,28 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Режимы оплаты и получатель напоминаний. `None` — поле не меняется;
+    /// `false` — ученика с таким id нет.
+    pub async fn update_student_payment_settings(
+        &self,
+        id: i64,
+        patch: &StudentPaymentPatch,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE students SET payment_mode_individual = COALESCE(?, payment_mode_individual),
+                payment_mode_group = COALESCE(?, payment_mode_group),
+                payment_reminder_recipient = COALESCE(?, payment_reminder_recipient)
+             WHERE id = ?",
+        )
+        .bind(patch.individual)
+        .bind(patch.group)
+        .bind(patch.recipient)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Новая заметка репетитора об ученике в ленте. Текст хранится как передан:
     /// trim и проверка непустоты — на сервисе. Возвращает сохранённую заметку.
     pub async fn add_student_comment(
@@ -689,7 +721,9 @@ impl Db {
 
     pub async fn student_by_id(&self, id: i64) -> Result<Option<Student>> {
         let student = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active, price, lesson_minutes FROM students WHERE id = ?",
+            "SELECT id, user_id, name, note, active, price, lesson_minutes,
+                    payment_mode_individual, payment_mode_group, payment_reminder_recipient
+             FROM students WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -700,7 +734,9 @@ impl Db {
     /// Ученик по Telegram id пользователя, активный или нет.
     pub async fn student_by_user_id(&self, user_id: i64) -> Result<Option<Student>> {
         let student = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active, price, lesson_minutes FROM students WHERE user_id = ?",
+            "SELECT id, user_id, name, note, active, price, lesson_minutes,
+                    payment_mode_individual, payment_mode_group, payment_reminder_recipient
+             FROM students WHERE user_id = ?",
         )
         .bind(user_id)
         .fetch_optional(&self.pool)
@@ -777,7 +813,8 @@ impl Db {
     /// Активные ученики родителя, по имени.
     pub async fn children_of_parent(&self, parent_id: i64) -> Result<Vec<Student>> {
         let students = sqlx::query_as::<_, Student>(
-            "SELECT s.id, s.user_id, s.name, s.note, s.active, s.price, s.lesson_minutes
+            "SELECT s.id, s.user_id, s.name, s.note, s.active, s.price, s.lesson_minutes,
+                    s.payment_mode_individual, s.payment_mode_group, s.payment_reminder_recipient
              FROM parent_students ps JOIN students s ON s.id = ps.student_id
              WHERE ps.parent_id = ? AND s.active = 1 ORDER BY s.name",
         )
@@ -2576,6 +2613,116 @@ impl Db {
         .await?;
         Ok(())
     }
+
+    /// Реквизиты репетитора для оплаты. Отсутствие строки читается как все поля
+    /// `None` (строка не создаётся).
+    pub async fn payment_settings(&self) -> Result<PaymentSettings> {
+        let settings = sqlx::query_as::<_, PaymentSettings>(
+            "SELECT phone, qr_path, qr_filename, qr_mime, qr_size
+             FROM payment_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(settings.unwrap_or_default())
+    }
+
+    /// Телефон хранится как передан: trim и пустая строка — на сервисе.
+    /// `None` стирает телефон. Строка создаётся лениво.
+    pub async fn set_payment_phone(&self, phone: Option<&str>) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO payment_settings (id, phone) VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET phone = excluded.phone",
+        )
+        .bind(phone)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Заменяет QR целиком; строка создаётся лениво. Телефон не трогает.
+    pub async fn set_payment_qr(
+        &self,
+        path: &str,
+        filename: &str,
+        mime: &str,
+        size: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO payment_settings (id, qr_path, qr_filename, qr_mime, qr_size)
+             VALUES (1, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET qr_path = excluded.qr_path,
+                qr_filename = excluded.qr_filename, qr_mime = excluded.qr_mime,
+                qr_size = excluded.qr_size",
+        )
+        .bind(path)
+        .bind(filename)
+        .bind(mime)
+        .bind(size)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Обнуляет все четыре QR-поля; телефон не трогает. Без строки — ничего не делает.
+    pub async fn clear_payment_qr(&self) -> Result<()> {
+        sqlx::query(
+            "UPDATE payment_settings SET qr_path = NULL, qr_filename = NULL, qr_mime = NULL,
+                qr_size = NULL WHERE id = 1",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Предупреждение «не смогу» об уроке, идемпотентно на пару (урок, ученик):
+    /// `true` — строка создана этим вызовом, `false` — уже была, исходное время
+    /// сохраняется. Статус урока и права проверяет сервис, не база.
+    pub async fn add_lesson_warning(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO lesson_warnings (lesson_id, student_id, warned_at)
+             VALUES (?, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(now.trunc_subsecs(0))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Было ли предупреждение об этом уроке от этого ученика.
+    pub async fn lesson_warning_exists(&self, lesson_id: i64, student_id: i64) -> Result<bool> {
+        let found = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM lesson_warnings WHERE lesson_id = ? AND student_id = ? LIMIT 1",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
+
+    /// Предупреждение «не смогу» с временем; `None`, если его не было.
+    pub async fn lesson_warning(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+    ) -> Result<Option<LessonWarning>> {
+        let warning = sqlx::query_as::<_, LessonWarning>(
+            "SELECT lesson_id, student_id, warned_at FROM lesson_warnings
+             WHERE lesson_id = ? AND student_id = ?",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(warning)
+    }
 }
 
 async fn assignment_infos(
@@ -2609,7 +2756,8 @@ where
              SET name = excluded.name,
                  note = COALESCE(excluded.note, students.note),
                  active = 1
-         RETURNING id, user_id, name, note, active, price, lesson_minutes",
+         RETURNING id, user_id, name, note, active, price, lesson_minutes,
+                   payment_mode_individual, payment_mode_group, payment_reminder_recipient",
     )
     .bind(user_id)
     .bind(name)
@@ -3353,6 +3501,257 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(marks, 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_payment_modes_defaults_patch_and_reads() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("pay-modes").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+
+        // Значения по умолчанию: пакет и ученик — в RETURNING и во всех чтениях.
+        assert_eq!(ivan.payment_mode_individual, PaymentMode::Package);
+        assert_eq!(ivan.payment_mode_group, PaymentMode::Package);
+        assert_eq!(ivan.payment_reminder_recipient, ReminderRecipient::Student);
+        let by_id = db.student_by_id(ivan.id).await.unwrap().unwrap();
+        assert_eq!(by_id.payment_mode_individual, PaymentMode::Package);
+        assert_eq!(by_id.payment_mode_group, PaymentMode::Package);
+        assert_eq!(by_id.payment_reminder_recipient, ReminderRecipient::Student);
+        let by_user = db.student_by_user_id(1).await.unwrap().unwrap();
+        assert_eq!(by_user.payment_mode_individual, PaymentMode::Package);
+        assert_eq!(by_user.payment_mode_group, PaymentMode::Package);
+        assert_eq!(by_user.payment_reminder_recipient, ReminderRecipient::Student);
+        let active = db.active_students().await.unwrap();
+        assert_eq!(active[0].payment_mode_individual, PaymentMode::Package);
+        assert_eq!(active[0].payment_mode_group, PaymentMode::Package);
+        assert_eq!(active[0].payment_reminder_recipient, ReminderRecipient::Student);
+
+        // Полная правка меняет все три поля.
+        let patch = StudentPaymentPatch {
+            individual: Some(PaymentMode::PerLesson),
+            group: Some(PaymentMode::PerLesson),
+            recipient: Some(ReminderRecipient::Parent),
+        };
+        assert!(db.update_student_payment_settings(ivan.id, &patch).await.unwrap());
+        let s = db.student_by_id(ivan.id).await.unwrap().unwrap();
+        assert_eq!(s.payment_mode_individual, PaymentMode::PerLesson);
+        assert_eq!(s.payment_mode_group, PaymentMode::PerLesson);
+        assert_eq!(s.payment_reminder_recipient, ReminderRecipient::Parent);
+
+        // Частичная правка: режимы остаются; пустая правка ничего не меняет.
+        let partial = StudentPaymentPatch {
+            recipient: Some(ReminderRecipient::Both),
+            ..Default::default()
+        };
+        assert!(db.update_student_payment_settings(ivan.id, &partial).await.unwrap());
+        let s = db.student_by_id(ivan.id).await.unwrap().unwrap();
+        assert_eq!(s.payment_mode_individual, PaymentMode::PerLesson);
+        assert_eq!(s.payment_mode_group, PaymentMode::PerLesson);
+        assert_eq!(s.payment_reminder_recipient, ReminderRecipient::Both);
+        assert!(
+            db.update_student_payment_settings(ivan.id, &StudentPaymentPatch::default())
+                .await
+                .unwrap()
+        );
+        let s = db.student_by_id(ivan.id).await.unwrap().unwrap();
+        assert_eq!(s.payment_mode_individual, PaymentMode::PerLesson);
+        assert_eq!(s.payment_mode_group, PaymentMode::PerLesson);
+        assert_eq!(s.payment_reminder_recipient, ReminderRecipient::Both);
+
+        // Несуществующий ученик.
+        assert!(!db.update_student_payment_settings(999, &patch).await.unwrap());
+
+        // Пятый SELECT: ученики родителя несут те же настройки.
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        db.upsert_user(&user(10, None, "Мама")).await.unwrap();
+        db.create_invite("mama", "Мама", None, InviteKind::Parent, now, now + TimeDelta::days(7))
+            .await
+            .unwrap();
+        let mama = db.accept_parent_invite("mama", 10, now).await.unwrap().unwrap();
+        db.link_child(mama.id, ivan.id).await.unwrap();
+        let children = db.children_of_parent(mama.id).await.unwrap();
+        assert_eq!(children[0].payment_mode_individual, PaymentMode::PerLesson);
+        assert_eq!(children[0].payment_mode_group, PaymentMode::PerLesson);
+        assert_eq!(children[0].payment_reminder_recipient, ReminderRecipient::Both);
+
+        // Реактивация сохраняет настройки.
+        assert!(db.deactivate_student(1).await.unwrap());
+        let back = db.add_student(1, "Иван", None).await.unwrap();
+        assert_eq!(back.payment_mode_individual, PaymentMode::PerLesson);
+        assert_eq!(back.payment_mode_group, PaymentMode::PerLesson);
+        assert_eq!(back.payment_reminder_recipient, ReminderRecipient::Both);
+
+        // CHECK: только допустимые значения.
+        let bad_mode =
+            sqlx::query("UPDATE students SET payment_mode_individual = 'weekly' WHERE id = ?")
+                .bind(ivan.id)
+                .execute(&db.pool)
+                .await;
+        assert!(bad_mode.is_err());
+        let bad_recipient =
+            sqlx::query("UPDATE students SET payment_reminder_recipient = 'tutor' WHERE id = ?")
+                .bind(ivan.id)
+                .execute(&db.pool)
+                .await;
+        assert!(bad_recipient.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_settings_lazy_upsert_phone_qr_and_check() {
+        let (db, path) = test_db("pay-settings").await;
+
+        // Свежая база: все поля None, чтение строку не создаёт.
+        assert_eq!(db.payment_settings().await.unwrap(), PaymentSettings::default());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Телефон создаёт строку лениво; QR пока пуст.
+        db.set_payment_phone(Some("+7 999 123-45-67")).await.unwrap();
+        let s = db.payment_settings().await.unwrap();
+        assert_eq!(s.phone, Some("+7 999 123-45-67".to_string()));
+        assert_eq!(s.qr_path, None);
+        assert_eq!(s.qr_filename, None);
+        assert_eq!(s.qr_mime, None);
+        assert_eq!(s.qr_size, None);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // QR целиком; телефон сохраняется.
+        db.set_payment_qr("rand1", "qr.png", "image/png", 2048).await.unwrap();
+        let s = db.payment_settings().await.unwrap();
+        assert_eq!(s.phone, Some("+7 999 123-45-67".to_string()));
+        assert_eq!(s.qr_path, Some("rand1".to_string()));
+        assert_eq!(s.qr_filename, Some("qr.png".to_string()));
+        assert_eq!(s.qr_mime, Some("image/png".to_string()));
+        assert_eq!(s.qr_size, Some(2048));
+
+        // Замена QR: строка та же.
+        db.set_payment_qr("rand2", "qr2.jpg", "image/jpeg", 4096).await.unwrap();
+        let s = db.payment_settings().await.unwrap();
+        assert_eq!(s.qr_path, Some("rand2".to_string()));
+        assert_eq!(s.qr_filename, Some("qr2.jpg".to_string()));
+        assert_eq!(s.qr_mime, Some("image/jpeg".to_string()));
+        assert_eq!(s.qr_size, Some(4096));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // CHECK: частичный QR запрещён.
+        let partial = sqlx::query("UPDATE payment_settings SET qr_mime = NULL WHERE id = 1")
+            .execute(&db.pool)
+            .await;
+        assert!(partial.is_err());
+
+        // Очистка QR не трогает телефон.
+        db.clear_payment_qr().await.unwrap();
+        let s = db.payment_settings().await.unwrap();
+        assert_eq!(s.phone, Some("+7 999 123-45-67".to_string()));
+        assert_eq!(s.qr_path, None);
+        assert_eq!(s.qr_filename, None);
+        assert_eq!(s.qr_mime, None);
+        assert_eq!(s.qr_size, None);
+
+        // Телефон стирается в None.
+        db.set_payment_phone(None).await.unwrap();
+        assert_eq!(db.payment_settings().await.unwrap().phone, None);
+
+        // CHECK id: вторая строка запрещена.
+        let second = sqlx::query("INSERT INTO payment_settings (id, phone) VALUES (2, 'x')")
+            .execute(&db.pool)
+            .await;
+        assert!(second.is_err());
+
+        // Перезапуск: значения сохраняются.
+        db.set_payment_phone(Some("+7 999 123-45-67")).await.unwrap();
+        db.set_payment_qr("rand2", "qr2.jpg", "image/jpeg", 4096).await.unwrap();
+        drop(db);
+        let db = Db::connect(&format!("sqlite://{}", path.display())).await.unwrap();
+        let s = db.payment_settings().await.unwrap();
+        assert_eq!(s.phone, Some("+7 999 123-45-67".to_string()));
+        assert_eq!(s.qr_path, Some("rand2".to_string()));
+        assert_eq!(s.qr_filename, Some("qr2.jpg".to_string()));
+        assert_eq!(s.qr_mime, Some("image/jpeg".to_string()));
+        assert_eq!(s.qr_size, Some(4096));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+
+        // Пустая база: очистка QR без строки — не ошибка и строку не создаёт.
+        let (db, path) = test_db("pay-settings-empty").await;
+        db.clear_payment_qr().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_warnings_idempotent_per_student_and_fk() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("lesson-warnings").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lid = lessons[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+
+        // До предупреждения: ни отметки, ни строки.
+        assert!(!db.lesson_warning_exists(lid, ivan.id).await.unwrap());
+        assert!(db.lesson_warning(lid, ivan.id).await.unwrap().is_none());
+
+        // Первое предупреждение создаёт строку с переданным временем.
+        assert!(db.add_lesson_warning(lid, ivan.id, now).await.unwrap());
+        assert!(db.lesson_warning_exists(lid, ivan.id).await.unwrap());
+        assert_eq!(
+            db.lesson_warning(lid, ivan.id).await.unwrap(),
+            Some(LessonWarning { lesson_id: lid, student_id: ivan.id, warned_at: now })
+        );
+
+        // Повтор идемпотентен: исходное время сохраняется.
+        assert!(!db.add_lesson_warning(lid, ivan.id, now + TimeDelta::hours(1)).await.unwrap());
+        assert_eq!(db.lesson_warning(lid, ivan.id).await.unwrap().unwrap().warned_at, now);
+
+        // Предупреждение на пару (урок, ученик), а не на урок целиком.
+        assert!(db.add_lesson_warning(lid, maria.id, now).await.unwrap());
+
+        // Внешние ключи: урок и ученик должны существовать.
+        assert!(db.add_lesson_warning(999, ivan.id, now).await.is_err());
+        assert!(db.add_lesson_warning(lid, 999, now).await.is_err());
+
+        // Статус урока база не проверяет: отменённый урок тоже принимает
+        // предупреждение (проверки — на сервисе).
+        let Booking::Added(more) = db
+            .add_lessons(Who::Student(ivan.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lid2 = more[0].id;
+        assert!(db.cancel_lesson(lid2).await.unwrap());
+        assert!(db.add_lesson_warning(lid2, ivan.id, now).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
