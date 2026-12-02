@@ -1078,13 +1078,20 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
-        let (status, _, bytes) = post_change(&app.router, &cookie, "неверный", "новыйпароль").await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "error": BAD_CURRENT })
-        );
+        // Четыре неверных текущих: счётчик user:<id> доходит до 4 из 5.
+        for _ in 0..4 {
+            let (status, _, bytes) =
+                post_change(&app.router, &cookie, "неверный", "новыйпароль").await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": BAD_CURRENT })
+            );
+        }
 
+        // Ошибки длины и совпадения — 422, но неудач не добавляют: иначе после
+        // четырёх неверных текущих счётчик дорос бы до 7 и верная смена упала бы
+        // в 429, а не прошла.
         for len in [7usize, 129] {
             let new = "а".repeat(len);
             let (status, _, bytes) = post_change(&app.router, &cookie, &web.password, &new).await;
@@ -1131,8 +1138,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        // Один неверный текущий был, длина/совпадение не добавили неудач:
-        // верная смена проходит, а не упирается в лимит.
+        // Счётчик всё ещё 4 из 5: верная смена проходит, а не упирается в лимит.
         let (status, _, _) =
             post_change(&app.router, &cookie, &web.password, "новыйпароль123").await;
         assert_eq!(status, StatusCode::NO_CONTENT);

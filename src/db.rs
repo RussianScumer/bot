@@ -441,6 +441,10 @@ impl Db {
     /// ссылающихся строк, и только в конце удаление синтетической строки `users(web_id)`.
     /// Любая строка ученика/родителя у Telegram id (даже неактивная) — отказ: их
     /// `user_id` уникален, и объединять два аккаунта нельзя.
+    ///
+    /// Web-аккаунт из ссылки должен ещё существовать: повторная ссылка после успешной
+    /// привязки иначе создала бы сиротскую строку `users(tg)` — такой случай тоже
+    /// `NotFound`, откат и целый токен.
     pub async fn accept_telegram_link(
         &self,
         token: &str,
@@ -465,6 +469,16 @@ impl Db {
                 WebLoginError::Used => TelegramLinkError::Used,
                 WebLoginError::Expired => TelegramLinkError::Expired,
             }));
+        }
+
+        // Строка web-аккаунта должна существовать: вторую ссылку на уже
+        // объединённый аккаунт нельзя принять и создать сиротскую users(tg).
+        let web_user = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE id = ?")
+            .bind(link.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if web_user.is_none() {
+            return Ok(Err(TelegramLinkError::NotFound));
         }
 
         let marked =
@@ -3782,6 +3796,8 @@ mod tests {
         );
 
         // За секунду до истечения проходит; повтор — «использована».
+        // Строка web-аккаунта должна существовать: привязка опирается на неё.
+        db.upsert_user(&user(777, None, "Гость")).await.unwrap();
         db.create_telegram_link("tok1", 777, now, expires)
             .await
             .unwrap();
@@ -4009,6 +4025,61 @@ mod tests {
         let children = db.children_of_parent(moved.id).await.unwrap();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].id, student.id);
+        assert_eq!(
+            db.login_by_user_id(42).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn merge_second_link_to_merged_account_is_not_found() {
+        let (db, path) = open_web("telegram-merge-second-link").await;
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = web_login::expires_at(now);
+        db.create_telegram_link("link-one", -1, now, expires)
+            .await
+            .unwrap();
+        db.create_telegram_link("link-two", -1, now, expires)
+            .await
+            .unwrap();
+
+        // Первая ссылка переносит аккаунт на Telegram id 42.
+        assert_eq!(
+            db.accept_telegram_link("link-one", &user(42, Some("masha"), "Маша TG"), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // Вторая ссылка ещё валидна, но web-аккаунта уже нет: отказ вместо
+        // сиротской строки users(43) и ложного «Готово».
+        assert_eq!(
+            db.accept_telegram_link("link-two", &user(43, None, "Другой"), now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::NotFound)
+        );
+        assert!(db.user_by_id(43).await.unwrap().is_none());
+
+        // Токен не потрачен: отказ откатил транзакцию.
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-two'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_none());
+
+        // Объединённый аккаунт не тронут.
+        let student = db.student_by_user_id(42).await.unwrap().unwrap();
+        assert_eq!(student.id, web.student.id);
         assert_eq!(
             db.login_by_user_id(42).await.unwrap().as_deref(),
             Some("79991234567")
