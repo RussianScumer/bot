@@ -237,11 +237,9 @@ and Telegram theme variables as in existing views.
    through the API. Re-runnable against a live backend without duplicates.
 3. Tutor: `pnpm dev:auth` (signs as `ADMIN_ID`) + `pnpm dev` →
    **http://localhost:5173**.
-4. Student: extend `dev-init-data.mjs` with a `--print` flag (print initData
-   instead of writing the env file), then a second vite instance with the
-   student's signed initData:
-   `VITE_DEV_INIT_DATA=<...> pnpm dev --port 5174 --strictPort` →
-   **http://localhost:5174**.
+4. Student: a second vite instance with the student's signed initData:
+   `VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print 900001 Иван) pnpm dev --port 5174 --strictPort`
+   → **http://localhost:5174**.
 5. Parent: `make parent`, or a third vite instance with the parent's signed
    initData:
    `VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print 900003 Ольга) pnpm dev --port 5175 --strictPort`
