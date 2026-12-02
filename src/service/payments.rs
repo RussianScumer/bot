@@ -313,6 +313,7 @@ mod tests {
             title: "Урок".into(),
             stream_url: None,
             attendance: None,
+            homework_due: None,
         }
     }
 

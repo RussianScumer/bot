@@ -297,6 +297,7 @@ mod tests {
             title: "Иван".into(),
             stream_url: Some("https://meet.example/x".into()),
             attendance: None,
+            homework_due: None,
         };
         let value = serde_json::to_value(LessonDto::new(
             &config,

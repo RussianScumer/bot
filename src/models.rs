@@ -110,6 +110,8 @@ pub struct LessonDetails {
     pub stream_url: Option<String>,
     /// Отметка о посещении; `None`, пока репетитор не отметил.
     pub attendance: Option<Attendance>,
+    /// Срок сдачи ДЗ (UTC); `None` — срок не задан.
+    pub homework_due: Option<DateTime<Utc>>,
 }
 
 /// Кем делает принявшего приглашение: учеником или родителем.
@@ -377,4 +379,46 @@ pub struct PaymentReminder {
     pub created_at: DateTime<Utc>,
     pub user_id: i64,
     pub sent_days: Option<i64>,
+}
+
+/// Сдача ДЗ одним активным получателем урока: `submitted_at` — `None`, пока не сдал.
+#[derive(Debug, Clone, FromRow)]
+pub struct HomeworkStudentStatus {
+    pub student_id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub submitted_at: Option<DateTime<Utc>>,
+}
+
+/// Урок и ученик, которым, возможно, пора напомнить о ДЗ: `sent_hours` — самое
+/// близкое к сроку уже отправленное напоминание, в часах.
+#[derive(Debug, Clone, FromRow)]
+pub struct HomeworkReminder {
+    pub lesson_id: i64,
+    pub student_id: i64,
+    pub user_id: i64,
+    pub title: String,
+    pub starts_at: DateTime<Utc>,
+    pub due: DateTime<Utc>,
+    pub sent_hours: Option<i64>,
+}
+
+/// Урок с истёкшим сроком ДЗ для уведомления репетитора: `not_submitted` — число
+/// активных получателей без сдачи (может быть 0).
+#[derive(Debug, Clone, FromRow)]
+pub struct HomeworkOverdue {
+    pub lesson_id: i64,
+    pub title: String,
+    pub starts_at: DateTime<Utc>,
+    pub due: DateTime<Utc>,
+    pub not_submitted: i64,
+}
+
+/// Урок с ДЗ для обзора репетитора и сводки: `due` — `None`, если срок не задан.
+#[derive(Debug, Clone, FromRow)]
+pub struct HomeworkLesson {
+    pub lesson_id: i64,
+    pub title: String,
+    pub starts_at: DateTime<Utc>,
+    pub due: Option<DateTime<Utc>>,
 }

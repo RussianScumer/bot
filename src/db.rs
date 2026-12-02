@@ -1,6 +1,7 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    AssignmentInfo, Attendance, DraftKind, Group, Invite, InviteKind, Lesson, LessonDetails,
+    AssignmentInfo, Attendance, DraftKind, Group, HomeworkLesson, HomeworkOverdue,
+    HomeworkReminder, HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails,
     Material, MaterialKind, Parent, Payment, PaymentReminder, PaymentStats, SeriesOption, Student,
     StudentComment, Test, TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User,
     WebLogin, Who, Work,
@@ -109,7 +110,7 @@ macro_rules! target_lessons_sql {
         concat!(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -905,7 +906,7 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -929,7 +930,7 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -952,7 +953,7 @@ impl Db {
         let lesson = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -1018,7 +1019,7 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -1244,13 +1245,244 @@ impl Db {
         Ok(count)
     }
 
-    /// Удаляет все задания урока. Возвращает, сколько удалено.
+    /// Удаляет все задания урока, сбрасывает срок ДЗ и отметки напоминаний/просрочки.
+    /// Возвращает, сколько заданий удалено.
     pub async fn clear_homework(&self, lesson_id: i64) -> Result<u64> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("DELETE FROM homework WHERE lesson_id = ?")
             .bind(lesson_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE lessons SET homework_due = NULL WHERE id = ?")
+            .bind(lesson_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM homework_reminders_sent WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM homework_overdue_sent WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Срок сдачи ДЗ урока (UTC); `None` убирает срок. Смена или снятие срока стирает
+    /// отметки напоминаний и просрочки: уведомления должны сработать заново.
+    /// Отмену урока проверяет сервис, не база. `false`, если урока нет.
+    pub async fn set_homework_due(&self, lesson_id: i64, due: Option<DateTime<Utc>>) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query("UPDATE lessons SET homework_due = ? WHERE id = ?")
+            .bind(due)
+            .bind(lesson_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM homework_reminders_sent WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM homework_overdue_sent WHERE lesson_id = ?")
+            .bind(lesson_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Факт сдачи ДЗ: нажатие «Готово». Повторное нажатие обновляет время сдачи.
+    pub async fn mark_submitted(&self, lesson_id: i64, student_id: i64, at: DateTime<Utc>) -> Result<()> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO homework_submissions (lesson_id, student_id, submitted_at)
+             VALUES (?, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Убирает факт сдачи: ученик сдаёт заново после очистки его работ.
+    pub async fn clear_submission(&self, lesson_id: i64, student_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM homework_submissions WHERE lesson_id = ? AND student_id = ?")
+            .bind(lesson_id)
+            .bind(student_id)
             .execute(&self.pool)
             .await?;
-        Ok(result.rows_affected())
+        Ok(())
+    }
+
+    /// Время сдачи ДЗ учеником; `None`, если сдачи не было.
+    pub async fn submission(&self, lesson_id: i64, student_id: i64) -> Result<Option<DateTime<Utc>>> {
+        let at = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT submitted_at FROM homework_submissions WHERE lesson_id = ? AND student_id = ?",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(at)
+    }
+
+    /// Кто из активных получателей урока сдал ДЗ: строка на ученика, `submitted_at` —
+    /// `None`, пока не сдал. Порядок как у `works`: по имени, затем по id.
+    pub async fn homework_status(&self, lesson_id: i64) -> Result<Vec<HomeworkStudentStatus>> {
+        let rows = sqlx::query_as::<_, HomeworkStudentStatus>(
+            "SELECT s.id AS student_id, s.user_id, s.name, hs.submitted_at
+             FROM lessons l
+             JOIN students s
+               ON s.id = l.student_id
+               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
+             LEFT JOIN homework_submissions hs ON hs.lesson_id = l.id AND hs.student_id = s.id
+             WHERE l.id = ? AND s.active = 1
+             ORDER BY s.name, s.id",
+        )
+        .bind(lesson_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Уроки и ученики, которым, возможно, пора напомнить о ДЗ: активные уроки со
+    /// сроком не позже `now + max_hours` (включая просроченные), с заданием и без
+    /// сдачи этого ученика. Учеников без Telegram (user_id < 0) не отсеивает:
+    /// это делает notify::send.
+    pub async fn homework_reminders_due(
+        &self,
+        now: DateTime<Utc>,
+        max_hours: u64,
+    ) -> Result<Vec<HomeworkReminder>> {
+        let rows = sqlx::query_as::<_, HomeworkReminder>(
+            "SELECT l.id AS lesson_id, s.id AS student_id, s.user_id,
+                    COALESCE(ls.name, '👥 ' || g.name) AS title,
+                    l.starts_at, l.homework_due AS due,
+                    (SELECT MIN(r.hours_before) FROM homework_reminders_sent r
+                     WHERE r.lesson_id = l.id AND r.student_id = s.id) AS sent_hours
+             FROM lessons l
+             JOIN students s
+               ON s.id = l.student_id
+               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
+             LEFT JOIN students ls ON ls.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status = 'active' AND s.active = 1
+               AND l.homework_due IS NOT NULL AND l.homework_due <= ?
+               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
+               AND NOT EXISTS (SELECT 1 FROM homework_submissions hs
+                               WHERE hs.lesson_id = l.id AND hs.student_id = s.id)
+             ORDER BY l.homework_due, l.id, s.name, s.id",
+        )
+        .bind(now + TimeDelta::hours(max_hours as i64))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Отмечает, что напоминание за `hours_before` часов о ДЗ отправлено.
+    /// Повторная отметка ничего не меняет.
+    pub async fn mark_homework_reminded(&self, lesson_id: i64, student_id: i64, hours_before: u64) -> Result<()> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO homework_reminders_sent (lesson_id, student_id, hours_before)
+             VALUES (?, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(hours_before as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Уроки с истёкшим сроком ДЗ для уведомления репетитора: активные, с заданием,
+    /// без отметки об отправке. `not_submitted` — число активных получателей без
+    /// сдачи; 0 тоже возвращается, чтобы задача могла молча поставить отметку.
+    pub async fn homework_overdue_due(&self, now: DateTime<Utc>) -> Result<Vec<HomeworkOverdue>> {
+        let rows = sqlx::query_as::<_, HomeworkOverdue>(
+            "SELECT l.id AS lesson_id,
+                    COALESCE(ls.name, '👥 ' || g.name) AS title,
+                    l.starts_at, l.homework_due AS due,
+                    (SELECT COUNT(*) FROM students s
+                     WHERE (s.id = l.student_id
+                            OR s.id IN (SELECT m.student_id FROM group_members m
+                                        WHERE m.group_id = l.group_id))
+                       AND s.active = 1
+                       AND NOT EXISTS (SELECT 1 FROM homework_submissions hs
+                                       WHERE hs.lesson_id = l.id AND hs.student_id = s.id)
+                    ) AS not_submitted
+             FROM lessons l
+             LEFT JOIN students ls ON ls.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status = 'active'
+               AND l.homework_due IS NOT NULL AND l.homework_due <= ?
+               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
+               AND NOT EXISTS (SELECT 1 FROM homework_overdue_sent o WHERE o.lesson_id = l.id)
+             ORDER BY l.homework_due, l.id",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Отмечает, что уведомление о просрочке ДЗ урока отправлено.
+    /// `false`, если уже было отмечено.
+    pub async fn mark_homework_overdue(&self, lesson_id: i64, at: DateTime<Utc>) -> Result<bool> {
+        let result =
+            sqlx::query("INSERT OR IGNORE INTO homework_overdue_sent (lesson_id, sent_at) VALUES (?, ?)")
+                .bind(lesson_id)
+                .bind(at)
+                .execute(&self.pool)
+                .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Неотменённые уроки с ДЗ для обзора репетитора: по сроку (без срока — в конце),
+    /// затем по началу, не больше `limit`.
+    pub async fn homework_lessons(&self, limit: u32) -> Result<Vec<HomeworkLesson>> {
+        let rows = sqlx::query_as::<_, HomeworkLesson>(
+            "SELECT l.id AS lesson_id, COALESCE(ls.name, '👥 ' || g.name) AS title,
+                    l.starts_at, l.homework_due AS due
+             FROM lessons l
+             LEFT JOIN students ls ON ls.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status != 'cancelled'
+               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
+             ORDER BY (l.homework_due IS NULL), l.homework_due, l.starts_at
+             LIMIT ?",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Неотменённые уроки с ДЗ, срок которых попадает в `[from, to)` или уже прошёл
+    /// (`homework_due < now`): блок «ДЗ» ежедневной сводки. По сроку, затем по началу.
+    pub async fn homework_due_between(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<HomeworkLesson>> {
+        let rows = sqlx::query_as::<_, HomeworkLesson>(
+            "SELECT l.id AS lesson_id, COALESCE(ls.name, '👥 ' || g.name) AS title,
+                    l.starts_at, l.homework_due AS due
+             FROM lessons l
+             LEFT JOIN students ls ON ls.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status != 'cancelled'
+               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
+               AND ((l.homework_due >= ? AND l.homework_due < ?) OR l.homework_due < ?)
+             ORDER BY l.homework_due, l.starts_at",
+        )
+        .bind(from)
+        .bind(to)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     /// Прикрепляет работу ученика. Возвращает, сколько работ этого ученика у урока теперь.
@@ -3240,6 +3472,13 @@ mod tests {
         assert_eq!(lesson.series_id, None);
         assert_eq!(lesson.status, LessonStatus::Active);
         assert!(!lesson.reminded);
+
+        // Новый столбец срока ДЗ по умолчанию NULL.
+        let due: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT homework_due FROM lessons")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(due, None);
 
         // Ограничения схемы: неизвестный статус и конец раньше начала.
         let bad_status = sqlx::query(
@@ -5681,6 +5920,618 @@ mod tests {
             .execute(&db.pool)
             .await;
         assert!(bad.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_due_in_all_lesson_reads() {
+        let (db, path) = parent_db("hw-due-reads").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+
+        let Booking::Added(series) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let sid = series[0].series_id.unwrap();
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(g.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+
+        // До установки срока все шесть выдач LessonDetails дают None.
+        assert_eq!(
+            db.lesson(series[0].id).await.unwrap().unwrap().homework_due,
+            None
+        );
+        for lessons in [
+            db.lessons_between(at(9, 10).start, at(16, 17).start)
+                .await
+                .unwrap(),
+            db.student_lessons_from(ivan.id, at(0, 1).start)
+                .await
+                .unwrap(),
+            db.series_lessons_from(sid, at(0, 1).start).await.unwrap(),
+            db.target_lessons_from(Who::Student(ivan.id), at(0, 1).start)
+                .await
+                .unwrap(),
+            db.target_lessons_from(Who::Group(g.id), at(0, 1).start)
+                .await
+                .unwrap(),
+        ] {
+            assert!(lessons.iter().all(|l| l.homework_due.is_none()));
+        }
+
+        let due = at(16, 17).start;
+        assert!(db.set_homework_due(series[0].id, Some(due)).await.unwrap());
+        assert_eq!(
+            db.lesson(series[0].id).await.unwrap().unwrap().homework_due,
+            Some(due)
+        );
+
+        let week = db
+            .lessons_between(at(9, 10).start, at(16, 17).start)
+            .await
+            .unwrap();
+        let dues: Vec<_> = week.iter().map(|l| l.homework_due).collect();
+        assert_eq!(dues, [Some(due), None, None]);
+
+        let mine = db
+            .student_lessons_from(ivan.id, at(0, 1).start)
+            .await
+            .unwrap();
+        assert_eq!(mine.len(), 3);
+        let dues: Vec<_> = mine.iter().map(|l| l.homework_due).collect();
+        assert_eq!(dues, [Some(due), None, None]);
+
+        let s = db.series_lessons_from(sid, at(0, 1).start).await.unwrap();
+        let dues: Vec<_> = s.iter().map(|l| l.homework_due).collect();
+        assert_eq!(dues, [Some(due), None]);
+
+        let t = db
+            .target_lessons_from(Who::Student(ivan.id), at(0, 1).start)
+            .await
+            .unwrap();
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].homework_due, Some(due));
+
+        // Срок группового урока виден в выдаче группы.
+        let group_due = at(18, 19).start;
+        assert!(db.set_homework_due(group[0].id, Some(group_due)).await.unwrap());
+        let t = db
+            .target_lessons_from(Who::Group(g.id), at(0, 1).start)
+            .await
+            .unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].homework_due, Some(group_due));
+
+        // Снятие срока возвращает None.
+        assert!(db.set_homework_due(series[0].id, None).await.unwrap());
+        assert_eq!(
+            db.lesson(series[0].id).await.unwrap().unwrap().homework_due,
+            None
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_submissions_crud() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("hw-submissions").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), None);
+        db.mark_submitted(lesson_id, ivan.id, now).await.unwrap();
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), Some(now));
+
+        // Повторное «Готово» обновляет время, а не плодит строки.
+        let later = now + TimeDelta::minutes(5);
+        db.mark_submitted(lesson_id, ivan.id, later).await.unwrap();
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), Some(later));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM homework_submissions")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        db.clear_submission(lesson_id, ivan.id).await.unwrap();
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), None);
+        db.clear_submission(lesson_id, ivan.id).await.unwrap();
+
+        // Внешние ключи: несуществующие ученик и урок не принимаются.
+        assert!(db.mark_submitted(lesson_id, 999, now).await.is_err());
+        assert!(db.mark_submitted(999, ivan.id, now).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_due_set_and_marks_reset() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("hw-due-reset").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l0, l1) = (lessons[0].id, lessons[1].id);
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let due = now + TimeDelta::hours(2);
+        let other_due = now + TimeDelta::hours(5);
+
+        assert!(db.set_homework_due(l0, Some(due)).await.unwrap());
+        assert!(!db.set_homework_due(999, Some(due)).await.unwrap());
+
+        // Отметки напоминаний и просрочки на обоих уроках.
+        db.mark_homework_reminded(l0, ivan.id, 24).await.unwrap();
+        db.mark_homework_reminded(l0, ivan.id, 3).await.unwrap();
+        assert!(db.mark_homework_overdue(l0, now).await.unwrap());
+        db.mark_homework_reminded(l1, ivan.id, 24).await.unwrap();
+        assert!(db.mark_homework_overdue(l1, now).await.unwrap());
+
+        // Смена срока стирает отметки только этого урока.
+        assert!(db.set_homework_due(l0, Some(other_due)).await.unwrap());
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework_reminders_sent WHERE lesson_id = ?",
+        )
+        .bind(l0)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marks, 0);
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework_overdue_sent WHERE lesson_id = ?",
+        )
+        .bind(l0)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marks, 0);
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework_reminders_sent WHERE lesson_id = ?",
+        )
+        .bind(l1)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marks, 1);
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework_overdue_sent WHERE lesson_id = ?",
+        )
+        .bind(l1)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marks, 1);
+        assert_eq!(
+            db.lesson(l0).await.unwrap().unwrap().homework_due,
+            Some(other_due)
+        );
+
+        // Снятие срока обнуляет столбец.
+        assert!(db.set_homework_due(l0, None).await.unwrap());
+        assert_eq!(db.lesson(l0).await.unwrap().unwrap().homework_due, None);
+
+        // Отмену урока база не проверяет: это делает сервис.
+        db.cancel_lesson(l1).await.unwrap();
+        assert!(db.set_homework_due(l1, Some(due)).await.unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_status_recipients() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("hw-status").await;
+        let maria = pupil(&db, 1, "Мария").await;
+        let ivan = pupil(&db, 2, "Иван").await;
+        let petr = pupil(&db, 3, "Пётр").await;
+        db.deactivate_student(3).await.unwrap();
+        let g = db.upsert_group("Python").await.unwrap();
+        for s in [&maria, &ivan, &petr] {
+            db.toggle_member(g.id, s.id).await.unwrap();
+        }
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(g.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let status = db.homework_status(group[0].id).await.unwrap();
+        let names: Vec<_> = status.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Иван", "Мария"]);
+        assert_eq!(status[0].student_id, ivan.id);
+        assert_eq!(status[0].user_id, 2);
+        assert_eq!(status[1].student_id, maria.id);
+        assert_eq!(status[1].user_id, 1);
+        assert!(status.iter().all(|r| r.submitted_at.is_none()));
+
+        db.mark_submitted(group[0].id, ivan.id, now).await.unwrap();
+        let status = db.homework_status(group[0].id).await.unwrap();
+        assert_eq!(status[0].submitted_at, Some(now));
+        assert_eq!(status[1].submitted_at, None);
+
+        // Урок одного ученика: одна строка; несуществующий урок — пусто.
+        let Booking::Added(one) = db
+            .add_lessons(Who::Student(maria.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let status = db.homework_status(one[0].id).await.unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].student_id, maria.id);
+        assert!(db.homework_status(999).await.unwrap().is_empty());
+
+        // Веб-ученик (user_id < 0) тоже получает строку.
+        let web = pupil(&db, -1, "Веб").await;
+        let Booking::Added(web_lessons) = db
+            .add_lessons(Who::Student(web.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let status = db.homework_status(web_lessons[0].id).await.unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].user_id, -1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_reminders_due_and_marks() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("hw-remind").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let web = pupil(&db, -1, "Веб").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let soon_due = now + TimeDelta::hours(2);
+
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[at(10, 11), at(12, 13), at(14, 15), at(16, 17), at(18, 19), at(20, 21)],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let overdue = lessons[0].id;
+        let soon = lessons[1].id;
+        let far = lessons[2].id;
+        let no_hw = lessons[3].id;
+        let no_due = lessons[4].id;
+        let cancelled = lessons[5].id;
+        for id in [overdue, soon, far, no_due, cancelled] {
+            db.add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now)
+                .await
+                .unwrap();
+        }
+        db.set_homework_due(overdue, Some(now - TimeDelta::hours(1))).await.unwrap();
+        db.set_homework_due(soon, Some(soon_due)).await.unwrap();
+        db.set_homework_due(far, Some(now + TimeDelta::hours(30))).await.unwrap();
+        db.set_homework_due(no_hw, Some(soon_due)).await.unwrap();
+        db.set_homework_due(cancelled, Some(soon_due)).await.unwrap();
+        db.cancel_lesson(cancelled).await.unwrap();
+
+        // Окно включает просроченные; далёкий срок, урок без задания, урок без
+        // срока и отменённый урок в выборку не попадают.
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.lesson_id).collect();
+        assert_eq!(ids, [overdue, soon]);
+        assert!(rows
+            .iter()
+            .all(|r| r.student_id == ivan.id && r.user_id == 1 && r.title == "Иван"));
+        assert_eq!(rows[0].starts_at, at(10, 11).start);
+        assert_eq!(rows[0].due, now - TimeDelta::hours(1));
+        assert_eq!(rows[1].starts_at, at(12, 13).start);
+        assert_eq!(rows[1].due, soon_due);
+        assert!(rows.iter().all(|r| r.sent_hours.is_none()));
+
+        // Отметки: повтор не ломает, sent_hours — самая близкая (MIN).
+        db.mark_homework_reminded(soon, ivan.id, 24).await.unwrap();
+        db.mark_homework_reminded(soon, ivan.id, 24).await.unwrap();
+        db.mark_homework_reminded(soon, ivan.id, 3).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        let soon_row = rows.iter().find(|r| r.lesson_id == soon).unwrap();
+        assert_eq!(soon_row.sent_hours, Some(3));
+
+        // Сдача убирает урок из напоминаний.
+        db.mark_submitted(soon, ivan.id, now).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.lesson_id).collect();
+        assert_eq!(ids, [overdue]);
+
+        // Урок Марии появляется; после деактивации исчезает. Веб-ученик остаётся.
+        let Booking::Added(m) = db
+            .add_lessons(Who::Student(maria.id), &[at(8, 9)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.add_homework(m[0].id, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(m[0].id, Some(soon_due)).await.unwrap();
+        let Booking::Added(w) = db
+            .add_lessons(Who::Student(web.id), &[at(6, 7)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.add_homework(w[0].id, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(w[0].id, Some(soon_due)).await.unwrap();
+
+        // Групповой урок раскрывается в строку на каждого активного участника.
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        db.toggle_member(g.id, maria.id).await.unwrap();
+        let Booking::Added(gl) = db
+            .add_lessons(Who::Group(g.id), &[at(22, 23)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.add_homework(gl[0].id, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(gl[0].id, Some(soon_due)).await.unwrap();
+
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        assert!(rows.iter().any(|r| r.lesson_id == m[0].id));
+        let group_rows: Vec<_> = rows.iter().filter(|r| r.lesson_id == gl[0].id).collect();
+        assert_eq!(group_rows.len(), 2);
+        let users: Vec<_> = group_rows.iter().map(|r| r.user_id).collect();
+        assert_eq!(users, [1, 2]);
+        assert!(group_rows.iter().all(|r| r.title == "👥 Python"));
+
+        db.deactivate_student(2).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        assert!(!rows.iter().any(|r| r.lesson_id == m[0].id));
+        assert_eq!(rows.iter().filter(|r| r.lesson_id == gl[0].id).count(), 1);
+        assert!(rows.iter().any(|r| r.lesson_id == w[0].id && r.user_id == -1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_overdue_due_and_marks() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("hw-overdue").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let past = now - TimeDelta::hours(1);
+
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        db.toggle_member(g.id, maria.id).await.unwrap();
+
+        // A — групповой, просрочен, один из двух сдал; B — просрочен, сдан;
+        // C — срок в будущем; D — без задания; E — отменённый.
+        let Booking::Added(a) = db
+            .add_lessons(Who::Group(g.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(b) = db
+            .add_lessons(Who::Student(ivan.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(c) = db
+            .add_lessons(Who::Student(ivan.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(d) = db
+            .add_lessons(Who::Student(ivan.id), &[at(16, 17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(e) = db
+            .add_lessons(Who::Student(ivan.id), &[at(18, 19)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        for id in [a[0].id, b[0].id, c[0].id, e[0].id] {
+            db.add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now)
+                .await
+                .unwrap();
+        }
+        db.set_homework_due(a[0].id, Some(past)).await.unwrap();
+        db.set_homework_due(b[0].id, Some(past)).await.unwrap();
+        db.set_homework_due(c[0].id, Some(now + TimeDelta::hours(1))).await.unwrap();
+        db.set_homework_due(d[0].id, Some(past)).await.unwrap();
+        db.set_homework_due(e[0].id, Some(past)).await.unwrap();
+        db.cancel_lesson(e[0].id).await.unwrap();
+        db.mark_submitted(a[0].id, ivan.id, now).await.unwrap();
+        db.mark_submitted(b[0].id, ivan.id, now).await.unwrap();
+
+        let rows = db.homework_overdue_due(now).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.lesson_id).collect();
+        assert_eq!(ids, [a[0].id, b[0].id]);
+        assert_eq!(rows[0].title, "👥 Python");
+        assert_eq!(rows[0].starts_at, at(10, 11).start);
+        assert_eq!(rows[0].due, past);
+        assert_eq!(rows[0].not_submitted, 1);
+        // Все сдали — строка всё равно есть, чтобы задача молча поставила отметку.
+        assert_eq!(rows[1].not_submitted, 0);
+
+        // Отметка: первая — true, повтор — false, урок уходит из выборки.
+        assert!(db.mark_homework_overdue(a[0].id, now).await.unwrap());
+        assert!(!db.mark_homework_overdue(a[0].id, now).await.unwrap());
+        let rows = db.homework_overdue_due(now).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.lesson_id).collect();
+        assert_eq!(ids, [b[0].id]);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_lessons_and_due_between() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("hw-overview").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[at(10, 11), at(12, 13), at(14, 15), at(16, 17), at(18, 19), at(20, 21)],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let no_due = lessons[0].id;
+        let today = lessons[1].id;
+        let overdue = lessons[2].id;
+        let tomorrow = lessons[3].id;
+        let cancelled = lessons[4].id;
+        let no_hw = lessons[5].id;
+        for id in [no_due, today, overdue, tomorrow, cancelled] {
+            db.add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now)
+                .await
+                .unwrap();
+        }
+        db.set_homework_due(today, Some(now + TimeDelta::hours(2))).await.unwrap();
+        db.set_homework_due(overdue, Some(now - TimeDelta::hours(2))).await.unwrap();
+        db.set_homework_due(tomorrow, Some(now + TimeDelta::hours(26))).await.unwrap();
+        db.set_homework_due(cancelled, Some(now + TimeDelta::hours(2))).await.unwrap();
+        db.set_homework_due(no_hw, Some(now + TimeDelta::hours(2))).await.unwrap();
+        db.cancel_lesson(cancelled).await.unwrap();
+
+        // Обзор: без срока — в конце; отменённые и без задания не попадают.
+        let rows = db.homework_lessons(30).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.lesson_id).collect();
+        assert_eq!(ids, [overdue, today, tomorrow, no_due]);
+        assert_eq!(rows[0].title, "Иван");
+        assert_eq!(rows[0].starts_at, at(14, 15).start);
+        assert_eq!(rows[0].due, Some(now - TimeDelta::hours(2)));
+        assert_eq!(rows[3].due, None);
+        let rows = db.homework_lessons(2).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.lesson_id).collect();
+        assert_eq!(ids, [overdue, today]);
+
+        // Сводка: срок сегодня или уже просрочен, без повторов.
+        let day_from = Utc.with_ymd_and_hms(2026, 11, 3, 0, 0, 0).unwrap();
+        let day_to = Utc.with_ymd_and_hms(2026, 11, 4, 0, 0, 0).unwrap();
+        let rows = db.homework_due_between(day_from, day_to, now).await.unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.lesson_id).collect();
+        assert_eq!(ids, [overdue, today]);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn clear_homework_resets_due_and_marks() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("hw-clear").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        db.add_homework(lesson_id, MaterialKind::Text, None, Some("ДЗ 1"), now)
+            .await
+            .unwrap();
+        db.add_homework(lesson_id, MaterialKind::Text, None, Some("ДЗ 2"), now)
+            .await
+            .unwrap();
+        db.add_work(lesson_id, ivan.id, MaterialKind::Text, None, Some("Решение"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(lesson_id, Some(now + TimeDelta::hours(2))).await.unwrap();
+        db.mark_homework_reminded(lesson_id, ivan.id, 24).await.unwrap();
+        db.mark_homework_overdue(lesson_id, now).await.unwrap();
+
+        assert_eq!(db.clear_homework(lesson_id).await.unwrap(), 2);
+        assert_eq!(db.homework_count(lesson_id).await.unwrap(), 0);
+        assert_eq!(db.lesson(lesson_id).await.unwrap().unwrap().homework_due, None);
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework_reminders_sent WHERE lesson_id = ?",
+        )
+        .bind(lesson_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marks, 0);
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework_overdue_sent WHERE lesson_id = ?",
+        )
+        .bind(lesson_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(marks, 0);
+        // Работы ученика не трогаем.
+        assert_eq!(db.work_count(lesson_id).await.unwrap(), 1);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
