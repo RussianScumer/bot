@@ -8,7 +8,8 @@ import type {
   NewInvite, NewPayment, NewStudent, NewWebParent, NewWebStudent, ParentChildren, ParentHomework,
   ParentLessons, ParentTests, Parents, PasswordReset, Payment, PaymentPatch, PaymentStats,
   ReviewBody, SeriesOption, Slots, Student, StudentComment, StudentComments, StreamUrl, Submission,
-  TargetLessons, TestBody, TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent,
+  TargetLessons, TelegramLink, TestBody, TestFull, TestListItem, TestResults, Uploaded, WebParent,
+  WebStudent,
   Week, Who, WidgetUser, WorkItem,
 } from './types'
 
@@ -93,6 +94,8 @@ export const api = {
   /** Самостоятельная смена пароля: сервер отзовёт старые сессии и выдаст новую. */
   changePassword: (current: string, newPassword: string) =>
     request<void>('POST', '/auth/password/change', { current, new: newPassword }),
+  /** Привязка web-аккаунта к Telegram: одноразовая ссылка t.me для бота. */
+  telegramLink: () => request<TelegramLink>('POST', '/auth/telegram/link'),
   logout: () => request<void>('POST', '/auth/logout'),
 
   // ученик

@@ -3,11 +3,12 @@ use super::NOT_FOUND;
 use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
 use crate::{
     bot::role::Role,
+    invite,
     login_throttle,
     models::User,
     service::{self, Refusal},
     web_account,
-    web_login::WebLoginError,
+    web_login::{self, WebLoginError},
 };
 use axum::{
     extract::State,
@@ -156,6 +157,8 @@ pub async fn password(
 
 /// У вызывающего нет входа по паролю: только Telegram.
 pub const NO_WEB_LOGIN: &str = "У вас нет входа по паролю";
+/// Аккаунт уже привязан к Telegram: привязка доступна только синтетическим id.
+pub const ALREADY_LINKED: &str = "Этот аккаунт уже привязан к Telegram";
 /// Текущий пароль не совпал с хешем (422, не 401: иначе webapp выкинет на экран входа).
 pub const BAD_CURRENT: &str = "Текущий пароль неверен";
 /// Новый пароль вне 8..=128 символов.
@@ -228,6 +231,36 @@ pub async fn change_password(
     ))
 }
 
+/// Привязка web-аккаунта к Telegram: одноразовая ссылка t.me/<бот>?start=link_<токен>.
+pub async fn telegram_link(
+    State(state): State<AppState>,
+    caller: auth::Caller,
+) -> Result<impl IntoResponse, ApiError> {
+    if caller.user.id >= 0 {
+        return Err(Refusal::Locked(ALREADY_LINKED).into());
+    }
+    if state.db.login_by_user_id(caller.user.id).await?.is_none() {
+        return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
+    }
+    let me = match state.bot.get_me().await {
+        Ok(me) => me,
+        Err(err) => {
+            log::error!("Не удалось узнать имя бота: {err}");
+            return Err(ApiError::Internal(err.into()));
+        }
+    };
+    let now = service::now_utc(&state.config);
+    let token = invite::new_token();
+    state
+        .db
+        .create_telegram_link(&token, caller.user.id, now, web_login::expires_at(now))
+        .await?;
+    Ok(axum::Json(serde_json::json!({
+        "token": token,
+        "url": invite::link(me.username(), &format!("link_{token}")),
+    })))
+}
+
 /// Экран входа: включён ли вход по ссылке бота и имя бота для кнопки и виджета.
 pub async fn info(State(state): State<AppState>) -> impl IntoResponse {
     let enabled = state.config.site_url.is_some();
@@ -252,7 +285,7 @@ mod tests {
     use crate::web::{
         auth::{self, BAD_AUTH, EXPIRED, MAX_AGE_SECS, NO_SESSION, STRANGER},
         extract::BAD_REQUEST,
-        testing::{self, TOKEN, TUTOR_ID},
+        testing::{self, BOT_USERNAME, TOKEN, TUTOR_ID},
     };
     use crate::{invite, web_login};
     use axum::{body::Body, http::Method};
@@ -1142,6 +1175,126 @@ mod tests {
         let (status, _, _) =
             post_change(&app.router, &cookie, &web.password, "новыйпароль123").await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn telegram_link_route() {
+        let app = testing::app_with_api("auth-tg-link", testing::telegram_stub().await).await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let cookie = format!("session={}", session_token(&headers));
+
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram/link",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let token = body["token"].as_str().unwrap();
+        assert_eq!(token.len(), 20);
+        assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(
+            body["url"],
+            format!("https://t.me/{BOT_USERNAME}?start=link_{token}")
+        );
+
+        // Токен создан для web-аккаунта и принимается как обычно.
+        let now = crate::service::now_utc(&app.state.config);
+        let tg = User {
+            id: 42,
+            username: None,
+            name: "Маша TG".into(),
+        };
+        assert_eq!(
+            app.state.db.accept_telegram_link(token, &tg, now).await.unwrap(),
+            Ok(())
+        );
+        assert!(app.state.db.student_by_user_id(42).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn telegram_link_rejections() {
+        let app = testing::app("auth-tg-link-reject").await;
+
+        // Репетитор и Telegram-ученик уже с Telegram id — 409.
+        let tutor = tutor_session(&app).await;
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram/link",
+            Some(&format!("session={tutor}")),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": ALREADY_LINKED })
+        );
+
+        testing::student(&app.state.db, 42, "Маша").await;
+        assert_eq!(
+            testing::call(
+                &app.router,
+                Method::POST,
+                "/api/auth/telegram/link",
+                Some(42),
+                None,
+            )
+            .await,
+            (StatusCode::CONFLICT, json!({ "error": ALREADY_LINKED }))
+        );
+
+        // Без входа — 401.
+        let (status, _, _) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram/link",
+            None,
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Bot API недоступен: имя бота узнать нельзя, ссылку не выдать — 500.
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let cookie = format!("session={}", session_token(&headers));
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram/link",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": "Внутренняя ошибка" })
+        );
     }
 
     #[tokio::test]

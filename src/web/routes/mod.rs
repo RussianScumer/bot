@@ -26,6 +26,7 @@ pub fn api() -> Router<AppState> {
     Router::new()
         .route("/auth/logout", post(auth::logout))
         .route("/auth/telegram", post(auth::telegram))
+        .route("/auth/telegram/link", post(auth::telegram_link))
         .route("/auth/link", post(auth::link))
         .route("/auth/password", post(auth::password))
         .route("/auth/password/change", post(auth::change_password))

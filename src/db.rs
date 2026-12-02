@@ -132,6 +132,16 @@ macro_rules! target_lessons_sql {
     };
 }
 
+/// Почему ссылку привязки Telegram нельзя принять.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramLinkError {
+    NotFound,
+    Used,
+    Expired,
+    /// У Telegram id уже есть строка ученика, родителя или вход по паролю.
+    AlreadyRegistered,
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
@@ -402,6 +412,131 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Сохраняет одноразовую ссылку привязки Telegram с готовым токеном.
+    pub async fn create_telegram_link(
+        &self,
+        token: &str,
+        user_id: i64,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO telegram_links (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Принимает ссылку привязки и переносит web-аккаунт на Telegram id в одной
+    /// транзакции `BEGIN IMMEDIATE`. Отказы откатывают транзакцию и не тратят токен.
+    ///
+    /// Порядок важен из-за внешних ключей: сначала upsert `users(tg)`, потом перенос
+    /// ссылающихся строк, и только в конце удаление синтетической строки `users(web_id)`.
+    /// Любая строка ученика/родителя у Telegram id (даже неактивная) — отказ: их
+    /// `user_id` уникален, и объединять два аккаунта нельзя.
+    pub async fn accept_telegram_link(
+        &self,
+        token: &str,
+        tg: &User,
+        now: DateTime<Utc>,
+    ) -> Result<Result<(), TelegramLinkError>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let link = sqlx::query_as::<_, WebLogin>(
+            "SELECT token, user_id, created_at, expires_at, used_at
+             FROM telegram_links WHERE token = ?",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(link) = link else {
+            return Ok(Err(TelegramLinkError::NotFound));
+        };
+        if let Err(err) = web_login::check(&link, now) {
+            return Ok(Err(match err {
+                WebLoginError::NotFound => TelegramLinkError::NotFound,
+                WebLoginError::Used => TelegramLinkError::Used,
+                WebLoginError::Expired => TelegramLinkError::Expired,
+            }));
+        }
+
+        let marked =
+            sqlx::query("UPDATE telegram_links SET used_at = ? WHERE token = ? AND used_at IS NULL")
+                .bind(now)
+                .bind(token)
+                .execute(&mut *tx)
+                .await?;
+        if marked.rows_affected() == 0 {
+            return Ok(Err(TelegramLinkError::Used));
+        }
+
+        // Любая строка, включая неактивную, блокирует привязку: user_id уникален.
+        let student = sqlx::query_scalar::<_, i64>("SELECT id FROM students WHERE user_id = ?")
+            .bind(tg.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let parent = sqlx::query_scalar::<_, i64>("SELECT id FROM parents WHERE user_id = ?")
+            .bind(tg.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let account = sqlx::query_scalar::<_, i64>("SELECT user_id FROM web_accounts WHERE user_id = ?")
+            .bind(tg.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if student.is_some() || parent.is_some() || account.is_some() {
+            return Ok(Err(TelegramLinkError::AlreadyRegistered));
+        }
+
+        // Строка Telegram пользователя должна существовать до переноса внешних ключей.
+        sqlx::query(
+            "INSERT INTO users (id, username, name) VALUES (?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET username = excluded.username, name = excluded.name",
+        )
+        .bind(tg.id)
+        .bind(&tg.username)
+        .bind(&tg.name)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query("UPDATE students SET user_id = ? WHERE user_id = ?")
+            .bind(tg.id)
+            .bind(link.user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE parents SET user_id = ? WHERE user_id = ?")
+            .bind(tg.id)
+            .bind(link.user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE web_accounts SET user_id = ? WHERE user_id = ?")
+            .bind(tg.id)
+            .bind(link.user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE sessions SET user_id = ? WHERE user_id = ?")
+            .bind(tg.id)
+            .bind(link.user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM web_logins WHERE user_id = ?")
+            .bind(link.user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(link.user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(Ok(()))
     }
 
     /// Обменивает ссылку входа на id пользователя и помечает её использованной.
@@ -3626,6 +3761,258 @@ mod tests {
 
         // Токен — первичный ключ: дубликат не вставляется.
         assert!(db.create_web_login("tok1", 43, now, expires).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn telegram_link_one_time_and_expiry() {
+        let (db, path) = open_web("telegram-link-expiry").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = web_login::expires_at(now);
+        let stranger = user(42, Some("tg"), "Гость");
+
+        // Неизвестный токен — отказ.
+        assert_eq!(
+            db.accept_telegram_link("unknown", &stranger, now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::NotFound)
+        );
+
+        // За секунду до истечения проходит; повтор — «использована».
+        db.create_telegram_link("tok1", 777, now, expires)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("tok1", &stranger, expires - TimeDelta::seconds(1))
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.accept_telegram_link("tok1", &stranger, now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::Used)
+        );
+        // Использованная — «использована», даже если заодно и просрочена.
+        assert_eq!(
+            db.accept_telegram_link("tok1", &stranger, expires + TimeDelta::hours(1))
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::Used)
+        );
+
+        // Просроченная и не использованная: отказ не тратит ссылку.
+        db.create_telegram_link("tok2", 778, now - TimeDelta::minutes(10), now)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("tok2", &stranger, now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::Expired)
+        );
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'tok2'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_none());
+
+        // Токен — первичный ключ: дубликат не вставляется.
+        assert!(db.create_telegram_link("tok1", 779, now, expires).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn merge_moves_rows_and_keeps_password() {
+        let (db, path) = open_web("telegram-merge").await;
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let student_id = web.student.id;
+        db.create_session(-1, "hash", now, now + TimeDelta::days(30))
+            .await
+            .unwrap();
+        db.create_web_login("web-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        let tg = user(42, Some("masha"), "Маша TG");
+        assert_eq!(
+            db.accept_telegram_link("link-token", &tg, now).await.unwrap(),
+            Ok(())
+        );
+
+        // Строка ученика та же, но уже у Telegram id.
+        let student = db.student_by_user_id(42).await.unwrap().unwrap();
+        assert_eq!(student.id, student_id);
+        assert_eq!(student.user_id, 42);
+        assert!(db.user_by_id(-1).await.unwrap().is_none());
+        let tg_user = db.user_by_id(42).await.unwrap().unwrap();
+        assert_eq!(tg_user.name, "Маша TG");
+        assert_eq!(tg_user.username.as_deref(), Some("masha"));
+
+        // Логин и пароль сохранены; сессия и одноразовые ссылки входа — у нового id.
+        let (user_id, hash) = db.web_account_by_login("79991234567").await.unwrap().unwrap();
+        assert_eq!(user_id, 42);
+        assert!(web_account::verify_password(&web.password, &hash));
+        assert_eq!(db.session_user("hash", now).await.unwrap(), Some(42));
+        assert_eq!(
+            db.take_web_login("web-token", now).await.unwrap(),
+            Err(WebLoginError::NotFound)
+        );
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_some());
+
+        // Повторная привязка уже использованного токена.
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(43, None, "Другой"), now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::Used)
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn merge_refuses_registered_tg() {
+        let (db, path) = open_web("telegram-merge-taken").await;
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        // Активный и неактивный ученик 42/43: любая строка блокирует.
+        db.upsert_user(&user(42, None, "Иван")).await.unwrap();
+        db.add_student(42, "Иван", None).await.unwrap();
+        db.upsert_user(&user(43, None, "Пётр")).await.unwrap();
+        db.add_student(43, "Пётр", None).await.unwrap();
+        db.deactivate_student(43).await.unwrap();
+
+        // Активный и неактивный родитель 44/45: тоже блокируют.
+        for (id, active) in [(44, 1), (45, 0)] {
+            db.upsert_user(&user(id, None, "Родитель")).await.unwrap();
+            sqlx::query(
+                "INSERT INTO parents (user_id, name, active, created_at) VALUES (?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind("Родитель")
+            .bind(active)
+            .bind(now)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        for id in [42, 43, 44, 45] {
+            assert_eq!(
+                db.accept_telegram_link("link-token", &user(id, None, "Занято"), now)
+                    .await
+                    .unwrap(),
+                Err(TelegramLinkError::AlreadyRegistered),
+                "id {id}"
+            );
+        }
+
+        // Защитная проверка web_accounts у положительного id.
+        db.upsert_user(&user(46, None, "Вход")).await.unwrap();
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (?, ?, ?, ?)",
+        )
+        .bind(46)
+        .bind("79990000046")
+        .bind("hash")
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(46, None, "Вход"), now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::AlreadyRegistered)
+        );
+
+        // Отказы не тронули web-строки и не потратили токен.
+        assert!(db.student_by_user_id(-1).await.unwrap().is_some());
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(100, None, "Маша TG"), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.student_by_user_id(100).await.unwrap().unwrap().id,
+            web.student.id
+        );
+        assert!(db.user_by_id(-1).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn merge_parent_keeps_children() {
+        let (db, path) = open_web("telegram-merge-parent").await;
+        let parent = db
+            .create_web_parent("Ольга", "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        db.upsert_user(&user(7, None, "Маша")).await.unwrap();
+        let student = db.add_student(7, "Маша", None).await.unwrap();
+        db.link_child(parent.parent.id, student.id).await.unwrap();
+
+        let now = Utc::now().trunc_subsecs(0);
+        db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(42, None, "Ольга TG"), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // Связка родитель-ученик смотрит на id, поэтому переживает смену user_id.
+        let moved = db.parent_by_user_id(42).await.unwrap().unwrap();
+        assert_eq!(moved.id, parent.parent.id);
+        assert!(moved.active);
+        let children = db.children_of_parent(moved.id).await.unwrap();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].id, student.id);
+        assert_eq!(
+            db.login_by_user_id(42).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

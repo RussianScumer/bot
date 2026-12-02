@@ -2,7 +2,7 @@ use super::role::Role;
 use super::{flow, homework, keyboards, lessons};
 use crate::callback::Action;
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{Db, TelegramLinkError};
 use crate::invite::{self, InviteError};
 use crate::models::{InviteKind, Parent, Student, User, Who};
 use crate::notify;
@@ -289,6 +289,8 @@ pub async fn answer(
                     // SITE_URL не задан: вход по ссылке выключен, это неизвестное приглашение.
                     None => join(&bot, &config, &db, &msg, token).await,
                 }
+            } else if let Some(link_token) = token.strip_prefix("link_") {
+                telegram_link_reply(&bot, &config, &db, &msg, link_token).await
             } else {
                 join(&bot, &config, &db, &msg, token).await
             };
@@ -805,6 +807,117 @@ async fn web_login_reply(config: &Config, db: &Db, msg: &Message) -> Option<Stri
         "Ссылка для входа в браузере:\n{}\nОна действует 10 минут и только один раз.",
         web_login::link(site_url, &token)
     ))
+}
+
+/// `/start link_<токен>`: привязка web-аккаунта к Telegram одной транзакцией.
+///
+/// Токен помечается использованным до уведомлений (mark-before-send). Привязка
+/// доступна только постороннему без строк ученика/родителя: даже неактивная строка
+/// блокирует слияние, потому что `user_id` у них уникален.
+async fn telegram_link_reply(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    msg: &Message,
+    token: &str,
+) -> String {
+    const LINK_FAILED: &str = "Не удалось привязать Telegram, попробуйте ещё раз позже";
+    const LINK_ALREADY_USED: &str = "Этот Telegram уже используется в боте. Привязка доступна только аккаунтам без Telegram.";
+    const LINK_ALREADY_LISTED: &str = "Этот Telegram уже был в списках учеников или родителей. Попросите репетитора восстановить запись: привязка не объединяет аккаунты.";
+
+    let Some(user) = &msg.from else {
+        return LINK_FAILED.to_string();
+    };
+    let user_id = user.id.0 as i64;
+
+    match Role::of(config, db, user_id).await {
+        Ok(Role::Stranger) => {}
+        Ok(_) => return LINK_ALREADY_USED.to_string(),
+        Err(err) => {
+            log::error!("Не удалось найти пользователя {user_id}: {err:#}");
+            return LINK_FAILED.to_string();
+        }
+    }
+    // Role::Stranger не видит неактивную строку ученика/родителя, а она блокирует слияние.
+    match db.student_by_user_id(user_id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return LINK_ALREADY_LISTED.to_string(),
+        Err(err) => {
+            log::error!("Не удалось найти ученика {user_id}: {err:#}");
+            return LINK_FAILED.to_string();
+        }
+    }
+    match db.parent_by_user_id(user_id).await {
+        Ok(None) => {}
+        Ok(Some(_)) => return LINK_ALREADY_LISTED.to_string(),
+        Err(err) => {
+            log::error!("Не удалось найти родителя {user_id}: {err:#}");
+            return LINK_FAILED.to_string();
+        }
+    }
+
+    let now = config.now().with_timezone(&Utc);
+    let tg = User {
+        id: user_id,
+        username: user.username.clone(),
+        name: user.full_name(),
+    };
+    match db.accept_telegram_link(token, &tg, now).await {
+        Ok(Ok(())) => {}
+        Ok(Err(TelegramLinkError::NotFound)) => {
+            return "Ссылка не найдена. Создайте новую в приложении.".to_string();
+        }
+        Ok(Err(TelegramLinkError::Used)) => {
+            return "Ссылка уже использована. Создайте новую в приложении.".to_string();
+        }
+        Ok(Err(TelegramLinkError::Expired)) => {
+            return "Срок действия ссылки истёк. Создайте новую в приложении.".to_string();
+        }
+        // Гонка: пока шла проверка, этот Telegram id успели записать.
+        Ok(Err(TelegramLinkError::AlreadyRegistered)) => {
+            return LINK_ALREADY_LISTED.to_string();
+        }
+        Err(err) => {
+            log::error!("Не удалось принять ссылку привязки для {user_id}: {err:#}");
+            return LINK_FAILED.to_string();
+        }
+    }
+
+    // Токен уже использован: ответ и уведомление отправляются после фиксации.
+    match Role::of(config, db, user_id).await {
+        Ok(Role::Student(student)) => {
+            notify::send(
+                bot,
+                config.id,
+                format!("Ученик {} привязал Telegram к web-аккаунту", student.name),
+            )
+            .await;
+            format!(
+                "Готово, {}! Аккаунт привязан к Telegram. Ваши уроки: /my",
+                student.name
+            )
+        }
+        Ok(Role::Parent(parent)) => {
+            notify::send(
+                bot,
+                config.id,
+                format!("Родитель {} привязал Telegram к web-аккаунту", parent.name),
+            )
+            .await;
+            format!(
+                "Готово, {}! Аккаунт привязан к Telegram. Дети: /children",
+                parent.name
+            )
+        }
+        Ok(_) => {
+            log::warn!("После привязки у {user_id} не нашлась роль ученика или родителя");
+            "Готово! Аккаунт привязан к Telegram.".to_string()
+        }
+        Err(err) => {
+            log::error!("Не удалось найти роль после привязки {user_id}: {err:#}");
+            "Готово! Аккаунт привязан к Telegram.".to_string()
+        }
+    }
 }
 
 /// Выполняет /delstudent и возвращает текст ответа.
@@ -1461,6 +1574,200 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn telegram_link_reply_merges() {
+        let (db, path) = open("telegram-link-merge").await;
+        let config = config();
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = config.now().with_timezone(&Utc);
+        db.create_telegram_link(
+            "link-token",
+            web.student.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let text =
+            telegram_link_reply(&bot, &config, &db, &text_message(42, ""), "link-token").await;
+        assert!(text.contains("Готово"));
+        assert!(text.contains("/my"));
+        assert!(db.student_by_user_id(42).await.unwrap().is_some());
+
+        // Ровно одно уведомление репетитору в chat 1.
+        let sent = testing::sent(&log);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, 1);
+        assert!(sent[0].1.contains("привязал Telegram"));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn telegram_link_reply_refusals() {
+        let (db, path) = open("telegram-link-refusals").await;
+        let config = config();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = config.now().with_timezone(&Utc);
+
+        // Активный ученик: этот Telegram уже используется, токен не тратится.
+        db.upsert_user(&User {
+            id: 43,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(43, "Пётр", None).await.unwrap();
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_telegram_link(
+            "tok-active",
+            web.student.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+        let text = telegram_link_reply(&bot, &config, &db, &text_message(43, ""), "tok-active").await;
+        assert!(text.starts_with("Этот Telegram уже используется"));
+        assert_eq!(
+            db.accept_telegram_link("tok-active", &user_model(100), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // Неактивный ученик — посторонний по роли, но строка блокирует слияние.
+        db.deactivate_student(43).await.unwrap();
+        let web = db
+            .create_web_student("Пётр", None, "89990000002")
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_telegram_link(
+            "tok-inactive",
+            web.student.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+        let text =
+            telegram_link_reply(&bot, &config, &db, &text_message(43, ""), "tok-inactive").await;
+        assert!(text.starts_with("Этот Telegram уже был в списках"));
+        assert_eq!(
+            db.accept_telegram_link("tok-inactive", &user_model(101), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // Репетитор.
+        let web = db
+            .create_web_student("Анна", None, "89990000003")
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_telegram_link(
+            "tok-tutor",
+            web.student.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+        let text = telegram_link_reply(&bot, &config, &db, &text_message(1, ""), "tok-tutor").await;
+        assert!(text.starts_with("Этот Telegram уже используется"));
+        assert_eq!(
+            db.accept_telegram_link("tok-tutor", &user_model(102), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // Неизвестный токен.
+        let text =
+            telegram_link_reply(&bot, &config, &db, &text_message(104, ""), "no-such-token").await;
+        assert_eq!(text, "Ссылка не найдена. Создайте новую в приложении.");
+
+        // Уже использованный токен.
+        let web = db
+            .create_web_student("Иван", None, "89990000004")
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_telegram_link(
+            "tok-used",
+            web.student.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("tok-used", &user_model(103), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let text = telegram_link_reply(&bot, &config, &db, &text_message(105, ""), "tok-used").await;
+        assert_eq!(text, "Ссылка уже использована. Создайте новую в приложении.");
+
+        // Просроченный токен.
+        let web = db
+            .create_web_student("Ольга", None, "89990000005")
+            .await
+            .unwrap()
+            .unwrap();
+        let old = now - TimeDelta::minutes(11);
+        db.create_telegram_link("tok-expired", web.student.user_id, old, web_login::expires_at(old))
+            .await
+            .unwrap();
+        let text =
+            telegram_link_reply(&bot, &config, &db, &text_message(106, ""), "tok-expired").await;
+        assert_eq!(
+            text,
+            "Срок действия ссылки истёк. Создайте новую в приложении."
+        );
+
+        // Отказы не отправляли уведомлений.
+        assert!(testing::sent(&log).is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Пользователь для `accept_telegram_link` в тестах бота.
+    fn user_model(id: i64) -> User {
+        User {
+            id,
+            username: None,
+            name: "Гость".to_string(),
+        }
+    }
+
+    #[test]
+    fn start_link_prefix_routes() {
+        // teloxide сохраняет полезную нагрузку как есть; ветку `link_` выбирает answer.
+        match Command::parse("/start link_abc", "").unwrap() {
+            Command::Start(token) => assert_eq!(token, "link_abc"),
+            _ => panic!("ожидалась команда Start"),
+        }
     }
 
     #[test]

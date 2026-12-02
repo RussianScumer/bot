@@ -521,6 +521,9 @@ export interface AuthInfo {
   bot_username: string | null
 }
 
+/** Ответ привязки: одноразовый токен и ссылка t.me для бота. */
+export interface TelegramLink { token: string; url: string }
+
 export interface WidgetUser {
   id: number
   first_name: string

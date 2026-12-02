@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { api, errorText } from '../api'
 import { useAction, type Note } from '../action'
 import { useSessionStore } from '../stores/session'
+import { openTelegramLink } from '../telegram'
 import type { Child } from '../types'
 
 const children = ref<Child[] | null>(null)
@@ -42,6 +43,22 @@ async function changePassword(): Promise<void> {
     return 'Пароль изменён'
   })
 }
+
+// Привязка Telegram: только у синтетического отрицательного id web-аккаунта.
+const linkNote = ref<Note | null>(null)
+
+async function linkTelegram(): Promise<void> {
+  await run(linkNote, async () => {
+    const res = await api.telegramLink()
+    openTelegramLink(res.url)
+    return 'Ссылка открыта в Telegram: нажмите Start в боте, затем «Обновить» здесь.'
+  })
+}
+
+async function refreshMe(): Promise<void> {
+  await session.refresh()
+  if (session.me && session.me.id >= 0) linkNote.value = null
+}
 </script>
 
 <template>
@@ -76,6 +93,11 @@ async function changePassword(): Promise<void> {
         <button type="submit" class="btn btn-outline-primary btn-sm" :disabled="busy || !current || !newPassword || !repeat">Сменить пароль</button>
         <p v-if="note" class="mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       </form>
+      <div v-if="session.me && session.me.id < 0" class="mt-2">
+        <button type="button" class="btn btn-outline-primary btn-sm" :disabled="busy" @click="linkTelegram">Привязать Telegram</button>
+        <button v-if="linkNote && linkNote.ok" type="button" class="btn btn-outline-secondary btn-sm ms-2" @click="refreshMe">Обновить</button>
+        <p v-if="linkNote" class="mb-0 mt-2" :class="linkNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ linkNote.text }}</p>
+      </div>
     </section>
   </main>
 </template>

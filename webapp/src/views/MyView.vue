@@ -5,7 +5,7 @@ import { useAction, type Note } from '../action'
 import FilesBlock from '../components/FilesBlock.vue'
 import { count, date, moment } from '../format'
 import { useSessionStore } from '../stores/session'
-import { confirm, haptic, inTelegram, openLink } from '../telegram'
+import { confirm, haptic, inTelegram, openLink, openTelegramLink } from '../telegram'
 import type { Lesson, Message, Payment } from '../types'
 
 // Файлы загружаются прямо здесь; в Telegram их можно также получить в чате бота.
@@ -99,6 +99,22 @@ async function changePassword(): Promise<void> {
     return 'Пароль изменён'
   })
 }
+
+// Привязка Telegram: только у синтетического отрицательного id web-аккаунта.
+const linkNote = ref<Note | null>(null)
+
+async function linkTelegram(): Promise<void> {
+  await runAccount(linkNote, async () => {
+    const res = await api.telegramLink()
+    openTelegramLink(res.url)
+    return 'Ссылка открыта в Telegram: нажмите Start в боте, затем «Обновить» здесь.'
+  })
+}
+
+async function refreshMe(): Promise<void> {
+  await session.refresh()
+  if (session.me && session.me.id >= 0) linkNote.value = null
+}
 </script>
 
 <template>
@@ -157,6 +173,11 @@ async function changePassword(): Promise<void> {
         <button type="submit" class="btn btn-outline-primary btn-sm" :disabled="accountBusy || !current || !newPassword || !repeat">Сменить пароль</button>
         <p v-if="note" class="mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       </form>
+      <div v-if="session.me && session.me.id < 0" class="mt-2">
+        <button type="button" class="btn btn-outline-primary btn-sm" :disabled="accountBusy" @click="linkTelegram">Привязать Telegram</button>
+        <button v-if="linkNote && linkNote.ok" type="button" class="btn btn-outline-secondary btn-sm ms-2" @click="refreshMe">Обновить</button>
+        <p v-if="linkNote" class="mb-0 mt-2" :class="linkNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ linkNote.text }}</p>
+      </div>
     </section>
   </main>
 </template>
