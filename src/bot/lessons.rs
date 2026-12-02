@@ -52,12 +52,14 @@ pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<
                 ""
             };
             lines.push(format!("{} {}{series}", text::time(start), lesson.title));
+            let paid = service::payments::lesson_status(db, lesson).await?;
             rows.push(vec![button(
                 format!(
-                    "{} {} {}",
+                    "{} {} {} · {}",
                     text::day_button(start.date()),
                     text::time(start),
-                    lesson.title
+                    lesson.title,
+                    paid.label()
                 ),
                 Action::OpenLesson {
                     lesson_id: lesson.id,
@@ -120,8 +122,9 @@ pub async fn today_screen(config: &Config, db: &Db) -> Result<Screen> {
     for lesson in &lessons {
         let start = config.local(lesson.starts_at);
         lines.push(format!("{} {}", text::time(start), lesson.title));
+        let paid = service::payments::lesson_status(db, lesson).await?;
         rows.push(vec![button(
-            format!("{} {}", text::time(start), lesson.title),
+            format!("{} {} · {}", text::time(start), lesson.title, paid.label()),
             Action::OpenLesson {
                 lesson_id: lesson.id,
             },
@@ -151,6 +154,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
             None => "Разовый урок".to_string(),
         },
     ];
+
+    // Оплата: текущий счёт ученика, у группы — счета активных участников.
+    let paid = service::payments::lesson_status(db, &lesson).await?;
+    lines.push(paid.label().to_string());
 
     if let Some(group_id) = lesson.group_id {
         let names = service::member_names(db, group_id).await?;
@@ -451,7 +458,7 @@ pub(super) fn lesson_gone() -> Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Booking;
+    use crate::db::{Booking, PaymentPatch};
     use crate::models::{MaterialKind, User, Who};
     use crate::schedule::Interval;
     use chrono::{NaiveDateTime, NaiveTime};
@@ -551,6 +558,39 @@ mod tests {
             panic!("свободное время должно записаться");
         };
         lessons[0].id
+    }
+
+    /// Счёт ученика на 4 занятия; `paid` сразу отмечает оплату. Возвращает id счёта.
+    async fn invoice(db: &Db, student_id: i64, paid: bool) -> i64 {
+        let p = db
+            .add_payment(
+                student_id,
+                None,
+                4,
+                6000,
+                day("2026-12-15"),
+                now_utc(&config()),
+            )
+            .await
+            .unwrap();
+        if paid {
+            mark_paid(db, p.id).await;
+        }
+        p.id
+    }
+
+    /// Отметить счёт оплаченным, как это делает репетитор.
+    async fn mark_paid(db: &Db, payment_id: i64) {
+        db.update_payment(
+            payment_id,
+            &PaymentPatch {
+                paid: Some(true),
+                ..Default::default()
+            },
+            now_utc(&config()),
+        )
+        .await
+        .unwrap();
     }
 
     /// Кнопки по рядам как пары (текст, callback data).
@@ -791,6 +831,243 @@ mod tests {
                 .iter()
                 .any(|row| { row.contains(&(format!("📝 {day}"), format!("ho:{id}"))) })
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn week_screen_shows_payment_labels() {
+        let (db, path) = open("week-paid").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let maria = student(&db, 2, "Мария").await;
+        let petr = student(&db, 3, "Пётр").await;
+        let inv_ivan = invoice(&db, ivan.id, false).await;
+        invoice(&db, maria.id, true).await;
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        db.toggle_member(python.id, maria.id).await.unwrap();
+        let ivan_id = lesson_of(&db, &ivan, tomorrow(10)).await;
+        let maria_id = lesson_of(&db, &maria, tomorrow(11)).await;
+        let petr_id = lesson_of(&db, &petr, tomorrow(12)).await;
+        let start = tomorrow(13).and_utc();
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Group(python.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let group_lesson = lessons[0].id;
+
+        let monday = week_start(tomorrow(10).date());
+        let screen = week_screen(&config, &db, monday).await.unwrap();
+        let stamp = |h: u32| {
+            let t = tomorrow(h);
+            format!("{} {}", text::day_button(t.date()), text::time(t))
+        };
+        let ivan_text = format!("{} Иван · Не оплачено", stamp(10));
+        let maria_text = format!("{} Мария · Оплачено занятие", stamp(11));
+        let petr_text = format!("{} Пётр · Не выставлены счета", stamp(12));
+        // В группе смешанное состояние: у Ивана счёт не оплачен.
+        let group_text = format!("{} 👥 Python · Не оплачено", stamp(13));
+        let ivan_data = format!("ls:{ivan_id}");
+        let maria_data = format!("ls:{maria_id}");
+        let petr_data = format!("ls:{petr_id}");
+        let group_data = format!("ls:{group_lesson}");
+        let buttons = rows(screen.keyboard.inline_keyboard);
+        assert_eq!(
+            buttons[..4],
+            pairs(&[
+                &[(ivan_text.as_str(), ivan_data.as_str())],
+                &[(maria_text.as_str(), maria_data.as_str())],
+                &[(petr_text.as_str(), petr_data.as_str())],
+                &[(group_text.as_str(), group_data.as_str())],
+            ])
+        );
+        // Подписи только на кнопках: строки расписания не меняются.
+        let ivan_line = format!("{} Иван", text::time(tomorrow(10)));
+        assert!(screen.text.contains(&ivan_line));
+        assert!(!screen.text.contains("Оплачено занятие"));
+        assert!(!screen.text.contains("Не оплачено"));
+        assert!(!screen.text.contains("Не выставлены счета"));
+
+        // Иван оплачивает: его урок и группа (все активные участники оплачены).
+        mark_paid(&db, inv_ivan).await;
+        let screen = week_screen(&config, &db, monday).await.unwrap();
+        let buttons = rows(screen.keyboard.inline_keyboard);
+        assert!(buttons.contains(&vec![(
+            format!("{} Иван · Оплачено занятие", stamp(10)),
+            format!("ls:{ivan_id}"),
+        )]));
+        assert!(buttons.contains(&vec![(
+            format!("{} 👥 Python · Оплачено занятие", stamp(13)),
+            format!("ls:{group_lesson}"),
+        )]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn today_screen_shows_payment_labels() {
+        let (db, path) = open("today-paid").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        // Идущий сейчас урок: кончится через полчаса.
+        let start = now_utc(&config) - TimeDelta::minutes(30);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        let time = text::time(config.local(start));
+        let data = format!("ls:{id}");
+
+        // Счетов нет.
+        let screen = today_screen(&config, &db).await.unwrap();
+        let text = format!("{time} Иван · Не выставлены счета");
+        assert_eq!(
+            rows(screen.keyboard.inline_keyboard),
+            pairs(&[&[(text.as_str(), data.as_str())]])
+        );
+        assert!(screen.text.contains(&format!("{time} Иван")));
+        assert!(!screen.text.contains("Не выставлены счета"));
+
+        // Счёт выставлен, но не оплачен.
+        let inv = invoice(&db, ivan.id, false).await;
+        let screen = today_screen(&config, &db).await.unwrap();
+        let text = format!("{time} Иван · Не оплачено");
+        assert_eq!(
+            rows(screen.keyboard.inline_keyboard),
+            pairs(&[&[(text.as_str(), data.as_str())]])
+        );
+
+        // Оплата.
+        mark_paid(&db, inv).await;
+        let screen = today_screen(&config, &db).await.unwrap();
+        let text = format!("{time} Иван · Оплачено занятие");
+        assert_eq!(
+            rows(screen.keyboard.inline_keyboard),
+            pairs(&[&[(text.as_str(), data.as_str())]])
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_card_shows_payment_label() {
+        let (db, path) = open("card-paid").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        // Строка 0 — название, 1 — время, 2 — серия, 3 — подпись оплаты.
+        let line3 = |screen: &Screen| screen.text.lines().nth(3).unwrap().to_string();
+
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(screen.text.lines().nth(2).unwrap(), "Разовый урок");
+        assert_eq!(line3(&screen), "Не выставлены счета");
+
+        let inv = invoice(&db, ivan.id, false).await;
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(line3(&screen), "Не оплачено");
+
+        mark_paid(&db, inv).await;
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(line3(&screen), "Оплачено занятие");
+
+        // Серия: подпись сразу после строки «Повторяется каждую неделю».
+        let s = tomorrow(15).and_utc();
+        let Booking::Added(series) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[
+                    Interval::new(s, s + TimeDelta::hours(1)),
+                    Interval::new(
+                        s + TimeDelta::days(1),
+                        s + TimeDelta::days(1) + TimeDelta::hours(1),
+                    ),
+                ],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let screen = lesson_screen(&config, &db, series[0].id).await.unwrap();
+        assert_eq!(
+            screen.text.lines().nth(2).unwrap(),
+            "Повторяется каждую неделю"
+        );
+        assert_eq!(line3(&screen), "Оплачено занятие");
+
+        // Прошедший урок: статус оплаты не зависит от возраста урока.
+        let past = past_lesson(&db, &ivan).await;
+        let screen = lesson_screen(&config, &db, past).await.unwrap();
+        assert_eq!(line3(&screen), "Оплачено занятие");
+
+        // Отменённый урок: подпись на месте, причина блокировки — в конце.
+        service::lessons::cancel(&bot(), &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(line3(&screen), "Оплачено занятие");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_card_group_payment_label() {
+        let (db, path) = open("card-group-paid").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let maria = student(&db, 2, "Мария").await;
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        db.toggle_member(python.id, maria.id).await.unwrap();
+        let start = tomorrow(14).and_utc();
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Group(python.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+
+        // Ни у кого нет счетов; подпись перед строкой участников.
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(screen.text.lines().nth(2).unwrap(), "Разовый урок");
+        assert_eq!(screen.text.lines().nth(3).unwrap(), "Не выставлены счета");
+        assert_eq!(
+            screen.text.lines().nth(4).unwrap(),
+            "Участники: Иван, Мария"
+        );
+
+        // Оплачен только Иван: смешанное состояние — не оплачено.
+        invoice(&db, ivan.id, true).await;
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(screen.text.lines().nth(3).unwrap(), "Не оплачено");
+
+        // Все активные участники оплачены.
+        invoice(&db, maria.id, true).await;
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(screen.text.lines().nth(3).unwrap(), "Оплачено занятие");
+
+        // Неактивная Мария не учитывается: оплачено, участников один.
+        db.deactivate_student(maria.user_id).await.unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert_eq!(screen.text.lines().nth(3).unwrap(), "Оплачено занятие");
+        assert_eq!(screen.text.lines().nth(4).unwrap(), "Участники: Иван");
         let _ = std::fs::remove_file(&path);
     }
 }
