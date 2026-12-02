@@ -1,6 +1,6 @@
 //! Оплаты занятий: цена ученика, счета за пакеты, статистика, настройки оплаты,
-//! реквизиты, баннер оплат, журнал списаний, ручные правки и решения по пропускам.
-//! Проверки и отказы здесь; экранов, HTTP и Telegram нет.
+//! реквизиты, баннер оплат, чеки об оплате, журнал списаний, ручные правки и
+//! решения по пропускам. Проверки и отказы здесь; экранов и HTTP нет.
 
 use super::people::STUDENT_GONE;
 use super::{Refusal, now_utc, save_upload};
@@ -8,11 +8,16 @@ use crate::config::Config;
 use crate::db::{Db, PaymentPatch, StudentPaymentPatch};
 use crate::models::{
     Consumption, ConsumptionHistory, ConsumptionReason, LessonDetails, LessonStatus, Payment,
-    PaymentMode, PaymentStats, PendingConsumption, ReminderRecipient,
+    PaymentMode, PaymentReceipt, PaymentStats, PendingConsumption, ReceiptRole, ReminderRecipient,
+    Student,
 };
-use crate::storage;
+use crate::{notify, storage};
 use anyhow::Result;
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
+use teloxide::{
+    prelude::*,
+    types::{InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo},
+};
 
 /// Счёта нет. HTTP 404.
 pub const PAYMENT_GONE: &str = "Счёта нет в списке";
@@ -175,10 +180,19 @@ pub async fn update(
     Ok(Ok(payment))
 }
 
-/// Удаляет счёт вместе с отметками напоминаний. Счёта нет — `PAYMENT_GONE`.
-pub async fn remove(db: &Db, payment_id: i64) -> Result<Result<(), Refusal>> {
+/// Удаляет счёт вместе с отметками напоминаний, чеками и строками журнала;
+/// файлы чеков убираются с диска после успешного удаления. Счёта нет — `PAYMENT_GONE`.
+pub async fn remove(config: &Config, db: &Db, payment_id: i64) -> Result<Result<(), Refusal>> {
+    let receipts = db.receipts_for_payment(payment_id).await?;
     if !db.delete_payment(payment_id).await? {
         return Ok(Err(Refusal::NotFound(PAYMENT_GONE)));
+    }
+    // Строки уже удалены: сбой уборки файла не отменяет удаление, только логируется.
+    // Осиротевший файл инертен: папка загрузок не раздаётся статикой.
+    for receipt in receipts {
+        if let Err(err) = storage::remove(&config.uploads_dir, &receipt.path).await {
+            log::warn!("Не удалось удалить файл чека {}: {err:#}", receipt.id);
+        }
     }
     Ok(Ok(()))
 }
@@ -448,6 +462,89 @@ async fn info(db: &Db, row: Consumption) -> Result<ConsumptionHistory> {
     })
 }
 
+/// Чек об оплате счёта: только image/* или application/pdf (прочее из whitelist
+/// storage не подходит), размер и имя — через `save_upload` (`TOO_BIG`, пустое
+/// имя — «файл»). Счёт должен принадлежать ученику; чужой или отсутствующий —
+/// `PAYMENT_GONE`. Загрузка не отмечает счёт оплаченным, не ограничена его
+/// состоянием и не пишет строк журнала; чеков на счёт может быть несколько.
+/// Репетитор получает одно уведомление с кнопкой в веб-приложение (только при
+/// заданном WEBAPP_URL); недошедшее только логируется. Права вызывающего
+/// (свой счёт ученика / счёт своего ребёнка) проверяет маршрут, не сервис.
+pub async fn upload_receipt(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    payment_id: i64,
+    role: ReceiptRole,
+    uploader_id: i64,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Result<PaymentReceipt, Refusal>> {
+    let Some(payment) = db.payment_by_id(payment_id).await? else {
+        return Ok(Err(Refusal::NotFound(PAYMENT_GONE)));
+    };
+    // Чужой счёт выглядит как отсутствующий: чужие id не раскрываем.
+    if payment.student_id != student.id {
+        return Ok(Err(Refusal::NotFound(PAYMENT_GONE)));
+    }
+    // Чек — только картинка или pdf; office/zip/txt из whitelist storage не подходят.
+    let lowered = mime.trim().to_ascii_lowercase();
+    let base = lowered.split(';').next().unwrap_or("").trim();
+    if !(base.starts_with("image/") || base == "application/pdf") {
+        return Ok(Err(Refusal::Invalid(storage::BAD_TYPE.into())));
+    }
+    let (filename, _kind, stored) = match save_upload(config, filename, mime, bytes).await? {
+        Ok(saved) => saved,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let receipt = db
+        .add_receipt(
+            payment.id,
+            &stored.name,
+            filename,
+            mime,
+            stored.size as i64,
+            role,
+            uploader_id,
+            now_utc(config),
+        )
+        .await?;
+    // Репетитору — одно сообщение за загрузку; недошедшее только логируется,
+    // чек уже сохранён и виден в веб-приложении.
+    let uploader = match role {
+        ReceiptRole::Student => "ученик",
+        ReceiptRole::Parent => "родитель",
+    };
+    let text = format!(
+        "🧾 {}: получен чек об оплате на {} ₽ (загрузил {uploader})",
+        student.name, payment.amount
+    );
+    match receipt_button(config, student.id) {
+        Some(keyboard) => {
+            notify::send_with(bot, config.id, text, keyboard).await;
+        }
+        None => {
+            notify::send(bot, config.id, text).await;
+        }
+    }
+    Ok(Ok(receipt))
+}
+
+/// Кнопка «Открыть оплаты» с глубокой ссылкой в веб-приложение; без WEBAPP_URL кнопки нет.
+fn receipt_button(config: &Config, student_id: i64) -> Option<InlineKeyboardMarkup> {
+    let base = config.webapp_url.as_ref()?;
+    let link = format!(
+        "{}#/students/{student_id}/payments",
+        base.as_str().trim_end_matches('/')
+    );
+    let url = url::Url::parse(&link).ok()?;
+    Some(InlineKeyboardMarkup::new([vec![
+        InlineKeyboardButton::web_app("🧾 Открыть оплаты", WebAppInfo { url }),
+    ]]))
+}
+
 /// Текущий счёт из списка по убыванию id (как `payments_for_student`): последний
 /// неоплаченный, а если все оплачены — последний вообще. `None`, если список пуст.
 pub fn current(payments: &[Payment]) -> Option<&Payment> {
@@ -531,6 +628,7 @@ mod tests {
     };
     use crate::web::testing;
     use chrono::{NaiveTime, TimeDelta, TimeZone};
+    use std::sync::{Arc, Mutex};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir()
@@ -577,6 +675,11 @@ mod tests {
             )),
             ..config()
         }
+    }
+
+    /// Бот с поддельным Bot API: отправленные сообщения пишутся в журнал.
+    async fn stub_bot(log: Arc<Mutex<Vec<serde_json::Value>>>) -> Bot {
+        Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await)
     }
 
     async fn pupil(db: &Db, id: i64, name: &str) -> Student {
@@ -772,10 +875,10 @@ mod tests {
         assert!(!unpaid.paid);
         assert_eq!(unpaid.paid_at, None);
         // Удаление.
-        assert_eq!(remove(&db, p.id).await.unwrap(), Ok(()));
+        assert_eq!(remove(&config, &db, p.id).await.unwrap(), Ok(()));
         assert!(db.payment_by_id(p.id).await.unwrap().is_none());
         assert_eq!(
-            remove(&db, p.id).await.unwrap().unwrap_err(),
+            remove(&config, &db, p.id).await.unwrap().unwrap_err(),
             Refusal::NotFound(PAYMENT_GONE)
         );
 
@@ -2130,5 +2233,546 @@ mod tests {
         assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(3));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_stores_and_notifies() {
+        let (db, path) = open("receipt-upload").await;
+        let config = Config {
+            webapp_url: Some(url::Url::parse("https://app.example.ru/").unwrap()),
+            ..uploads_config("receipt-upload")
+        };
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let p = invoice(&db, ivan.id, false).await;
+
+        let r = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "  чек.png  ",
+            "image/png",
+            b"receipt-one",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Строка — точная копия того, что вернул INSERT; имя обрезано, диск — 32 символа.
+        assert_eq!(r.payment_id, p.id);
+        assert_eq!(r.filename, "чек.png");
+        assert_eq!(r.mime, "image/png");
+        assert_eq!(r.size, "receipt-one".len() as i64);
+        assert_eq!(r.uploader_role, ReceiptRole::Student);
+        assert_eq!(r.uploader_id, ivan.user_id);
+        assert_eq!(r.path.len(), 32);
+        assert_eq!(r.created_at.timestamp_subsec_nanos(), 0);
+        assert_eq!(
+            std::fs::read(storage::path(&config.uploads_dir, &r.path)).unwrap(),
+            b"receipt-one"
+        );
+        assert_eq!(db.receipt_by_id(r.id).await.unwrap(), Some(r.clone()));
+        assert_eq!(db.receipt_count(p.id).await.unwrap(), 1);
+        assert_eq!(db.receipts_for_payment(p.id).await.unwrap(), vec![r.clone()]);
+        // Загрузка не отмечает счёт оплаченным.
+        assert!(!db.payment_by_id(p.id).await.unwrap().unwrap().paid);
+
+        // Репетитору — ровно одно сообщение; кнопка ведёт на оплаты ученика без двойного «/».
+        assert_eq!(
+            testing::sent(&log),
+            vec![(
+                config.id,
+                "🧾 Иван: получен чек об оплате на 6000 ₽ (загрузил ученик)".to_string(),
+            )]
+        );
+        let sent_log = log.lock().unwrap();
+        let button = &sent_log[0]["reply_markup"]["inline_keyboard"][0][0];
+        assert_eq!(button["text"], "🧾 Открыть оплаты");
+        // Сериализатор `url::Url` всегда вставляет корневой «/» перед «#»; лишнего
+        // «//#» нет — хвостовой слэш базы обрезан (как в `test_button`).
+        assert_eq!(
+            button["web_app"]["url"],
+            format!("https://app.example.ru/#/students/{}/payments", ivan.id)
+        );
+        drop(sent_log);
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_pdf_parent_and_second() {
+        let (db, path) = open("receipt-pdf").await;
+        // WEBAPP_URL не задан: уведомление уходит текстом, без кнопки.
+        let config = uploads_config("receipt-pdf");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let olga = testing::parent(&db, 10, "Ольга").await;
+        let p = invoice(&db, ivan.id, false).await;
+
+        // Родитель не привязан к ученику: привязку проверяет маршрут (slice 7),
+        // сервис доверяет уже разрешённому ученику — эта проверка пинит границу.
+        let r1 = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Parent,
+            olga.user_id,
+            "check.pdf",
+            "application/pdf",
+            b"%PDF-receipt",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r1.uploader_role, ReceiptRole::Parent);
+        assert_eq!(r1.uploader_id, olga.user_id);
+        assert_eq!(r1.mime, "application/pdf");
+        assert_eq!(
+            std::fs::read(storage::path(&config.uploads_dir, &r1.path)).unwrap(),
+            b"%PDF-receipt"
+        );
+
+        // Второй чек на тот же счёт разрешён.
+        let r2 = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "check2.png",
+            "image/png",
+            b"second-receipt",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(db.receipt_count(p.id).await.unwrap(), 2);
+        assert_eq!(
+            db.receipts_for_payment(p.id)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            vec![r2.id, r1.id]
+        );
+        assert!(storage::path(&config.uploads_dir, &r1.path).exists());
+        assert!(storage::path(&config.uploads_dir, &r2.path).exists());
+        assert_eq!(std::fs::read_dir(&config.uploads_dir).unwrap().count(), 2);
+
+        // По сообщению на загрузку, в порядке загрузок.
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (
+                    config.id,
+                    "🧾 Иван: получен чек об оплате на 6000 ₽ (загрузил родитель)"
+                        .to_string(),
+                ),
+                (
+                    config.id,
+                    "🧾 Иван: получен чек об оплате на 6000 ₽ (загрузил ученик)"
+                        .to_string(),
+                ),
+            ]
+        );
+        assert!(!db.payment_by_id(p.id).await.unwrap().unwrap().paid);
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_mime_guards() {
+        let (db, path) = open("receipt-mime").await;
+        let config = uploads_config("receipt-mime");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let p = invoice(&db, ivan.id, false).await;
+
+        // Whitelist storage шире чека: office/zip/txt/rtf и прочее не подходят.
+        for mime in [
+            "application/msword",
+            "application/zip",
+            "text/plain",
+            "application/rtf",
+            "text/html",
+            "application/octet-stream",
+            "",
+        ] {
+            let refusal = upload_receipt(
+                &bot,
+                &config,
+                &db,
+                &ivan,
+                p.id,
+                ReceiptRole::Student,
+                ivan.user_id,
+                "file.bin",
+                mime,
+                b"x",
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(refusal, Refusal::Invalid(storage::BAD_TYPE.to_string()), "mime {mime}");
+        }
+        // Отказы не пишут ни строки, ни файла, ни сообщения.
+        assert_eq!(db.receipt_count(p.id).await.unwrap(), 0);
+        assert!(!config.uploads_dir.exists());
+        assert!(testing::sent(&log).is_empty());
+
+        // Проверка без учёта регистра и с параметрами; в базе — исходная строка.
+        let jpeg = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "photo.jpg",
+            "IMAGE/JPEG",
+            b"jpeg",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(jpeg.mime, "IMAGE/JPEG");
+        let pdf = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "scan.pdf",
+            "application/pdf; charset=binary",
+            b"pdf",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pdf.mime, "application/pdf; charset=binary");
+        assert_eq!(std::fs::read_dir(&config.uploads_dir).unwrap().count(), 2);
+        assert_eq!(db.receipt_count(p.id).await.unwrap(), 2);
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_ownership() {
+        let (db, path) = open("receipt-own").await;
+        let config = uploads_config("receipt-own");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let p = invoice(&db, maria.id, false).await;
+
+        // Отсутствующий и чужой счёт — один и тот же отказ: чужие id не раскрываем.
+        for payment_id in [999, p.id] {
+            let refusal = upload_receipt(
+                &bot,
+                &config,
+                &db,
+                &ivan,
+                payment_id,
+                ReceiptRole::Student,
+                ivan.user_id,
+                "c.png",
+                "image/png",
+                b"x",
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(refusal, Refusal::NotFound(PAYMENT_GONE));
+        }
+        assert_eq!(db.receipt_count(p.id).await.unwrap(), 0);
+        assert!(!config.uploads_dir.exists());
+        assert!(testing::sent(&log).is_empty());
+
+        // Принадлежность проверяется раньше типа: чужой счёт с плохим mime — не BAD_TYPE.
+        let refusal = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "c.html",
+            "text/html",
+            b"x",
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(refusal, Refusal::NotFound(PAYMENT_GONE));
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_paid_state() {
+        let (db, path) = open("receipt-paid").await;
+        let config = uploads_config("receipt-paid");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let p = invoice(&db, ivan.id, false).await;
+
+        // Неоплаченный счёт: загрузка проходит и счёт не оплачивает.
+        upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "one.png",
+            "image/png",
+            b"one",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let after = db.payment_by_id(p.id).await.unwrap().unwrap();
+        assert!(!after.paid);
+        assert_eq!(after.paid_at, None);
+
+        // Оплаченный счёт: загрузка разрешена, переход не трогается.
+        db.update_payment(
+            p.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let paid_at = db.payment_by_id(p.id).await.unwrap().unwrap().paid_at.unwrap();
+        upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "two.png",
+            "image/png",
+            b"two",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let after = db.payment_by_id(p.id).await.unwrap().unwrap();
+        assert!(after.paid);
+        assert_eq!(after.paid_at, Some(paid_at));
+        // Загрузка не пишет строк журнала.
+        assert!(db.consumptions_for_student(ivan.id).await.unwrap().is_empty());
+        assert_eq!(db.receipt_count(p.id).await.unwrap(), 2);
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_size_and_filename() {
+        let (db, path) = open("receipt-size").await;
+        let config = uploads_config("receipt-size");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let p = invoice(&db, ivan.id, false).await;
+
+        // Больше 20 МБ — отказ до сохранения.
+        let big = vec![0u8; storage::MAX_SIZE + 1];
+        let refusal = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "big.png",
+            "image/png",
+            &big,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(refusal, Refusal::Invalid(storage::TOO_BIG.to_string()));
+        assert_eq!(db.receipt_count(p.id).await.unwrap(), 0);
+        assert!(!config.uploads_dir.exists());
+        assert!(testing::sent(&log).is_empty());
+        drop(big);
+
+        // Пустое имя заменяется на «файл».
+        let r = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "   ",
+            "image/png",
+            b"x",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.filename, "файл");
+        assert!(storage::path(&config.uploads_dir, &r.path).exists());
+        assert_eq!(r.size, 1);
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_remove_deletes_files() {
+        let (db, path) = open("receipt-remove").await;
+        let config = uploads_config("receipt-remove");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let p = invoice(&db, ivan.id, false).await;
+
+        let r1 = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "one.png",
+            "image/png",
+            b"one",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let r2 = upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "two.pdf",
+            "application/pdf",
+            b"two",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(storage::path(&config.uploads_dir, &r1.path).exists());
+        assert!(storage::path(&config.uploads_dir, &r2.path).exists());
+
+        // Уже удалённый файл уборку не ломает.
+        storage::remove(&config.uploads_dir, &r1.path).await.unwrap();
+        assert_eq!(remove(&config, &db, p.id).await.unwrap(), Ok(()));
+        assert!(!storage::path(&config.uploads_dir, &r2.path).exists());
+        assert_eq!(std::fs::read_dir(&config.uploads_dir).unwrap().count(), 0);
+        // Строки удаляет транзакция базы, файлы — сервис.
+        assert!(db.payment_by_id(p.id).await.unwrap().is_none());
+        assert!(db.receipts_for_payment(p.id).await.unwrap().is_empty());
+
+        assert_eq!(
+            remove(&config, &db, p.id).await.unwrap().unwrap_err(),
+            Refusal::NotFound(PAYMENT_GONE)
+        );
+        // Счёт без чеков удаляется как раньше.
+        let p2 = invoice(&db, ivan.id, false).await;
+        assert_eq!(remove(&config, &db, p2.id).await.unwrap(), Ok(()));
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_no_webapp_no_button() {
+        let (db, path) = open("receipt-nowebapp").await;
+        // webapp_url пуст (config()): сообщение уходит, кнопки нет.
+        let config = uploads_config("receipt-nowebapp");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = stub_bot(log.clone()).await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let p = invoice(&db, ivan.id, false).await;
+
+        upload_receipt(
+            &bot,
+            &config,
+            &db,
+            &ivan,
+            p.id,
+            ReceiptRole::Student,
+            ivan.user_id,
+            "check.png",
+            "image/png",
+            b"check",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![(
+                config.id,
+                "🧾 Иван: получен чек об оплате на 6000 ₽ (загрузил ученик)".to_string(),
+            )]
+        );
+        assert!(log.lock().unwrap()[0].get("reply_markup").is_none());
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn receipt_role_json_strings() {
+        // JSON-строки роли: их отдаёт `ReceiptDto` (slice 7) и повторяет webapp.
+        assert_eq!(serde_json::to_string(&ReceiptRole::Student).unwrap(), "\"student\"");
+        assert_eq!(serde_json::to_string(&ReceiptRole::Parent).unwrap(), "\"parent\"");
+        assert_eq!(
+            serde_json::from_str::<ReceiptRole>("\"student\"").unwrap(),
+            ReceiptRole::Student
+        );
+        assert_eq!(
+            serde_json::from_str::<ReceiptRole>("\"parent\"").unwrap(),
+            ReceiptRole::Parent
+        );
+        // Только нижний регистр и только две роли.
+        assert!(serde_json::from_str::<ReceiptRole>("\"tutor\"").is_err());
+        assert!(serde_json::from_str::<ReceiptRole>("\"Student\"").is_err());
+        assert!(serde_json::from_str::<ReceiptRole>("\"\"").is_err());
     }
 }

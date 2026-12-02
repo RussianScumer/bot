@@ -163,7 +163,7 @@ pub async fn remove(
     _tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    payments::remove(&state.db, id).await??;
+    payments::remove(&state.config, &state.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
