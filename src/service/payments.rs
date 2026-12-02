@@ -1,12 +1,14 @@
 //! Оплаты занятий: цена ученика, счета за пакеты, статистика, настройки оплаты,
-//! реквизиты и баннер оплат. Проверки и отказы здесь; экранов, HTTP и Telegram нет.
+//! реквизиты, баннер оплат, журнал списаний, ручные правки и решения по пропускам.
+//! Проверки и отказы здесь; экранов, HTTP и Telegram нет.
 
 use super::people::STUDENT_GONE;
 use super::{Refusal, now_utc, save_upload};
 use crate::config::Config;
 use crate::db::{Db, PaymentPatch, StudentPaymentPatch};
 use crate::models::{
-    LessonDetails, LessonStatus, Payment, PaymentMode, PaymentStats, ReminderRecipient,
+    Consumption, ConsumptionHistory, ConsumptionReason, LessonDetails, LessonStatus, Payment,
+    PaymentMode, PaymentStats, PendingConsumption, ReminderRecipient,
 };
 use crate::storage;
 use anyhow::Result;
@@ -32,6 +34,21 @@ pub const LESSON_CANCELLED: &str = "Урок отменён";
 pub const LESSON_FOREIGN: &str = "Урок не принадлежит ученику";
 /// Адрес отдачи QR-файла реквизитов (фиксирован планом, item 7).
 pub const QR_URL: &str = "/api/payment-settings/qr";
+
+/// Правка не ±1. HTTP 422.
+pub const BAD_DELTA: &str = "Правка должна быть +1 или −1";
+/// Счёт не оплачен: править остаток нельзя. HTTP 409.
+pub const PAYMENT_UNPAID: &str = "Счёт не оплачен";
+/// Остаток 0: списывать нечего. HTTP 422.
+pub const BALANCE_EMPTY: &str = "На счёте нечего списывать";
+/// Остаток равен числу занятий: возвращать нечего. HTTP 422.
+pub const BALANCE_FULL: &str = "На счёте уже все занятия";
+/// Строки журнала нет. HTTP 404.
+pub const CONSUMPTION_GONE: &str = "Строки журнала нет";
+/// Строка не pending: решение уже принято или это не пропуск. HTTP 409.
+pub const NOT_PENDING: &str = "Строка не ожидает решения";
+/// Нет оплаченного счёта с остатком для списания. HTTP 409.
+pub const NO_BALANCE: &str = "Нет оплаченного счёта с остатком";
 
 /// Серия уроков для формы создания счёта; `first` — местная дата самого раннего
 /// активного урока.
@@ -319,6 +336,116 @@ pub async fn banner(db: &Db, student_id: i64) -> Result<PaymentsBanner> {
         None => false,
     };
     Ok(PaymentsBanner { payment, details: details(db).await?, receipt_sent })
+}
+
+/// Решение по пропуску без предупреждения. Строки JSON — `consume`/`forgive`
+/// (item 7); неверную строку отсекает serde на веб-границе (400).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resolution {
+    Consume,
+    Forgive,
+}
+
+/// Ручная правка ±1 вне автоматики (решение 7). Счёт должен принадлежать ученику
+/// и быть оплачен; −1 — только при остатке > 0, +1 — только при остатке < lessons.
+/// Строка журнала: reason `manual`, урок NULL. Возврат — форма истории списаний.
+pub async fn manual(
+    config: &Config,
+    db: &Db,
+    student_id: i64,
+    payment_id: i64,
+    delta: i64,
+) -> Result<Result<ConsumptionHistory, Refusal>> {
+    if delta != 1 && delta != -1 {
+        return Ok(Err(Refusal::Invalid(BAD_DELTA.to_string())));
+    }
+    let Some(payment) = db.payment_by_id(payment_id).await? else {
+        return Ok(Err(Refusal::NotFound(PAYMENT_GONE)));
+    };
+    // Чужой счёт выглядит как отсутствующий: чужие id не раскрываем.
+    if payment.student_id != student_id {
+        return Ok(Err(Refusal::NotFound(PAYMENT_GONE)));
+    }
+    if !payment.paid {
+        return Ok(Err(Refusal::Locked(PAYMENT_UNPAID)));
+    }
+    let Some(remaining) = db.payment_balance(payment.id).await? else {
+        return Ok(Err(Refusal::NotFound(PAYMENT_GONE)));
+    };
+    if delta == -1 && remaining <= 0 {
+        return Ok(Err(Refusal::Invalid(BALANCE_EMPTY.to_string())));
+    }
+    if delta == 1 && remaining >= payment.lessons {
+        return Ok(Err(Refusal::Invalid(BALANCE_FULL.to_string())));
+    }
+    let row = db
+        .add_manual_consumption(payment.id, student_id, delta, now_utc(config))
+        .await?;
+    Ok(Ok(info(db, row).await?))
+}
+
+/// Решение по pending-строке (мягкое списание, решение 6): «списать» — FIFO
+/// выбирается заново на момент решения, остаток обязателен; «простить» — остаток
+/// не трогается. Обновляется та же строка, created_at остаётся временем очереди.
+/// Только pending; повторное решение — NOT_PENDING (409).
+pub async fn resolve(
+    db: &Db,
+    id: i64,
+    decision: Resolution,
+) -> Result<Result<ConsumptionHistory, Refusal>> {
+    let Some(row) = db.consumption_by_id(id).await? else {
+        return Ok(Err(Refusal::NotFound(CONSUMPTION_GONE)));
+    };
+    if row.reason != ConsumptionReason::Pending {
+        return Ok(Err(Refusal::Locked(NOT_PENDING)));
+    }
+    let resolved = match decision {
+        Resolution::Consume => {
+            // FIFO заново: счёт очереди мог исчерпаться или сняться с оплаты.
+            let Some(payment) = db.fifo_payment(row.student_id).await? else {
+                return Ok(Err(Refusal::Locked(NO_BALANCE)));
+            };
+            db.burn_pending(id, payment.id).await?
+        }
+        Resolution::Forgive => db.forgive_pending(id).await?,
+    };
+    // None — строку успели решить параллельно (WHERE reason = 'pending').
+    let Some(resolved) = resolved else {
+        return Ok(Err(Refusal::Locked(NOT_PENDING)));
+    };
+    Ok(Ok(info(db, resolved).await?))
+}
+
+/// История списаний ученика, новые сверху, с началом урока (у ручных строк — None).
+/// Существование ученика и права проверяет маршрут, не сервис.
+pub async fn history(db: &Db, student_id: i64) -> Result<Vec<ConsumptionHistory>> {
+    db.consumptions_for_student(student_id).await
+}
+
+/// Очередь «списать или простить»: pending-строки ученика, новые сверху,
+/// с именем ученика и уроком. Права проверяет маршрут.
+pub async fn pending(db: &Db, student_id: i64) -> Result<Vec<PendingConsumption>> {
+    db.pending_consumptions(student_id).await
+}
+
+/// Строка журнала с началом урока — форма для истории и ответов API.
+/// У ручных строк урока нет; у решённых он берётся из `Db::lesson`.
+async fn info(db: &Db, row: Consumption) -> Result<ConsumptionHistory> {
+    let lesson_start = match row.lesson_id {
+        Some(lesson_id) => db.lesson(lesson_id).await?.map(|l| l.starts_at),
+        None => None,
+    };
+    Ok(ConsumptionHistory {
+        id: row.id,
+        payment_id: row.payment_id,
+        lesson_id: row.lesson_id,
+        student_id: row.student_id,
+        delta: row.delta,
+        reason: row.reason,
+        created_at: row.created_at,
+        lesson_start,
+    })
 }
 
 /// Текущий счёт из списка по убыванию id (как `payments_for_student`): последний
@@ -1527,6 +1654,480 @@ mod tests {
         assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
         // Второй строки нет — остаток счёта за урок не списан.
         assert_eq!(db.payment_balance(per.id).await.unwrap(), Some(1));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn manual_adjust_guards_and_balance() {
+        let (db, path) = open("manual").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let p = invoice(&db, ivan.id, true).await;
+
+        // Минус одно занятие: ручная строка, урока нет, время без долей секунды.
+        let row = manual(&config, &db, ivan.id, p.id, -1).await.unwrap().unwrap();
+        assert_eq!(row.payment_id, p.id);
+        assert_eq!(row.student_id, ivan.id);
+        assert_eq!(row.delta, -1);
+        assert_eq!(row.reason, ConsumptionReason::Manual);
+        assert_eq!(row.lesson_id, None);
+        assert_eq!(row.lesson_start, None);
+        assert_eq!(row.created_at.timestamp_subsec_nanos(), 0);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(3));
+
+        // Возврат занятия: строка +1, ручные строки без урока сосуществуют.
+        let row = manual(&config, &db, ivan.id, p.id, 1).await.unwrap().unwrap();
+        assert_eq!(row.delta, 1);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(4));
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 2);
+
+        // Дельта не ±1 — отказ до записи в базу.
+        for delta in [0, 2, -2] {
+            assert_eq!(
+                manual(&config, &db, ivan.id, p.id, delta).await.unwrap().unwrap_err(),
+                Refusal::Invalid(BAD_DELTA.to_string())
+            );
+        }
+
+        // Счёта нет и чужой счёт выглядят одинаково; чужой остаток не тронут.
+        assert_eq!(
+            manual(&config, &db, ivan.id, 999, -1).await.unwrap().unwrap_err(),
+            Refusal::NotFound(PAYMENT_GONE)
+        );
+        let mp = invoice(&db, maria.id, true).await;
+        assert_eq!(
+            manual(&config, &db, ivan.id, mp.id, -1).await.unwrap().unwrap_err(),
+            Refusal::NotFound(PAYMENT_GONE)
+        );
+        assert_eq!(db.payment_balance(mp.id).await.unwrap(), Some(4));
+
+        // Неоплаченный счёт: проверка оплаты срабатывает раньше остатка.
+        let pu = invoice(&db, ivan.id, false).await;
+        for delta in [-1, 1] {
+            assert_eq!(
+                manual(&config, &db, ivan.id, pu.id, delta).await.unwrap().unwrap_err(),
+                Refusal::Locked(PAYMENT_UNPAID)
+            );
+        }
+
+        // Остаток 0: списывать нечего; возврат снова разрешён.
+        for _ in 0..4 {
+            manual(&config, &db, ivan.id, p.id, -1).await.unwrap().unwrap();
+        }
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(0));
+        assert_eq!(
+            manual(&config, &db, ivan.id, p.id, -1).await.unwrap().unwrap_err(),
+            Refusal::Invalid(BALANCE_EMPTY.to_string())
+        );
+        assert!(manual(&config, &db, ivan.id, p.id, 1).await.unwrap().is_ok());
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(1));
+
+        // Остаток равен числу занятий: возвращать нечего.
+        for _ in 0..3 {
+            manual(&config, &db, ivan.id, p.id, 1).await.unwrap().unwrap();
+        }
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(4));
+        assert_eq!(
+            manual(&config, &db, ivan.id, p.id, 1).await.unwrap().unwrap_err(),
+            Refusal::Invalid(BALANCE_FULL.to_string())
+        );
+
+        // Отказы ничего не записали: 2 + 4 + 1 + 3 строки.
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 10);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn resolve_consume_repicks_fifo() {
+        let (db, path) = open("resolve-consume").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let (l1, l2) = (ls[0].id, ls[1].id);
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let p1 = invoice(&db, ivan.id, true).await;
+
+        // Очередь: пропуск без предупреждения по первому уроку.
+        assert!(
+            db.insert_consumption(p1.id, Some(l1), ivan.id, 0, ConsumptionReason::Pending, t0)
+                .await
+                .unwrap()
+        );
+        let r1 = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+
+        // Есть остаток: строка становится списанием, счёт — по FIFO, время — время очереди.
+        let row = resolve(&db, r1.id, Resolution::Consume).await.unwrap().unwrap();
+        assert_eq!(row.reason, ConsumptionReason::AbsenceBurn);
+        assert_eq!(row.delta, -1);
+        assert_eq!(row.payment_id, p1.id);
+        assert_eq!(row.lesson_id, Some(l1));
+        assert_eq!(row.lesson_start, Some(nov(3).start));
+        assert_eq!(row.created_at, t0);
+        assert_eq!(db.payment_balance(p1.id).await.unwrap(), Some(3));
+        assert!(pending(&db, ivan.id).await.unwrap().is_empty());
+
+        // Второй пропуск ждёт счёта p1, но к моменту решения p1 исчерпан.
+        assert!(
+            db.insert_consumption(
+                p1.id,
+                Some(l2),
+                ivan.id,
+                0,
+                ConsumptionReason::Pending,
+                t0 + TimeDelta::hours(1)
+            )
+            .await
+            .unwrap()
+        );
+        let r2 = db.consumption_for_lesson(l2, ivan.id).await.unwrap().unwrap();
+        for _ in 0..3 {
+            db.add_manual_consumption(p1.id, ivan.id, -1, t0).await.unwrap();
+        }
+        assert_eq!(db.payment_balance(p1.id).await.unwrap(), Some(0));
+        assert!(db.fifo_payment(ivan.id).await.unwrap().is_none());
+        let p2 = invoice(&db, ivan.id, true).await;
+
+        // Списание перевыбирает FIFO на момент решения: строка уходит на p2.
+        let row = resolve(&db, r2.id, Resolution::Consume).await.unwrap().unwrap();
+        assert_eq!(row.payment_id, p2.id);
+        assert_eq!(row.reason, ConsumptionReason::AbsenceBurn);
+        assert_eq!(row.delta, -1);
+        assert_eq!(row.lesson_id, Some(l2));
+        assert_eq!(row.lesson_start, Some(nov(10).start));
+        assert_eq!(row.created_at, t0 + TimeDelta::hours(1));
+        assert_eq!(db.payment_balance(p1.id).await.unwrap(), Some(0));
+        assert_eq!(db.payment_balance(p2.id).await.unwrap(), Some(3));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn resolve_consume_no_balance() {
+        let (db, path) = open("resolve-empty").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let l1 = ls[0].id;
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let p = invoice(&db, ivan.id, true).await;
+        assert!(
+            db.insert_consumption(p.id, Some(l1), ivan.id, 0, ConsumptionReason::Pending, t0)
+                .await
+                .unwrap()
+        );
+        let r = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+
+        // Остатка нет — отказ, строка остаётся в очереди.
+        for _ in 0..4 {
+            db.add_manual_consumption(p.id, ivan.id, -1, t0).await.unwrap();
+        }
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(0));
+        assert!(db.fifo_payment(ivan.id).await.unwrap().is_none());
+        assert_eq!(
+            resolve(&db, r.id, Resolution::Consume).await.unwrap().unwrap_err(),
+            Refusal::Locked(NO_BALANCE)
+        );
+        let kept = db.consumption_by_id(r.id).await.unwrap().unwrap();
+        assert_eq!(kept.reason, ConsumptionReason::Pending);
+        assert_eq!(kept.delta, 0);
+        assert_eq!(kept.payment_id, p.id);
+        assert_eq!(kept.created_at, t0);
+        assert_eq!(pending(&db, ivan.id).await.unwrap().len(), 1);
+
+        // Неоплаченный счёт не помогает: FIFO смотрит только оплаченные.
+        let p2 = invoice(&db, ivan.id, false).await;
+        assert_eq!(
+            resolve(&db, r.id, Resolution::Consume).await.unwrap().unwrap_err(),
+            Refusal::Locked(NO_BALANCE)
+        );
+
+        // Оплатили — решение проходит на оплаченный счёт.
+        db.update_payment(
+            p2.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let row = resolve(&db, r.id, Resolution::Consume).await.unwrap().unwrap();
+        assert_eq!(row.payment_id, p2.id);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(0));
+        assert_eq!(db.payment_balance(p2.id).await.unwrap(), Some(3));
+        assert!(pending(&db, ivan.id).await.unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn resolve_forgive_keeps_balance() {
+        let (db, path) = open("resolve-forgive").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let l1 = ls[0].id;
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let p = invoice(&db, ivan.id, true).await;
+        assert!(
+            db.insert_consumption(p.id, Some(l1), ivan.id, 0, ConsumptionReason::Pending, t0)
+                .await
+                .unwrap()
+        );
+        let r = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+
+        // Прощение: та же строка, счёт и время очереди не меняются, остаток цел.
+        let row = resolve(&db, r.id, Resolution::Forgive).await.unwrap().unwrap();
+        assert_eq!(row.reason, ConsumptionReason::Forgiven);
+        assert_eq!(row.delta, 0);
+        assert_eq!(row.payment_id, p.id);
+        assert_eq!(row.lesson_id, Some(l1));
+        assert_eq!(row.lesson_start, Some(nov(3).start));
+        assert_eq!(row.created_at, t0);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(4));
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap().unwrap().id, p.id);
+        assert!(pending(&db, ivan.id).await.unwrap().is_empty());
+        let rows = history(&db, ivan.id).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reason, ConsumptionReason::Forgiven);
+        assert!(rows[0].lesson_start.is_some());
+
+        // Повторное решение отклоняется, строка и остаток не меняются.
+        let forgiven = db.consumption_by_id(r.id).await.unwrap().unwrap();
+        assert_eq!(
+            resolve(&db, r.id, Resolution::Forgive).await.unwrap().unwrap_err(),
+            Refusal::Locked(NOT_PENDING)
+        );
+        assert_eq!(
+            resolve(&db, r.id, Resolution::Consume).await.unwrap().unwrap_err(),
+            Refusal::Locked(NOT_PENDING)
+        );
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(4));
+        assert_eq!(db.consumption_by_id(r.id).await.unwrap().unwrap(), forgiven);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn resolve_non_pending_and_missing() {
+        let (db, path) = open("resolve-bad").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let (l1, _l2) = (ls[0].id, ls[1].id);
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let p = invoice(&db, ivan.id, true).await;
+
+        // Строки нет.
+        for decision in [Resolution::Consume, Resolution::Forgive] {
+            assert_eq!(
+                resolve(&db, 999, decision).await.unwrap().unwrap_err(),
+                Refusal::NotFound(CONSUMPTION_GONE)
+            );
+        }
+
+        // Автоматическая строка посещения не решается.
+        assert!(
+            db.insert_consumption(p.id, Some(l1), ivan.id, -1, ConsumptionReason::Attended, t0)
+                .await
+                .unwrap()
+        );
+        let ra = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        for decision in [Resolution::Consume, Resolution::Forgive] {
+            assert_eq!(
+                resolve(&db, ra.id, decision).await.unwrap().unwrap_err(),
+                Refusal::Locked(NOT_PENDING)
+            );
+        }
+        let kept = db.consumption_by_id(ra.id).await.unwrap().unwrap();
+        assert_eq!(kept.reason, ConsumptionReason::Attended);
+        assert_eq!(kept.delta, -1);
+        assert_eq!(kept.payment_id, p.id);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(3));
+
+        // Ручная строка — тоже не пропуск.
+        let rm = db.add_manual_consumption(p.id, ivan.id, 1, t0).await.unwrap();
+        for decision in [Resolution::Consume, Resolution::Forgive] {
+            assert_eq!(
+                resolve(&db, rm.id, decision).await.unwrap().unwrap_err(),
+                Refusal::Locked(NOT_PENDING)
+            );
+        }
+        let kept = db.consumption_by_id(rm.id).await.unwrap().unwrap();
+        assert_eq!(kept.reason, ConsumptionReason::Manual);
+        assert_eq!(kept.delta, 1);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(4));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn resolution_json_strings() {
+        // Контракт тела запроса slice 7: строки только строчными.
+        assert_eq!(serde_json::to_string(&Resolution::Consume).unwrap(), "\"consume\"");
+        assert_eq!(serde_json::to_string(&Resolution::Forgive).unwrap(), "\"forgive\"");
+        assert_eq!(
+            serde_json::from_str::<Resolution>("\"consume\"").unwrap(),
+            Resolution::Consume
+        );
+        assert_eq!(
+            serde_json::from_str::<Resolution>("\"forgive\"").unwrap(),
+            Resolution::Forgive
+        );
+        assert!(serde_json::from_str::<Resolution>("\"burn\"").is_err());
+        assert!(serde_json::from_str::<Resolution>("\"Consume\"").is_err());
+        assert!(serde_json::from_str::<Resolution>("\"\"").is_err());
+    }
+
+    #[tokio::test]
+    async fn history_and_pending_assembly() {
+        let (db, path) = open("ledger-lists").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let (l1, l2) = (ls[0].id, ls[1].id);
+        let Booking::Added(gls) = db
+            .add_lessons(Who::Group(python.id), &[nov(4)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let gl = gls[0].id;
+        let p = invoice(&db, ivan.id, true).await;
+        let t0 = Utc.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+
+        // Пусто: ученик без строк журнала и неизвестный id — пустые списки, без отказа.
+        assert!(history(&db, ivan.id).await.unwrap().is_empty());
+        assert!(pending(&db, ivan.id).await.unwrap().is_empty());
+        assert!(history(&db, 999).await.unwrap().is_empty());
+        assert!(pending(&db, 999).await.unwrap().is_empty());
+
+        // Две pending-строки: личный урок и урок группы.
+        assert!(
+            db.insert_consumption(p.id, Some(l1), ivan.id, 0, ConsumptionReason::Pending, t0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.insert_consumption(
+                p.id,
+                Some(gl),
+                ivan.id,
+                0,
+                ConsumptionReason::Pending,
+                t0 + TimeDelta::hours(1)
+            )
+            .await
+            .unwrap()
+        );
+        let r1 = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        let r2 = db.consumption_for_lesson(gl, ivan.id).await.unwrap().unwrap();
+
+        // Очередь: новые сверху, с именем ученика и названием урока.
+        let queue = pending(&db, ivan.id).await.unwrap();
+        assert_eq!(queue.iter().map(|q| q.id).collect::<Vec<_>>(), vec![r2.id, r1.id]);
+        assert_eq!(queue[0].student_id, ivan.id);
+        assert_eq!(queue[0].student_name, "Иван");
+        assert_eq!(queue[0].lesson_id, gl);
+        assert_eq!(queue[0].lesson_title, "👥 Python");
+        assert_eq!(queue[0].lesson_start, nov(4).start);
+        assert_eq!(queue[0].created_at, t0 + TimeDelta::hours(1));
+        assert_eq!(queue[1].lesson_title, "Иван");
+        assert_eq!(queue[1].lesson_start, nov(3).start);
+        assert_eq!(queue[1].created_at, t0);
+
+        // История включает pending-строки.
+        let rows = history(&db, ivan.id).await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![r2.id, r1.id]);
+        assert_eq!(
+            rows.iter().map(|r| r.reason).collect::<Vec<_>>(),
+            vec![ConsumptionReason::Pending, ConsumptionReason::Pending]
+        );
+        assert!(rows.iter().all(|r| r.lesson_start.is_some()));
+
+        // Решения: «простить» и «списать» убирают очередь.
+        resolve(&db, r2.id, Resolution::Forgive).await.unwrap().unwrap();
+        resolve(&db, r1.id, Resolution::Consume).await.unwrap().unwrap();
+        assert!(pending(&db, ivan.id).await.unwrap().is_empty());
+
+        // Ещё автоматическая строка и ручная правка.
+        assert!(
+            db.insert_consumption(
+                p.id,
+                Some(l2),
+                ivan.id,
+                -1,
+                ConsumptionReason::Attended,
+                t0 + TimeDelta::hours(2)
+            )
+            .await
+            .unwrap()
+        );
+        let ra = db.consumption_for_lesson(l2, ivan.id).await.unwrap().unwrap();
+        let rm = db.add_manual_consumption(p.id, ivan.id, 1, t0 + TimeDelta::hours(3)).await.unwrap();
+
+        // Новые сверху по времени, при равенстве — по id; у ручной строки урока нет.
+        let rows = history(&db, ivan.id).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![rm.id, ra.id, r2.id, r1.id]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.reason).collect::<Vec<_>>(),
+            vec![
+                ConsumptionReason::Manual,
+                ConsumptionReason::Attended,
+                ConsumptionReason::Forgiven,
+                ConsumptionReason::AbsenceBurn,
+            ]
+        );
+        assert_eq!(rows.iter().map(|r| r.delta).collect::<Vec<_>>(), vec![1, -1, 0, -1]);
+        assert_eq!(
+            rows.iter().map(|r| r.lesson_start).collect::<Vec<_>>(),
+            vec![None, Some(nov(10).start), Some(nov(4).start), Some(nov(3).start)]
+        );
+        assert!(rows.iter().all(|r| r.payment_id == p.id));
+        assert_eq!(
+            rows.iter().map(|r| r.created_at).collect::<Vec<_>>(),
+            vec![
+                t0 + TimeDelta::hours(3),
+                t0 + TimeDelta::hours(2),
+                t0 + TimeDelta::hours(1),
+                t0,
+            ]
+        );
+
+        // 4 занятия − пропуск − посещение + ручная правка.
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(3));
 
         let _ = std::fs::remove_file(&path);
     }
