@@ -2,13 +2,13 @@
 import { initData } from './telegram'
 import type {
   AddedStudent, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked, BookingCheck,
-  BookingChecked, BookingRequest, Cancelled, DateStr, FileAdded, FileItem, FileSource, Group,
-  Invite, LessonCard, LessonTests, Me, Membership, Message, MoveCheck, MoveChecked, Moved,
-  MoveRequest, MyLessons, MyTests, NewInvite, NewPayment, NewStudent, NewWebParent, NewWebStudent,
-  ParentChildren, ParentHomework, ParentLessons, ParentTests, Parents, PasswordReset, Payment,
-  PaymentPatch, PaymentStats, ReviewBody, SeriesOption, Slots, Student, StudentComment,
-  StudentComments, StreamUrl, Submission, TargetLessons, TestBody, TestFull, TestListItem,
-  TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser, WorkItem,
+  BookingChecked, BookingRequest, Cancelled, DateStr, DurationChanged, DurationRequest, FileAdded,
+  FileItem, FileSource, Group, Invite, LessonCard, LessonTests, Me, Membership, Message, MoveCheck,
+  MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewPayment, NewStudent,
+  NewWebParent, NewWebStudent, ParentChildren, ParentHomework, ParentLessons, ParentTests, Parents,
+  PasswordReset, Payment, PaymentPatch, PaymentStats, ReviewBody, SeriesOption, Slots, Student,
+  StudentComment, StudentComments, StreamUrl, Submission, TargetLessons, TestBody, TestFull,
+  TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser, WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -153,6 +153,9 @@ export const api = {
     request<MoveChecked>('POST', `/lessons/${lessonId}/move/check`, body),
   move: (lessonId: number, body: MoveRequest) =>
     request<Moved>('POST', `/lessons/${lessonId}/move`, body),
+  /** Длительность урока или всей будущей серии: меняется только конец; занятое время — 409. */
+  setLessonDuration: (lessonId: number, body: DurationRequest) =>
+    request<DurationChanged>('PUT', `/lessons/${lessonId}/duration`, body),
   cancel: (lessonId: number, wholeSeries: boolean) =>
     request<Cancelled>('POST', `/lessons/${lessonId}/cancel`, { whole_series: wholeSeries }),
   startMaterials: (lessonId: number) =>

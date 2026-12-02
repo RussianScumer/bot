@@ -42,6 +42,7 @@ pub fn api() -> Router<AppState> {
         .route("/bookings", post(bookings::create))
         .route("/lessons/{id}/move/check", post(lessons::move_check))
         .route("/lessons/{id}/move", post(lessons::move_lesson))
+        .route("/lessons/{id}/duration", put(lessons::set_duration))
         .route("/lessons/{id}/swap/check", post(lessons::swap_check))
         .route("/lessons/{id}/swap", post(lessons::swap))
         .route("/lessons/{id}/cancel", post(lessons::cancel))

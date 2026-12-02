@@ -153,6 +153,13 @@ pub struct MoveBody {
 }
 
 #[derive(Deserialize)]
+pub struct DurationBody {
+    minutes: u64,
+    #[serde(default)]
+    whole_series: bool,
+}
+
+#[derive(Deserialize)]
 pub struct CancelBody {
     #[serde(default)]
     whole_series: bool,
@@ -244,6 +251,13 @@ pub struct Moved {
 }
 
 #[derive(Serialize)]
+pub struct DurationChanged {
+    lesson_ids: Vec<i64>,
+    summary: String,
+    delivered: bool,
+}
+
+#[derive(Serialize)]
 pub struct CancelledDto {
     cancelled: Vec<NaiveDateTime>,
     summary: String,
@@ -293,6 +307,30 @@ pub async fn move_lesson(
         lesson_ids: moved.check.free.iter().map(|m| m.lesson_id).collect(),
         summary: moved.summary,
         delivered: moved.delivered,
+    }))
+}
+
+/// Правка длительности: меняется только конец урока или всей будущей серии.
+/// Проверки и отказ — в сервисе; здесь только тело запроса и ответ.
+pub async fn set_duration(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<DurationBody>,
+) -> Result<Json<DurationChanged>, ApiError> {
+    let changed = service::duration::commit(
+        &state.bot,
+        &state.config,
+        &state.db,
+        id,
+        body.whole_series,
+        body.minutes,
+    )
+    .await??;
+    Ok(Json(DurationChanged {
+        lesson_ids: changed.lesson_ids,
+        summary: changed.summary,
+        delivered: changed.delivered,
     }))
 }
 
@@ -728,6 +766,10 @@ mod tests {
         testing::call(&app.router, Method::POST, uri, Some(TUTOR_ID), Some(body)).await
     }
 
+    async fn put(app: &testing::TestApp, uri: &str, body: Value) -> (StatusCode, Value) {
+        testing::call(&app.router, Method::PUT, uri, Some(TUTOR_ID), Some(body)).await
+    }
+
     async fn get_lesson(app: &testing::TestApp, id: i64) -> Value {
         testing::call(
             &app.router,
@@ -879,6 +921,259 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(moved["lesson_ids"], json!([a, c]));
         assert_eq!(moved["delivered"], false);
+    }
+
+    #[tokio::test]
+    async fn duration_single() {
+        let app = testing::app("lessons-duration-single").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let t10 = tomorrow(config, 10);
+        let id = book(state, Who::Student(ivan.id), t10).await;
+        state.db.mark_reminded(id, 1440).await.unwrap();
+        state.db.mark_reminded(id, 30).await.unwrap();
+        let uri = format!("/api/lessons/{id}/duration");
+
+        // Уже такая длительность — отказ, ничего не записано.
+        assert_eq!(
+            put(&app, &uri, json!({"minutes": 60})).await,
+            (StatusCode::CONFLICT, err("Урок уже такой длительности"))
+        );
+
+        let (status, body) = put(&app, &uri, json!({"minutes": 90})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_ids"], json!([id]));
+        assert_eq!(
+            body["summary"],
+            format!("{}–11:30, было до 11:00", crate::text::moment(t10))
+        );
+        // Положительный Telegram id и недоступный бот: сообщение не дошло.
+        assert_eq!(body["delivered"], false);
+
+        let card = get_lesson(&app, id).await;
+        assert_eq!(card["start"], iso(t10));
+        assert_eq!(card["end"], iso(t10 + TimeDelta::minutes(90)));
+        assert_eq!(card["series_id"], Value::Null);
+        // Напоминания привязаны к началу и не забыты (окно (from, to] по началу).
+        let start = t10.and_utc();
+        let upcoming = state
+            .db
+            .upcoming_lessons(start - TimeDelta::days(1), start)
+            .await
+            .unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].sent_min, Some(30));
+
+        // Двойное нажатие: commit перечитывает урок — отказ «уже такой длительности».
+        assert_eq!(
+            put(&app, &uri, json!({"minutes": 90})).await,
+            (StatusCode::CONFLICT, err("Урок уже такой длительности"))
+        );
+        // Другая длительность — новая правка поверх изменённого урока.
+        let (status, body) = put(&app, &uri, json!({"minutes": 120})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_ids"], json!([id]));
+        assert_eq!(
+            get_lesson(&app, id).await["end"],
+            iso(t10 + TimeDelta::minutes(120))
+        );
+    }
+
+    #[tokio::test]
+    async fn duration_series() {
+        let app = testing::app("lessons-duration-series").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let week = TimeDelta::days(7);
+        let t10 = tomorrow(config, 10);
+        let (status, created) = post(
+            &app,
+            "/api/bookings",
+            json!({"who": {"kind": "student", "id": ivan.id}, "start": iso(t10), "weeks": 3}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ids = lesson_ids(&created);
+        let [a, b, c] = ids[..] else {
+            panic!("{ids:?}")
+        };
+        state.db.mark_reminded(a, 30).await.unwrap();
+
+        let (status, body) = put(
+            &app,
+            &format!("/api/lessons/{a}/duration"),
+            json!({"minutes": 90, "whole_series": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_ids"], json!([a, b, c]));
+        assert_eq!(body["summary"], "3 урока, теперь по 90 мин");
+        assert_eq!(body["delivered"], false);
+        for (i, id) in ids.iter().enumerate() {
+            let card = get_lesson(&app, *id).await;
+            let start = t10 + week * i as i32;
+            assert_eq!(card["start"], iso(start));
+            assert_eq!(card["end"], iso(start + TimeDelta::minutes(90)));
+            // Серия сохраняется: правка длительности не выводит урок из серии.
+            assert_eq!(card["series_id"], a);
+        }
+        let start = t10.and_utc();
+        let upcoming = state
+            .db
+            .upcoming_lessons(start - TimeDelta::days(1), start)
+            .await
+            .unwrap();
+        assert_eq!(upcoming[0].sent_min, Some(30));
+
+        // Правка одного урока серии: меняется только его конец, series_id остаётся.
+        let (status, body) = put(
+            &app,
+            &format!("/api/lessons/{b}/duration"),
+            json!({"minutes": 120}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_ids"], json!([b]));
+        let card = get_lesson(&app, b).await;
+        assert_eq!(card["end"], iso(t10 + week + TimeDelta::minutes(120)));
+        assert_eq!(card["series_id"], a);
+        assert_eq!(
+            get_lesson(&app, c).await["end"],
+            iso(t10 + week * 2 + TimeDelta::minutes(90))
+        );
+
+        // whole_series у разового урока игнорируется: правится только он.
+        let petr = student(&state.db, 43, "Пётр").await;
+        let solo = book(state, Who::Student(petr.id), tomorrow(config, 14)).await;
+        let (status, body) = put(
+            &app,
+            &format!("/api/lessons/{solo}/duration"),
+            json!({"minutes": 90, "whole_series": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_ids"], json!([solo]));
+    }
+
+    #[tokio::test]
+    async fn duration_refusals() {
+        let app = testing::app("lessons-duration-refusals").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let maria = student(&state.db, 43, "Мария").await;
+        let t10 = tomorrow(config, 10);
+        let ivan_id = book(state, Who::Student(ivan.id), t10).await;
+        let maria_id = book(state, Who::Student(maria.id), tomorrow(config, 11)).await;
+
+        // Сосед вплотную к старому концу: удлинение занято, ничего не записано.
+        assert_eq!(
+            put(&app, &format!("/api/lessons/{ivan_id}/duration"), json!({"minutes": 90})).await,
+            (StatusCode::CONFLICT, err("Это время занято другим уроком"))
+        );
+        assert_eq!(get_lesson(&app, ivan_id).await["end"], iso(tomorrow(config, 11)));
+        assert_eq!(get_lesson(&app, maria_id).await["end"], iso(tomorrow(config, 12)));
+
+        // Несуществующий и отменённый уроки.
+        assert_eq!(
+            put(
+                &app,
+                &format!("/api/lessons/{}/duration", ivan_id + 1000),
+                json!({"minutes": 90}),
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        let gone = book(state, Who::Student(ivan.id), tomorrow(config, 14)).await;
+        state.db.cancel_lesson(gone).await.unwrap();
+        assert_eq!(
+            put(&app, &format!("/api/lessons/{gone}/duration"), json!({"minutes": 90})).await,
+            (StatusCode::CONFLICT, err("Урок отменён"))
+        );
+
+        // Прошедший и идущий урок уже заперты: locked() смотрит на начало.
+        let now = chrono::Utc::now();
+        for span in [
+            UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1)),
+            UtcInterval::new(now - TimeDelta::minutes(30), now + TimeDelta::minutes(30)),
+        ] {
+            let Booking::Added(lessons) = state
+                .db
+                .add_lessons(Who::Student(ivan.id), &[span])
+                .await
+                .unwrap()
+            else {
+                panic!("свободное время должно записаться");
+            };
+            assert_eq!(
+                put(
+                    &app,
+                    &format!("/api/lessons/{}/duration", lessons[0].id),
+                    json!({"minutes": 90}),
+                )
+                .await,
+                (StatusCode::CONFLICT, err("Урок уже прошёл"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duration_bad_body_and_roles() {
+        let app = testing::app("lessons-duration-bad").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        parent(&state.db, 55, "Ольга").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let uri = format!("/api/lessons/{id}/duration");
+        let valid = json!({"minutes": 90});
+        let call = |uri: String, user: Option<i64>, body: Option<Value>| {
+            let router = app.router.clone();
+            async move { testing::call(&router, Method::PUT, &uri, user, body).await }
+        };
+
+        // Роли: экстрактор Tutor отказывает до разбора тела и пути.
+        assert_eq!(
+            call(uri.clone(), None, None).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
+        );
+        for user in [42, 55, 777] {
+            assert_eq!(
+                call(uri.clone(), Some(user), Some(valid.clone())).await,
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                "{user}"
+            );
+        }
+        assert_eq!(
+            call(uri.clone(), Some(TUTOR_ID), None).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            call("/api/lessons/abc/duration".into(), Some(TUTOR_ID), Some(valid.clone())).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        for body in [
+            json!({}),
+            json!({"minutes": "90"}),
+            json!({"minutes": -5}),
+            json!({"minutes": 1.5}),
+            json!({"minutes": null}),
+            json!({"minutes": 90, "whole_series": "yes"}),
+        ] {
+            assert_eq!(
+                call(uri.clone(), Some(TUTOR_ID), Some(body.clone())).await,
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{body}"
+            );
+        }
+        // Ноль и переполнение: serde пропускает, сервис отказывает — 422.
+        for body in [json!({"minutes": 0}), json!({"minutes": u64::MAX})] {
+            assert_eq!(
+                call(uri.clone(), Some(TUTOR_ID), Some(body.clone())).await,
+                (StatusCode::UNPROCESSABLE_ENTITY, err(crate::service::BAD_MINUTES)),
+                "{body}"
+            );
+        }
+        // Урок не тронут.
+        assert_eq!(get_lesson(&app, id).await["end"], iso(tomorrow(config, 11)));
     }
 
     #[tokio::test]

@@ -2,12 +2,13 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
+import { whole } from '../action'
 import FilesBlock from '../components/FilesBlock.vue'
 import BackLink from '../components/BackLink.vue'
 import { useSessionStore } from '../stores/session'
 import { dayOf, mondayOf, moment, paymentBadge, paymentLabel, time } from '../format'
 import { inTelegram, openLink } from '../telegram'
-import type { Attendance, DateTimeStr, LessonCard, Message } from '../types'
+import type { Attendance, DateTimeStr, DurationChanged, LessonCard, Message } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
@@ -46,6 +47,24 @@ watch(
 )
 
 const lesson = computed(() => card.value?.lesson ?? null)
+
+// Черновик длительности: целые минуты, предзаполняется из текущего урока (end − start).
+const minutesText = ref('')
+const wholeSeries = ref(false)
+
+// Строки API — местное время репетитора без смещения: разбираем как UTC,
+// чтобы перевод часов на устройстве не влиял на разницу. Перезаполняем при
+// смене урока; после сохранения введённое значение и есть новая длительность.
+watch(
+  () => lesson.value?.id,
+  () => {
+    const l = lesson.value
+    if (!l) return
+    minutesText.value = String((Date.parse(l.end + 'Z') - Date.parse(l.start + 'Z')) / 60000)
+    wholeSeries.value = false
+  },
+  { immediate: true },
+)
 
 // «Сейчас» в поясе репетитора строкой формата API: устройство может быть в другом
 // поясе, поэтому берём пояс из /api/me и сравниваем строки, как бэкенд (end <= now).
@@ -132,6 +151,31 @@ function markAttendance(mark: Attendance | null): Promise<void> {
     void load()
   })
 }
+
+// Длительность: меняется только конец; занятое время и двойное нажатие отказывает сервер.
+function saveDuration(): Promise<void> {
+  const value = whole(String(minutesText.value))
+  if (value === null || value <= 0) {
+    note.value = { text: 'Длительность — целое число минут больше нуля', ok: false }
+    return Promise.resolve()
+  }
+  let changed: DurationChanged | null = null
+  return run(
+    () =>
+      api
+        .setLessonDuration(id.value, { minutes: value, whole_series: wholeSeries.value })
+        .then((res) => {
+          changed = res
+        }),
+    () => {
+      if (changed !== null) {
+        const tail = changed.delivered ? '' : '\nУченику сообщение не доставлено'
+        note.value = { text: `Длительность изменена. ${changed.summary}${tail}`, ok: true }
+      }
+      void load()
+    },
+  )
+}
 </script>
 
 <template>
@@ -156,6 +200,19 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
       <section class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="session.isTutor && lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
+      </section>
+      <!-- Длительность: только репетитору и незапертому уроку; меняется лишь конец. -->
+      <section v-if="session.isTutor && lesson.locked === null" class="mt-3">
+        <h2 class="h6 text-uppercase mb-2">Длительность</h2>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <input v-model="minutesText" class="form-control" style="max-width: 11rem" type="number" min="1" step="1" inputmode="numeric" aria-label="Длительность урока, мин" :disabled="pending">
+          <div v-if="lesson.series_id !== null" class="form-check mb-0">
+            <input id="duration-series" v-model="wholeSeries" class="form-check-input" type="checkbox" :disabled="pending">
+            <label class="form-check-label" for="duration-series">Этот и следующие</label>
+          </div>
+          <button type="button" class="btn btn-outline-primary" :disabled="pending" @click="saveDuration">Сохранить</button>
+        </div>
+        <p v-if="wholeSeries && lesson.series_id !== null" class="text-body-secondary mt-2 mb-0">Следующие уроки серии станут такой же длительности.</p>
       </section>
       <!-- Отметка посещаемости: текст репетитору и родителю, кнопки только репетитору, у прошедшего активного урока -->
       <section v-if="(session.isTutor || session.isParent) && lesson.status === 'active' && past" class="mt-3">
@@ -208,7 +265,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
         title="Работы"
         @changed="load"
       />
-      <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
+      <p v-if="note" class="mt-2 mb-0" style="white-space: pre-line" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="session.isTutor && lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">
           <i class="bi bi-person-wheelchair" aria-hidden="true"></i> Состав

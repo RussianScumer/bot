@@ -147,6 +147,19 @@ export interface Cancelled {
   delivered: boolean
 }
 
+/** Тело PUT /api/lessons/{id}/duration: целые минуты больше нуля; whole_series — вся будущая серия. */
+export interface DurationRequest {
+  minutes: number
+  whole_series: boolean
+}
+
+/** Ответ правки длительности: форма Moved. */
+export interface DurationChanged {
+  lesson_ids: number[]
+  summary: string
+  delivered: boolean
+}
+
 export interface Student {
   id: number
   user_id: number
