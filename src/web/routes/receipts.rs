@@ -767,15 +767,17 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             err("Файл не найден")
         );
-        assert_eq!(
-            download(&app, "/api/receipts/abc/file", Some(TUTOR_ID)).await.0,
-            StatusCode::BAD_REQUEST
-        );
+        let (status, _, bytes) = download(&app, "/api/receipts/abc/file", Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), err(BAD));
 
         // Чужой чек: родителю 404, репетитору 200.
+        let (status, _, bytes) =
+            download(&app, &format!("/api/receipts/{frid}/file"), Some(55)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(
-            download(&app, &format!("/api/receipts/{frid}/file"), Some(55)).await.0,
-            StatusCode::NOT_FOUND
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            err("Файл не найден")
         );
         assert_eq!(
             download(&app, &format!("/api/receipts/{frid}/file"), Some(TUTOR_ID)).await.0,
@@ -791,10 +793,9 @@ mod tests {
         state.db.link_child(olga.id, ivan.id).await.unwrap();
         assert_eq!(download(&app, &uri, Some(55)).await.0, StatusCode::OK);
         state.db.deactivate_parent(55).await.unwrap();
-        assert_eq!(
-            download(&app, &uri, Some(55)).await.0,
-            StatusCode::FORBIDDEN
-        );
+        let (status, _, bytes) = download(&app, &uri, Some(55)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), err(STRANGER));
 
         // Пропавший с диска файл — тот же 404.
         let r = state.db.receipt_by_id(rid).await.unwrap().unwrap();
