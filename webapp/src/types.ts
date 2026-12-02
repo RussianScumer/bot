@@ -47,6 +47,10 @@ export interface Lesson {
   materials: number
   /** число заданий ДЗ */
   homework: number
+  /** Срок сдачи ДЗ в поясе репетитора; null — срок не задан. */
+  homework_due: DateTimeStr | null
+  /** Сдано ли ДЗ: ученику — его сдача, родителю — всех его детей в уроке, репетитору — false. */
+  homework_submitted: boolean
   /** число работ: репетитору всего, ученику его собственных */
   works: number
   /** число назначенных тестов: репетитору всех к уроку, ученику своих */
@@ -551,4 +555,37 @@ export interface WorkItem extends FileItem {
 export interface FileAdded {
   id: number
   url: string | null
+}
+
+// ДЗ: срок и статус сдачи (зеркало src/service/homework.rs и src/web/routes/lessons.rs).
+
+/** Сдача ДЗ одним учеником: время местное репетитора, late — сдал после срока. */
+export interface StudentStatus {
+  student_id: number
+  name: string
+  submitted_at: DateTimeStr | null
+  late: boolean
+}
+
+/** Статус сдачи ДЗ урока: срок, счётчики и список активных получателей. */
+export interface HomeworkStatus {
+  due: DateTimeStr | null
+  submitted: number
+  total: number
+  students: StudentStatus[]
+}
+
+/** Урок с ДЗ для обзора репетитора: времена местные, счётчики сдачи. */
+export interface HomeworkOverviewItem {
+  lesson_id: number
+  title: string
+  start: DateTimeStr
+  due: DateTimeStr | null
+  submitted: number
+  total: number
+}
+
+/** Ответ GET /api/homework: не больше 30 уроков, по сроку, без срока — в конце. */
+export interface HomeworkOverview {
+  items: HomeworkOverviewItem[]
 }

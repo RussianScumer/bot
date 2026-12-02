@@ -8,7 +8,7 @@ import BackLink from '../components/BackLink.vue'
 import { useSessionStore } from '../stores/session'
 import { dayOf, mondayOf, moment, paymentBadge, paymentLabel, time } from '../format'
 import { inTelegram, openLink } from '../telegram'
-import type { Attendance, DateTimeStr, DurationChanged, LessonCard, Message } from '../types'
+import type { Attendance, DateTimeStr, DurationChanged, HomeworkStatus, LessonCard, Message } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.id))
@@ -21,6 +21,9 @@ const error = ref<string | null>(null)
 // Последний ответ блока ДЗ и признак выполняющегося запроса
 const note = ref<{ text: string; ok: boolean } | null>(null)
 const pending = ref(false)
+// Статус сдачи ДЗ (только репетитору) и черновик срока для datetime-local.
+const hwStatus = ref<HomeworkStatus | null>(null)
+const dueText = ref('')
 
 // Номер запроса: ответ про прежний урок не перекрывает новый.
 let seq = 0
@@ -30,7 +33,19 @@ async function load(): Promise<void> {
   error.value = null
   try {
     const c = await api.lesson(id.value)
-    if (my === seq) card.value = c
+    if (my === seq) {
+      card.value = c
+      hwStatus.value = null
+      // Статус вспомогательный: его ошибка не прячет карточку.
+      if (session.isTutor) {
+        try {
+          const s = await api.homeworkStatus(id.value)
+          if (my === seq) hwStatus.value = s.status
+        } catch {
+          // без списка карточка всё равно показывается
+        }
+      }
+    }
   } catch (err) {
     if (my === seq) error.value = errorText(err)
   }
@@ -41,6 +56,7 @@ watch(
   () => {
     card.value = null
     note.value = null
+    hwStatus.value = null
     load()
   },
   { immediate: true },
@@ -62,6 +78,17 @@ watch(
     if (!l) return
     minutesText.value = String((Date.parse(l.end + 'Z') - Date.parse(l.start + 'Z')) / 60000)
     wholeSeries.value = false
+  },
+  { immediate: true },
+)
+
+// Черновик срока: datetime-local принимает «ГГГГ-ММ-ДДTЧЧ:ММ», строка API — с секундами,
+// поэтому обрезаем до минут. Перезаполняем, когда сервер меняет срок (в т.ч. очистка ДЗ
+// сбрасывает его); пока срок не менялся, введённое значение не трогаем.
+watch(
+  () => lesson.value?.homework_due,
+  (due) => {
+    dueText.value = due ? due.slice(0, 16) : ''
   },
   { immediate: true },
 )
@@ -152,6 +179,21 @@ function markAttendance(mark: Attendance | null): Promise<void> {
   })
 }
 
+function saveDue(): Promise<void> {
+  if (dueText.value === '') return Promise.resolve()
+  return run(() => api.setHomeworkDue(id.value, dueText.value), () => {
+    note.value = { text: 'Срок сохранён', ok: true }
+    void load()
+  })
+}
+
+function clearDue(): Promise<void> {
+  return run(() => api.setHomeworkDue(id.value, null), () => {
+    note.value = { text: 'Срок убран', ok: true }
+    void load()
+  })
+}
+
 // Длительность: меняется только конец; занятое время и двойное нажатие отказывает сервер.
 function saveDuration(): Promise<void> {
   const value = whole(String(minutesText.value))
@@ -194,6 +236,12 @@ function saveDuration(): Promise<void> {
       </p>
       <p v-if="lesson.materials > 0" class="mb-2"><i class="bi bi-paperclip" aria-hidden="true"></i> Материалов: {{ lesson.materials }}</p>
       <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задание: {{ lesson.homework }}</p>
+      <p v-if="lesson.homework_due !== null" class="mb-2"><i class="bi bi-clock" aria-hidden="true"></i> Срок ДЗ: {{ moment(lesson.homework_due) }}</p>
+      <!-- Родителю флаг общий: ДЗ сдано, когда сдали все его дети в уроке. -->
+      <p v-if="session.isParent && lesson.homework > 0" class="mb-2">
+        <template v-if="lesson.homework_submitted"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> ДЗ сдано</template>
+        <template v-else><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> ДЗ не сдано</template>
+      </p>
       <!-- Работы сохраняются и у отменённого урока -->
       <p v-if="lesson.works > 0" class="mb-2"><i class="bi bi-inbox" aria-hidden="true"></i> Работы: {{ lesson.works }}</p>
       <p v-if="lesson.tests > 0" class="mb-2"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты: {{ lesson.tests }}</p>
@@ -213,6 +261,15 @@ function saveDuration(): Promise<void> {
           <button type="button" class="btn btn-outline-primary" :disabled="pending" @click="saveDuration">Сохранить</button>
         </div>
         <p v-if="wholeSeries && lesson.series_id !== null" class="text-body-secondary mt-2 mb-0">Следующие уроки серии станут такой же длительности.</p>
+      </section>
+      <!-- Срок ДЗ: только репетитору и неотменённому уроку; время местное репетитора. -->
+      <section v-if="session.isTutor && lesson.status !== 'cancelled'" class="mt-3">
+        <h2 class="h6 text-uppercase mb-2">Срок ДЗ</h2>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <input v-model="dueText" class="form-control" style="max-width: 16rem" type="datetime-local" aria-label="Срок сдачи ДЗ" :disabled="pending">
+          <button type="button" class="btn btn-outline-primary" :disabled="pending || dueText === ''" @click="saveDue">Сохранить</button>
+          <button v-if="lesson.homework_due !== null" type="button" class="btn btn-outline-danger" :disabled="pending" @click="clearDue">Убрать срок</button>
+        </div>
       </section>
       <!-- Отметка посещаемости: текст репетитору и родителю, кнопки только репетитору, у прошедшего активного урока -->
       <section v-if="(session.isTutor || session.isParent) && lesson.status === 'active' && past" class="mt-3">
@@ -265,6 +322,23 @@ function saveDuration(): Promise<void> {
         title="Работы"
         @changed="load"
       />
+      <!-- Кто сдал ДЗ: только репетитору; «поздно» — сдал после срока. -->
+      <section v-if="session.isTutor && hwStatus !== null && (lesson.homework > 0 || lesson.homework_due !== null)" class="mt-3">
+        <h2 class="h6 text-uppercase mb-2">Сдача ДЗ</h2>
+        <p class="mb-2">Сдали: {{ hwStatus.submitted }} из {{ hwStatus.total }}</p>
+        <ul v-if="hwStatus.students.length > 0" class="list-group">
+          <li v-for="s in hwStatus.students" :key="s.student_id" class="list-group-item">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <span class="fw-semibold">{{ s.name }}</span>
+              <span v-if="s.submitted_at !== null" class="badge text-bg-success"><i class="bi bi-check-circle" aria-hidden="true"></i> Сдано</span>
+              <span v-else class="badge text-bg-secondary"><i class="bi bi-x-circle" aria-hidden="true"></i> Не сдано</span>
+              <span v-if="s.late" class="badge text-bg-warning"><i class="bi bi-exclamation-triangle" aria-hidden="true"></i> поздно</span>
+              <span v-if="s.submitted_at !== null" class="text-body-secondary small">{{ moment(s.submitted_at) }}</span>
+            </div>
+          </li>
+        </ul>
+        <p v-else class="text-body-secondary mb-0">Участников пока нет</p>
+      </section>
       <p v-if="note" class="mt-2 mb-0" style="white-space: pre-line" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="session.isTutor && lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">

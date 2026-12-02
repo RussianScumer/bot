@@ -3,12 +3,13 @@ import { initData } from './telegram'
 import type {
   AddedStudent, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked, BookingCheck,
   BookingChecked, BookingRequest, Cancelled, DateStr, DurationChanged, DurationRequest, FileAdded,
-  FileItem, FileSource, Group, Invite, LessonCard, LessonTests, Me, Membership, Message, MoveCheck,
-  MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewPayment, NewStudent,
-  NewWebParent, NewWebStudent, ParentChildren, ParentHomework, ParentLessons, ParentTests, Parents,
-  PasswordReset, Payment, PaymentPatch, PaymentStats, ReviewBody, SeriesOption, Slots, Student,
-  StudentComment, StudentComments, StreamUrl, Submission, TargetLessons, TestBody, TestFull,
-  TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser, WorkItem,
+  FileItem, FileSource, Group, HomeworkOverview, HomeworkStatus, Invite, LessonCard, LessonTests,
+  Me, Membership, Message, MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests,
+  NewInvite, NewPayment, NewStudent, NewWebParent, NewWebStudent, ParentChildren, ParentHomework,
+  ParentLessons, ParentTests, Parents, PasswordReset, Payment, PaymentPatch, PaymentStats,
+  ReviewBody, SeriesOption, Slots, Student, StudentComment, StudentComments, StreamUrl, Submission,
+  TargetLessons, TestBody, TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent,
+  Week, Who, WidgetUser, WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -164,6 +165,16 @@ export const api = {
     request<void>('POST', `/lessons/${lessonId}/homework/start`),
   clearHomework: (lessonId: number) =>
     request<void>('POST', `/lessons/${lessonId}/homework/clear`),
+
+  // репетитор: срок и статус ДЗ
+  /** Срок сдачи ДЗ: местное время репетитора «ГГГГ-ММ-ДДTЧЧ:ММ»; null убирает срок. Ключ due всегда присутствует в теле. */
+  setHomeworkDue: (lessonId: number, due: string | null) =>
+    request<void>('PUT', `/lessons/${lessonId}/homework/due`, { due }),
+  /** Кто сдал ДЗ урока: срок, счётчики и список учеников. */
+  homeworkStatus: (lessonId: number) =>
+    request<{ status: HomeworkStatus }>('GET', `/lessons/${lessonId}/homework/status`),
+  /** Обзор ДЗ репетитора: уроки с заданием по сроку, без срока — в конце, не больше 30. */
+  homeworkOverview: () => request<HomeworkOverview>('GET', '/homework'),
 
   // репетитор: люди
   students: () => request<Student[]>('GET', '/students'),
