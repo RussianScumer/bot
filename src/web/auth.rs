@@ -19,6 +19,7 @@ pub const TUTOR_ONLY: &str = "Это доступно только репети�
 pub const STUDENT_ONLY: &str = "Это доступно только ученикам";
 pub const PARENT_ONLY: &str = "Это доступно только родителям";
 pub const PARENT_READ_ONLY: &str = "Родителю доступно только чтение";
+pub const RECEIPT_UPLOAD_ONLY: &str = "Чек загружает ученик или родитель";
 
 /// Сколько дней живёт браузерная сессия; Max-Age cookie — 2592000 секунд.
 pub const SESSION_DAYS: i64 = 30;
@@ -314,6 +315,28 @@ impl FromRequestParts<AppState> for ParentCaller {
             Role::Parent(parent) => Ok(ParentCaller(parent)),
             Role::Tutor | Role::Student(_) => Err(ApiError::Forbidden(PARENT_ONLY)),
             Role::Stranger => Err(ApiError::Forbidden(STRANGER)),
+        }
+    }
+}
+
+/// Загрузка чека: только активный ученик или активный родитель (item 7).
+/// Репетитор и посторонний — 403 RECEIPT_UPLOAD_ONLY (у чека свой отказ, не
+/// TUTOR_ONLY/STRANGER); без подписи — 401. Роль проверяется на каждый запрос.
+pub struct ReceiptCaller(pub Role);
+
+impl FromRequestParts<AppState> for ReceiptCaller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let user = authenticate(parts, state).await?;
+        let role = Role::of(&state.config, &state.db, user.id).await?;
+        if matches!(role, Role::Student(_) | Role::Parent(_)) {
+            Ok(ReceiptCaller(role))
+        } else {
+            Err(ApiError::Forbidden(RECEIPT_UPLOAD_ONLY))
         }
     }
 }

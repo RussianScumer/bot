@@ -17,6 +17,7 @@ pub mod parent;
 pub mod payment_settings;
 pub mod payments;
 pub mod people;
+pub mod receipts;
 pub mod slots;
 pub mod tests;
 
@@ -119,6 +120,11 @@ pub fn api() -> Router<AppState> {
             "/payments/{id}",
             put(payments::update).delete(payments::remove),
         )
+        .route(
+            "/payments/{id}/receipts",
+            post(receipts::upload).layer(tests::upload_limit()).get(receipts::list),
+        )
+        .route("/receipts/{id}/file", get(receipts::download))
         .route("/consumptions/{id}/resolve", post(payments::resolve))
         .route(
             "/payment-settings",
@@ -171,6 +177,7 @@ pub fn api() -> Router<AppState> {
         .route("/parent/children/{id}/homework", get(parent::homework))
         .route("/parent/children/{id}/tests", get(parent::tests))
         .route("/parent/children/{id}/comments", get(parent::comments))
+        .route("/parent/children/{id}/payments", get(parent::payments))
         .fallback(not_found)
 }
 
