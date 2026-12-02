@@ -277,8 +277,12 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
   прохождение SurveyJS (`TestTakeView.vue`, загрузка файлов через `onUploadFiles`, мгновенный
   итог выбора, пересдача), карточка урока и «Мои уроки» ведут к тестам. Guard роутера
   пускает ученика на `my`, `my-tests`, `test-take`, `lesson-tests`.
-- Разработка: `webapp/scripts/dev-seed.mjs` (два dev-ученика и группа через API репетитора),
-  `dev-init-data.mjs --print` (initData ученика для второго vite), `dev-bot-api.mjs`
+- Разработка: `webapp/scripts/dev-seed.mjs` (два dev-ученика и группа через API репетитора,
+  dev-родитель id 900003, привязанный к обоим, и богатые данные: прошедшие уроки
+  с посещаемостью, в т.ч. групповой, ДЗ со сданными работами и комментарием репетитора,
+  назначенный/сданный/проверенный тест, заметки ленты; прошедшие уроки и родитель пишутся
+  напрямую в SQLite — API записи отказывает на прошлое время), `dev-init-data.mjs --print`
+  (initData ученика и родителя для второго и третьего vite), `dev-bot-api.mjs`
   (заглушка Bot API, печать уведомлений). Тесты: Db/сервис/роуты в общем стиле.
 
 ### Браузерный вход (`src/web/auth.rs`, `src/web/routes/auth.rs`, `src/web_login.rs`)
@@ -467,8 +471,9 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
 - Общий `FilesBlock.vue` — загрузка/просмотр файлов из браузера; `api.ts` — единый
   клиент, `types.ts` — зеркало DTO, `format.ts` — русские даты и склонения,
   `action.ts` — общая механика действий списков (busy/note/haptic).
-- Разработка: `pnpm dev:auth` (vite-прокси `/api`), `make`-цели для браузера репетитора
-  и ученика, `webapp/scripts/dev-seed.mjs`, `dev-init-data.mjs`, `dev-bot-api.mjs`.
+- Разработка: `pnpm dev:auth` (vite-прокси `/api`), `make`-цели для браузера репетитора,
+  ученика и родителя (`make parent`, порт 5175), `webapp/scripts/dev-seed.mjs`,
+  `dev-init-data.mjs`, `dev-bot-api.mjs`.
 
 ### Ежедневная сводка (`src/digest.rs`)
 - В `DIGEST_TIME` репетитору приходит список уроков дня: время, ученик, «📎 N» или

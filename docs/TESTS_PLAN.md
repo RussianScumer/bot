@@ -223,12 +223,18 @@ tests; tutor can jump to the assign flow with the lesson preselected.
 UI texts in Russian, consistent with the rest of the app; Bootstrap components
 and Telegram theme variables as in existing views.
 
-## Dev mode in the browser (tutor + student side by side)
+## Dev mode in the browser (tutor + student + parent side by side)
 
 1. `cargo run` — backend on **:8080** (migrations auto-apply; `.env` already
    has `TELOXIDE_TOKEN` and `ADMIN_ID`).
-2. Seed script `webapp/scripts/dev-seed.mjs` — creates 2 dev students and a
-   dev group with both via the tutor API.
+2. Seed script `webapp/scripts/dev-seed.mjs` — creates 2 dev students, a dev
+   group with both, and a dev parent (fake Telegram id 900003, «Ольга Dev»,
+   linked to both students) plus rich sample data: past lessons with attendance
+   marks (incl. a group lesson), homework with submitted works and a tutor
+   comment on a work, a test submitted by each child and reviewed (grade +
+   comment), feed comments. Past lessons and parent rows are inserted directly
+   into SQLite (the booking API refuses past times); everything else goes
+   through the API. Re-runnable against a live backend without duplicates.
 3. Tutor: `pnpm dev:auth` (signs as `ADMIN_ID`) + `pnpm dev` →
    **http://localhost:5173**.
 4. Student: extend `dev-init-data.mjs` with a `--print` flag (print initData
@@ -236,9 +242,15 @@ and Telegram theme variables as in existing views.
    student's signed initData:
    `VITE_DEV_INIT_DATA=<...> pnpm dev --port 5174 --strictPort` →
    **http://localhost:5174**.
-5. initData lives 24 h — re-run `dev:auth` when the session expires.
-6. Dev students have fake Telegram ids, so bot notifications to them fail
-   silently (logged) — the whole webapp flow remains fully testable.
+5. Parent: `make parent`, or a third vite instance with the parent's signed
+   initData:
+   `VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print 900003 Ольга) pnpm dev --port 5175 --strictPort`
+   → **http://localhost:5175**. `make dev` starts all three sides (plus the
+   Bot API stub, backend and seed) in one shell.
+6. initData lives 24 h — re-run `dev:auth` when the session expires.
+7. Dev students and the dev parent have fake Telegram ids, so bot notifications
+   to them fail silently (logged) — the whole webapp flow remains fully
+   testable.
 
 ## Relation to WEB_BROWSER_PLAN.md
 
