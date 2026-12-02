@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api'
-import { addDays, date, dayButton, dayOf, mondayOf, time } from '../format'
+import { addDays, date, dayButton, dayOf, mondayOf, paymentBadge, paymentLabel, time } from '../format'
 import type { DateStr, Lesson, Week } from '../types'
 
 const route = useRoute()
@@ -68,7 +68,7 @@ function go(monday?: DateStr): void {
             class="list-group-item list-group-item-action"
             :class="{ 'text-body-secondary': l.locked !== null }"
           >
-            {{ time(l.start) }} {{ l.title }}<template v-if="l.series_id !== null"> <i class="bi bi-arrow-repeat" aria-hidden="true"></i></template>
+            {{ time(l.start) }} {{ l.title }}<template v-if="l.series_id !== null"> <i class="bi bi-arrow-repeat" aria-hidden="true"></i></template> <span class="badge ms-1" :class="paymentBadge(l.payment_status)">{{ paymentLabel(l.payment_status) }}</span>
           </RouterLink>
         </div>
       </section>

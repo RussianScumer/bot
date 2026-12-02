@@ -27,6 +27,8 @@ export interface Who {
 
 export type LessonStatus = 'active' | 'cancelled'
 
+export type LessonPaymentStatus = 'paid' | 'unpaid' | 'no_invoices'
+
 export type Attendance = 'attended' | 'absent'
 
 export interface Lesson {
@@ -49,6 +51,8 @@ export interface Lesson {
   works: number
   /** число назначенных тестов: репетитору всех к уроку, ученику своих */
   tests: number
+  /** Статус оплаты: текущий счёт ученика, у группы — счета всех активных участников. */
+  payment_status: LessonPaymentStatus
   /** почему урок нельзя менять, или null */
   locked: string | null
 }

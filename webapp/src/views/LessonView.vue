@@ -5,7 +5,7 @@ import { api, errorText } from '../api'
 import FilesBlock from '../components/FilesBlock.vue'
 import BackLink from '../components/BackLink.vue'
 import { useSessionStore } from '../stores/session'
-import { dayOf, mondayOf, moment, time } from '../format'
+import { dayOf, mondayOf, moment, paymentBadge, paymentLabel, time } from '../format'
 import { inTelegram, openLink } from '../telegram'
 import type { Attendance, DateTimeStr, LessonCard, Message } from '../types'
 
@@ -141,6 +141,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       <h1 class="h4 mb-3">{{ lesson.title }}</h1>
       <p class="mb-2">{{ moment(lesson.start) }}–{{ time(lesson.end) }}</p>
       <p class="mb-2">{{ lesson.series_id !== null ? 'Повторяется каждую неделю' : 'Разовый урок' }}</p>
+      <p class="mb-2"><span class="badge" :class="paymentBadge(lesson.payment_status)">{{ paymentLabel(lesson.payment_status) }}</span></p>
       <p v-if="lesson.group_id !== null" class="mb-2">
         {{ card.members.length ? `Участники: ${card.members.join(', ')}` : 'Участников пока нет' }}
       </p>

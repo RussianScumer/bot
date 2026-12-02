@@ -1,6 +1,6 @@
 // Даты и время по-русски, как в боте (src/text.rs). Строки API — местное время репетитора,
 // поэтому здесь нет Date в местном поясе устройства: только разбор строк и UTC-арифметика.
-import type { DateStr, DateTimeStr, SubmissionStatus } from './types'
+import type { DateStr, DateTimeStr, LessonPaymentStatus, SubmissionStatus } from './types'
 
 // Индекс — getUTCDay(): 0 = воскресенье.
 const SHORT = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб']
@@ -124,6 +124,24 @@ export function statusBadge(status: SubmissionStatus): string {
     case 'assigned': return 'text-bg-secondary'
     case 'submitted': return 'text-bg-info'
     case 'reviewed': return 'text-bg-success'
+  }
+}
+
+/** Подпись статуса оплаты урока по-русски. */
+export function paymentLabel(status: LessonPaymentStatus): string {
+  switch (status) {
+    case 'paid': return 'Оплачено занятие'
+    case 'unpaid': return 'Не оплачено'
+    case 'no_invoices': return 'Не выставлены счета'
+  }
+}
+
+/** Класс бейджа Bootstrap для статуса оплаты: оплачено — залитый чип, иначе контурный. */
+export function paymentBadge(status: LessonPaymentStatus): string {
+  switch (status) {
+    case 'paid': return 'text-bg-success'
+    case 'unpaid': return 'text-bg-secondary'
+    case 'no_invoices': return 'text-bg-secondary'
   }
 }
 
