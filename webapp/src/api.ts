@@ -173,6 +173,12 @@ export const api = {
     request<Membership>('PUT', `/groups/${groupId}/members/${studentId}`, { member }),
   setStreamUrl: (who: Who, url: string | null) =>
     request<StreamUrl>('PUT', '/stream-url', { who, url }),
+  /** Длительность занятия ученика в целых минутах; null возвращает стандартную. Поле всегда присутствует в теле. */
+  setStudentLessonMinutes: (studentId: number, minutes: number | null) =>
+    request<{ lesson_minutes: number | null }>('PUT', `/students/${studentId}/lesson-minutes`, { lesson_minutes: minutes }),
+  /** Длительность занятия группы в целых минутах; null возвращает стандартную. Поле всегда присутствует в теле. */
+  setGroupLessonMinutes: (groupId: number, minutes: number | null) =>
+    request<{ lesson_minutes: number | null }>('PUT', `/groups/${groupId}/lesson-minutes`, { lesson_minutes: minutes }),
 
   // репетитор: родители
   parents: () => request<Parents>('GET', '/parents'),

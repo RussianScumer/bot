@@ -157,6 +157,8 @@ export interface Student {
   login: string | null
   /** Цена занятия в целых рублях; null — не задана. */
   price: number | null
+  /** Длительность занятия в целых минутах; null — стандартная длительность. */
+  lesson_minutes: number | null
   /** Текущий счёт: последний неоплаченный, иначе последний вообще; null — счетов нет. */
   payment: PaymentSummary | null
 }
@@ -268,6 +270,8 @@ export interface Invite {
 export interface Group {
   id: number
   name: string
+  /** Длительность занятия в целых минутах; null — стандартная длительность. */
+  lesson_minutes: number | null
   stream_url: string | null
   /** может содержать id неактивных учеников */
   member_ids: number[]

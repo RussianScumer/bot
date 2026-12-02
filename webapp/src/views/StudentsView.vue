@@ -41,6 +41,10 @@ const feedOpen = ref<Record<number, boolean>>({})
 // Между перезагрузками списка сохраняются — стираются только после успешного сохранения.
 const priceText = ref<Record<number, string>>({})
 
+// Черновики длительности по id ученика: строки, чтобы пустое поле означало «стандартная длительность».
+// Между перезагрузками списка сохраняются — стираются только после успешного сохранения.
+const minutesText = ref<Record<number, string>>({})
+
 // Статистика оплат: месяц «YYYY-MM» и ответ сервера за него.
 const month = ref(new Date().toISOString().slice(0, 7))
 const stats = ref<PaymentStats | null>(null)
@@ -51,9 +55,10 @@ async function load(): Promise<void> {
   error.value = null
   try {
     students.value = await api.students()
-    // Черновик цены заводим только для новых строк: несохранённый ввод не затираем.
+    // Черновики цены и длительности заводим только для новых строк: несохранённый ввод не затираем.
     for (const s of students.value) {
       if (!(s.id in priceText.value)) priceText.value[s.id] = s.price === null ? '' : String(s.price)
+      if (!(s.id in minutesText.value)) minutesText.value[s.id] = s.lesson_minutes === null ? '' : String(s.lesson_minutes)
     }
   } catch (err) {
     error.value = errorText(err)
@@ -106,6 +111,36 @@ async function savePrice(s: Student): Promise<void> {
   })
   if (!ok) {
     priceText.value[s.id] = s.price === null ? '' : String(s.price)
+    await load()
+  }
+}
+
+// Длительность сохраняется по change (blur/Enter): пусто — стандартная, целое > 0 — задать.
+async function saveMinutes(s: Student): Promise<void> {
+  if (busy.value) {
+    // Правка во время другого действия не теряется молча: черновик возвращаем и подсказываем.
+    minutesText.value[s.id] = s.lesson_minutes === null ? '' : String(s.lesson_minutes)
+    listNote.value = { text: 'Длительность не сохранена: сейчас выполняется другое действие — повторите ввод', ok: false }
+    haptic('error')
+    return
+  }
+  const text = String(minutesText.value[s.id] ?? '')
+  const value = whole(text)
+  if (text.trim() !== '' && (value === null || value <= 0)) {
+    minutesText.value[s.id] = s.lesson_minutes === null ? '' : String(s.lesson_minutes)
+    listNote.value = { text: 'Длительность — целое число минут больше нуля; пустое поле возвращает стандартную длительность', ok: false }
+    haptic('error')
+    return
+  }
+  if (value === s.lesson_minutes) return
+  const ok = await run(listNote, async () => {
+    const res = await api.setStudentLessonMinutes(s.id, value)
+    s.lesson_minutes = res.lesson_minutes
+    minutesText.value[s.id] = res.lesson_minutes === null ? '' : String(res.lesson_minutes)
+    return res.lesson_minutes === null ? `Длительность сброшена: ${s.name}` : `Длительность задана: ${s.name} — ${res.lesson_minutes} мин`
+  })
+  if (!ok) {
+    minutesText.value[s.id] = s.lesson_minutes === null ? '' : String(s.lesson_minutes)
     await load()
   }
 }
@@ -344,6 +379,7 @@ function share(): void {
         </div>
         <div class="d-flex flex-wrap align-items-center gap-2 mt-2">
           <input class="form-control form-control-sm" style="max-width: 9rem" v-model="priceText[s.id]" type="number" min="0" step="1" inputmode="numeric" placeholder="Цена, ₽" aria-label="Цена занятия, ₽" @change="savePrice(s)">
+          <input class="form-control form-control-sm" style="max-width: 11rem" v-model="minutesText[s.id]" type="number" min="1" step="1" inputmode="numeric" placeholder="Длительность, мин" aria-label="Длительность занятия, мин" @change="saveMinutes(s)">
           <div class="d-flex align-items-center gap-2">
             <template v-if="s.payment">
               <span>{{ s.payment.amount }} ₽ · до {{ date(s.payment.due) }}</span>
