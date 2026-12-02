@@ -417,6 +417,73 @@ pub async fn set_attendance(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub struct DueBody {
+    #[serde(deserialize_with = "due_value")]
+    due: Option<NaiveDateTime>,
+}
+
+/// Поле `due` обязательно: пропуск — битый запрос, а не «убрать срок» (с `deserialize_with`
+/// serde не подставляет `None` за отсутствующее поле). `null` — убрать срок; строка —
+/// местное время `ГГГГ-ММ-ДДTЧЧ:ММ[:СС]`: webapp шлёт минуты без секунд, а chrono
+/// при разборе требует секунды, поэтому минуты читаем отдельным форматом.
+fn due_value<'de, D>(de: D) -> Result<Option<NaiveDateTime>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(s) = Option::<String>::deserialize(de)? else {
+        return Ok(None);
+    };
+    s.parse::<NaiveDateTime>()
+        .or_else(|_| NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M"))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+/// Срок сдачи ДЗ: местное время репетитора (`ГГГГ-ММ-ДДTЧЧ:ММ`) или `null` — убрать срок.
+/// Проверки и отказ — в сервисе; здесь только тело запроса и ответ.
+pub async fn set_homework_due(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<DueBody>,
+) -> Result<StatusCode, ApiError> {
+    service::homework::set_due(&state.config, &state.db, id, body.due).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub struct HomeworkStatusBody {
+    status: service::homework::HomeworkStatus,
+}
+
+/// Кто сдал ДЗ урока: срок, счётчики и список активных получателей.
+/// Отменённый урок статус тоже показывает; прошедший — тем более.
+pub async fn homework_status(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<HomeworkStatusBody>, ApiError> {
+    let Some(status) = service::homework::status(&state.config, &state.db, id).await? else {
+        return Err(Refusal::NotFound("Урок не найден").into());
+    };
+    Ok(Json(HomeworkStatusBody { status }))
+}
+
+#[derive(Serialize)]
+pub struct HomeworkOverview {
+    items: Vec<service::homework::HomeworkOverviewItem>,
+}
+
+/// Обзор ДЗ репетитора: неотменённые уроки с заданием по сроку, без срока — в конце.
+pub async fn homework_overview(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+) -> Result<Json<HomeworkOverview>, ApiError> {
+    let items = service::homework::overview(&state.config, &state.db).await?;
+    Ok(Json(HomeworkOverview { items }))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -1687,6 +1754,302 @@ mod tests {
         assert_eq!(
             clear(id.to_string(), Some(TUTOR_ID)).await,
             (StatusCode::CONFLICT, err("Урок отменён"))
+        );
+    }
+
+    #[tokio::test]
+    async fn homework_due_set_clear_and_refusals() {
+        let app = testing::app("lessons-homework-due").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let uri = format!("/api/lessons/{id}/homework/due");
+        let t18 = tomorrow(config, 18);
+
+        // Формат webapp datetime-local: минуты без секунд.
+        let minute = t18.format("%Y-%m-%dT%H:%M").to_string();
+        assert_eq!(
+            put(&app, &uri, json!({"due": minute})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            state.db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(t18.and_utc())
+        );
+
+        // Смена срока и снятие через null.
+        assert_eq!(
+            put(&app, &uri, json!({"due": iso(tomorrow(config, 20))})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(
+            state.db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(tomorrow(config, 20).and_utc())
+        );
+        assert_eq!(
+            put(&app, &uri, json!({"due": null})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        assert_eq!(state.db.lesson(id).await.unwrap().unwrap().homework_due, None);
+
+        // Прошедший срок — отказ, ничего не записано.
+        let past = config.now().naive_local() - TimeDelta::hours(1);
+        assert_eq!(
+            put(&app, &uri, json!({"due": iso(past)})).await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err("Срок уже прошёл"))
+        );
+        assert_eq!(state.db.lesson(id).await.unwrap().unwrap().homework_due, None);
+
+        // Несуществующий и отменённый уроки; снятие срока у отменённого тоже отказ.
+        assert_eq!(
+            put(
+                &app,
+                &format!("/api/lessons/{}/homework/due", id + 1000),
+                json!({"due": iso(t18)}),
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        let gone = book(state, Who::Student(ivan.id), tomorrow(config, 14)).await;
+        state.db.cancel_lesson(gone).await.unwrap();
+        for body in [json!({"due": iso(t18)}), json!({"due": null})] {
+            assert_eq!(
+                put(&app, &format!("/api/lessons/{gone}/homework/due"), body).await,
+                (StatusCode::CONFLICT, err("Урок отменён"))
+            );
+        }
+
+        // Прошедший урок разрешён: ДЗ делается после урока (блокирует только отмена).
+        let now = chrono::Utc::now();
+        let span = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[span])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        assert_eq!(
+            put(
+                &app,
+                &format!("/api/lessons/{}/homework/due", lessons[0].id),
+                json!({"due": iso(t18)}),
+            )
+            .await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+    }
+
+    #[tokio::test]
+    async fn homework_due_bad_body_and_roles() {
+        let app = testing::app("lessons-homework-due-bad").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        parent(&state.db, 55, "Ольга").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let uri = format!("/api/lessons/{id}/homework/due");
+        let valid = json!({"due": iso(tomorrow(config, 18))});
+        let call = |uri: String, user: Option<i64>, body: Option<Value>| {
+            let router = app.router.clone();
+            async move { testing::call(&router, Method::PUT, &uri, user, body).await }
+        };
+
+        // Роли: экстрактор Tutor отказывает до разбора тела и пути.
+        assert_eq!(
+            call(uri.clone(), None, None).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
+        );
+        for user in [42, 55, 777] {
+            assert_eq!(
+                call(uri.clone(), Some(user), Some(valid.clone())).await,
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                "{user}"
+            );
+        }
+        assert_eq!(
+            call(uri.clone(), Some(TUTOR_ID), None).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            call("/api/lessons/abc/homework/due".into(), Some(TUTOR_ID), Some(valid.clone())).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        // Поле due обязательно: {} — битый запрос, а не «убрать срок».
+        for body in [
+            json!({}),
+            json!({"due": "bad"}),
+            json!({"due": 5}),
+            json!({"due": true}),
+            json!({"due": []}),
+        ] {
+            assert_eq!(
+                call(uri.clone(), Some(TUTOR_ID), Some(body.clone())).await,
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{body}"
+            );
+        }
+        // Урок не тронут.
+        assert_eq!(state.db.lesson(id).await.unwrap().unwrap().homework_due, None);
+    }
+
+    #[tokio::test]
+    async fn homework_status_shape_and_roles() {
+        let app = testing::app("lessons-homework-status").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        parent(&state.db, 55, "Ольга").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let g = book(state, Who::Group(group.id), tomorrow(config, 12)).await;
+        let uri = format!("/api/lessons/{g}/homework/status");
+        let router = &app.router;
+        let get = |uri: String, user: Option<i64>| async move {
+            testing::call(router, Method::GET, &uri, user, None).await
+        };
+
+        // Без срока и без сдач: список по имени, счётчики нулевые.
+        let (status, body) = get(uri.clone(), Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"status": {
+                "due": null,
+                "submitted": 0,
+                "total": 2,
+                "students": [
+                    {"student_id": ivan.id, "name": "Иван", "submitted_at": null, "late": false},
+                    {"student_id": petr.id, "name": "Пётр", "submitted_at": null, "late": false}
+                ]
+            }})
+        );
+
+        // Сдача после срока: late у Ивана; времена местные, формат как у start.
+        let due = now_utc(config) - TimeDelta::hours(1);
+        let at = now_utc(config);
+        state.db.set_homework_due(g, Some(due)).await.unwrap();
+        state.db.mark_submitted(g, ivan.id, at).await.unwrap();
+        let (status, body) = get(uri.clone(), Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"status": {
+                "due": iso(config.local(due)),
+                "submitted": 1,
+                "total": 2,
+                "students": [
+                    {"student_id": ivan.id, "name": "Иван", "submitted_at": iso(config.local(at)), "late": true},
+                    {"student_id": petr.id, "name": "Пётр", "submitted_at": null, "late": false}
+                ]
+            }})
+        );
+
+        // Снятие срока через PUT: due null, late снова false, сдача остаётся.
+        assert_eq!(
+            put(&app, &format!("/api/lessons/{g}/homework/due"), json!({"due": null})).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        let (_, body) = get(uri.clone(), Some(TUTOR_ID)).await;
+        assert_eq!(body["status"]["due"], Value::Null);
+        assert_eq!(body["status"]["submitted"], 1);
+        assert_eq!(body["status"]["students"][0]["late"], false);
+
+        // Несуществующий урок — 404; отменённый урок статус тоже показывает.
+        assert_eq!(
+            get(format!("/api/lessons/{}/homework/status", g + 1000), Some(TUTOR_ID)).await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        state.db.cancel_lesson(g).await.unwrap();
+        let (status, _) = get(uri.clone(), Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Роли и битый путь.
+        for user in [42, 55, 777] {
+            assert_eq!(
+                get(uri.clone(), Some(user)).await,
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                "{user}"
+            );
+        }
+        assert_eq!(
+            get(uri.clone(), None).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
+        );
+        assert_eq!(
+            get("/api/lessons/abc/homework/status".into(), Some(TUTOR_ID)).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+    }
+
+    #[tokio::test]
+    async fn homework_overview_items_and_roles() {
+        let app = testing::app("lessons-homework-overview").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        parent(&state.db, 55, "Ольга").await;
+        let router = &app.router;
+        let get = |user: Option<i64>| async move {
+            testing::call(router, Method::GET, "/api/homework", user, None).await
+        };
+
+        // Пустой обзор — пустой список, не 404.
+        assert_eq!(get(Some(TUTOR_ID)).await, (StatusCode::OK, json!({"items": []})));
+
+        let a = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let b = book(state, Who::Student(ivan.id), tomorrow(config, 12)).await;
+        let c = book(state, Who::Student(ivan.id), tomorrow(config, 14)).await;
+        // Урок без задания и отменённый урок с заданием в обзор не попадают.
+        book(state, Who::Student(ivan.id), tomorrow(config, 16)).await;
+        let e = book(state, Who::Student(ivan.id), tomorrow(config, 18)).await;
+        for id in [a, b, c, e] {
+            state
+                .db
+                .add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now_utc(config))
+                .await
+                .unwrap();
+        }
+        state.db.cancel_lesson(e).await.unwrap();
+        let now = now_utc(config);
+        state.db.set_homework_due(a, Some(now + TimeDelta::hours(2))).await.unwrap();
+        state.db.set_homework_due(c, Some(now - TimeDelta::hours(2))).await.unwrap();
+        state.db.mark_submitted(a, ivan.id, now).await.unwrap();
+
+        // Порядок базы: просроченный, ближайший срок, без срока — в конце.
+        let (status, body) = get(Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(
+            items.iter().map(|i| i["lesson_id"].as_i64().unwrap()).collect::<Vec<_>>(),
+            vec![c, a, b]
+        );
+        assert_eq!(
+            items[1],
+            json!({
+                "lesson_id": a,
+                "title": "Иван",
+                "start": iso(tomorrow(config, 10)),
+                "due": iso(config.local(now + TimeDelta::hours(2))),
+                "submitted": 1,
+                "total": 1
+            })
+        );
+        assert_eq!(items[0]["submitted"].as_i64(), Some(0));
+        assert_eq!(items[0]["total"].as_i64(), Some(1));
+        assert_eq!(items[2]["due"], Value::Null);
+
+        // Роли.
+        for user in [42, 55, 777] {
+            assert_eq!(
+                get(Some(user)).await,
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                "{user}"
+            );
+        }
+        assert_eq!(
+            get(None).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
         );
     }
 
