@@ -1,6 +1,6 @@
 //! Напоминания ученику об оплате счёта: за сроки из `PAYMENT_REMINDER_DAYS`.
 //!
-//! Раз в минуту бот смотрит неоплаченные счета активных учеников и отправляет
+//! Раз в 15 минут бот смотрит неоплаченные счета активных учеников и отправляет
 //! самое близкое к сроку напоминание, которое ещё не уходило. Что отправлено,
 //! хранится в базе, поэтому после перезапуска напоминания не дублируются,
 //! а пропущенные за время простоя сводятся к одному, самому свежему.
@@ -14,7 +14,7 @@ use std::{sync::Arc, time::Duration};
 use teloxide::prelude::*;
 use tokio::time::MissedTickBehavior;
 
-const CHECK_EVERY: Duration = Duration::from_secs(60);
+const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Фоновая задача, работает, пока работает бот.
 pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
@@ -41,7 +41,7 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
             continue;
         };
         // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
-        // чем слать одно и то же напоминание каждую минуту.
+        // чем слать одно и то же напоминание каждые 15 минут.
         db.mark_payment_reminded(payment.id, due).await?;
         let message = reminder_text(payment.lessons, payment.amount, payment.due);
         // Только ученику; без Telegram (user_id < 0) notify::send молча пропускает.

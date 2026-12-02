@@ -15,6 +15,7 @@ mod callback;
 mod config;
 mod db;
 mod digest;
+mod homework_reminders;
 mod invite;
 mod models;
 mod notify;
@@ -56,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::spawn(reminders::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(payment_reminders::run(bot.clone(), config.clone(), db.clone()));
+    tokio::spawn(homework_reminders::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(digest::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(releases::announce(bot.clone(), config.clone(), db.clone()));
     if config.webapp_url.is_some() {

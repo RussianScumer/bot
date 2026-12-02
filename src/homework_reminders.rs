@@ -1,0 +1,389 @@
+//! Напоминания ученику о несданном ДЗ: за сроки из `HOMEWORK_REMINDER_HOURS`,
+//! и уведомление репетитору об истёкшем сроке.
+//!
+//! Раз в 15 минут бот смотрит уроки с заданием и сроком, у которых ещё нет сдачи,
+//! и отправляет ученику самое близкое к сроку напоминание, которое ещё не уходило
+//! (родителям — тот же текст без кнопок). Что отправлено, хранится в базе, поэтому
+//! после перезапуска напоминания не дублируются, а пропущенные за время простоя
+//! сводятся к одному, самому свежему. Когда срок прошёл, репетитор получает одно
+//! уведомление на урок со списком не сдавших; если сдали все — отметка ставится молча.
+
+use crate::bot::keyboards::button;
+use crate::callback::Action;
+use crate::config::Config;
+use crate::db::Db;
+use crate::service::{homework, now_utc};
+use crate::{notify, text};
+use anyhow::Result;
+use chrono::NaiveDateTime;
+use std::{sync::Arc, time::Duration};
+use teloxide::{prelude::*, types::InlineKeyboardMarkup};
+use tokio::time::MissedTickBehavior;
+
+const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// Фоновая задача, работает, пока работает бот.
+pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
+    let mut tick = tokio::time::interval(CHECK_EVERY);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if let Err(err) = send_due(&bot, &config, &db).await {
+            log::error!("Не удалось разослать напоминания о ДЗ: {err:#}");
+        }
+    }
+}
+
+async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
+    let now = now_utc(config);
+    // Напоминания ученикам (и родителям) о несданном ДЗ.
+    if let Some(&longest) = config.homework_reminders.last() {
+        for reminder in db.homework_reminders_due(now, longest).await? {
+            let left_hours = (reminder.due - now).num_hours();
+            let Some(hours) =
+                due_reminder(&config.homework_reminders, left_hours, reminder.sent_hours)
+            else {
+                continue;
+            };
+            // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
+            // чем слать одно и то же напоминание каждые 15 минут.
+            db.mark_homework_reminded(reminder.lesson_id, reminder.student_id, hours).await?;
+            // Срок уже прошёл — текст «истёк». Сравниваем точно: num_hours() округляет
+            // к нулю, и первые 59 минут просрочки дали бы left_hours == 0.
+            let overdue = reminder.due <= now;
+            let message = reminder_text(
+                config.local(reminder.starts_at),
+                config.local(reminder.due),
+                overdue,
+            );
+            // Только ученику; без Telegram (user_id < 0) notify::send молча пропускает.
+            notify::send(bot, reminder.user_id, message.clone()).await;
+            // Родителям — тот же текст, без кнопок.
+            notify::send_all(bot, &db.parents_of_student(reminder.student_id).await?, &message)
+                .await;
+        }
+    }
+    // Уведомление репетитору о просрочке — раз на урок, после ученических напоминаний.
+    // От списка окон ученика не зависит: пустой список отключает только напоминания ученику.
+    for overdue in db.homework_overdue_due(now).await? {
+        // Сначала отметка, потом отправка; повторная отметка — урок уже уведомлён.
+        if !db.mark_homework_overdue(overdue.lesson_id, now).await? {
+            continue;
+        }
+        // Все сдали до срока: отметка есть, сообщения нет.
+        if overdue.not_submitted == 0 {
+            continue;
+        }
+        let names = homework::status(config, db, overdue.lesson_id)
+            .await?
+            .map(|s| {
+                s.students
+                    .iter()
+                    .filter(|st| st.submitted_at.is_none())
+                    .map(|st| st.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let message = overdue_text(config.local(overdue.starts_at), &names);
+        let keyboard = InlineKeyboardMarkup::new([vec![button(
+            "Открыть урок",
+            Action::OpenLesson { lesson_id: overdue.lesson_id },
+        )]]);
+        notify::send_with(bot, config.id, message, keyboard).await;
+    }
+    Ok(())
+}
+
+/// Какое напоминание отправить, если до срока осталось `left_hours` часов: самое
+/// близкое к сроку из `hours` (часы по возрастанию), в чьё окно ДЗ уже попало.
+/// `None`, если ещё не попало ни в одно окно или это напоминание (или более близкое)
+/// уже ушло. Просроченные (`left_hours < 0`) попадают в самое маленькое окно.
+fn due_reminder(hours: &[u64], left_hours: i64, sent_hours: Option<i64>) -> Option<u64> {
+    let due = *hours.iter().find(|&&h| left_hours <= h as i64)?;
+    match sent_hours {
+        Some(sent) if sent <= due as i64 => None,
+        _ => Some(due),
+    }
+}
+
+/// Текст напоминания ученику: до срока — «сдать до …», после — «срок истёк».
+fn reminder_text(lesson: NaiveDateTime, due: NaiveDateTime, overdue: bool) -> String {
+    let lesson_moment = text::moment(lesson);
+    let due_moment = text::moment(due);
+    if overdue {
+        format!("📝 Срок ДЗ к уроку {lesson_moment} истёк ({due_moment}). Работа ещё не сдана.")
+    } else {
+        format!("📝 ДЗ к уроку {lesson_moment}: сдать до {due_moment}")
+    }
+}
+
+/// Текст уведомления репетитору о просрочке ДЗ урока.
+fn overdue_text(lesson: NaiveDateTime, names: &str) -> String {
+    format!("Срок ДЗ к уроку {} истёк. Не сдали: {names}", text::moment(lesson))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{Booking, UtcInterval};
+    use crate::models::{MaterialKind, Student, User, Who};
+    use crate::schedule::Interval;
+    use crate::web::testing;
+    use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
+    use std::sync::Mutex;
+
+    const HOURS: [u64; 2] = [3, 24];
+
+    fn due(left_hours: i64, sent_hours: Option<i64>) -> Option<u64> {
+        due_reminder(&HOURS, left_hours, sent_hours)
+    }
+
+    #[test]
+    fn each_window_fires_once() {
+        // Дальше суток: рано. Пустой список — напоминаний нет.
+        assert_eq!(due(25, None), None);
+        assert_eq!(due_reminder(&[], 0, None), None);
+        // Сутки: окно «за 24», потом до окна «за 3» тишина.
+        assert_eq!(due(24, None), Some(24));
+        assert_eq!(due(10, Some(24)), None);
+        // Три часа: окно «за 3», потом тишина, включая срок в срок и просрочку.
+        assert_eq!(due(3, Some(24)), Some(3));
+        assert_eq!(due(2, Some(3)), None);
+        assert_eq!(due(0, Some(3)), None);
+        assert_eq!(due(-5, Some(3)), None);
+    }
+
+    #[test]
+    fn missed_and_overdue_collapse_to_the_closest_window() {
+        // ДЗ задали внутри окна или бот лежал: только ближайшее окно.
+        assert_eq!(due(10, None), Some(24));
+        assert_eq!(due(0, None), Some(3));
+        // Просроченное ДЗ: самое маленькое окно, один раз.
+        assert_eq!(due(-10, None), Some(3));
+        // Ушло «за 24», ДЗ просрочено: «за 3» ещё не уходило — отправится.
+        assert_eq!(due(-10, Some(24)), Some(3));
+    }
+
+    #[test]
+    fn text_templates() {
+        let lesson =
+            NaiveDateTime::parse_from_str("2026-11-03 17:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let due =
+            NaiveDateTime::parse_from_str("2026-11-04 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        assert_eq!(
+            reminder_text(lesson, due, false),
+            "📝 ДЗ к уроку вторник, 3.11 в 17:00: сдать до среда, 4.11 в 12:00"
+        );
+        assert_eq!(
+            reminder_text(lesson, due, true),
+            "📝 Срок ДЗ к уроку вторник, 3.11 в 17:00 истёк (среда, 4.11 в 12:00). Работа ещё не сдана."
+        );
+        assert_eq!(
+            overdue_text(lesson, "Иван, Мария"),
+            "Срок ДЗ к уроку вторник, 3.11 в 17:00 истёк. Не сдали: Иван, Мария"
+        );
+    }
+
+    async fn pupil(db: &Db, user_id: i64, name: &str) -> Student {
+        db.upsert_user(&User { id: user_id, username: None, name: name.to_string() })
+            .await
+            .unwrap();
+        db.add_student(user_id, name, None).await.unwrap()
+    }
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir()
+            .join(format!("bot-test-hwremind-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display())).await.unwrap();
+        (db, path)
+    }
+
+    /// Урок со стартом через `start_h` часов от `now` (интервалы не пересекаются).
+    async fn lesson(db: &Db, who: Who, now: DateTime<Utc>, start_h: i64) -> i64 {
+        let start = now + TimeDelta::hours(start_h);
+        let interval: UtcInterval = Interval::new(start, start + TimeDelta::hours(1));
+        let Booking::Added(lessons) = db.add_lessons(who, &[interval]).await.unwrap() else {
+            panic!("свободное время должно записаться");
+        };
+        lessons[0].id
+    }
+
+    fn sent_hours(rows: &[crate::models::HomeworkReminder], lesson_id: i64) -> Option<i64> {
+        rows.iter().find(|r| r.lesson_id == lesson_id).unwrap().sent_hours
+    }
+
+    #[tokio::test]
+    async fn send_due_marks_once_and_stops_on_submission() {
+        // Бот недоступен: отправка не удаётся, но отметка ставится ДО неё,
+        // поэтому повторный проход ничего не отмечает заново.
+        let bot = Bot::new(testing::TOKEN)
+            .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+        let config = Config { homework_reminders: vec![3, 24], ..testing::config() };
+        let (db, path) = open("marks-once").await;
+        let ivan = pupil(&db, 10, "Иван").await;
+        let web = pupil(&db, -1, "Веб").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        let overdue = lesson(&db, Who::Student(ivan.id), now, 2).await;
+        let soon = lesson(&db, Who::Student(ivan.id), now, 4).await;
+        let near = lesson(&db, Who::Student(ivan.id), now, 6).await;
+        let far = lesson(&db, Who::Student(ivan.id), now, 8).await;
+        let no_hw = lesson(&db, Who::Student(ivan.id), now, 10).await;
+        let no_due = lesson(&db, Who::Student(ivan.id), now, 12).await;
+        let cancelled = lesson(&db, Who::Student(ivan.id), now, 14).await;
+        let web_lesson = lesson(&db, Who::Student(web.id), now, 16).await;
+        for id in [overdue, soon, near, far, no_due, cancelled, web_lesson] {
+            db.add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now).await.unwrap();
+        }
+        db.set_homework_due(overdue, Some(now - TimeDelta::hours(1))).await.unwrap();
+        db.set_homework_due(soon, Some(now + TimeDelta::hours(10))).await.unwrap();
+        db.set_homework_due(near, Some(now + TimeDelta::hours(2))).await.unwrap();
+        // Далёкий срок в окно не попадает; без задания, без срока и отменённый — тоже.
+        db.set_homework_due(far, Some(now + TimeDelta::hours(30))).await.unwrap();
+        db.set_homework_due(no_hw, Some(now + TimeDelta::hours(2))).await.unwrap();
+        db.set_homework_due(cancelled, Some(now + TimeDelta::hours(2))).await.unwrap();
+        db.cancel_lesson(cancelled).await.unwrap();
+        // Ученик без Telegram: отметка ставится, отправка молча пропускается.
+        db.set_homework_due(web_lesson, Some(now + TimeDelta::hours(2))).await.unwrap();
+
+        send_due(&bot, &config, &db).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        assert_eq!(sent_hours(&rows, overdue), Some(3));
+        assert_eq!(sent_hours(&rows, soon), Some(24));
+        assert_eq!(sent_hours(&rows, near), Some(3));
+        assert_eq!(sent_hours(&rows, web_lesson), Some(3));
+        assert!(rows.iter().all(|r| ![far, no_hw, no_due, cancelled].contains(&r.lesson_id)));
+
+        // Повторный проход (перезапуск): новых отметок нет.
+        send_due(&bot, &config, &db).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        assert_eq!(sent_hours(&rows, overdue), Some(3));
+        assert_eq!(sent_hours(&rows, soon), Some(24));
+        assert_eq!(sent_hours(&rows, near), Some(3));
+        assert_eq!(sent_hours(&rows, web_lesson), Some(3));
+
+        // Сдача останавливает напоминания: урок выпадает из выборки.
+        db.mark_submitted(near, ivan.id, now).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        assert!(rows.iter().all(|r| r.lesson_id != near));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn overdue_notice_once_and_silent_mark() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let config = Config { homework_reminders: vec![3, 24], ..testing::config() };
+        let (db, path) = open("overdue-once").await;
+        let ivan = pupil(&db, 10, "Иван").await;
+        let maria = pupil(&db, 20, "Мария").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let past = now - TimeDelta::hours(1);
+
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        db.toggle_member(g.id, maria.id).await.unwrap();
+        // A — групповой просроченный, сдал только Иван; B — просроченный, сдан;
+        // C — срок в будущем.
+        let a = lesson(&db, Who::Group(g.id), now, 2).await;
+        let b = lesson(&db, Who::Student(ivan.id), now, 4).await;
+        let c = lesson(&db, Who::Student(ivan.id), now, 6).await;
+        for id in [a, b, c] {
+            db.add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now).await.unwrap();
+        }
+        db.set_homework_due(a, Some(past)).await.unwrap();
+        db.set_homework_due(b, Some(past)).await.unwrap();
+        db.set_homework_due(c, Some(now + TimeDelta::hours(1))).await.unwrap();
+        db.mark_submitted(a, ivan.id, now).await.unwrap();
+        db.mark_submitted(b, ivan.id, now).await.unwrap();
+
+        send_due(&bot, &config, &db).await.unwrap();
+        // A и B отмечены, C ещё не просрочен: выборка пуста.
+        assert!(db.homework_overdue_due(now).await.unwrap().is_empty());
+        // Репетитору ровно одно сообщение — про A, со списком не сдавших и кнопкой.
+        // Ученикам ушли свои напоминания: Марии про A, Ивану про C.
+        let a_start = now + TimeDelta::hours(2);
+        let c_start = now + TimeDelta::hours(6);
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (20, reminder_text(config.local(a_start), config.local(past), true)),
+                (10, reminder_text(config.local(c_start), config.local(now + TimeDelta::hours(1)), false)),
+                (testing::TUTOR_ID, overdue_text(config.local(a_start), "Мария")),
+            ]
+        );
+        let entries = log.lock().unwrap().clone();
+        let tutor = entries
+            .iter()
+            .find(|v| v["chat_id"].as_i64() == Some(testing::TUTOR_ID))
+            .unwrap();
+        assert_eq!(
+            tutor["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap(),
+            format!("ls:{a}")
+        );
+
+        // Повторный проход (перезапуск): новых сообщений нет, в том числе про B и C.
+        let before = testing::sent(&log);
+        send_due(&bot, &config, &db).await.unwrap();
+        assert_eq!(testing::sent(&log), before);
+        assert!(db.homework_overdue_due(now).await.unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn reminders_duplicate_to_parents() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let config = Config { homework_reminders: vec![3, 24], ..testing::config() };
+        let (db, path) = open("parents-dup").await;
+        let ivan = pupil(&db, 42, "Иван").await;
+        let olga = testing::parent(&db, 55, "Ольга").await;
+        db.link_child(olga.id, ivan.id).await.unwrap();
+        let web = pupil(&db, -1, "Веб").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        let over = lesson(&db, Who::Student(ivan.id), now, 2).await;
+        let up = lesson(&db, Who::Student(ivan.id), now, 4).await;
+        let web_lesson = lesson(&db, Who::Student(web.id), now, 6).await;
+        for id in [over, up, web_lesson] {
+            db.add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now).await.unwrap();
+        }
+        let over_due = now - TimeDelta::hours(1);
+        let up_due = now + TimeDelta::hours(2);
+        db.set_homework_due(over, Some(over_due)).await.unwrap();
+        db.set_homework_due(up, Some(up_due)).await.unwrap();
+        db.set_homework_due(web_lesson, Some(up_due)).await.unwrap();
+
+        send_due(&bot, &config, &db).await.unwrap();
+        let over_start = now + TimeDelta::hours(2);
+        let up_start = now + TimeDelta::hours(4);
+        let over_text = reminder_text(config.local(over_start), config.local(over_due), true);
+        let up_text = reminder_text(config.local(up_start), config.local(up_due), false);
+        // Сначала просроченный урок (раньше срок), затем будущий; родителям — тот же
+        // текст; в конце репетитору уведомление о просрочке. Веб-ученик (−1) пропускается.
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (42, over_text.clone()),
+                (55, over_text.clone()),
+                (42, up_text.clone()),
+                (55, up_text),
+                (testing::TUTOR_ID, overdue_text(config.local(over_start), "Иван")),
+            ]
+        );
+        // У родительских сообщений нет кнопок.
+        let entries = log.lock().unwrap().clone();
+        for parent in entries.iter().filter(|v| v["chat_id"].as_i64() == Some(55)) {
+            assert!(parent.get("reply_markup").is_none());
+        }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+}
