@@ -17,6 +17,7 @@ import TestAssignView from './views/TestAssignView.vue'
 import TestResultsView from './views/TestResultsView.vue'
 import LessonTestsView from './views/LessonTestsView.vue'
 import MyTestsView from './views/MyTestsView.vue'
+import HomeworkView from './views/HomeworkView.vue'
 import LoginView from './views/LoginView.vue'
 // Экраны с SurveyJS — отдельными кусками: библиотека тяжёлая, нужна не всем.
 const TestBuilderView = () => import('./views/TestBuilderView.vue')
@@ -56,6 +57,7 @@ export const router = createRouter({
     { name: 'test-edit', path: '/tests/:id(\\d+)/edit', component: TestBuilderView },
     { name: 'test-assign', path: '/tests/:id(\\d+)/assign', component: TestAssignView },
     { name: 'test-results', path: '/tests/:id(\\d+)/results', component: TestResultsView },
+    { name: 'homework', path: '/homework', component: HomeworkView },
     { name: 'my', path: '/my', component: MyView, meta: { root: true } },
     { name: 'my-tests', path: '/my/tests', component: MyTestsView },
     { name: 'test-take', path: '/test/:assignmentId(\\d+)', component: TestTakeView },
@@ -70,7 +72,7 @@ const STUDENT_ROUTES = ['my', 'my-tests', 'test-take', 'lesson-tests']
 // Экраны только ученика: репетитору там делать нечего.
 const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
 // Экраны только репетитора: ученику и родителю туда нельзя.
-const TUTOR_ONLY = ['parents']
+const TUTOR_ONLY = ['parents', 'homework']
 // Куда пускать родителя: «Мои дети», карточка ребёнка, read-only урок и результаты тестов.
 const PARENT_ROUTES = ['parent-children', 'parent-child', 'lesson', 'lesson-tests', 'test-take']
 

@@ -214,6 +214,12 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
         <ul v-if="homework !== null && homework.length > 0" class="list-group">
           <li v-for="item in homework" :key="item.lesson.id" class="list-group-item">
             <p class="mb-1">{{ line(item.lesson) }}</p>
+            <p v-if="item.lesson.homework_due !== null" class="mb-1"><i class="bi bi-clock" aria-hidden="true"></i> Срок ДЗ: {{ moment(item.lesson.homework_due) }}</p>
+            <!-- Факт сдачи («Готово») именно этого ребёнка; прикреплённые работы — отдельный блок ниже. -->
+            <p class="mb-1">
+              <template v-if="item.lesson.homework_submitted"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> ДЗ сдано</template>
+              <template v-else><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> ДЗ не сдано</template>
+            </p>
             <template v-if="item.homework.length > 0">
               <h3 class="h6 mt-2 mb-1"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задано</h3>
               <ul class="list-group">

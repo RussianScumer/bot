@@ -90,6 +90,12 @@ function join(l: Lesson): void {
     <ul v-if="lessons !== null && lessons.length > 0" class="list-group">
       <li v-for="l in lessons" :key="l.id" class="list-group-item">
         <p class="mb-0">{{ line(l) }}</p>
+        <!-- Срок и факт сдачи ДЗ («Готово»); строки API — местное время репетитора. -->
+        <p v-if="l.homework_due !== null" class="mb-0 mt-2"><i class="bi bi-clock" aria-hidden="true"></i> Срок ДЗ: {{ moment(l.homework_due) }}</p>
+        <p v-if="l.homework > 0 || l.homework_due !== null" class="mb-0 mt-2">
+          <template v-if="l.homework_submitted"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> ДЗ сдано</template>
+          <template v-else><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> ДЗ не сдано</template>
+        </p>
         <div class="d-flex flex-wrap gap-2 mt-2">
           <button v-if="l.locked === null" class="btn btn-outline-danger btn-sm" :disabled="pending !== null" @click="cantCome(l)">
             Не смогу прийти
