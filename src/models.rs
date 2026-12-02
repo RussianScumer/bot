@@ -17,6 +17,8 @@ pub struct Student {
     pub active: bool,
     /// Цена занятия в целых рублях; `None` — не задана.
     pub price: Option<i64>,
+    /// Длительность занятия в целых минутах; `None` — глобальная длительность.
+    pub lesson_minutes: Option<i64>,
 }
 
 /// Родитель: зеркало ученика без заметки и цены.
@@ -66,6 +68,8 @@ pub struct Lesson {
 pub struct Group {
     pub id: i64,
     pub name: String,
+    /// Длительность занятия в целых минутах; `None` — глобальная длительность.
+    pub lesson_minutes: Option<i64>,
 }
 
 /// Чей урок: ученика или группы. Хранится в `lessons.student_id` или `lessons.group_id`.

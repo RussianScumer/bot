@@ -992,6 +992,7 @@ mod tests {
                 note: None,
                 active: true,
                 price: None,
+                lesson_minutes: None,
             }),
             monday,
         );

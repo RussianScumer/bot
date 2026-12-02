@@ -584,7 +584,7 @@ impl Db {
 
     pub async fn active_students(&self) -> Result<Vec<Student>> {
         let students = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active, price FROM students WHERE active = 1 ORDER BY name",
+            "SELECT id, user_id, name, note, active, price, lesson_minutes FROM students WHERE active = 1 ORDER BY name",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -617,6 +617,17 @@ impl Db {
     pub async fn set_student_price(&self, id: i64, price: Option<i64>) -> Result<bool> {
         let result = sqlx::query("UPDATE students SET price = ? WHERE id = ?")
             .bind(price)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Длительность занятия в целых минутах; `None` стирает значение.
+    /// Возвращает `false`, если ученика с таким id нет.
+    pub async fn set_student_lesson_minutes(&self, id: i64, minutes: Option<i64>) -> Result<bool> {
+        let result = sqlx::query("UPDATE students SET lesson_minutes = ? WHERE id = ?")
+            .bind(minutes)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -666,7 +677,7 @@ impl Db {
 
     pub async fn student_by_id(&self, id: i64) -> Result<Option<Student>> {
         let student = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active, price FROM students WHERE id = ?",
+            "SELECT id, user_id, name, note, active, price, lesson_minutes FROM students WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -677,7 +688,7 @@ impl Db {
     /// Ученик по Telegram id пользователя, активный или нет.
     pub async fn student_by_user_id(&self, user_id: i64) -> Result<Option<Student>> {
         let student = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active, price FROM students WHERE user_id = ?",
+            "SELECT id, user_id, name, note, active, price, lesson_minutes FROM students WHERE user_id = ?",
         )
         .bind(user_id)
         .fetch_optional(&self.pool)
@@ -754,7 +765,7 @@ impl Db {
     /// Активные ученики родителя, по имени.
     pub async fn children_of_parent(&self, parent_id: i64) -> Result<Vec<Student>> {
         let students = sqlx::query_as::<_, Student>(
-            "SELECT s.id, s.user_id, s.name, s.note, s.active, s.price
+            "SELECT s.id, s.user_id, s.name, s.note, s.active, s.price, s.lesson_minutes
              FROM parent_students ps JOIN students s ON s.id = ps.student_id
              WHERE ps.parent_id = ? AND s.active = 1 ORDER BY s.name",
         )
@@ -1609,7 +1620,7 @@ impl Db {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Сравниваем в Rust: `NOCASE` в SQLite сворачивает только латиницу,
         // а `Питон` и `питон` должны быть одной группой.
-        let existing = sqlx::query_as::<_, Group>("SELECT id, name FROM groups")
+        let existing = sqlx::query_as::<_, Group>("SELECT id, name, lesson_minutes FROM groups")
             .fetch_all(&mut *tx)
             .await?;
         let lower = name.to_lowercase();
@@ -1619,30 +1630,44 @@ impl Db {
         {
             return Ok(group);
         }
-        let group =
-            sqlx::query_as::<_, Group>("INSERT INTO groups (name) VALUES (?) RETURNING id, name")
-                .bind(name)
-                .fetch_one(&mut *tx)
-                .await?;
+        let group = sqlx::query_as::<_, Group>(
+            "INSERT INTO groups (name) VALUES (?) RETURNING id, name, lesson_minutes",
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(group)
     }
 
     /// Группа по id, если она есть.
     pub async fn group_by_id(&self, id: i64) -> Result<Option<Group>> {
-        let group = sqlx::query_as::<_, Group>("SELECT id, name FROM groups WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let group =
+            sqlx::query_as::<_, Group>("SELECT id, name, lesson_minutes FROM groups WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(group)
     }
 
     /// Все группы по имени.
     pub async fn groups(&self) -> Result<Vec<Group>> {
-        let groups = sqlx::query_as::<_, Group>("SELECT id, name FROM groups ORDER BY name")
-            .fetch_all(&self.pool)
-            .await?;
+        let groups =
+            sqlx::query_as::<_, Group>("SELECT id, name, lesson_minutes FROM groups ORDER BY name")
+                .fetch_all(&self.pool)
+                .await?;
         Ok(groups)
+    }
+
+    /// Длительность занятия в целых минутах; `None` стирает значение.
+    /// Возвращает `false`, если группы с таким id нет.
+    pub async fn set_group_lesson_minutes(&self, id: i64, minutes: Option<i64>) -> Result<bool> {
+        let result = sqlx::query("UPDATE groups SET lesson_minutes = ? WHERE id = ?")
+            .bind(minutes)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// `students.id` участников группы, активных и нет, по возрастанию.
@@ -2293,7 +2318,7 @@ where
              SET name = excluded.name,
                  note = COALESCE(excluded.note, students.note),
                  active = 1
-         RETURNING id, user_id, name, note, active, price",
+         RETURNING id, user_id, name, note, active, price, lesson_minutes",
     )
     .bind(user_id)
     .bind(name)
@@ -2554,6 +2579,120 @@ mod tests {
         let back = db.add_student(1, "Иван", None).await.unwrap();
         assert_eq!(back.id, ivan.id);
         assert_eq!(back.price, Some(1500));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_lesson_minutes_set_clear_and_check() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-lesson-minutes-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+
+        // У нового ученика длительность не задана: и в RETURNING, и при чтении.
+        assert_eq!(ivan.lesson_minutes, None);
+        assert_eq!(
+            db.student_by_id(ivan.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lesson_minutes,
+            None
+        );
+
+        // Установка и чтение всеми способами.
+        assert!(
+            db.set_student_lesson_minutes(ivan.id, Some(90))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.student_by_id(ivan.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lesson_minutes,
+            Some(90)
+        );
+        assert_eq!(
+            db.student_by_user_id(1)
+                .await
+                .unwrap()
+                .unwrap()
+                .lesson_minutes,
+            Some(90)
+        );
+        assert_eq!(
+            db.active_students().await.unwrap()[0].lesson_minutes,
+            Some(90)
+        );
+
+        // Пятое чтение: активные ученики родителя.
+        db.upsert_user(&user(10, None, "Мама")).await.unwrap();
+        sqlx::query("INSERT INTO parents (user_id, name, created_at) VALUES (10, 'Мама', ?)")
+            .bind(Utc::now().trunc_subsecs(0))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let mama: i64 = sqlx::query_scalar("SELECT id FROM parents WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        db.link_child(mama, ivan.id).await.unwrap();
+        assert_eq!(
+            db.children_of_parent(mama).await.unwrap()[0].lesson_minutes,
+            Some(90)
+        );
+
+        // CHECK в базе: ноль и отрицательная длительность не записываются.
+        assert!(
+            db.set_student_lesson_minutes(ivan.id, Some(0))
+                .await
+                .is_err()
+        );
+        assert!(
+            db.set_student_lesson_minutes(ivan.id, Some(-5))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            db.student_by_id(ivan.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lesson_minutes,
+            Some(90)
+        );
+
+        // None стирает длительность.
+        assert!(db.set_student_lesson_minutes(ivan.id, None).await.unwrap());
+        assert_eq!(
+            db.student_by_id(ivan.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .lesson_minutes,
+            None
+        );
+
+        // Несуществующий ученик — false.
+        assert!(!db.set_student_lesson_minutes(999, Some(60)).await.unwrap());
+
+        // Возврат ученика в список сохраняет длительность.
+        db.set_student_lesson_minutes(ivan.id, Some(90))
+            .await
+            .unwrap();
+        assert!(db.deactivate_student(ivan.user_id).await.unwrap());
+        let back = db.add_student(1, "Иван", None).await.unwrap();
+        assert_eq!(back.id, ivan.id);
+        assert_eq!(back.lesson_minutes, Some(90));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -3497,6 +3636,66 @@ mod tests {
         assert_eq!(db.group_member_ids(p.id).await.unwrap(), [ivan.id]);
         assert!(!db.toggle_member(p.id, ivan.id).await.unwrap());
         assert!(db.group_member_ids(p.id).await.unwrap().is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_lesson_minutes_set_clear_and_check() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-group-minutes-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+
+        // Новая группа без длительности (INSERT RETURNING).
+        let p = db.upsert_group("Python").await.unwrap();
+        assert_eq!(p.lesson_minutes, None);
+
+        // Установка и чтение всеми способами.
+        assert!(db.set_group_lesson_minutes(p.id, Some(45)).await.unwrap());
+        assert_eq!(
+            db.group_by_id(p.id).await.unwrap().unwrap().lesson_minutes,
+            Some(45)
+        );
+        assert_eq!(
+            db.groups()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|g| g.id == p.id)
+                .unwrap()
+                .lesson_minutes,
+            Some(45)
+        );
+        // Повторный upsert находит существующую группу и сохраняет длительность.
+        let again = db.upsert_group("  python ").await.unwrap();
+        assert_eq!(again.id, p.id);
+        assert_eq!(again.lesson_minutes, Some(45));
+
+        // CHECK в базе: ноль и отрицательная длительность не записываются.
+        assert!(db.set_group_lesson_minutes(p.id, Some(0)).await.is_err());
+        assert!(db.set_group_lesson_minutes(p.id, Some(-10)).await.is_err());
+        assert_eq!(
+            db.group_by_id(p.id).await.unwrap().unwrap().lesson_minutes,
+            Some(45)
+        );
+
+        // None стирает длительность.
+        assert!(db.set_group_lesson_minutes(p.id, None).await.unwrap());
+        assert_eq!(
+            db.group_by_id(p.id).await.unwrap().unwrap().lesson_minutes,
+            None
+        );
+        assert_eq!(
+            db.upsert_group("Python").await.unwrap().lesson_minutes,
+            None
+        );
+
+        // Несуществующая группа — false.
+        assert!(!db.set_group_lesson_minutes(999, Some(60)).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
