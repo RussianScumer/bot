@@ -48,7 +48,7 @@ packaging/sales.
    deadline). Separately: a **public trial-lesson booking page** — turns the
    tool into a client-acquisition channel, the strongest argument against
    Excel.
-5. **Homework deadlines.** `homework` has no due date and no "not submitted"
+5. **Homework deadlines.** (in progress) `homework` has no due date and no "not submitted"
    reminders. That is half of homework's value for a tutor. Deadline +
    automatic reminder to the student + a "who owes" digest for the tutor —
    cheap and very visible.
@@ -64,11 +64,11 @@ packaging/sales.
    payments. For children's tutors (EGE/OGE, music) the client is the parent:
    show them the invoice and the payment banner, let them pay. Natural to
    combine with item 7.
-9. **Calendar.** Busy intervals come only from lessons — the tutor's personal
+9. **Calendar.** (in progress) Busy intervals come only from lessons — the tutor's personal
    life is invisible, double bookings are inevitable. Minimum: manual busy
    blocks + iCal export of the schedule; later two-way sync with Google/Yandex
    Calendar.
-10. **Per-student lesson duration.** `LESSON_MINUTES` is global, while
+10. **Per-student lesson duration.** (in progress) `LESSON_MINUTES` is global, while
     45/60/90 minutes for different students is normal. Price is already
     per-student (`students.price`), duration is not. Plus showing times in the
     student's timezone (online tutors work across the whole country).
@@ -85,16 +85,26 @@ packaging/sales.
     questions. In 2026 this is an expected feature and a real differentiator
     against YClients; the server-side auto-grading and assignment snapshots
     are already ready to accept such tests.
-14. **Audio/video uploads from the browser.** The `storage::allowed_mime`
+14. **Typed-answer questions with auto-grading.** A fourth question type
+    beside single/multiple choice and text+file: the tutor enters the
+    expected answer, the student types their answer, and the server grades
+    it by comparison instead of manual review. SurveyJS `text` input; the
+    expected answer lives in the assignment's answer-key snapshot and counts
+    toward `auto_total`. Matching is strict, character-for-character: no
+    trim, case and spaces count — exactly what was typed is what gets
+    compared. This trains students for the OGE/EGE answer format, where the
+    exact answer string matters. Explanations reuse the existing
+    `explanation` field.
+15. **Audio/video uploads from the browser.** The `storage::allowed_mime`
     whitelist excludes them, while language and music tutors need audio
     homework submissions precisely from the browser (the Telegram path
     exists). Plus question types with audio answers.
-15. **Broadcasts** to students/groups ("not working tomorrow", "group
+16. **Broadcasts** to students/groups ("not working tomorrow", "group
     enrollment open") — a generalization of the existing `releases` mechanism.
 
 ### P3 — polish
 
-16. From PROGRESS.md: `/delgroup`, group rename, membership history; a waitlist
+17. From PROGRESS.md: `/delgroup`, group rename, membership history; a waitlist
     for freed slots (lesson swaps already exist — a waitlist complements
     them); a "student already notified" flag against `CantCome` spam. Excel
     import deserves a revisit: explicitly not a requirement for personal use,
