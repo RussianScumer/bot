@@ -122,7 +122,8 @@ pub async fn lesson(
                 tests += state.db.student_lesson_test_count(id, child.id).await?;
                 homework_submitted &= state.db.submission(id, child.id).await?.is_some();
             }
-            let payment_status = service::payments::lesson_status(&state.db, &lesson).await?;
+            let payment_status =
+                service::payments::lesson_status(&state.config, &state.db, &lesson).await?;
             LessonDto::new(
                 &state.config,
                 &lesson,
@@ -776,12 +777,13 @@ mod tests {
             testing::call(router, Method::GET, &uri, id, None).await
         };
 
-        // Прошедший урок своего ребёнка: отметка и блокировка видны.
+        // Прошедший урок своего ребёнка: отметка и блокировка видны; журнала нет —
+        // badge показывает «не оплачено».
         let (status, body) = get(format!("/api/lessons/{past_id}"), Some(55)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["lesson"]["attendance"], "absent");
         assert_eq!(body["lesson"]["locked"], "Урок уже прошёл");
-        assert_eq!(body["lesson"]["payment_status"], "paid");
+        assert_eq!(body["lesson"]["payment_status"], "unpaid");
         assert_eq!(body["members"], json!([]));
 
         // Счётчики работ и тестов — сумма по детям-получателям, не по всему уроку.
@@ -2311,14 +2313,15 @@ mod tests {
         let (_, body) = get(own).await;
         assert_eq!(body["lesson"]["payment_status"], "paid");
 
-        // Новый неоплаченный счёт важнее старого оплаченного.
+        // Оплаченный пакет с остатком покрывает будущий урок: новый неоплаченный
+        // счёт его не отменяет.
         state
             .db
             .add_payment(ivan.id, None, None, 1, 1500, due, now_utc(config))
             .await
             .unwrap();
         let (_, body) = get(own).await;
-        assert_eq!(body["lesson"]["payment_status"], "unpaid");
+        assert_eq!(body["lesson"]["payment_status"], "paid");
     }
 
     #[tokio::test]
@@ -2395,14 +2398,15 @@ mod tests {
         let (_, body) = get(g).await;
         assert_eq!(body["lesson"]["payment_status"], "paid");
 
-        // Новый неоплаченный счёт Марии снова делает группу неоплаченной.
+        // Новый неоплаченный счёт Марии больше не решает: оплаченный пакет
+        // с остатком покрывает будущий урок.
         state
             .db
             .add_payment(maria.id, None, None, 1, 1500, due, now_utc(config))
             .await
             .unwrap();
         let (_, body) = get(g).await;
-        assert_eq!(body["lesson"]["payment_status"], "unpaid");
+        assert_eq!(body["lesson"]["payment_status"], "paid");
 
         // Неактивная участница не считается: остался только оплаченный Иван.
         state.db.deactivate_student(maria.user_id).await.unwrap();

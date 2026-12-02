@@ -558,12 +558,15 @@ pub fn last_unpaid(payments: &[Payment]) -> Option<&Payment> {
 }
 
 /// Статус оплаты урока для подписи на экранах и в API. Своего флага оплаты у урока
-/// нет: решает текущий счёт ученика, у группы — счета всех активных участников.
+/// нет: будущий урок показывает покрытие по режиму оплаты и счетам участника,
+/// прошлый — строку журнала списаний (у группы — свод по активным участникам).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LessonPaid {
     Paid,
     Unpaid,
     NoInvoices,
+    Consumed,
+    Pending,
 }
 
 impl LessonPaid {
@@ -573,6 +576,8 @@ impl LessonPaid {
             LessonPaid::Paid => "Оплачено занятие",
             LessonPaid::Unpaid => "Не оплачено",
             LessonPaid::NoInvoices => "Не выставлены счета",
+            LessonPaid::Consumed => "Списано занятие",
+            LessonPaid::Pending => "Пропуск, ждёт решения",
         }
     }
 
@@ -582,23 +587,35 @@ impl LessonPaid {
             LessonPaid::Paid => "paid",
             LessonPaid::Unpaid => "unpaid",
             LessonPaid::NoInvoices => "no_invoices",
+            LessonPaid::Consumed => "consumed",
+            LessonPaid::Pending => "pending",
         }
     }
 }
 
-/// Статус оплаты урока: у ученика — по его текущему счёту (`db.current_payment`),
-/// у группы — по счетам активных участников (как `member_names`: неактивные уроков
-/// не получают). Отменённые и прошлые уроки статус тоже показывают.
-pub async fn lesson_status(db: &Db, lesson: &LessonDetails) -> Result<LessonPaid> {
+/// Статус оплаты урока: будущий (ends_at > now) — покрытие по режиму участника
+/// для этого вида урока (пакет с остатком или счёт за урок), прошлый — строка
+/// журнала (списано / ждёт решения / не списано). У группы — свод по активным
+/// участникам, у каждого свой режим. Отменённый урок считается как активный.
+pub async fn lesson_status(
+    config: &Config,
+    db: &Db,
+    lesson: &LessonDetails,
+) -> Result<LessonPaid> {
+    let past = lesson.ends_at <= now_utc(config);
     if let Some(student_id) = lesson.student_id {
-        let state = db.current_payment(student_id).await?.map(|p| p.paid);
+        // Неактивного ученика badge тоже касается — как сегодня (без фильтра active).
+        let state = match db.student_by_id(student_id).await? {
+            Some(student) => member_status(db, lesson, &student, past).await?,
+            None => LessonPaid::NoInvoices, // защита: по схеме урок всегда чей-то
+        };
         return Ok(aggregate(&[state]));
     }
     if let Some(group_id) = lesson.group_id {
         let ids = db.group_member_ids(group_id).await?;
         let mut states = Vec::new();
         for student in db.active_students().await?.into_iter().filter(|s| ids.contains(&s.id)) {
-            states.push(db.current_payment(student.id).await?.map(|p| p.paid));
+            states.push(member_status(db, lesson, &student, past).await?);
         }
         return Ok(aggregate(&states));
     }
@@ -606,15 +623,51 @@ pub async fn lesson_status(db: &Db, lesson: &LessonDetails) -> Result<LessonPaid
     Ok(LessonPaid::NoInvoices)
 }
 
-/// Свод по текущим счетам участников: `None` — счёта нет. «Оплачено», только если
-/// счёт есть и оплачен у каждого; ни у кого счёта нет (или участников нет) —
-/// «не выставлены»; иначе — «не оплачено», включая смесь оплаченных и отсутствующих.
-fn aggregate(states: &[Option<bool>]) -> LessonPaid {
-    if states.iter().all(Option::is_none) {
-        return LessonPaid::NoInvoices;
+/// Состояние одного участника: прошлый урок — журнал, будущий — покрытие по режиму.
+async fn member_status(
+    db: &Db,
+    lesson: &LessonDetails,
+    student: &Student,
+    past: bool,
+) -> Result<LessonPaid> {
+    if past {
+        return Ok(match db.consumption_for_lesson(lesson.id, student.id).await? {
+            Some(row) if row.delta == -1 => LessonPaid::Consumed,
+            Some(row) if row.reason == ConsumptionReason::Pending => LessonPaid::Pending,
+            _ => LessonPaid::Unpaid, // прощено (0) или строки нет
+        });
     }
-    if states.iter().all(|s| *s == Some(true)) {
-        return LessonPaid::Paid;
+    let mode = if lesson.group_id.is_some() {
+        student.payment_mode_group
+    } else {
+        student.payment_mode_individual
+    };
+    match mode {
+        PaymentMode::Package => Ok(if db.fifo_payment(student.id).await?.is_some() {
+            LessonPaid::Paid
+        } else if db.payments_for_student(student.id).await?.is_empty() {
+            LessonPaid::NoInvoices
+        } else {
+            LessonPaid::Unpaid
+        }),
+        PaymentMode::PerLesson => Ok(match db.payment_for_lesson(student.id, lesson.id).await? {
+            Some(p) if p.paid => LessonPaid::Paid,
+            Some(_) => LessonPaid::Unpaid,
+            None => LessonPaid::NoInvoices,
+        }),
+    }
+}
+
+/// Свод по состояниям участников: пустой список (нет активных участников) —
+/// «не выставлены»; одинаковое состояние у всех — оно самое; смесь с pending —
+/// «ждёт решения» (решение репетитора ещё не принято); иначе — «не оплачено».
+fn aggregate(states: &[LessonPaid]) -> LessonPaid {
+    let Some(first) = states.first() else { return LessonPaid::NoInvoices };
+    if states.iter().all(|s| s == first) {
+        return *first;
+    }
+    if states.contains(&LessonPaid::Pending) {
+        return LessonPaid::Pending;
     }
     LessonPaid::Unpaid
 }
@@ -624,7 +677,8 @@ mod tests {
     use super::*;
     use crate::db::{Booking, UtcInterval};
     use crate::models::{
-        ConsumptionReason, LessonStatus, PaymentSettings, ReceiptRole, Student, User, Who,
+        Attendance, ConsumptionReason, LessonStatus, PaymentSettings, ReceiptRole, Student, User,
+        Who,
     };
     use crate::web::testing;
     use chrono::{NaiveTime, TimeDelta, TimeZone};
@@ -699,7 +753,8 @@ mod tests {
         NaiveDate::from_ymd_opt(2026, 11, 15).unwrap()
     }
 
-    /// Урок для проверки статуса: `lesson_status` читает только student_id/group_id.
+    /// Урок без записи в базе: только для путей, где `lesson_status` не читает журнал
+    /// и счета (урок без ученика и группы). Настоящие уроки статуса — `status_lesson`.
     fn lesson_of(student_id: Option<i64>, group_id: Option<i64>) -> LessonDetails {
         let slot = nov(3);
         LessonDetails {
@@ -715,6 +770,15 @@ mod tests {
             attendance: None,
             homework_due: None,
         }
+    }
+
+    /// Реальный урок в базе: журнал и per_lesson-счета ссылаются на lessons.id.
+    async fn status_lesson(db: &Db, who: Who, ends_at: chrono::DateTime<Utc>) -> LessonDetails {
+        let slot = UtcInterval::new(ends_at - TimeDelta::hours(1), ends_at);
+        let Booking::Added(ls) = db.add_lessons(who, &[slot]).await.unwrap() else {
+            panic!("свободное время должно записаться")
+        };
+        db.lesson(ls[0].id).await.unwrap().unwrap()
     }
 
     /// Счёт ученика; `paid` сразу отмечает оплату, как это делает репетитор.
@@ -1008,54 +1072,98 @@ mod tests {
         assert_eq!(LessonPaid::Unpaid.code(), "unpaid");
         assert_eq!(LessonPaid::NoInvoices.label(), "Не выставлены счета");
         assert_eq!(LessonPaid::NoInvoices.code(), "no_invoices");
+        assert_eq!(LessonPaid::Consumed.label(), "Списано занятие");
+        assert_eq!(LessonPaid::Consumed.code(), "consumed");
+        assert_eq!(LessonPaid::Pending.label(), "Пропуск, ждёт решения");
+        assert_eq!(LessonPaid::Pending.code(), "pending");
     }
 
     #[test]
     fn aggregate_states() {
         // Пустой список (в группе нет активных участников) и счета отсутствуют у всех.
         assert_eq!(aggregate(&[]), LessonPaid::NoInvoices);
-        assert_eq!(aggregate(&[None]), LessonPaid::NoInvoices);
-        assert_eq!(aggregate(&[None, None]), LessonPaid::NoInvoices);
+        assert_eq!(aggregate(&[LessonPaid::NoInvoices]), LessonPaid::NoInvoices);
+        assert_eq!(
+            aggregate(&[LessonPaid::NoInvoices, LessonPaid::NoInvoices]),
+            LessonPaid::NoInvoices
+        );
         // Оплачено только когда счёт есть и оплачен у каждого.
-        assert_eq!(aggregate(&[Some(true)]), LessonPaid::Paid);
-        assert_eq!(aggregate(&[Some(true), Some(true)]), LessonPaid::Paid);
-        // Любой неоплаченный текущий счёт — «не оплачено».
-        assert_eq!(aggregate(&[Some(false)]), LessonPaid::Unpaid);
-        assert_eq!(aggregate(&[Some(true), Some(false)]), LessonPaid::Unpaid);
+        assert_eq!(aggregate(&[LessonPaid::Paid]), LessonPaid::Paid);
+        assert_eq!(
+            aggregate(&[LessonPaid::Paid, LessonPaid::Paid]),
+            LessonPaid::Paid
+        );
+        // Неоплаченное покрытие у кого-то — «не оплачено».
+        assert_eq!(aggregate(&[LessonPaid::Unpaid]), LessonPaid::Unpaid);
+        assert_eq!(
+            aggregate(&[LessonPaid::Paid, LessonPaid::Unpaid]),
+            LessonPaid::Unpaid
+        );
         // Смесь оплаченных и отсутствующих счетов — никогда не «оплачено».
-        assert_eq!(aggregate(&[Some(true), None]), LessonPaid::Unpaid);
-        assert_eq!(aggregate(&[Some(false), None]), LessonPaid::Unpaid);
+        assert_eq!(
+            aggregate(&[LessonPaid::Paid, LessonPaid::NoInvoices]),
+            LessonPaid::Unpaid
+        );
+        assert_eq!(
+            aggregate(&[LessonPaid::Unpaid, LessonPaid::NoInvoices]),
+            LessonPaid::Unpaid
+        );
+        // Списано у всех — «списано».
+        assert_eq!(aggregate(&[LessonPaid::Consumed]), LessonPaid::Consumed);
+        assert_eq!(
+            aggregate(&[LessonPaid::Consumed, LessonPaid::Consumed]),
+            LessonPaid::Consumed
+        );
+        // Пропуск у всех — «ждёт решения».
+        assert_eq!(aggregate(&[LessonPaid::Pending]), LessonPaid::Pending);
+        assert_eq!(
+            aggregate(&[LessonPaid::Pending, LessonPaid::Pending]),
+            LessonPaid::Pending
+        );
+        // Смесь с pending — решение репетитора ещё не принято.
+        assert_eq!(
+            aggregate(&[LessonPaid::Consumed, LessonPaid::Pending]),
+            LessonPaid::Pending
+        );
+        assert_eq!(
+            aggregate(&[LessonPaid::Pending, LessonPaid::Unpaid]),
+            LessonPaid::Pending
+        );
+        assert_eq!(
+            aggregate(&[LessonPaid::Consumed, LessonPaid::Consumed, LessonPaid::Pending]),
+            LessonPaid::Pending
+        );
+        // Списано и не списано без pending — «не оплачено».
+        assert_eq!(
+            aggregate(&[LessonPaid::Consumed, LessonPaid::Unpaid]),
+            LessonPaid::Unpaid
+        );
     }
 
     #[tokio::test]
-    async fn student_lesson_status() {
-        let (db, path) = open("lesson-status-student").await;
+    async fn future_package_coverage() {
+        let (db, path) = open("lesson-status-future-package").await;
+        let config = config();
         let ivan = pupil(&db, 1, "Иван").await;
-        let lesson = lesson_of(Some(ivan.id), None);
+        let lesson =
+            status_lesson(&db, Who::Student(ivan.id), now_utc(&config) + TimeDelta::days(1)).await;
 
         // Счетов нет.
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::NoInvoices);
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::NoInvoices);
         // Неоплаченный счёт.
         let p = invoice(&db, ivan.id, false).await;
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Unpaid);
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Unpaid);
         // Оплата.
         db.update_payment(p.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
             .await.unwrap();
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Paid);
-        // Новый неоплаченный счёт важнее старого оплаченного: current_payment берёт
-        // последний неоплаченный.
-        let newer = invoice(&db, ivan.id, false).await;
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Unpaid);
-        // Все оплачены: текущий — последний вообще, он оплачен.
-        db.update_payment(newer.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
-            .await.unwrap();
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Paid);
-        // Статус не зависит от статуса урока: отменённый показывает то же самое.
-        let cancelled = LessonDetails { status: LessonStatus::Cancelled, ..lesson.clone() };
-        assert_eq!(lesson_status(&db, &cancelled).await.unwrap(), LessonPaid::Paid);
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Paid);
+        // Новый неоплаченный счёт не важен: будущий урок покрывает оплаченный пакет
+        // с остатком, а не последний счёт.
+        invoice(&db, ivan.id, false).await;
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Paid);
         // Защита: урок без ученика и без группы (по схеме невозможен).
         assert_eq!(
-            lesson_status(&db, &lesson_of(None, None)).await.unwrap(),
+            lesson_status(&config, &db, &lesson_of(None, None)).await.unwrap(),
             LessonPaid::NoInvoices
         );
 
@@ -1063,38 +1171,302 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn group_lesson_status() {
-        let (db, path) = open("lesson-status-group").await;
+    async fn future_package_exhausted() {
+        let (db, path) = open("lesson-status-package-exhausted").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let lesson =
+            status_lesson(&db, Who::Student(ivan.id), now_utc(&config) + TimeDelta::days(1)).await;
+        let p = db
+            .add_payment(ivan.id, None, None, 1, 1500, due(), Utc::now())
+            .await
+            .unwrap();
+        db.update_payment(p.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Paid);
+        // Остаток 0: оплаченный счёт урок больше не покрывает.
+        db.add_manual_consumption(p.id, ivan.id, -1, Utc::now()).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Unpaid);
+        // Ручная правка +1 возвращает занятие в пакет.
+        db.add_manual_consumption(p.id, ivan.id, 1, Utc::now()).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Paid);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn future_per_lesson_coverage() {
+        let (db, path) = open("lesson-status-future-per-lesson").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        db.update_student_payment_settings(
+            ivan.id,
+            &StudentPaymentPatch {
+                individual: Some(PaymentMode::PerLesson),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let lesson =
+            status_lesson(&db, Who::Student(ivan.id), now_utc(&config) + TimeDelta::days(1)).await;
+
+        // Счёт за урок не выставлен — оплаченный пакет в этом режиме не считается.
+        invoice(&db, ivan.id, true).await;
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::NoInvoices);
+        // Неоплаченный счёт за урок.
+        let p = db
+            .add_payment(ivan.id, None, Some(lesson.id), 1, 1500, due(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Unpaid);
+        // Оплата.
+        db.update_payment(p.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Paid);
+        // У другого урока своего счёта нет.
+        let other =
+            status_lesson(&db, Who::Student(ivan.id), now_utc(&config) + TimeDelta::days(2)).await;
+        assert_eq!(lesson_status(&config, &db, &other).await.unwrap(), LessonPaid::NoInvoices);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn past_ledger_state() {
+        let (db, path) = open("lesson-status-past").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let p = invoice(&db, ivan.id, true).await;
+        let past =
+            status_lesson(&db, Who::Student(ivan.id), now_utc(&config) - TimeDelta::hours(1)).await;
+
+        // Отметка о посещении не решает: строки журнала нет — «не оплачено».
+        db.set_attendance(past.id, Some(Attendance::Attended)).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &past).await.unwrap(), LessonPaid::Unpaid);
+        // Строка −1 — «списано».
+        db.insert_consumption(p.id, Some(past.id), ivan.id, -1, ConsumptionReason::Attended, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(lesson_status(&config, &db, &past).await.unwrap(), LessonPaid::Consumed);
+
+        // Pending-строка — «ждёт решения»; решение «списать» — «списано».
+        let waiting =
+            status_lesson(&db, Who::Student(ivan.id), now_utc(&config) - TimeDelta::hours(3)).await;
+        db.insert_consumption(p.id, Some(waiting.id), ivan.id, 0, ConsumptionReason::Pending, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(lesson_status(&config, &db, &waiting).await.unwrap(), LessonPaid::Pending);
+        let row = db.consumption_for_lesson(waiting.id, ivan.id).await.unwrap().unwrap();
+        db.burn_pending(row.id, p.id).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &waiting).await.unwrap(), LessonPaid::Consumed);
+
+        // Решение «простить» — строка 0, «не оплачено».
+        let forgiven =
+            status_lesson(&db, Who::Student(ivan.id), now_utc(&config) - TimeDelta::hours(5)).await;
+        db.insert_consumption(p.id, Some(forgiven.id), ivan.id, 0, ConsumptionReason::Pending, Utc::now())
+            .await
+            .unwrap();
+        let row = db.consumption_for_lesson(forgiven.id, ivan.id).await.unwrap().unwrap();
+        db.forgive_pending(row.id).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &forgiven).await.unwrap(), LessonPaid::Unpaid);
+
+        // Ученик на per_lesson: прошлый урок тоже решает журнал.
+        let maria = pupil(&db, 2, "Мария").await;
+        db.update_student_payment_settings(
+            maria.id,
+            &StudentPaymentPatch {
+                individual: Some(PaymentMode::PerLesson),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let paid_lesson =
+            status_lesson(&db, Who::Student(maria.id), now_utc(&config) - TimeDelta::hours(7)).await;
+        let per = db
+            .add_payment(maria.id, None, Some(paid_lesson.id), 1, 1500, due(), Utc::now())
+            .await
+            .unwrap();
+        db.update_payment(per.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
+            .await
+            .unwrap();
+        db.insert_consumption(
+            per.id,
+            Some(paid_lesson.id),
+            maria.id,
+            -1,
+            ConsumptionReason::Paid,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            lesson_status(&config, &db, &paid_lesson).await.unwrap(),
+            LessonPaid::Consumed
+        );
+        // Неоплаченный счёт за урок и никакой строки — «не оплачено».
+        let unpaid_lesson =
+            status_lesson(&db, Who::Student(maria.id), now_utc(&config) - TimeDelta::hours(9)).await;
+        db.add_payment(maria.id, None, Some(unpaid_lesson.id), 1, 1500, due(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            lesson_status(&config, &db, &unpaid_lesson).await.unwrap(),
+            LessonPaid::Unpaid
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_mixed_modes() {
+        let (db, path) = open("lesson-status-group-mixed").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        db.update_student_payment_settings(
+            maria.id,
+            &StudentPaymentPatch { group: Some(PaymentMode::PerLesson), ..Default::default() },
+        )
+        .await
+        .unwrap();
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        db.toggle_member(python.id, maria.id).await.unwrap();
+        let lesson =
+            status_lesson(&db, Who::Group(python.id), now_utc(&config) + TimeDelta::days(1)).await;
+
+        // Иван покрыт пакетом, у Марии счёта за урок нет: смесь оплаченного и отсутствующего.
+        invoice(&db, ivan.id, true).await;
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Unpaid);
+        // Неоплаченный счёт Марии за урок.
+        let p = db
+            .add_payment(maria.id, None, Some(lesson.id), 1, 1500, due(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Unpaid);
+        // Все активные участники покрыты.
+        db.update_payment(p.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Paid);
+        // Неактивная участница не считается.
+        db.deactivate_student(maria.user_id).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &lesson).await.unwrap(), LessonPaid::Paid);
+        // Совсем пустая группа.
+        let empty = db.upsert_group("Пустая").await.unwrap();
+        let none =
+            status_lesson(&db, Who::Group(empty.id), now_utc(&config) + TimeDelta::days(2)).await;
+        assert_eq!(lesson_status(&config, &db, &none).await.unwrap(), LessonPaid::NoInvoices);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_past_aggregation() {
+        let (db, path) = open("lesson-status-group-past").await;
+        let config = config();
         let ivan = pupil(&db, 1, "Иван").await;
         let maria = pupil(&db, 2, "Мария").await;
         let python = db.upsert_group("Python").await.unwrap();
         db.toggle_member(python.id, ivan.id).await.unwrap();
         db.toggle_member(python.id, maria.id).await.unwrap();
-        let lesson = lesson_of(None, Some(python.id));
+        let p_ivan = invoice(&db, ivan.id, true).await;
+        let p_maria = invoice(&db, maria.id, true).await;
 
-        // Участники есть, счетов ни у кого нет.
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::NoInvoices);
-        // Иван оплатил, у Марии счёта нет: смесь оплаченного и отсутствующего.
+        // Иван списан, у Марии пропуск ждёт решения: решение ещё не принято.
+        let past =
+            status_lesson(&db, Who::Group(python.id), now_utc(&config) - TimeDelta::hours(1)).await;
+        db.insert_consumption(
+            p_ivan.id,
+            Some(past.id),
+            ivan.id,
+            -1,
+            ConsumptionReason::Attended,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db.insert_consumption(
+            p_maria.id,
+            Some(past.id),
+            maria.id,
+            0,
+            ConsumptionReason::Pending,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lesson_status(&config, &db, &past).await.unwrap(), LessonPaid::Pending);
+        // Решение «списать»: теперь списано у всех.
+        let row = db.consumption_for_lesson(past.id, maria.id).await.unwrap().unwrap();
+        db.burn_pending(row.id, p_maria.id).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &past).await.unwrap(), LessonPaid::Consumed);
+
+        // Списано у Ивана и прощено у Марии — не одинаково и не pending.
+        let mixed =
+            status_lesson(&db, Who::Group(python.id), now_utc(&config) - TimeDelta::hours(3)).await;
+        db.insert_consumption(
+            p_ivan.id,
+            Some(mixed.id),
+            ivan.id,
+            -1,
+            ConsumptionReason::Attended,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        db.insert_consumption(
+            p_maria.id,
+            Some(mixed.id),
+            maria.id,
+            0,
+            ConsumptionReason::Pending,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let row = db.consumption_for_lesson(mixed.id, maria.id).await.unwrap().unwrap();
+        db.forgive_pending(row.id).await.unwrap();
+        assert_eq!(lesson_status(&config, &db, &mixed).await.unwrap(), LessonPaid::Unpaid);
+
+        // Строк журнала нет ни у кого — «не оплачено».
+        let none =
+            status_lesson(&db, Who::Group(python.id), now_utc(&config) - TimeDelta::hours(5)).await;
+        assert_eq!(lesson_status(&config, &db, &none).await.unwrap(), LessonPaid::Unpaid);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_status_boundary_and_cancelled() {
+        let (db, path) = open("lesson-status-boundary").await;
+        let config = moscow();
+        let ivan = pupil(&db, 1, "Иван").await;
         invoice(&db, ivan.id, true).await;
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Unpaid);
-        // Оплачено у всех активных участников.
-        invoice(&db, maria.id, true).await;
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Paid);
-        // Новый неоплаченный счёт Марии: любой неоплаченный текущий счёт решает.
-        invoice(&db, maria.id, false).await;
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Unpaid);
-        // Мария убрана из списка (деактивация по user_id): её долг не учитывается.
-        db.deactivate_student(maria.user_id).await.unwrap();
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::Paid);
-        // Активных участников не осталось, хотя счета есть.
-        db.deactivate_student(ivan.user_id).await.unwrap();
-        assert_eq!(lesson_status(&db, &lesson).await.unwrap(), LessonPaid::NoInvoices);
-        // Совсем пустая группа.
-        let empty = db.upsert_group("Пустая").await.unwrap();
-        assert_eq!(
-            lesson_status(&db, &lesson_of(None, Some(empty.id))).await.unwrap(),
-            LessonPaid::NoInvoices
-        );
+        // Граница: урок кончился ровно сейчас — уже прошлый, журнала нет.
+        let now = now_utc(&config);
+        let boundary = status_lesson(&db, Who::Student(ivan.id), now).await;
+        assert_eq!(lesson_status(&config, &db, &boundary).await.unwrap(), LessonPaid::Unpaid);
+        // Отменённый прошлый урок без строки журнала — как активный.
+        db.cancel_lesson(boundary.id).await.unwrap();
+        let boundary = db.lesson(boundary.id).await.unwrap().unwrap();
+        assert_eq!(lesson_status(&config, &db, &boundary).await.unwrap(), LessonPaid::Unpaid);
+
+        // Урок через час — будущий, покрытие.
+        let future = status_lesson(&db, Who::Student(ivan.id), now + TimeDelta::hours(1)).await;
+        assert_eq!(lesson_status(&config, &db, &future).await.unwrap(), LessonPaid::Paid);
+        // Отменённый будущий урок — тоже как активный.
+        db.cancel_lesson(future.id).await.unwrap();
+        let future = db.lesson(future.id).await.unwrap().unwrap();
+        assert_eq!(lesson_status(&config, &db, &future).await.unwrap(), LessonPaid::Paid);
+
+        // Идущий сейчас урок (начался, не кончился) — ещё на стороне покрытия.
+        let ongoing = status_lesson(&db, Who::Student(ivan.id), now + TimeDelta::minutes(30)).await;
+        assert_eq!(lesson_status(&config, &db, &ongoing).await.unwrap(), LessonPaid::Paid);
 
         let _ = std::fs::remove_file(&path);
     }

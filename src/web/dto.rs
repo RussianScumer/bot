@@ -32,8 +32,9 @@ pub struct LessonDto {
     pub works: i64,
     /// Назначенные тесты: репетитору все к уроку, ученику его.
     pub tests: i64,
-    /// Статус оплаты: "paid" | "unpaid" | "no_invoices". Своего флага у урока нет:
-    /// решает текущий счёт ученика, у группы — счета всех активных участников.
+    /// Статус оплаты: "paid" | "unpaid" | "no_invoices" | "consumed" | "pending".
+    /// Будущий урок — покрытие по счетам, прошлый — журнал списаний; у группы —
+    /// свод по активным участникам.
     pub payment_status: &'static str,
     pub locked: Option<&'static str>,
 }
@@ -94,7 +95,7 @@ impl LessonDto {
             Some(s) => db.submission(lesson.id, s.id).await?.is_some(),
             None => false,
         };
-        let payment_status = crate::service::payments::lesson_status(db, lesson).await?;
+        let payment_status = crate::service::payments::lesson_status(config, db, lesson).await?;
         Ok(Self::new(
             config,
             lesson,
