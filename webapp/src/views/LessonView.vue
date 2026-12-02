@@ -210,7 +210,7 @@ function markAttendance(mark: Attendance | null): Promise<void> {
       <p v-if="note" class="mt-2 mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="session.isTutor && lesson.group_id !== null" :to="{ name: 'group', params: { id: lesson.group_id } }" class="btn btn-outline-secondary">
-          <i class="bi bi-people" aria-hidden="true"></i> Состав
+          <i class="bi bi-person-wheelchair" aria-hidden="true"></i> Состав
         </RouterLink>
       </nav>
     </template>

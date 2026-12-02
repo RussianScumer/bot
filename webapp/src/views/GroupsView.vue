@@ -67,7 +67,7 @@ async function create(): Promise<void> {
         :to="{ name: 'group', params: { id: g.id } }"
         class="list-group-item list-group-item-action d-flex justify-content-between gap-2"
       >
-        <span><i class="bi bi-people" aria-hidden="true"></i> {{ g.name }}</span>
+        <span><i class="bi bi-person-wheelchair" aria-hidden="true"></i> {{ g.name }}</span>
         <span class="text-body-secondary">{{ members(g) }}</span>
       </RouterLink>
     </div>

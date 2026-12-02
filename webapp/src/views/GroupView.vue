@@ -73,7 +73,7 @@ async function toggle(s: Student): Promise<void> {
       <button type="button" class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
     <template v-if="group">
-      <h1 class="h4 mb-3"><i class="bi bi-people" aria-hidden="true"></i> {{ group.name }}: состав группы</h1>
+      <h1 class="h4 mb-3"><i class="bi bi-person-wheelchair" aria-hidden="true"></i> {{ group.name }}: состав группы</h1>
       <template v-if="students.length === 0">
         <p class="text-body-secondary">Учеников пока нет</p>
         <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i> Ученики</RouterLink>
