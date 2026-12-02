@@ -559,18 +559,23 @@ impl Db {
     }
 
     /// Новый пароль для существующего входа: в базе меняется только хеш.
-    /// `None` — у пользователя нет входа по паролю. Новый пароль возвращается один раз.
+    /// `None` — у пользователя нет входа по паролю, ничего не удаляется. Сброс одной
+    /// транзакцией `BEGIN IMMEDIATE` отзывает все сессии и одноразовые ссылки входа.
+    /// Новый пароль возвращается один раз.
     pub async fn reset_web_password(&self, user_id: i64) -> Result<Option<String>> {
         let password = web_account::new_password();
         let password_hash = web_account::hash_password(&password)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let updated = sqlx::query("UPDATE web_accounts SET password_hash = ? WHERE user_id = ?")
             .bind(&password_hash)
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
         if updated.rows_affected() == 0 {
-            return Ok(None);
+            return Ok(None); // откат: у пользователя нет входа по паролю
         }
+        revoke_web_access(&mut *tx, user_id).await?;
+        tx.commit().await?;
         Ok(Some(password))
     }
 
@@ -604,14 +609,22 @@ impl Db {
     }
 
     /// Мягкое удаление: строка остаётся, чтобы на неё могли ссылаться уроки.
-    /// Ищет по Telegram id пользователя, как и `add_student`.
-    /// Возвращает `false`, если такого активного ученика нет.
+    /// Ищет по Telegram id пользователя, как и `add_student`. Одной транзакцией
+    /// `BEGIN IMMEDIATE` отзывает сессии и одноразовые ссылки входа пользователя.
+    /// Возвращает `false`, если такого активного ученика нет; повторный вызов
+    /// ничего не удаляет.
     pub async fn deactivate_student(&self, user_id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("UPDATE students SET active = 0 WHERE user_id = ? AND active = 1")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            return Ok(false); // откат: ничего не удаляем при повторном вызове
+        }
+        revoke_web_access(&mut *tx, user_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// `None` стирает заметку. Возвращает `false`, если ученика с таким id нет.
@@ -739,14 +752,22 @@ impl Db {
     }
 
     /// Мягкое удаление: строка остаётся, чтобы на неё могли ссылаться связки.
-    /// Ищет по Telegram id пользователя, как `deactivate_student`.
-    /// Возвращает `false`, если такого активного родителя нет.
+    /// Ищет по Telegram id пользователя, как `deactivate_student`. Одной транзакцией
+    /// `BEGIN IMMEDIATE` отзывает сессии и одноразовые ссылки входа пользователя.
+    /// Возвращает `false`, если такого активного родителя нет; повторный вызов
+    /// ничего не удаляет.
     pub async fn deactivate_parent(&self, user_id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("UPDATE parents SET active = 0 WHERE user_id = ? AND active = 1")
             .bind(user_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            return Ok(false); // откат: ничего не удаляем при повторном вызове
+        }
+        revoke_web_access(&mut *tx, user_id).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Привязывает ученика к родителю. Идемпотентно: повторная привязка ничего не меняет.
@@ -2591,6 +2612,23 @@ async fn assignment_infos(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// Отзыв доступа: сессии и одноразовые ссылки входа пользователя; для любого executor.
+async fn revoke_web_access<E>(executor: &mut E, user_id: i64) -> Result<()>
+where
+    E: ?Sized,
+    for<'a> &'a mut E: Executor<'a, Database = Sqlite>,
+{
+    sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *executor)
+        .await?;
+    sqlx::query("DELETE FROM web_logins WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *executor)
+        .await?;
+    Ok(())
 }
 
 /// `Db::add_student` для любого executor: и пула, и открытой транзакции.
@@ -5765,17 +5803,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deactivation_revokes_sessions_and_web_logins() {
+        let (db, path) = open_web("deactivate-revoke").await;
+        db.create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        db.create_session(-1, "h1", now, expires).await.unwrap();
+        db.create_web_login("tok", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        // Деактивация отзывает сессию и ссылку входа, но оставляет аккаунт и логин.
+        assert!(db.deactivate_student(-1).await.unwrap());
+        assert_eq!(db.session_user("h1", now).await.unwrap(), None);
+        assert_eq!(
+            db.take_web_login("tok", now).await.unwrap(),
+            Err(WebLoginError::NotFound)
+        );
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+        assert!(db.user_by_id(-1).await.unwrap().is_some());
+
+        // Повторная деактивация ничего не меняет и не трогает живую сессию.
+        db.create_session(-1, "h2", now, expires).await.unwrap();
+        assert!(!db.deactivate_student(-1).await.unwrap());
+        assert_eq!(db.session_user("h2", now).await.unwrap(), Some(-1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn deactivation_revokes_parent_access() {
+        let (db, path) = open_web("deactivate-parent-revoke").await;
+        db.create_web_parent("Ольга", "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        db.create_session(-1, "h1", now, expires).await.unwrap();
+        db.create_web_login("tok", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        assert!(db.deactivate_parent(-1).await.unwrap());
+        assert_eq!(db.session_user("h1", now).await.unwrap(), None);
+        assert_eq!(
+            db.take_web_login("tok", now).await.unwrap(),
+            Err(WebLoginError::NotFound)
+        );
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+        assert!(db.user_by_id(-1).await.unwrap().is_some());
+
+        db.create_session(-1, "h2", now, expires).await.unwrap();
+        assert!(!db.deactivate_parent(-1).await.unwrap());
+        assert_eq!(db.session_user("h2", now).await.unwrap(), Some(-1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn web_password_reset_replaces_hash() {
         let (db, path) = open_web("reset").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
         let ws = db
             .create_web_student("Маша", None, "89991234567")
             .await
             .unwrap()
             .unwrap();
+        // Сброс отзывает живую сессию и неиспользованную ссылку входа.
+        db.create_session(-1, "h1", now, expires).await.unwrap();
+        db.create_web_login("tok", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
         let old = ws.password;
         let new = db.reset_web_password(-1).await.unwrap().unwrap();
         assert_ne!(new, old);
         assert_eq!(new.len(), 10);
+        assert_eq!(db.session_user("h1", now).await.unwrap(), None);
+        assert_eq!(
+            db.take_web_login("tok", now).await.unwrap(),
+            Err(WebLoginError::NotFound)
+        );
 
         let (_, hash) = db
             .web_account_by_login("79991234567")
@@ -5789,7 +5910,9 @@ mod tests {
         assert_eq!(db.reset_web_password(999).await.unwrap(), None);
         db.upsert_user(&user(1, None, "Иван")).await.unwrap();
         db.add_student(1, "Иван", None).await.unwrap();
+        db.create_session(1, "h-tg", now, expires).await.unwrap();
         assert_eq!(db.reset_web_password(1).await.unwrap(), None);
+        assert_eq!(db.session_user("h-tg", now).await.unwrap(), Some(1));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

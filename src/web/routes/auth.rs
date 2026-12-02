@@ -882,7 +882,7 @@ mod tests {
             json!({ "error": auth::STUDENT_ONLY })
         );
 
-        // Мягкое удаление: сессия остаётся, но роль закрывает доступ.
+        // Мягкое удаление: сессия отозвана.
         assert!(
             app.state
                 .db
@@ -899,10 +899,10 @@ mod tests {
             Vec::new(),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "error": STRANGER })
+            json!({ "error": NO_SESSION })
         );
 
         // Парольный вход деактивированного родителя — посторонний, без сессии.
@@ -914,6 +914,109 @@ mod tests {
             json!({ "error": STRANGER })
         );
         assert!(headers.get("set-cookie").is_none());
+    }
+
+    #[tokio::test]
+    async fn deletion_revokes_browser_session() {
+        let app = testing::app("auth-revoke-delete").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) =
+            post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let token = session_token(&headers);
+
+        let sid = app
+            .state
+            .db
+            .student_by_user_id(-1)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (status, _) = testing::call(
+            &app.router,
+            Method::DELETE,
+            &format!("/api/students/{sid}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Старая cookie больше не работает.
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&format!("session={token}")),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NO_SESSION })
+        );
+    }
+
+    #[tokio::test]
+    async fn password_reset_revokes_browser_session() {
+        let app = testing::app("auth-revoke-reset").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) =
+            post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let token = session_token(&headers);
+
+        let sid = app
+            .state
+            .db
+            .student_by_user_id(-1)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/students/{sid}/password"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new_password = body["password"].as_str().unwrap().to_string();
+
+        // Старая cookie отозвана, новый пароль работает.
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&format!("session={token}")),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NO_SESSION })
+        );
+        let (status, _, _) = post_password(&app.router, &web.login, &new_password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

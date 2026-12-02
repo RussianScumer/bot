@@ -732,14 +732,14 @@ mod tests {
             (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
         );
 
-        // Деактивированный ученик с живой сессией — тоже посторонний.
+        // Деактивированный ученик: сессия отозвана — нужен вход.
         testing::student(&state.db, 43, "Петя").await;
         let gone_token = issue_session(&state.db, 43, now).await.unwrap();
         state.db.deactivate_student(43).await.unwrap();
         let (status, _, bytes) = get(&app.router, "/api/me", &gone_token).await;
         assert_eq!(
             (status, parse(bytes)),
-            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+            (StatusCode::UNAUTHORIZED, json!({ "error": NO_SESSION }))
         );
     }
 
