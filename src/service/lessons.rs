@@ -169,8 +169,10 @@ async fn absence_notice(
     Ok(())
 }
 
-/// «Не смогу прийти» от ученика: репетитор получает сообщение с кнопкой карточки
-/// урока, а отменять или переносить решает сам.
+/// «Не смогу прийти» от ученика: предупреждение сохраняется в базе — одно на пару
+/// (урок, ученик). Репетитор получает сообщение с кнопкой карточки урока только при
+/// первом предупреждении; повторное нажатие получает отказ «уже сообщили» и ничего
+/// не шлёт. Отменять или переносить урок решает сам репетитор.
 pub async fn cant_come(
     bot: &Bot,
     config: &Config,
@@ -191,6 +193,16 @@ pub async fn cant_come(
     };
     if locked(config, &lesson).is_some() {
         return Ok(Err(Refusal::Locked("Этот урок уже прошёл или отменён")));
+    }
+    // Предупреждение хранится в lesson_warnings (INSERT OR IGNORE): повторное
+    // нажатие не шлёт репетитору второе сообщение — защита от спама.
+    if !db
+        .add_lesson_warning(lesson_id, student.id, now_utc(config))
+        .await?
+    {
+        return Ok(Err(Refusal::Locked(
+            "Вы уже сообщили, что не сможете прийти на этот урок",
+        )));
     }
     let moment = text::moment(config.local(lesson.starts_at));
     let text = if lesson.group_id.is_some() {
@@ -929,5 +941,215 @@ mod tests {
             assert!(!message.contains("Иван"));
             assert!(!message.contains("Пётр"));
         }
+    }
+
+    #[tokio::test]
+    async fn cant_come_stores_warning_and_notifies_once() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app =
+            testing::app_with_api("cant-come-warn", testing::send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let id = testing::book(state, Who::Student(ivan.id), testing::tomorrow(config, 10)).await;
+        log.lock().unwrap().clear(); // уведомление о записи урока не часть этой проверки
+        let moment =
+            text::moment(config.local(state.db.lesson(id).await.unwrap().unwrap().starts_at));
+        let notice = format!("Иван не сможет прийти: {moment}");
+
+        // Первое нажатие: предупреждение в базе, репетитору ровно одно сообщение с кнопкой.
+        let first = cant_come(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            first,
+            Reply {
+                message: "Репетитор получил сообщение",
+                delivered: true,
+            }
+        );
+        assert_eq!(testing::sent(&log), vec![(testing::TUTOR_ID, notice.clone())]);
+        assert_eq!(
+            log.lock().unwrap()[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+            format!("ls:{id}")
+        );
+        assert!(state.db.lesson_warning_exists(id, ivan.id).await.unwrap());
+        let warning = state.db.lesson_warning(id, ivan.id).await.unwrap().unwrap();
+        assert_eq!(warning.lesson_id, id);
+        assert_eq!(warning.student_id, ivan.id);
+        assert_eq!(warning.warned_at.timestamp_subsec_nanos(), 0);
+
+        // Повторные нажатия: отказ ученику, второго сообщения нет, время сохранено.
+        for _ in 0..2 {
+            let again = cant_come(&state.bot, config, &state.db, &ivan, id)
+                .await
+                .unwrap();
+            assert_eq!(
+                again.err(),
+                Some(Refusal::Locked(
+                    "Вы уже сообщили, что не сможете прийти на этот урок"
+                ))
+            );
+        }
+        assert_eq!(testing::sent(&log), vec![(testing::TUTOR_ID, notice)]);
+        assert_eq!(
+            state.db.lesson_warning(id, ivan.id).await.unwrap().unwrap(),
+            warning
+        );
+    }
+
+    #[tokio::test]
+    async fn cant_come_group_warning_per_student() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app =
+            testing::app_with_api("cant-come-group", testing::send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let petr = testing::student(&state.db, 43, "Пётр").await;
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(group.id, ivan.id).await.unwrap();
+        state.db.toggle_member(group.id, petr.id).await.unwrap();
+        let id = testing::book(state, Who::Group(group.id), testing::tomorrow(config, 12)).await;
+        log.lock().unwrap().clear();
+        let moment =
+            text::moment(config.local(state.db.lesson(id).await.unwrap().unwrap().starts_at));
+        let repeat = Some(Refusal::Locked(
+            "Вы уже сообщили, что не сможете прийти на этот урок",
+        ));
+
+        // Каждый участник предупреждает сам: по одному сообщению на участника.
+        let first = cant_come(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(first.delivered);
+        assert_eq!(
+            testing::sent(&log),
+            vec![(
+                testing::TUTOR_ID,
+                format!("Иван (👥 Python) не сможет прийти: {moment}")
+            )]
+        );
+        let again = cant_come(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap();
+        assert_eq!(again.err(), repeat);
+        assert_eq!(testing::sent(&log).len(), 1);
+
+        // Пётр ещё не предупреждал: его первое нажатие уведомляет, повтор — нет.
+        let petr_first = cant_come(&state.bot, config, &state.db, &petr, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(petr_first.delivered);
+        let messages = testing::sent(&log);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            messages[1],
+            (
+                testing::TUTOR_ID,
+                format!("Пётр (👥 Python) не сможет прийти: {moment}")
+            )
+        );
+        assert!(state.db.lesson_warning_exists(id, ivan.id).await.unwrap());
+        assert!(state.db.lesson_warning_exists(id, petr.id).await.unwrap());
+        let petr_again = cant_come(&state.bot, config, &state.db, &petr, id)
+            .await
+            .unwrap();
+        assert_eq!(petr_again.err(), repeat);
+        assert_eq!(testing::sent(&log).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cant_come_refusals_store_no_warning() {
+        let (db, path) = open("cant-come-refusals").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let other = student(&db, 2, "Пётр").await;
+        let own = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let foreign = lesson_of(&db, &other, tomorrow(13)).await;
+        let gone = Some(Refusal::NotFound("Урок не найден"));
+
+        // Чужой и несуществующий урок: отказ, предупреждения нет.
+        assert_eq!(
+            cant_come(&bot, &config, &db, &ivan, foreign)
+                .await
+                .unwrap()
+                .err(),
+            gone
+        );
+        assert_eq!(
+            cant_come(&bot, &config, &db, &ivan, own + 100)
+                .await
+                .unwrap()
+                .err(),
+            gone
+        );
+        assert!(!db.lesson_warning_exists(foreign, ivan.id).await.unwrap());
+        assert!(!db.lesson_warning_exists(own, ivan.id).await.unwrap());
+
+        // Отменённый урок: отказ блокировки, предупреждения нет.
+        cancel(&bot, &config, &db, own, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let locked_text = Some(Refusal::Locked("Этот урок уже прошёл или отменён"));
+        assert_eq!(
+            cant_come(&bot, &config, &db, &ivan, own)
+                .await
+                .unwrap()
+                .err(),
+            locked_text
+        );
+        assert!(!db.lesson_warning_exists(own, ivan.id).await.unwrap());
+
+        // Прошедший урок: тот же отказ, предупреждения нет.
+        let past = past_lesson(&db, Who::Student(ivan.id), 1).await;
+        assert_eq!(
+            cant_come(&bot, &config, &db, &ivan, past)
+                .await
+                .unwrap()
+                .err(),
+            locked_text
+        );
+        assert!(!db.lesson_warning_exists(past, ivan.id).await.unwrap());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn cant_come_undelivered_still_warns_once() {
+        let (db, path) = open("cant-come-undelivered").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Бот недостижим: сообщение не дошло, но предупреждение сохранено.
+        let first = cant_come(&bot, &config, &db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            first,
+            Reply {
+                message: "Не удалось передать сообщение, напишите репетитору сами",
+                delivered: false,
+            }
+        );
+        assert!(db.lesson_warning_exists(id, ivan.id).await.unwrap());
+
+        // Повторное нажатие не повторяет отправку: ученик уже сообщил.
+        let again = cant_come(&bot, &config, &db, &ivan, id).await.unwrap();
+        assert_eq!(
+            again.err(),
+            Some(Refusal::Locked(
+                "Вы уже сообщили, что не сможете прийти на этот урок"
+            ))
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
