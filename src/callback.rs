@@ -130,6 +130,14 @@ pub enum Action {
     SubmissionDone { lesson_id: i64 },
     /// Работы: прислать нажавшему (репетитору все, ученику его).
     ShowWorks { lesson_id: i64 },
+    /// ДЗ: срок — выбор дня («⏰ Срок»).
+    HomeworkDue { lesson_id: i64 },
+    /// ДЗ: срок — выбран день, выбор времени.
+    DuePickDay { lesson_id: i64, date: NaiveDate },
+    /// ДЗ: срок — выбрано время, установить срок.
+    DuePickTime { lesson_id: i64, start: NaiveDateTime },
+    /// ДЗ: убрать срок («Убрать срок»).
+    ClearHomeworkDue { lesson_id: i64 },
     /// Отметка посещаемости у прошедшего урока: `None` снимает отметку.
     SetAttendance {
         lesson_id: i64,
@@ -302,6 +310,14 @@ impl fmt::Display for Action {
             Action::BeginSubmission { lesson_id } => write!(f, "hb:{lesson_id}"),
             Action::SubmissionDone { lesson_id } => write!(f, "hd:{lesson_id}"),
             Action::ShowWorks { lesson_id } => write!(f, "hr:{lesson_id}"),
+            Action::HomeworkDue { lesson_id } => write!(f, "hu:{lesson_id}"),
+            Action::DuePickDay { lesson_id, date } => {
+                write!(f, "ud:{lesson_id}:{}", date.format(DATE))
+            }
+            Action::DuePickTime { lesson_id, start } => {
+                write!(f, "ut:{lesson_id}:{}", start.format(DATE_TIME))
+            }
+            Action::ClearHomeworkDue { lesson_id } => write!(f, "ux:{lesson_id}"),
             Action::StreamLink { lesson_id } => write!(f, "sl:{lesson_id}"),
             Action::ClearStreamLink { lesson_id } => write!(f, "sx:{lesson_id}"),
             Action::GroupMembers { group_id } => write!(f, "gm:{group_id}"),
@@ -439,6 +455,20 @@ impl FromStr for Action {
             ["hr", id] => Action::ShowWorks {
                 lesson_id: number(id)?,
             },
+            ["hu", id] => Action::HomeworkDue {
+                lesson_id: number(id)?,
+            },
+            ["ud", id, date] => Action::DuePickDay {
+                lesson_id: number(id)?,
+                date: day(date)?,
+            },
+            ["ut", id, start] => Action::DuePickTime {
+                lesson_id: number(id)?,
+                start: moment(start)?,
+            },
+            ["ux", id] => Action::ClearHomeworkDue {
+                lesson_id: number(id)?,
+            },
             ["sl", id] => Action::StreamLink {
                 lesson_id: number(id)?,
             },
@@ -472,10 +502,10 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 36] = [
+const PREFIXES: [&str; 40] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "sc", "sw",
     "un", "wk", "nc", "am", "mf", "mz", "mw", "hw", "hf", "hz", "ho", "hb", "hd", "hr", "sl", "sx",
-    "gm", "tg", "x", "at",
+    "gm", "tg", "x", "at", "hu", "ud", "ut", "ux",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -642,6 +672,16 @@ mod tests {
             Action::BeginSubmission { lesson_id: 7 },
             Action::SubmissionDone { lesson_id: 7 },
             Action::ShowWorks { lesson_id: 7 },
+            Action::HomeworkDue { lesson_id: 7 },
+            Action::DuePickDay {
+                lesson_id: 7,
+                date: date("2026-12-10"),
+            },
+            Action::DuePickTime {
+                lesson_id: 7,
+                start: dt("2026-12-10 18:00"),
+            },
+            Action::ClearHomeworkDue { lesson_id: 7 },
             Action::SetAttendance {
                 lesson_id: 7,
                 mark: Some(Attendance::Attended),
@@ -729,6 +769,26 @@ mod tests {
             Action::ShowWorks {
                 lesson_id: i64::MIN,
             },
+            Action::HomeworkDue { lesson_id: i64::MIN },
+            Action::HomeworkDue { lesson_id: i64::MAX },
+            Action::DuePickDay {
+                lesson_id: i64::MIN,
+                date: date("2026-12-31"),
+            },
+            Action::DuePickDay {
+                lesson_id: i64::MAX,
+                date: date("2026-12-31"),
+            },
+            Action::DuePickTime {
+                lesson_id: i64::MIN,
+                start: dt("2026-12-31 23:59"),
+            },
+            Action::DuePickTime {
+                lesson_id: i64::MAX,
+                start: dt("2026-12-31 23:59"),
+            },
+            Action::ClearHomeworkDue { lesson_id: i64::MIN },
+            Action::ClearHomeworkDue { lesson_id: i64::MAX },
         ]
     }
 
@@ -781,6 +841,38 @@ mod tests {
         assert_eq!(
             "ho:7".parse::<Action>(),
             Ok(Action::ShowHomework { lesson_id: 7 })
+        );
+        assert_eq!(Action::HomeworkDue { lesson_id: 7 }.to_string(), "hu:7");
+        assert_eq!(
+            Action::DuePickDay {
+                lesson_id: 7,
+                date: date("2026-12-10")
+            }
+            .to_string(),
+            "ud:7:20261210"
+        );
+        assert_eq!(
+            Action::DuePickTime {
+                lesson_id: 7,
+                start: dt("2026-12-10 18:00")
+            }
+            .to_string(),
+            "ut:7:202612101800"
+        );
+        assert_eq!(Action::ClearHomeworkDue { lesson_id: 7 }.to_string(), "ux:7");
+        assert_eq!(
+            "ud:7:20261210".parse::<Action>(),
+            Ok(Action::DuePickDay {
+                lesson_id: 7,
+                date: date("2026-12-10")
+            })
+        );
+        assert_eq!(
+            "ut:7:202612101800".parse::<Action>(),
+            Ok(Action::DuePickTime {
+                lesson_id: 7,
+                start: dt("2026-12-10 18:00")
+            })
         );
     }
 
@@ -1001,6 +1093,45 @@ mod tests {
         }
         for data in ["at:7:yes", "at:7:Attended", "at:7:1", "at:7:attended "] {
             assert_eq!(rejected(data), ParseActionError::BadFlag, "{data}");
+        }
+    }
+
+    #[test]
+    fn homework_due_garbage_is_rejected() {
+        for data in [
+            "hu",
+            "hu:7:1",
+            "ud:7",
+            "ud:7:20261210:1",
+            "ut:7",
+            "ut:7:202612101800:1",
+            "ux",
+            "ux:7:1",
+        ] {
+            assert_eq!(rejected(data), ParseActionError::WrongFieldCount, "{data}");
+        }
+        for data in [
+            "hu:x",
+            "hu:",
+            "hu:+7",
+            "hu: 7",
+            "ud:x:20261210",
+            "ut:x:202612101800",
+            "ux:abc",
+        ] {
+            assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
+        }
+        for data in [
+            "ud:7:2026121",      // 7 цифр вместо 8
+            "ud:7:202612100",    // 9 цифр
+            "ud:7:20261332",     // месяц 13, день 32
+            "ud:7:20270229",     // 2027 — не високосный
+            "ut:7:2026121018",   // 10 цифр вместо 12
+            "ut:7:20261210180",  // 11 цифр
+            "ut:7:202612102460", // час 24, минута 60
+            "ut:7:2026-12-10",   // разделители
+        ] {
+            assert_eq!(rejected(data), ParseActionError::BadDate, "{data}");
         }
     }
 }

@@ -282,6 +282,12 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         // Обрабатываются в `on_callback` без смены экрана.
         Action::ShowHomework { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
         Action::ShowWorks { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        // Срок ДЗ: временные заглушки — возвращаем карточку урока,
+        // экраны выбора дня и времени подключит следующая задача.
+        Action::HomeworkDue { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        Action::DuePickDay { lesson_id, .. } => lessons::lesson_screen(config, db, lesson_id).await,
+        Action::DuePickTime { lesson_id, .. } => lessons::lesson_screen(config, db, lesson_id).await,
+        Action::ClearHomeworkDue { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
         // Кнопки ученика: у репетитора их быть не должно.
         Action::BeginSubmission { lesson_id } => {
             lessons::lesson_screen(config, db, lesson_id).await
