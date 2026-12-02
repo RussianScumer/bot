@@ -10,6 +10,7 @@ use crate::db::Db;
 use crate::models::{DraftKind, LessonDetails, LessonStatus, Material, MaterialKind, Student};
 use crate::{notify, storage, text};
 use anyhow::Result;
+use chrono::{NaiveDateTime, TimeZone, Utc};
 use teloxide::{
     prelude::*,
     types::{InlineKeyboardButton, InlineKeyboardMarkup},
@@ -229,6 +230,42 @@ pub async fn clear_homework(
     Ok(Ok(removed))
 }
 
+/// Срок сдачи ДЗ урока: `due` — местное время репетитора, `None` убирает срок.
+/// Прошедший срок и отменённый урок — отказ; задание может быть ещё не прикреплено.
+/// Смена или снятие срока стирает отметки напоминаний и просрочки (это делает база).
+pub async fn set_due(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    due: Option<NaiveDateTime>,
+) -> Result<Result<(), Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    let utc = match due {
+        None => None,
+        Some(due) => {
+            if due <= config.now().naive_local() {
+                return Ok(Err(Refusal::Invalid("Срок уже прошёл".to_string())));
+            }
+            // Местное время в UTC; earliest — как в service::to_utc и parent::window.
+            let Some(at) = config.timezone.from_local_datetime(&due).earliest() else {
+                return Ok(Err(Refusal::Invalid(
+                    "Такого времени нет из-за перевода часов".to_string(),
+                )));
+            };
+            Some(at.with_timezone(&Utc))
+        }
+    };
+    if !db.set_homework_due(lesson_id, utc).await? {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    Ok(Ok(()))
+}
+
 /// Начинает черновик сдачи: следующие сообщения ученика станут его работами к уроку.
 pub async fn start_submission(
     config: &Config,
@@ -375,9 +412,9 @@ pub async fn add_work_text(
     Ok(Ok(id))
 }
 
-/// Конец сдачи: стирает черновик; если работы у ученика есть — уведомляет репетитора
-/// одним сообщением с кнопкой карточки урока, а родителей ученика — тем же текстом
-/// с emoji, без кнопки.
+/// Конец сдачи: стирает черновик; если работы у ученика есть — записывает факт сдачи
+/// и уведомляет репетитора одним сообщением с кнопкой карточки урока, а родителей
+/// ученика — тем же текстом с emoji, без кнопки. Сдача после срока помечается в тексте.
 pub async fn finish_submission(
     bot: &Bot,
     config: &Config,
@@ -407,8 +444,10 @@ pub async fn finish_submission(
             delivered: true,
         }));
     }
+    let now = now_utc(config);
+    db.mark_submitted(lesson_id, student.id, now).await?;
     let moment = text::moment(config.local(lesson.starts_at));
-    let text = if lesson.group_id.is_some() {
+    let mut text = if lesson.group_id.is_some() {
         format!(
             "{} ({}) сдал ДЗ к уроку {moment}",
             student.name, lesson.title
@@ -416,6 +455,10 @@ pub async fn finish_submission(
     } else {
         format!("{} сдал ДЗ к уроку {moment}", student.name)
     };
+    // Сдача после срока: отметка в тексте репетитору и родителям.
+    if lesson.homework_due.is_some_and(|due| now > due) {
+        text.push_str(" ⚠️ после срока");
+    }
     // Та же кнопка, что у бота (keyboards::button); она часть уведомления.
     let keyboard = InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback(
         "Открыть урок",
@@ -431,8 +474,8 @@ pub async fn finish_submission(
     }))
 }
 
-/// Удаляет работы одного ученика у урока вместе с файлами на диске.
-/// Возвращает, сколько удалено.
+/// Удаляет работы одного ученика у урока вместе с файлами на диске и факт сдачи:
+/// ученик сдаёт заново. Возвращает, сколько работ удалено.
 pub async fn clear_student_works(
     config: &Config,
     db: &Db,
@@ -455,6 +498,8 @@ pub async fn clear_student_works(
     }
     let paths = db.student_work_paths(lesson_id, student.id).await?;
     let removed = db.clear_student_works(lesson_id, student.id).await?;
+    // Ученик сдаёт заново: факт сдачи убирается вместе с работами.
+    db.clear_submission(lesson_id, student.id).await?;
     for name in paths {
         storage::remove(&config.uploads_dir, &name).await?;
     }
@@ -542,10 +587,93 @@ pub async fn set_work_comment(
     Ok(Ok(()))
 }
 
+/// Сдача ДЗ одним учеником для экранов и API: время местное, `late` — сдал после срока.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StudentStatus {
+    pub student_id: i64,
+    pub name: String,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub late: bool,
+}
+
+/// Статус сдачи ДЗ урока: срок местный, счётчики и список активных получателей.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HomeworkStatus {
+    pub due: Option<NaiveDateTime>,
+    pub submitted: usize,
+    pub total: usize,
+    pub students: Vec<StudentStatus>,
+}
+
+/// Урок с ДЗ для обзора репетитора: времена местные, счётчики сдачи.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HomeworkOverviewItem {
+    pub lesson_id: i64,
+    pub title: String,
+    pub start: NaiveDateTime,
+    pub due: Option<NaiveDateTime>,
+    pub submitted: usize,
+    pub total: usize,
+}
+
+/// Сколько уроков показывает обзор ДЗ (`/homework` и веб-страница).
+pub const OVERVIEW_LIMIT: u32 = 30;
+
+/// Кто сдал ДЗ урока: `None`, если урока нет. Отменённый урок статус тоже показывает.
+/// Времена — в местном поясе репетитора; `late` сравнивается в UTC (строго после срока).
+pub async fn status(config: &Config, db: &Db, lesson_id: i64) -> Result<Option<HomeworkStatus>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(None);
+    };
+    let students: Vec<StudentStatus> = db
+        .homework_status(lesson_id)
+        .await?
+        .into_iter()
+        .map(|row| StudentStatus {
+            student_id: row.student_id,
+            name: row.name,
+            submitted_at: row.submitted_at.map(|at| config.local(at)),
+            late: matches!(
+                (row.submitted_at, lesson.homework_due),
+                (Some(at), Some(due)) if at > due
+            ),
+        })
+        .collect();
+    let total = students.len();
+    let submitted = students.iter().filter(|s| s.submitted_at.is_some()).count();
+    Ok(Some(HomeworkStatus {
+        due: lesson.homework_due.map(|d| config.local(d)),
+        submitted,
+        total,
+        students,
+    }))
+}
+
+/// Обзор ДЗ репетитора: неотменённые уроки с заданием, по сроку (без срока — в конце),
+/// не больше `OVERVIEW_LIMIT`. Времена местные; счётчики — по активным получателям.
+pub async fn overview(config: &Config, db: &Db) -> Result<Vec<HomeworkOverviewItem>> {
+    let lessons = db.homework_lessons(OVERVIEW_LIMIT).await?;
+    let mut items = Vec::with_capacity(lessons.len());
+    for lesson in lessons {
+        let rows = db.homework_status(lesson.lesson_id).await?;
+        let total = rows.len();
+        let submitted = rows.iter().filter(|r| r.submitted_at.is_some()).count();
+        items.push(HomeworkOverviewItem {
+            lesson_id: lesson.lesson_id,
+            title: lesson.title,
+            start: config.local(lesson.starts_at),
+            due: lesson.due.map(|d| config.local(d)),
+            submitted,
+            total,
+        });
+    }
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Booking;
+    use crate::db::{Booking, UtcInterval};
     use crate::models::{MaterialKind, User, Who};
     use crate::schedule::Interval;
     use crate::service::lessons::cancel;
@@ -1189,5 +1317,460 @@ mod tests {
             testing::sent(&log),
             vec![(55, "💬 Иван: комментарий к работе\nХорошо".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn set_due_checks_and_stores() {
+        let (db, path) = open("set-due").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Несуществующий урок — отказ.
+        let missing = set_due(&config, &db, id + 100, Some(tomorrow(18)))
+            .await
+            .unwrap();
+        assert_eq!(missing.err(), Some(Refusal::NotFound("Урок не найден")));
+
+        // Прошедший срок: отказ, в базе ничего не записано.
+        let past = config.now().naive_local() - TimeDelta::hours(1);
+        let refused = set_due(&config, &db, id, Some(past)).await.unwrap();
+        assert_eq!(
+            refused.unwrap_err(),
+            Refusal::Invalid("Срок уже прошёл".to_string())
+        );
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
+
+        // Будущий срок принимается и без прикреплённого задания (config в UTC).
+        let due = tomorrow(18);
+        set_due(&config, &db, id, Some(due)).await.unwrap().unwrap();
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(due.and_utc())
+        );
+
+        // Смена срока.
+        let due2 = tomorrow(20);
+        set_due(&config, &db, id, Some(due2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(due2.and_utc())
+        );
+
+        // Снятие срока.
+        set_due(&config, &db, id, None).await.unwrap().unwrap();
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
+
+        // Отменённый урок — отказ.
+        cancel(&bot, &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let cancelled = set_due(&config, &db, id, Some(tomorrow(18)))
+            .await
+            .unwrap();
+        assert_eq!(cancelled.err(), Some(Refusal::Locked("Урок отменён")));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn set_due_moscow_local() {
+        let (db, path) = open("set-due-moscow").await;
+        let config = Config {
+            timezone: chrono_tz::Europe::Moscow,
+            ..config()
+        };
+        // Урок создаётся обычным UTC-хелпером; пояс важен только для set_due.
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Москва круглый год UTC+3: местный срок в базе на 3 часа раньше.
+        let due = tomorrow(18);
+        set_due(&config, &db, id, Some(due)).await.unwrap().unwrap();
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(due.and_utc() - TimeDelta::hours(3))
+        );
+
+        // Обратно в местное время — тот же срок.
+        assert_eq!(
+            status(&config, &db, id).await.unwrap().unwrap().due,
+            Some(due)
+        );
+        assert_eq!(
+            config.local(db.lesson(id).await.unwrap().unwrap().homework_due.unwrap()),
+            due
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn submission_marks_and_late_marker() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app =
+            testing::app_with_api("submission-late", testing::send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let id = lesson_of(&state.db, &ivan, tomorrow(11)).await;
+        let moment =
+            text::moment(config.local(state.db.lesson(id).await.unwrap().unwrap().starts_at));
+        state
+            .db
+            .add_work(
+                id,
+                ivan.id,
+                MaterialKind::Text,
+                None,
+                Some("Решение"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+
+        // Без срока: факт сдачи записан, отметки в тексте нет.
+        finish_submission(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(state.db.submission(id, ivan.id).await.unwrap().is_some());
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (testing::TUTOR_ID, format!("Иван сдал ДЗ к уроку {moment}")),
+                (55, format!("📝 Иван сдал ДЗ к уроку {moment}")),
+            ]
+        );
+
+        // После срока: отметка и репетитору, и родителям.
+        log.lock().unwrap().clear();
+        state
+            .db
+            .set_homework_due(id, Some(now_utc(config) - TimeDelta::hours(1)))
+            .await
+            .unwrap();
+        finish_submission(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (
+                    testing::TUTOR_ID,
+                    format!("Иван сдал ДЗ к уроку {moment} ⚠️ после срока")
+                ),
+                (55, format!("📝 Иван сдал ДЗ к уроку {moment} ⚠️ после срока")),
+            ]
+        );
+
+        // До срока: отметки нет.
+        log.lock().unwrap().clear();
+        state
+            .db
+            .set_homework_due(id, Some(now_utc(config) + TimeDelta::hours(1)))
+            .await
+            .unwrap();
+        finish_submission(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (testing::TUTOR_ID, format!("Иван сдал ДЗ к уроку {moment}")),
+                (55, format!("📝 Иван сдал ДЗ к уроку {moment}")),
+            ]
+        );
+
+        // Пустая сдача: факт сдачи не записывается.
+        let empty = lesson_of(&state.db, &ivan, tomorrow(13)).await;
+        let reply = finish_submission(&state.bot, config, &state.db, &ivan, empty)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(reply.message, "Вы ничего не прикрепили");
+        assert_eq!(state.db.submission(empty, ivan.id).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn clear_works_clears_submission() {
+        let (db, path) = open("clear-submission").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_work(
+            id,
+            ivan.id,
+            MaterialKind::Text,
+            None,
+            Some("Решение"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        finish_submission(&bot, &config, &db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(db.submission(id, ivan.id).await.unwrap().is_some());
+
+        // Работы и факт сдачи убираются вместе.
+        let removed = clear_student_works(&config, &db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(db.submission(id, ivan.id).await.unwrap(), None);
+
+        // Повторная очистка: ничего не удалено, факта сдачи по-прежнему нет.
+        let removed = clear_student_works(&config, &db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(removed, 0);
+        assert_eq!(db.submission(id, ivan.id).await.unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn status_counts_and_late() {
+        let (db, path) = open("status").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+        let group = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(group.id, ivan.id).await.unwrap();
+        db.toggle_member(group.id, petr.id).await.unwrap();
+        let id = booking::commit(
+            &bot,
+            &config,
+            &db,
+            Who::Group(group.id),
+            tomorrow(10),
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+            .id;
+
+        // Без срока и без сдач: оба ученика в списке по имени, счётчики нулевые.
+        let st = status(&config, &db, id).await.unwrap().unwrap();
+        assert_eq!(st.due, None);
+        assert_eq!(st.total, 2);
+        assert_eq!(st.submitted, 0);
+        assert_eq!(st.students.len(), 2);
+        assert_eq!(st.students[0].name, "Иван");
+        assert_eq!(st.students[1].name, "Пётр");
+        assert!(st.students.iter().all(|s| s.submitted_at.is_none() && !s.late));
+
+        // Сдача после срока: late у Ивана, у Петра — нет.
+        let due = now_utc(&config) - TimeDelta::hours(1);
+        db.set_homework_due(id, Some(due)).await.unwrap();
+        let at = now_utc(&config);
+        db.mark_submitted(id, ivan.id, at).await.unwrap();
+        let st = status(&config, &db, id).await.unwrap().unwrap();
+        assert_eq!(st.due, Some(config.local(due)));
+        assert_eq!(st.submitted, 1);
+        assert_eq!(st.total, 2);
+        let ivan_row = st.students.iter().find(|s| s.student_id == ivan.id).unwrap();
+        assert_eq!(ivan_row.submitted_at, Some(config.local(at)));
+        assert!(ivan_row.late);
+        let petr_row = st.students.iter().find(|s| s.student_id == petr.id).unwrap();
+        assert_eq!(petr_row.submitted_at, None);
+        assert!(!petr_row.late);
+
+        // Граница: сдача ровно в срок — не поздно.
+        db.mark_submitted(id, petr.id, due).await.unwrap();
+        let st = status(&config, &db, id).await.unwrap().unwrap();
+        let petr_row = st.students.iter().find(|s| s.student_id == petr.id).unwrap();
+        assert!(!petr_row.late);
+        assert_eq!(st.submitted, 2);
+
+        // Без срока late всегда false, даже у сдавших.
+        db.set_homework_due(id, None).await.unwrap();
+        let st = status(&config, &db, id).await.unwrap().unwrap();
+        assert!(st.students.iter().all(|s| !s.late));
+
+        // Несуществующий урок — None.
+        assert!(status(&config, &db, id + 100).await.unwrap().is_none());
+
+        // Отменённый урок статус тоже показывает.
+        cancel(&bot, &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert!(status(&config, &db, id).await.unwrap().is_some());
+
+        // Пустая группа: получателей нет.
+        let eg = db.upsert_group("Пустая").await.unwrap();
+        let eid = booking::commit(
+            &bot,
+            &config,
+            &db,
+            Who::Group(eg.id),
+            tomorrow(12),
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+            .id;
+        let st = status(&config, &db, eid).await.unwrap().unwrap();
+        assert_eq!(st.total, 0);
+        assert_eq!(st.submitted, 0);
+        assert!(st.students.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn status_json_shape() {
+        let (db, path) = open("status-json").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Контракт JSON для бота и веб-API: имена полей и формат времён.
+        let due = now_utc(&config) + TimeDelta::hours(2);
+        db.set_homework_due(id, Some(due)).await.unwrap();
+        let at = now_utc(&config);
+        db.mark_submitted(id, ivan.id, at).await.unwrap();
+        let st = status(&config, &db, id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&st).unwrap(),
+            json!({
+                "due": testing::iso(config.local(due)),
+                "submitted": 1,
+                "total": 1,
+                "students": [
+                    {
+                        "student_id": ivan.id,
+                        "name": "Иван",
+                        "submitted_at": testing::iso(config.local(at)),
+                        "late": false
+                    }
+                ]
+            })
+        );
+
+        // Снятый срок и стёртая сдача — null в JSON.
+        db.set_homework_due(id, None).await.unwrap();
+        db.clear_submission(id, ivan.id).await.unwrap();
+        let value =
+            serde_json::to_value(status(&config, &db, id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(value["due"], json!(null));
+        assert_eq!(value["students"][0]["submitted_at"], json!(null));
+        assert_eq!(value["students"][0]["late"], json!(false));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn overview_order_and_counts() {
+        let (db, path) = open("overview").await;
+        let (config, bot) = (config(), bot());
+        let ivan = student(&db, 1, "Иван").await;
+        let a = lesson_of(&db, &ivan, tomorrow(10)).await;
+        let b = lesson_of(&db, &ivan, tomorrow(12)).await;
+        let c = lesson_of(&db, &ivan, tomorrow(14)).await;
+        let d = lesson_of(&db, &ivan, tomorrow(16)).await;
+        // Пятый урок без задания — в обзор не попадёт.
+        lesson_of(&db, &ivan, tomorrow(18)).await;
+
+        for id in [a, b, c, d] {
+            db.add_homework(id, MaterialKind::Text, None, Some("ДЗ"), now_utc(&config))
+                .await
+                .unwrap();
+        }
+        let now = now_utc(&config);
+        db.set_homework_due(a, Some(now + TimeDelta::hours(2)))
+            .await
+            .unwrap();
+        db.set_homework_due(c, Some(now - TimeDelta::hours(2)))
+            .await
+            .unwrap();
+        db.set_homework_due(d, Some(now + TimeDelta::hours(1)))
+            .await
+            .unwrap();
+        // Отменённый урок в обзор не попадает.
+        cancel(&bot, &config, &db, d, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        db.mark_submitted(a, ivan.id, now).await.unwrap();
+
+        // Порядок базы: просроченный, ближайший срок, без срока — в конце.
+        let items = overview(&config, &db).await.unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            items.iter().map(|i| i.lesson_id).collect::<Vec<_>>(),
+            vec![c, a, b]
+        );
+        assert_eq!((items[0].submitted, items[0].total), (0, 1));
+        assert_eq!((items[1].submitted, items[1].total), (1, 1));
+        assert_eq!(items[2].due, None);
+        assert_eq!((items[2].submitted, items[2].total), (0, 1));
+
+        // Времена местные.
+        assert_eq!(
+            items[1].start,
+            config.local(db.lesson(a).await.unwrap().unwrap().starts_at)
+        );
+        assert_eq!(items[1].due, Some(config.local(now + TimeDelta::hours(2))));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn overview_caps_at_limit() {
+        let (db, path) = open("overview-cap").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+
+        // 31 свободный часовой слот подряд (~2 суток): все с заданием.
+        let base = tomorrow(9).and_utc();
+        let intervals: Vec<UtcInterval> = (0..31)
+            .map(|i| {
+                let s = base + TimeDelta::hours(i);
+                UtcInterval::new(s, s + TimeDelta::hours(1))
+            })
+            .collect();
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &intervals)
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        for l in &lessons {
+            db.add_homework(l.id, MaterialKind::Text, None, Some("ДЗ"), now_utc(&config))
+                .await
+                .unwrap();
+        }
+
+        // Обзор ограничен OVERVIEW_LIMIT.
+        assert_eq!(OVERVIEW_LIMIT, 30);
+        let items = overview(&config, &db).await.unwrap();
+        assert_eq!(items.len(), 30);
+        let _ = std::fs::remove_file(&path);
     }
 }
