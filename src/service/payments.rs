@@ -1,11 +1,12 @@
-//! Оплаты занятий: цена ученика, счета за пакеты, статистика и выбор текущего счёта.
-//! Проверки и отказы здесь; экранов, HTTP и Telegram нет.
+//! Оплаты занятий: цена ученика, счета за пакеты, статистика, настройки оплаты,
+//! реквизиты и баннер оплат. Проверки и отказы здесь; экранов, HTTP и Telegram нет.
 
 use super::people::STUDENT_GONE;
-use super::{Refusal, now_utc};
+use super::{Refusal, now_utc, save_upload};
 use crate::config::Config;
-use crate::db::{Db, PaymentPatch};
-use crate::models::{LessonDetails, Payment, PaymentStats};
+use crate::db::{Db, PaymentPatch, StudentPaymentPatch};
+use crate::models::{LessonDetails, Payment, PaymentMode, PaymentStats, ReminderRecipient};
+use crate::storage;
 use anyhow::Result;
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
 
@@ -21,6 +22,8 @@ pub const BAD_LESSONS: &str = "Число занятий должно быть �
 pub const BAD_AMOUNT: &str = "Сумма не может быть отрицательной";
 /// Месяц вне 1..=12. HTTP 422.
 pub const BAD_MONTH: &str = "Неверный месяц";
+/// Адрес отдачи QR-файла реквизитов (фиксирован планом, item 7).
+pub const QR_URL: &str = "/api/payment-settings/qr";
 
 /// Серия уроков для формы создания счёта; `first` — местная дата самого раннего
 /// активного урока.
@@ -166,6 +169,126 @@ pub async fn stats(
     Ok(Ok(db.payment_stats(from, to).await?))
 }
 
+/// Настройки оплаты ученика; `parent_linked` — привязан активный родитель.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StudentSettings {
+    pub individual: PaymentMode,
+    pub group: PaymentMode,
+    pub recipient: ReminderRecipient,
+    pub parent_linked: bool,
+}
+
+/// Реквизиты репетитора для оплаты: телефон и QR.
+/// `qr_url` — `Some(QR_URL)`, только когда QR сохранён, иначе `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentDetails {
+    pub phone: Option<String>,
+    pub qr_url: Option<&'static str>,
+}
+
+/// Баннер оплат для ученика и родителя: последний неоплаченный счёт,
+/// реквизиты и признак «чек отправлен» по этому счёту.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentsBanner {
+    pub payment: Option<Payment>,
+    pub details: PaymentDetails,
+    pub receipt_sent: bool,
+}
+
+/// Настройки оплаты ученика. Ученика нет — `STUDENT_GONE`. Неактивного ученика
+/// настройки тоже касаются: видимость решает список, как у `set_price`.
+pub async fn student_settings(db: &Db, student_id: i64) -> Result<Result<StudentSettings, Refusal>> {
+    let Some(student) = db.student_by_id(student_id).await? else {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    };
+    Ok(Ok(StudentSettings {
+        individual: student.payment_mode_individual,
+        group: student.payment_mode_group,
+        recipient: student.payment_reminder_recipient,
+        parent_linked: !db.parents_of_student(student.id).await?.is_empty(),
+    }))
+}
+
+/// Частичная правка: `None` — поле не меняется. Ученика нет — `STUDENT_GONE`.
+/// Значения типизированы: неверную строку отсекает serde на веб-границе (400).
+pub async fn set_student_settings(
+    db: &Db,
+    student_id: i64,
+    patch: &StudentPaymentPatch,
+) -> Result<Result<StudentSettings, Refusal>> {
+    if !db.update_student_payment_settings(student_id, patch).await? {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    }
+    student_settings(db, student_id).await
+}
+
+/// Реквизиты репетитора; отсутствие строки — все поля `None`.
+pub async fn details(db: &Db) -> Result<PaymentDetails> {
+    let settings = db.payment_settings().await?;
+    Ok(PaymentDetails {
+        phone: settings.phone,
+        qr_url: settings.qr_path.is_some().then_some(QR_URL),
+    })
+}
+
+/// Телефон: обрезка по краям, пустой — `None` (стирает). Сам номер не проверяется.
+pub async fn set_phone(db: &Db, phone: Option<&str>) -> Result<PaymentDetails> {
+    let phone = phone.map(str::trim).filter(|s| !s.is_empty());
+    db.set_payment_phone(phone).await?;
+    details(db).await
+}
+
+/// QR: только image/* (иначе `BAD_TYPE`), размер и имя — через `save_upload`
+/// (`TOO_BIG`, пустое имя — «файл»). Заменяет старый файл: новый сохраняется,
+/// строка обновляется, старый файл удаляется с диска. Телефон не трогает.
+pub async fn set_qr(
+    config: &Config,
+    db: &Db,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Result<PaymentDetails, Refusal>> {
+    // QR — только картинка; pdf и прочее из whitelist storage не подходят.
+    if !mime.trim().to_ascii_lowercase().starts_with("image/") {
+        return Ok(Err(Refusal::Invalid(storage::BAD_TYPE.into())));
+    }
+    let (filename, _kind, stored) = match save_upload(config, filename, mime, bytes).await? {
+        Ok(saved) => saved,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let old = db.payment_settings().await?;
+    db.set_payment_qr(&stored.name, filename, mime, stored.size as i64).await?;
+    if let Some(path) = old.qr_path {
+        storage::remove(&config.uploads_dir, &path).await?;
+    }
+    Ok(Ok(details(db).await?))
+}
+
+/// Убирает QR из строки и с диска; идемпотентно, без строки — ничего не делает.
+/// Телефон не трогает.
+pub async fn remove_qr(config: &Config, db: &Db) -> Result<PaymentDetails> {
+    let old = db.payment_settings().await?;
+    db.clear_payment_qr().await?;
+    if let Some(path) = old.qr_path {
+        storage::remove(&config.uploads_dir, &path).await?;
+    }
+    details(db).await
+}
+
+/// Баннер: `last_unpaid` по `payments_for_student`, реквизиты, `receipt_sent` —
+/// есть ли чек у возвращённого счёта. Нет неоплаченных — `payment: None`,
+/// `receipt_sent: false`. Существование ученика и права проверяет маршрут
+/// (`StudentCaller`, `parent::child`), не сервис.
+pub async fn banner(db: &Db, student_id: i64) -> Result<PaymentsBanner> {
+    let history = db.payments_for_student(student_id).await?;
+    let payment = last_unpaid(&history).cloned();
+    let receipt_sent = match &payment {
+        Some(p) => db.receipt_count(p.id).await? > 0,
+        None => false,
+    };
+    Ok(PaymentsBanner { payment, details: details(db).await?, receipt_sent })
+}
+
 /// Текущий счёт из списка по убыванию id (как `payments_for_student`): последний
 /// неоплаченный, а если все оплачены — последний вообще. `None`, если список пуст.
 pub fn current(payments: &[Payment]) -> Option<&Payment> {
@@ -244,7 +367,8 @@ fn aggregate(states: &[Option<bool>]) -> LessonPaid {
 mod tests {
     use super::*;
     use crate::db::{Booking, UtcInterval};
-    use crate::models::{LessonStatus, Student, User, Who};
+    use crate::models::{LessonStatus, PaymentSettings, ReceiptRole, Student, User, Who};
+    use crate::web::testing;
     use chrono::{NaiveTime, TimeDelta, TimeZone};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
@@ -281,6 +405,17 @@ mod tests {
     /// Пояс репетитора UTC+3 без перевода часов: границы месяца сдвинуты относительно UTC.
     fn moscow() -> Config {
         Config { timezone: chrono_tz::Europe::Moscow, ..config() }
+    }
+
+    /// Конфиг с временной папкой загрузок для проверок QR-файла.
+    fn uploads_config(name: &str) -> Config {
+        Config {
+            uploads_dir: std::env::temp_dir().join(format!(
+                "bot-test-payments-{name}-uploads-{}",
+                std::process::id()
+            )),
+            ..config()
+        }
     }
 
     async fn pupil(db: &Db, id: i64, name: &str) -> Student {
@@ -695,6 +830,337 @@ mod tests {
         assert_eq!(
             lesson_status(&db, &lesson_of(None, Some(empty.id))).await.unwrap(),
             LessonPaid::NoInvoices
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_settings_patch_and_parent_linked() {
+        let (db, path) = open("student-settings").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+
+        // По умолчанию: пакет, пакет, напоминание ученику, родителя нет.
+        assert_eq!(
+            student_settings(&db, ivan.id).await.unwrap().unwrap(),
+            StudentSettings {
+                individual: PaymentMode::Package,
+                group: PaymentMode::Package,
+                recipient: ReminderRecipient::Student,
+                parent_linked: false,
+            }
+        );
+        // Полная правка.
+        let patch = StudentPaymentPatch {
+            individual: Some(PaymentMode::PerLesson),
+            group: Some(PaymentMode::PerLesson),
+            recipient: Some(ReminderRecipient::Parent),
+        };
+        assert_eq!(
+            set_student_settings(&db, ivan.id, &patch).await.unwrap().unwrap(),
+            StudentSettings {
+                individual: PaymentMode::PerLesson,
+                group: PaymentMode::PerLesson,
+                recipient: ReminderRecipient::Parent,
+                parent_linked: false,
+            }
+        );
+        let stored = db.student_by_id(ivan.id).await.unwrap().unwrap();
+        assert_eq!(stored.payment_mode_individual, PaymentMode::PerLesson);
+        assert_eq!(stored.payment_mode_group, PaymentMode::PerLesson);
+        assert_eq!(stored.payment_reminder_recipient, ReminderRecipient::Parent);
+        // Частичная правка: режимы не меняются.
+        let settings = set_student_settings(
+            &db,
+            ivan.id,
+            &StudentPaymentPatch { recipient: Some(ReminderRecipient::Both), ..Default::default() },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.individual, PaymentMode::PerLesson);
+        assert_eq!(settings.group, PaymentMode::PerLesson);
+        assert_eq!(settings.recipient, ReminderRecipient::Both);
+        // Пустая правка ничего не меняет.
+        let settings = set_student_settings(&db, ivan.id, &StudentPaymentPatch::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.individual, PaymentMode::PerLesson);
+        assert_eq!(settings.recipient, ReminderRecipient::Both);
+        // Несуществующий ученик.
+        assert_eq!(
+            student_settings(&db, 999).await.unwrap().unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+        assert_eq!(
+            set_student_settings(&db, 999, &StudentPaymentPatch::default())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+        // Привязанный активный родитель; после отвязки — снова false.
+        let olga = testing::parent(&db, 10, "Ольга").await;
+        db.link_child(olga.id, ivan.id).await.unwrap();
+        assert!(student_settings(&db, ivan.id).await.unwrap().unwrap().parent_linked);
+        assert!(
+            set_student_settings(&db, ivan.id, &StudentPaymentPatch::default())
+                .await
+                .unwrap()
+                .unwrap()
+                .parent_linked
+        );
+        db.unlink_child(olga.id, ivan.id).await.unwrap();
+        assert!(!student_settings(&db, ivan.id).await.unwrap().unwrap().parent_linked);
+        // Неактивного ученика настройки тоже касаются: как у set_price.
+        db.deactivate_student(ivan.user_id).await.unwrap();
+        assert!(student_settings(&db, ivan.id).await.unwrap().is_ok());
+        assert!(
+            set_student_settings(
+                &db,
+                ivan.id,
+                &StudentPaymentPatch {
+                    recipient: Some(ReminderRecipient::Student),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .is_ok()
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn payment_enums_json_strings() {
+        // Точные строки JSON: их хранит база (CHECK) и ждёт приложение.
+        assert_eq!(serde_json::to_string(&PaymentMode::Package).unwrap(), "\"package\"");
+        assert_eq!(serde_json::to_string(&PaymentMode::PerLesson).unwrap(), "\"per_lesson\"");
+        assert_eq!(serde_json::to_string(&ReminderRecipient::Student).unwrap(), "\"student\"");
+        assert_eq!(serde_json::to_string(&ReminderRecipient::Both).unwrap(), "\"both\"");
+        assert_eq!(serde_json::to_string(&ReminderRecipient::Parent).unwrap(), "\"parent\"");
+        // Разбор всех вариантов.
+        assert_eq!(serde_json::from_str::<PaymentMode>("\"package\"").unwrap(), PaymentMode::Package);
+        assert_eq!(
+            serde_json::from_str::<PaymentMode>("\"per_lesson\"").unwrap(),
+            PaymentMode::PerLesson
+        );
+        assert_eq!(
+            serde_json::from_str::<ReminderRecipient>("\"student\"").unwrap(),
+            ReminderRecipient::Student
+        );
+        assert_eq!(
+            serde_json::from_str::<ReminderRecipient>("\"both\"").unwrap(),
+            ReminderRecipient::Both
+        );
+        assert_eq!(
+            serde_json::from_str::<ReminderRecipient>("\"parent\"").unwrap(),
+            ReminderRecipient::Parent
+        );
+        // Неизвестные строки отсекаются на границе типа (веб: 400 «Неверный запрос»).
+        assert!(serde_json::from_str::<PaymentMode>("\"weekly\"").is_err());
+        assert!(serde_json::from_str::<ReminderRecipient>("\"tutor\"").is_err());
+        assert!(serde_json::from_str::<PaymentMode>("\"\"").is_err());
+    }
+
+    #[tokio::test]
+    async fn details_phone_trim_and_clear() {
+        let (db, path) = open("details-phone").await;
+        assert_eq!(details(&db).await.unwrap(), PaymentDetails { phone: None, qr_url: None });
+        // Обрезка по краям; сохраняет сервис, база пишет как передано.
+        let set = set_phone(&db, Some("  +7 999 123-45-67  ")).await.unwrap();
+        assert_eq!(set, PaymentDetails { phone: Some("+7 999 123-45-67".into()), qr_url: None });
+        assert_eq!(
+            db.payment_settings().await.unwrap().phone,
+            Some("+7 999 123-45-67".to_string())
+        );
+        // Внутренние пробелы сохраняются.
+        let set = set_phone(&db, Some(" +7 999 123 45 67 ")).await.unwrap();
+        assert_eq!(set.phone, Some("+7 999 123 45 67".to_string()));
+        // Только пробелы стирают телефон.
+        let set = set_phone(&db, Some("   ")).await.unwrap();
+        assert_eq!(set.phone, None);
+        assert_eq!(db.payment_settings().await.unwrap().phone, None);
+        // Повторная установка и явная очистка.
+        set_phone(&db, Some("123")).await.unwrap();
+        assert_eq!(set_phone(&db, None).await.unwrap().phone, None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn qr_set_replace_remove_files() {
+        let (db, path) = open("details-qr").await;
+        let config = uploads_config("qr");
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+
+        // Пустая база: удаление ничего не создаёт.
+        assert_eq!(
+            remove_qr(&config, &db).await.unwrap(),
+            PaymentDetails { phone: None, qr_url: None }
+        );
+        assert_eq!(db.payment_settings().await.unwrap(), PaymentSettings::default());
+        // Телефон переживает все операции с QR.
+        set_phone(&db, Some("+7 999 123-45-67")).await.unwrap();
+        let phone = Some("+7 999 123-45-67".to_string());
+
+        // Первый QR: имя обрезано, размер записан, файл на диске.
+        assert_eq!(
+            set_qr(&config, &db, "  qr.png  ", "image/png", b"qr-one").await.unwrap().unwrap(),
+            PaymentDetails { phone: phone.clone(), qr_url: Some(QR_URL) }
+        );
+        let row = db.payment_settings().await.unwrap();
+        assert_eq!(row.qr_filename, Some("qr.png".to_string()));
+        assert_eq!(row.qr_mime, Some("image/png".to_string()));
+        assert_eq!(row.qr_size, Some("qr-one".len() as i64));
+        let first_path = row.qr_path.clone().unwrap();
+        assert!(storage::path(&config.uploads_dir, &first_path).exists());
+
+        // Замена: старый файл удалён, новый на месте, строка заменена, телефон сохранён.
+        let set =
+            set_qr(&config, &db, "qr2.jpg", "image/jpeg", b"qr-two-longer").await.unwrap().unwrap();
+        assert_eq!(set, PaymentDetails { phone: phone.clone(), qr_url: Some(QR_URL) });
+        assert!(!storage::path(&config.uploads_dir, &first_path).exists());
+        let row = db.payment_settings().await.unwrap();
+        assert_eq!(row.qr_filename, Some("qr2.jpg".to_string()));
+        assert_eq!(row.qr_mime, Some("image/jpeg".to_string()));
+        assert_eq!(row.qr_size, Some("qr-two-longer".len() as i64));
+        let second_path = row.qr_path.clone().unwrap();
+        assert!(storage::path(&config.uploads_dir, &second_path).exists());
+        assert_eq!(std::fs::read_dir(&config.uploads_dir).unwrap().count(), 1);
+
+        // PDF и прочее вне image/* — отказ, строка и файлы не меняются.
+        assert_eq!(
+            set_qr(&config, &db, "check.pdf", "application/pdf", b"%PDF")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(storage::BAD_TYPE.to_string())
+        );
+        assert_eq!(
+            set_qr(&config, &db, "page.html", "text/html", b"<p>").await.unwrap().unwrap_err(),
+            Refusal::Invalid(storage::BAD_TYPE.to_string())
+        );
+        // Слишком большой файл — отказ.
+        let big = vec![0u8; storage::MAX_SIZE + 1];
+        assert_eq!(
+            set_qr(&config, &db, "big.png", "image/png", &big).await.unwrap().unwrap_err(),
+            Refusal::Invalid(storage::TOO_BIG.to_string())
+        );
+        let row = db.payment_settings().await.unwrap();
+        assert_eq!(row.qr_filename, Some("qr2.jpg".to_string()));
+        assert_eq!(std::fs::read_dir(&config.uploads_dir).unwrap().count(), 1);
+
+        // Пустое имя — «файл»; предыдущий файл удалён.
+        set_qr(&config, &db, "   ", "image/png", b"x").await.unwrap().unwrap();
+        let row = db.payment_settings().await.unwrap();
+        assert_eq!(row.qr_filename, Some("файл".to_string()));
+        assert!(!storage::path(&config.uploads_dir, &second_path).exists());
+        assert_eq!(std::fs::read_dir(&config.uploads_dir).unwrap().count(), 1);
+
+        // Удаление: строка обнулена, файл снят, телефон сохранён.
+        assert_eq!(
+            remove_qr(&config, &db).await.unwrap(),
+            PaymentDetails { phone: phone.clone(), qr_url: None }
+        );
+        let row = db.payment_settings().await.unwrap();
+        assert_eq!(row.qr_path, None);
+        assert_eq!(row.qr_filename, None);
+        assert_eq!(row.qr_mime, None);
+        assert_eq!(row.qr_size, None);
+        assert_eq!(row.phone, phone);
+        assert_eq!(std::fs::read_dir(&config.uploads_dir).unwrap().count(), 0);
+        // Повторное удаление идемпотентно.
+        assert_eq!(
+            remove_qr(&config, &db).await.unwrap(),
+            PaymentDetails { phone: phone, qr_url: None }
+        );
+
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn banner_invoice_details_receipts() {
+        let (db, path) = open("banner").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let empty_details = PaymentDetails { phone: None, qr_url: None };
+
+        // Счетов нет.
+        assert_eq!(
+            banner(&db, ivan.id).await.unwrap(),
+            PaymentsBanner { payment: None, details: empty_details.clone(), receipt_sent: false }
+        );
+        // Несуществующий ученик — та же пустая форма, отказа нет: права у маршрута.
+        assert_eq!(
+            banner(&db, 999).await.unwrap(),
+            PaymentsBanner { payment: None, details: empty_details.clone(), receipt_sent: false }
+        );
+        // Неоплаченный счёт попадает в баннер, чека нет.
+        let p1 = invoice(&db, ivan.id, false).await;
+        let first = banner(&db, ivan.id).await.unwrap();
+        assert_eq!(first.payment, Some(p1.clone()));
+        assert!(!first.receipt_sent);
+        // Чек есть — «отправлен»; второй чек ничего не ломает.
+        db.add_receipt(
+            p1.id,
+            "rand1",
+            "check.png",
+            "image/png",
+            2048,
+            ReceiptRole::Student,
+            ivan.user_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(banner(&db, ivan.id).await.unwrap().receipt_sent);
+        db.add_receipt(
+            p1.id,
+            "rand2",
+            "check2.png",
+            "image/png",
+            1024,
+            ReceiptRole::Parent,
+            ivan.user_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(banner(&db, ivan.id).await.unwrap().receipt_sent);
+        // Оплата: неоплаченных нет, баннер пуст, хотя чеки у счёта остались.
+        db.update_payment(p1.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
+            .await
+            .unwrap();
+        let paid_banner = banner(&db, ivan.id).await.unwrap();
+        assert_eq!(paid_banner.payment, None);
+        assert!(!paid_banner.receipt_sent);
+        // Новый неоплаченный счёт: чеки p1 не считаются.
+        let p2 = invoice(&db, ivan.id, false).await;
+        let second = banner(&db, ivan.id).await.unwrap();
+        assert_eq!(second.payment, Some(p2.clone()));
+        assert!(!second.receipt_sent);
+        db.add_receipt(
+            p2.id,
+            "rand3",
+            "check3.png",
+            "image/png",
+            512,
+            ReceiptRole::Student,
+            ivan.user_id,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert!(banner(&db, ivan.id).await.unwrap().receipt_sent);
+        // Реквизиты проходят в баннер как есть.
+        db.set_payment_phone(Some("+7 999 000-00-00")).await.unwrap();
+        db.set_payment_qr("rand", "qr.png", "image/png", 10).await.unwrap();
+        assert_eq!(
+            banner(&db, ivan.id).await.unwrap().details,
+            PaymentDetails { phone: Some("+7 999 000-00-00".to_string()), qr_url: Some(QR_URL) }
         );
 
         let _ = std::fs::remove_file(&path);
