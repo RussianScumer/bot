@@ -289,12 +289,15 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         // Обрабатываются в `on_callback` без смены экрана.
         Action::ShowHomework { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
         Action::ShowWorks { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
-        // Срок ДЗ: временные заглушки — возвращаем карточку урока,
-        // экраны выбора дня и времени подключит следующая задача.
-        Action::HomeworkDue { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
-        Action::DuePickDay { lesson_id, .. } => lessons::lesson_screen(config, db, lesson_id).await,
-        Action::DuePickTime { lesson_id, .. } => lessons::lesson_screen(config, db, lesson_id).await,
-        Action::ClearHomeworkDue { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
+        // Срок ДЗ: выбор дня и времени, установка и снятие срока.
+        Action::HomeworkDue { lesson_id } => homework::due_days_screen(config, db, lesson_id).await,
+        Action::DuePickDay { lesson_id, date } => {
+            homework::due_times_screen(config, db, lesson_id, date).await
+        }
+        Action::DuePickTime { lesson_id, start } => {
+            homework::set_due(config, db, lesson_id, Some(start)).await
+        }
+        Action::ClearHomeworkDue { lesson_id } => homework::set_due(config, db, lesson_id, None).await,
         // Кнопки ученика: у репетитора их быть не должно.
         Action::BeginSubmission { lesson_id } => {
             lessons::lesson_screen(config, db, lesson_id).await
@@ -583,7 +586,7 @@ fn refused(who: Who, start: NaiveDateTime, refusal: Refusal) -> Screen {
 mod tests {
     use super::*;
     use crate::db::Booking;
-    use crate::models::{Attendance, DraftKind, Student, User};
+    use crate::models::{Attendance, DraftKind, MaterialKind, Student, User};
     use crate::schedule::Interval;
     use crate::service::now_utc;
     use crate::web::testing;
@@ -937,6 +940,133 @@ mod tests {
                 .contains("Пришлите длительность в минутах, например 90")
         );
         assert!(edited_buttons(&edit.1).contains(&("Готово".to_string(), format!("mf:{id}"))));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tutor_press_sets_due_and_clears_it() {
+        let (db, path) = open("tutor-due").await;
+        let config = Arc::new(testing::config());
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        let day = testing::tomorrow(&config, 12).date();
+
+        // «⏰ Срок»: выбор дня.
+        on_callback(
+            bot.clone(),
+            query(config.id, &format!("hu:{id}"), true),
+            config.clone(),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let log = log.lock().unwrap();
+            assert_eq!(log[0].0, "answer");
+            assert!(log[0].1.get("text").is_none());
+            let edit = log.iter().rev().find(|(m, _)| m == "edit").unwrap();
+            assert!(edit.1["text"].as_str().unwrap().contains("выберите день срока"));
+            let buttons = edited_buttons(&edit.1);
+            assert!(buttons.contains(&(
+                text::day_button(day),
+                format!("ud:{id}:{}", day.format("%Y%m%d")),
+            )));
+        }
+
+        // День: выбор времени, есть «23:59».
+        on_callback(
+            bot.clone(),
+            query(config.id, &format!("ud:{id}:{}", day.format("%Y%m%d")), true),
+            config.clone(),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        {
+            let log = log.lock().unwrap();
+            let edit = log.iter().rev().find(|(m, _)| m == "edit").unwrap();
+            assert!(edit.1["text"].as_str().unwrap().contains("выберите время срока"));
+            let buttons = edited_buttons(&edit.1);
+            assert!(buttons.contains(&(
+                "23:59".to_string(),
+                format!("ut:{id}:{}2359", day.format("%Y%m%d")),
+            )));
+        }
+
+        // Время: срок в базе, карточка со сроком и «Убрать срок».
+        on_callback(
+            bot.clone(),
+            query(config.id, &format!("ut:{id}:{}2359", day.format("%Y%m%d")), true),
+            config.clone(),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(day.and_hms_opt(23, 59, 0).unwrap().and_utc())
+        );
+        {
+            let log = log.lock().unwrap();
+            let edit = log.iter().rev().find(|(m, _)| m == "edit").unwrap();
+            assert!(edit.1["text"].as_str().unwrap().contains("⏰ Срок:"));
+            let buttons = edited_buttons(&edit.1);
+            assert!(buttons.contains(&("Убрать срок".to_string(), format!("ux:{id}"))));
+        }
+
+        // «Убрать срок»: срок снят, карточка «не задан».
+        on_callback(
+            bot,
+            query(config.id, &format!("ux:{id}"), true),
+            config,
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
+        let log = log.lock().unwrap();
+        let edit = log.iter().rev().find(|(m, _)| m == "edit").unwrap();
+        assert!(edit.1["text"].as_str().unwrap().contains("⏰ Срок: не задан"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn due_press_is_tutor_only() {
+        let (db, path) = open("due-foreign").await;
+        let config = Arc::new(testing::config());
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        for user_id in [2, 777] {
+            // ученик и посторонний
+            on_callback(
+                bot.clone(),
+                query(user_id, &format!("hu:{id}"), false),
+                config.clone(),
+                db.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2); // только отказы, без правки сообщения
+        for (method, body) in log.iter() {
+            assert_eq!(method, "answer");
+            assert_eq!(body["text"], "Эта кнопка не для вас");
+        }
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
         let _ = std::fs::remove_file(&path);
     }
 }

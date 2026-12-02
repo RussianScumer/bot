@@ -5,17 +5,18 @@
 //! работу: его сообщения с живым черновиком сдачи сохраняются как работы к уроку.
 //! В отличие от материалов, ДЗ доступно и у прошедшего урока: блокирует только отмена.
 
-use super::flow::Screen;
-use super::keyboards::{button, none};
+use super::flow::{DAYS_AHEAD, Screen};
+use super::keyboards::{button, menu, none};
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
 use super::materials::material_of;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{DraftKind, LessonStatus, Student};
+use crate::models::{DraftKind, LessonDetails, LessonStatus, Student};
 use crate::service::{Refusal, homework, lessons, now_utc};
 use crate::text;
 use anyhow::Result;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 
 /// Экран прикрепления задания: следующие сообщения репетитора пойдут к этому уроку.
@@ -71,6 +72,88 @@ pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
     };
     let notice = text::count(removed as usize, ["задание", "задания", "заданий"]);
     attach_screen(config, db, lesson_id, Some(&format!("Удалено: {notice}"))).await
+}
+
+/// Выбор дня срока ДЗ: ближайшие DAYS_AHEAD дней без фильтра свободного времени —
+/// срок не урок, ему подойдёт любой день. Задание может быть ещё не прикреплено.
+pub async fn due_days_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(lesson_gone());
+    };
+    if let Some(reason) = homework::homework_locked(config, &lesson) {
+        return Ok(back_to_lesson(reason, lesson_id));
+    }
+    let today = config.now().naive_local().date();
+    let buttons: Vec<_> = (0..DAYS_AHEAD)
+        .map(|i| today + TimeDelta::days(i as i64))
+        .map(|date| button(text::day_button(date), Action::DuePickDay { lesson_id, date }))
+        .collect();
+    Ok(Screen::new(
+        format!(
+            "{}, {}: выберите день срока",
+            lesson.title,
+            text::moment(config.local(lesson.starts_at))
+        ),
+        menu(buttons, 3, Some(Action::OpenLesson { lesson_id })),
+    ))
+}
+
+/// Выбор времени срока: почасовая сетка 00:00–23:00 плюс «23:59» — срок может быть
+/// вне рабочего дня. Прошедшие времена не предлагаются; сервис перепроверит при нажатии.
+pub async fn due_times_screen(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    date: NaiveDate,
+) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(lesson_gone());
+    };
+    if let Some(reason) = homework::homework_locked(config, &lesson) {
+        return Ok(back_to_lesson(reason, lesson_id));
+    }
+    let now = config.now().naive_local();
+    let mut candidates: Vec<NaiveDateTime> = (0..24u32)
+        .map(|h| date.and_hms_opt(h, 0, 0).unwrap())
+        .collect();
+    candidates.push(date.and_hms_opt(23, 59, 0).unwrap());
+    let buttons: Vec<_> = candidates
+        .into_iter()
+        .filter(|start| *start > now)
+        .map(|start| button(text::time(start), Action::DuePickTime { lesson_id, start }))
+        .collect();
+    // «Назад» — к выбору дня: DuePickDay открыл бы это же время снова.
+    let back = Some(Action::HomeworkDue { lesson_id });
+    if buttons.is_empty() {
+        return Ok(Screen::notice(
+            format!("{}: на {} время уже прошло", lesson.title, text::date(date)),
+            back,
+        ));
+    }
+    Ok(Screen::new(
+        format!(
+            "{}, {}: выберите время срока",
+            lesson.title,
+            text::day_button(date)
+        ),
+        menu(buttons, 4, back),
+    ))
+}
+
+/// Установка или снятие срока ДЗ: сервис проверяет урок и время, карточка перерисовывается.
+pub async fn set_due(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    due: Option<NaiveDateTime>,
+) -> Result<Screen> {
+    Ok(
+        match homework::set_due(config, db, lesson_id, due).await? {
+            Ok(()) => lesson_screen(config, db, lesson_id).await?,
+            Err(Refusal::NotFound(_)) => lesson_gone(),
+            Err(refusal) => back_to_lesson(&refusal.text(), lesson_id),
+        },
+    )
 }
 
 /// Присылает задание урока репетитору или ученику урока (`student`).
@@ -130,14 +213,17 @@ pub async fn student_menu(
     if db.homework_count(lesson_id).await? == 0 {
         return Ok(Screen::new("Задания нет", none()));
     }
-    let lines = [
-        format!(
-            "📝 ДЗ к уроку: {}, {}",
-            lesson.title,
-            text::moment(config.local(lesson.starts_at))
-        ),
-        "Ваши уроки: /my".to_string(),
-    ];
+    let mut lines = vec![format!(
+        "📝 ДЗ к уроку: {}, {}",
+        lesson.title,
+        text::moment(config.local(lesson.starts_at))
+    )];
+    lines.extend(due_lines(
+        config,
+        &lesson,
+        db.submission(lesson_id, student.id).await?,
+    ));
+    lines.push("Ваши уроки: /my".to_string());
     let mut rows = Vec::new();
     if lesson.status != LessonStatus::Cancelled {
         rows.push(vec![button(
@@ -167,17 +253,22 @@ pub async fn submit_screen(
         Err(refusal) => return Ok(Screen::new(refusal.text(), none())),
     };
     let count = db.student_work_count(lesson_id, student.id).await?;
-    let lines = [
-        format!(
-            "📝 Сдача ДЗ к уроку: {}, {}",
-            lesson.title,
-            text::moment(config.local(lesson.starts_at))
-        ),
+    let mut lines = vec![format!(
+        "📝 Сдача ДЗ к уроку: {}, {}",
+        lesson.title,
+        text::moment(config.local(lesson.starts_at))
+    )];
+    lines.extend(due_lines(
+        config,
+        &lesson,
+        db.submission(lesson_id, student.id).await?,
+    ));
+    lines.push(
         "Пришлите файлы или текст работы: документы, фото, видео, аудио, голосовые. \
          Когда закончите, нажмите «Готово»."
             .to_string(),
-        format!("Прикреплено: {count}"),
-    ];
+    );
+    lines.push(format!("Прикреплено: {count}"));
     Ok(Screen::new(lines.join("\n"), submit_keyboard(lesson_id)))
 }
 
@@ -305,11 +396,33 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
             button("Очистить", Action::ClearHomework { lesson_id }),
         ]);
     }
+    // Срок можно задать и до прикрепления задания.
+    rows.push(vec![button("⏰ Срок", Action::HomeworkDue { lesson_id })]);
     InlineKeyboardMarkup::new(rows)
 }
 
 fn submit_keyboard(lesson_id: i64) -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new([vec![button("Готово", Action::SubmissionDone { lesson_id })]])
+}
+
+/// Строки срока и сдачи для ученика: срок (если задан) и факт сдачи по «Готово».
+fn due_lines(
+    config: &Config,
+    lesson: &LessonDetails,
+    submitted: Option<DateTime<Utc>>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(due) = lesson.homework_due {
+        lines.push(format!("⏰ Срок: {}", text::moment(config.local(due))));
+    }
+    lines.push(match submitted {
+        Some(at) if lesson.homework_due.is_some_and(|due| at > due) => {
+            format!("✅ Сдано {} (поздно)", text::time(config.local(at)))
+        }
+        Some(at) => format!("✅ Сдано {}", text::time(config.local(at))),
+        None => "❌ Не сдано".to_string(),
+    });
+    lines
 }
 
 #[cfg(test)]
@@ -444,7 +557,10 @@ mod tests {
         );
         assert_eq!(
             buttons(&screen),
-            [("Готово".to_string(), format!("hf:{id}"))]
+            [
+                ("Готово".to_string(), format!("hf:{id}")),
+                ("⏰ Срок".to_string(), format!("hu:{id}")),
+            ]
         );
 
         // Прошедший урок разрешён: ДЗ делается после урока.
@@ -469,6 +585,205 @@ mod tests {
             .unwrap();
         let screen = attach_screen(&config, &db, id, None).await.unwrap();
         assert_eq!(screen.text, "Урок отменён");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn due_screens_offer_days_and_times() {
+        let (db, path) = open("due-screens").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Выбор дня: 14 дней подряд, «Назад» — к карточке урока.
+        let screen = due_days_screen(&config, &db, id).await.unwrap();
+        let lesson = db.lesson(id).await.unwrap().unwrap();
+        assert!(screen.text.starts_with(&format!(
+            "Иван, {}: выберите день срока",
+            text::moment(config.local(lesson.starts_at))
+        )));
+        let today = config.now().naive_local().date();
+        let mut expected: Vec<(String, String)> = (0..14)
+            .map(|i| today + TimeDelta::days(i))
+            .map(|date| {
+                (
+                    text::day_button(date),
+                    format!("ud:{id}:{}", date.format("%Y%m%d")),
+                )
+            })
+            .collect();
+        expected.push(("« Назад".to_string(), format!("ls:{id}")));
+        expected.push(("Выйти".to_string(), "x".to_string()));
+        assert_eq!(buttons(&screen), expected);
+
+        // Выбор времени будущего дня: вся сетка 00:00–23:00 плюс 23:59,
+        // «Назад» — к выбору дня.
+        let day = tomorrow(12).date();
+        let screen = due_times_screen(&config, &db, id, day).await.unwrap();
+        assert_eq!(
+            screen.text,
+            format!("Иван, {}: выберите время срока", text::day_button(day))
+        );
+        let mut expected: Vec<(String, String)> = (0..24u32)
+            .map(|h| day.and_hms_opt(h, 0, 0).unwrap())
+            .chain(std::iter::once(day.and_hms_opt(23, 59, 0).unwrap()))
+            .map(|start| {
+                (
+                    text::time(start),
+                    format!("ut:{id}:{}", start.format("%Y%m%d%H%M")),
+                )
+            })
+            .collect();
+        expected.push(("« Назад".to_string(), format!("hu:{id}")));
+        expected.push(("Выйти".to_string(), "x".to_string()));
+        assert_eq!(buttons(&screen), expected);
+
+        // Сегодня: только будущие времена (ожидание считаем тем же часом, что и экран).
+        let now = config.now().naive_local();
+        let today = now.date();
+        let screen = due_times_screen(&config, &db, id, today).await.unwrap();
+        let expected: Vec<String> = (0..24u32)
+            .map(|h| today.and_hms_opt(h, 0, 0).unwrap())
+            .chain(std::iter::once(today.and_hms_opt(23, 59, 0).unwrap()))
+            .filter(|start| *start > now)
+            .map(|start| format!("ut:{id}:{}", start.format("%Y%m%d%H%M")))
+            .collect();
+        let data: Vec<String> = buttons(&screen)
+            .into_iter()
+            .map(|(_, data)| data)
+            .filter(|data| data.starts_with("ut:"))
+            .collect();
+        assert_eq!(data, expected);
+
+        // День целиком в прошлом: уведомление и назад к выбору дня.
+        let yesterday = today - TimeDelta::days(1);
+        let screen = due_times_screen(&config, &db, id, yesterday).await.unwrap();
+        assert_eq!(
+            screen.text,
+            format!("Иван: на {} время уже прошло", text::date(yesterday))
+        );
+        assert_eq!(
+            buttons(&screen),
+            [
+                ("« Назад".to_string(), format!("hu:{id}")),
+                ("Выйти".to_string(), "x".to_string()),
+            ]
+        );
+
+        // Несуществующий урок.
+        let screen = due_days_screen(&config, &db, id + 100).await.unwrap();
+        assert_eq!(screen.text, "Урок не найден");
+        assert!(buttons(&screen).is_empty());
+        let screen = due_times_screen(&config, &db, id + 100, day)
+            .await
+            .unwrap();
+        assert_eq!(screen.text, "Урок не найден");
+        assert!(buttons(&screen).is_empty());
+
+        // Отменённый урок: отказ с возвратом к карточке.
+        cancel(&bot(), &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = due_days_screen(&config, &db, id).await.unwrap();
+        assert_eq!(screen.text, "Урок отменён");
+        assert_eq!(
+            buttons(&screen),
+            [("« К уроку".to_string(), format!("ls:{id}"))]
+        );
+        let screen = due_times_screen(&config, &db, id, day).await.unwrap();
+        assert_eq!(screen.text, "Урок отменён");
+        assert_eq!(
+            buttons(&screen),
+            [("« К уроку".to_string(), format!("ls:{id}"))]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn set_due_screen_sets_and_clears() {
+        let (db, path) = open("set-due").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        // Установка: срок в базе, карточка со сроком и кнопкой снятия.
+        let screen = set_due(&config, &db, id, Some(tomorrow(18)))
+            .await
+            .unwrap();
+        assert!(
+            screen
+                .text
+                .contains(&format!("⏰ Срок: {}", text::moment(tomorrow(18))))
+        );
+        assert!(screen.text.contains("Сдали: 0 из 1"));
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(tomorrow(18).and_utc())
+        );
+        assert!(
+            buttons(&screen).contains(&("Убрать срок".to_string(), format!("ux:{id}")))
+        );
+
+        // Прошедшее время: отказ, срок не изменился.
+        let screen = set_due(
+            &config,
+            &db,
+            id,
+            Some(config.now().naive_local() - TimeDelta::hours(1)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(screen.text, "Срок уже прошёл");
+        assert_eq!(
+            buttons(&screen),
+            [("« К уроку".to_string(), format!("ls:{id}"))]
+        );
+        assert_eq!(
+            db.lesson(id).await.unwrap().unwrap().homework_due,
+            Some(tomorrow(18).and_utc())
+        );
+
+        // Снятие: срок убран, кнопки «Убрать срок» больше нет.
+        let screen = set_due(&config, &db, id, None).await.unwrap();
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
+        assert!(screen.text.contains("⏰ Срок: не задан"));
+        assert!(
+            !buttons(&screen)
+                .iter()
+                .any(|(text, _)| text == "Убрать срок")
+        );
+
+        // Несуществующий урок.
+        let screen = set_due(&config, &db, id + 100, None).await.unwrap();
+        assert_eq!(screen.text, "Урок не найден");
+        assert!(buttons(&screen).is_empty());
+
+        // Отменённый урок: отказ, срок не изменился.
+        cancel(&bot(), &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = set_due(&config, &db, id, Some(tomorrow(18)))
+            .await
+            .unwrap();
+        assert_eq!(screen.text, "Урок отменён");
+        assert_eq!(
+            buttons(&screen),
+            [("« К уроку".to_string(), format!("ls:{id}"))]
+        );
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -504,6 +819,43 @@ mod tests {
             .unwrap();
         let screen = submit_screen(&config, &db, &ivan, own).await.unwrap();
         assert_eq!(screen.text, "Урок отменён");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn submit_screen_shows_due_and_submission() {
+        let (db, path) = open("submit-screen-due").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        db.set_homework_due(id, Some(tomorrow(18).and_utc()))
+            .await
+            .unwrap();
+
+        let screen = submit_screen(&config, &db, &ivan, id).await.unwrap();
+        assert!(screen.text.contains("⏰ Срок:"));
+        assert!(screen.text.contains("❌ Не сдано"));
+        assert!(screen.text.contains("Прикреплено: 0"));
+        assert_eq!(
+            buttons(&screen),
+            [("Готово".to_string(), format!("hd:{id}"))]
+        );
+
+        // После сдачи экран показывает факт сдачи.
+        db.mark_submitted(id, ivan.id, now_utc(&config))
+            .await
+            .unwrap();
+        let screen = submit_screen(&config, &db, &ivan, id).await.unwrap();
+        assert!(screen.text.contains("✅ Сдано"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -638,6 +990,64 @@ mod tests {
             buttons(&screen),
             [("Сдать работу".to_string(), format!("hb:{own}"))]
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_menu_shows_due_and_submission() {
+        let (db, path) = open("student-menu-due").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        // Без срока: только факт сдачи, кнопки не меняются.
+        let screen = student_menu(&config, &db, &ivan, id).await.unwrap();
+        assert!(screen.text.contains("❌ Не сдано"));
+        assert!(!screen.text.contains("⏰ Срок"));
+        assert_eq!(
+            buttons(&screen),
+            [("Сдать работу".to_string(), format!("hb:{id}"))]
+        );
+
+        // Срок задан: строка срока и «не сдано».
+        db.set_homework_due(id, Some(tomorrow(18).and_utc()))
+            .await
+            .unwrap();
+        let screen = student_menu(&config, &db, &ivan, id).await.unwrap();
+        assert!(
+            screen
+                .text
+                .contains(&format!("⏰ Срок: {}", text::moment(tomorrow(18))))
+        );
+        assert!(screen.text.contains("❌ Не сдано"));
+
+        // Сдано до срока: время сдачи, без «поздно».
+        db.mark_submitted(id, ivan.id, now_utc(&config))
+            .await
+            .unwrap();
+        let screen = student_menu(&config, &db, &ivan, id).await.unwrap();
+        assert!(screen.text.contains(&format!(
+            "✅ Сдано {}",
+            text::time(config.local(now_utc(&config)))
+        )));
+        assert!(!screen.text.contains("(поздно)"));
+
+        // Срок в прошлом (база не проверяет): сдача считается поздней.
+        db.set_homework_due(id, Some(now_utc(&config) - TimeDelta::hours(2)))
+            .await
+            .unwrap();
+        let screen = student_menu(&config, &db, &ivan, id).await.unwrap();
+        assert!(screen.text.contains("✅ Сдано"));
+        assert!(screen.text.contains("(поздно)"));
         let _ = std::fs::remove_file(&path);
     }
 

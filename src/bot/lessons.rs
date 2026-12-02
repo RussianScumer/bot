@@ -179,6 +179,28 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     if homework > 0 {
         lines.push(format!("📝 Задание: {homework}"));
     }
+    // Срок и сдача ДЗ: только у неотменённого урока с заданием.
+    let due_status = if homework > 0 && lesson.status != LessonStatus::Cancelled {
+        service::homework::status(config, db, lesson.id).await?
+    } else {
+        None
+    };
+    if let Some(status) = &due_status {
+        lines.push(match status.due {
+            Some(due) => format!("⏰ Срок: {}", text::moment(due)),
+            None => "⏰ Срок: не задан".to_string(),
+        });
+        lines.push(format!("Сдали: {} из {}", status.submitted, status.total));
+        for pupil in &status.students {
+            lines.push(match pupil.submitted_at {
+                Some(at) if pupil.late => {
+                    format!("✅ {} — {} (поздно)", pupil.name, text::time(at))
+                }
+                Some(at) => format!("✅ {} — {}", pupil.name, text::time(at)),
+                None => format!("❌ {}", pupil.name),
+            });
+        }
+    }
     let works = db.work_count(lesson.id).await?;
     if works > 0 {
         lines.push(format!("📥 Работы: {works}"));
@@ -204,6 +226,13 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
             // ДЗ доступно и у прошедшего урока, но не у отменённого.
             if lesson.status != LessonStatus::Cancelled {
                 rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
+                if let Some(status) = &due_status {
+                    let mut row = vec![button("⏰ Срок", Action::HomeworkDue { lesson_id })];
+                    if status.due.is_some() {
+                        row.push(button("Убрать срок", Action::ClearHomeworkDue { lesson_id }));
+                    }
+                    rows.push(row);
+                }
             }
             if works > 0 {
                 rows.push(vec![button(
@@ -222,6 +251,13 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
                 Action::AttachMaterials { lesson_id },
             )]);
             rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
+            if let Some(status) = &due_status {
+                let mut row = vec![button("⏰ Срок", Action::HomeworkDue { lesson_id })];
+                if status.due.is_some() {
+                    row.push(button("Убрать срок", Action::ClearHomeworkDue { lesson_id }));
+                }
+                rows.push(row);
+            }
             if works > 0 {
                 rows.push(vec![button(
                     "Показать работы",
@@ -707,6 +743,170 @@ mod tests {
         let buttons = rows(screen.keyboard.inline_keyboard);
         assert!(!buttons.iter().flatten().any(|(text, _)| text == "📝 ДЗ"));
         assert!(buttons.contains(&vec![("Показать работы".to_string(), format!("hr:{id}"))]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_card_shows_due_and_submissions() {
+        let (db, path) = open("card-due").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        // Без срока: «не задан», никто не сдал, «Убрать срок» нет.
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("⏰ Срок: не задан"));
+        assert!(screen.text.contains("Сдали: 0 из 1"));
+        assert!(screen.text.contains("❌ Иван"));
+        let buttons = rows(screen.keyboard.inline_keyboard);
+        assert!(buttons.contains(&vec![("⏰ Срок".to_string(), format!("hu:{id}"))]));
+        assert!(!buttons.iter().flatten().any(|(text, _)| text == "Убрать срок"));
+
+        // Срок задан: строка срока и «Убрать срок» в том же ряду.
+        db.set_homework_due(id, Some(tomorrow(18).and_utc()))
+            .await
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(
+            screen
+                .text
+                .contains(&format!("⏰ Срок: {}", text::moment(tomorrow(18))))
+        );
+        let buttons = rows(screen.keyboard.inline_keyboard);
+        assert!(buttons.contains(&vec![
+            ("⏰ Срок".to_string(), format!("hu:{id}")),
+            ("Убрать срок".to_string(), format!("ux:{id}")),
+        ]));
+
+        // Сдача: счётчик и ✅ со временем.
+        db.mark_submitted(id, ivan.id, now_utc(&config))
+            .await
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("Сдали: 1 из 1"));
+        assert!(screen.text.contains(&format!(
+            "✅ Иван — {}",
+            text::time(config.local(now_utc(&config)))
+        )));
+
+        // Срок в прошлом (база не проверяет): сдача считается поздней.
+        db.set_homework_due(id, Some(now_utc(&config) - TimeDelta::hours(2)))
+            .await
+            .unwrap();
+        db.mark_submitted(id, ivan.id, now_utc(&config))
+            .await
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains(&format!(
+            "✅ Иван — {} (поздно)",
+            text::time(config.local(now_utc(&config)))
+        )));
+
+        // Прошедший урок: кнопка срока остаётся (ДЗ делается после урока).
+        let past = past_lesson(&db, &ivan).await;
+        db.add_homework(
+            past,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 2"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        let screen = lesson_screen(&config, &db, past).await.unwrap();
+        assert!(
+            rows(screen.keyboard.inline_keyboard)
+                .contains(&vec![("⏰ Срок".to_string(), format!("hu:{past}"))])
+        );
+
+        // Без задания: ни строк срока, ни кнопки.
+        let plain = lesson_of(&db, &ivan, tomorrow(12)).await;
+        let screen = lesson_screen(&config, &db, plain).await.unwrap();
+        assert!(!screen.text.contains("⏰ Срок"));
+        assert!(!screen.text.contains("Сдали:"));
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(text, _)| text == "⏰ Срок")
+        );
+
+        // Отменённый урок: ни строк срока, ни кнопки.
+        service::lessons::cancel(&bot(), &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(!screen.text.contains("⏰ Срок:"));
+        assert!(!screen.text.contains("Сдали:"));
+        assert!(
+            !rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(text, _)| text == "⏰ Срок")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_card_group_submissions() {
+        let (db, path) = open("card-group-due").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let maria = student(&db, 2, "Мария").await;
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        db.toggle_member(python.id, maria.id).await.unwrap();
+        let start = tomorrow(14).and_utc();
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Group(python.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        // Никто не сдал: оба ❌.
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("Сдали: 0 из 2"));
+        assert!(screen.text.contains("❌ Иван"));
+        assert!(screen.text.contains("❌ Мария"));
+
+        // Иван сдал: счётчик, ✅ у Ивана, ❌ у Марии; порядок по имени.
+        db.mark_submitted(id, ivan.id, now_utc(&config))
+            .await
+            .unwrap();
+        let screen = lesson_screen(&config, &db, id).await.unwrap();
+        assert!(screen.text.contains("Сдали: 1 из 2"));
+        assert!(screen.text.contains(&format!(
+            "✅ Иван — {}",
+            text::time(config.local(now_utc(&config)))
+        )));
+        assert!(screen.text.contains("❌ Мария"));
+        assert!(screen.text.find("✅ Иван").unwrap() < screen.text.find("❌ Мария").unwrap());
         let _ = std::fs::remove_file(&path);
     }
 
