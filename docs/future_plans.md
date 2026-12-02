@@ -64,7 +64,7 @@ packaging/sales.
    payments. For children's tutors (EGE/OGE, music) the client is the parent:
    show them the invoice and the payment banner, let them pay. Natural to
    combine with item 7.
-9. **Calendar.** (in progress) Busy intervals come only from lessons — the tutor's personal
+9. **Calendar.** Busy intervals come only from lessons — the tutor's personal
    life is invisible, double bookings are inevitable. Minimum: manual busy
    blocks + iCal export of the schedule; later two-way sync with Google/Yandex
    Calendar.
