@@ -42,20 +42,6 @@ const people = computed<Person[]>(() => [
   ...(groups.value ?? []).map((g): Person => ({ who: { kind: 'group', id: g.id }, label: g.name })),
 ])
 
-// Свободное время.
-const slots = ref<Slots | null>(null)
-const slotsError = ref<string | null>(null)
-
-async function loadSlots(): Promise<void> {
-  slotsError.value = null
-  try {
-    slots.value = await api.slots()
-  } catch (err) {
-    slotsError.value = errorText(err)
-  }
-}
-loadSlots()
-
 // Выбор.
 const who = ref<Who | null>(null)
 const whoLabel = ref('')
@@ -70,6 +56,24 @@ function pickWho(p: Person): void {
 function isWho(p: Person): boolean {
   return who.value?.kind === p.who.kind && who.value.id === p.who.id
 }
+
+// Свободное время. Сетка зависит от длительности выбранного владельца.
+const slots = ref<Slots | null>(null)
+const slotsError = ref<string | null>(null)
+let slotsSeq = 0
+
+async function loadSlots(): Promise<void> {
+  const my = ++slotsSeq
+  slotsError.value = null
+  const w = who.value
+  try {
+    const res = await api.slots(w ?? undefined)
+    if (my === slotsSeq) slots.value = res
+  } catch (err) {
+    if (my === slotsSeq) slotsError.value = errorText(err)
+  }
+}
+loadSlots()
 
 // Проверка: запускается при каждом изменении выбора, устаревший ответ не показываем.
 const checked = ref<BookingChecked | null>(null)
@@ -117,6 +121,14 @@ watch([who, start, weeks], () => {
   if (done.value) return
   note.value = null
   runCheck()
+})
+
+// Смена цели меняет сетку: сбрасываем выбранное начало и грузим заново;
+// устаревший ответ не показываем (slotsSeq).
+watch(who, () => {
+  start.value = null
+  slots.value = null
+  loadSlots()
 })
 
 function doneText(kind: Who['kind'], title: string, b: Booked): string {

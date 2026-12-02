@@ -219,6 +219,16 @@ impl Target {
             Target::Group(group) => group_title(&group.name),
         }
     }
+
+    /// Длительность занятия владельца в минутах: своё поле или глобальная длительность.
+    pub fn lesson_minutes(&self, config: &Config) -> u64 {
+        let own = match self {
+            Target::Student(student) => student.lesson_minutes,
+            Target::Group(group) => group.lesson_minutes,
+        };
+        // CHECK в базе гарантирует > 0 у заданного поля.
+        own.unwrap_or(config.lesson_minutes as i64) as u64
+    }
 }
 
 /// Ученик, если он есть и активен, или группа, если она есть.

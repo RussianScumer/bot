@@ -371,7 +371,7 @@ pub async fn days_screen(config: &Config, db: &Db, who: Who) -> Result<Screen> {
     };
     let title = target.title();
     let today = config.now().naive_local().date();
-    let days = booking::free_days(config, db, today, DAYS_AHEAD as u32).await?;
+    let days = booking::free_days(config, db, Some(who), today, DAYS_AHEAD as u32).await?;
 
     let back = Some(Action::AddLesson);
     let buttons: Vec<_> = days
@@ -398,7 +398,7 @@ async fn times_screen(config: &Config, db: &Db, who: Who, date: NaiveDate) -> Re
         return Ok(gone(who));
     };
     let title = target.title();
-    let starts = booking::free_days(config, db, date, 1)
+    let starts = booking::free_days(config, db, Some(who), date, 1)
         .await?
         .into_iter()
         .next()
@@ -575,7 +575,7 @@ mod tests {
     use crate::service::now_utc;
     use crate::web::testing;
     use axum::response::IntoResponse;
-    use chrono::TimeDelta;
+    use chrono::{NaiveTime, TimeDelta};
     use serde_json::{Value, json};
     use std::sync::Mutex;
     use teloxide::types::{CallbackQuery, InlineKeyboardButtonKind};
@@ -650,6 +650,51 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn screens_use_owner_minutes() {
+        let (db, path) = open("owner-screens").await;
+        // Окно 20:00–21:00: 60 минут помещаются, 90 — нет.
+        let config = Config {
+            day_start: NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
+            ..testing::config()
+        };
+        let ivan = student(&db, 1, "Иван").await;
+        db.set_student_lesson_minutes(ivan.id, Some(90)).await.unwrap();
+        let petr = student(&db, 2, "Пётр").await;
+        let day = testing::tomorrow(&config, 20).date();
+
+        // 90 минут не влезают в окно: дней нет; у Пётра (NULL → 60) дни есть.
+        let screen = days_screen(&config, &db, Who::Student(ivan.id)).await.unwrap();
+        assert_eq!(
+            screen.text,
+            format!("Иван: в ближайшие {DAYS_AHEAD} дней свободного времени нет")
+        );
+        let screen = days_screen(&config, &db, Who::Student(petr.id)).await.unwrap();
+        assert_eq!(screen.text, "Пётр: выберите день");
+
+        // Экран времён: у Ивана пусто, у Пётра кнопка 20:00.
+        let screen = times_screen(&config, &db, Who::Student(ivan.id), day).await.unwrap();
+        assert_eq!(
+            screen.text,
+            format!("Иван: на {} свободного времени уже нет", text::date(day))
+        );
+        let screen = times_screen(&config, &db, Who::Student(petr.id), day).await.unwrap();
+        let times: Vec<String> = screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(data) if data.starts_with("tm:") => {
+                    Some(b.text.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times, ["20:00".to_string()]);
         let _ = std::fs::remove_file(&path);
     }
 

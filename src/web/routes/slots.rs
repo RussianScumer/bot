@@ -5,6 +5,7 @@ use crate::{
     web::{
         AppState,
         auth::Tutor,
+        dto::WhoDto,
         error::ApiError,
         extract::{ApiPath, ApiQuery, BAD_REQUEST, near_date},
     },
@@ -18,6 +19,8 @@ pub const MAX_DAYS: u32 = 31;
 
 #[derive(Deserialize)]
 pub struct SlotsQuery {
+    /// Кого записывают: JSON `WhoDto` в URL-кодировке. Нет — глобальная длительность.
+    who: Option<String>,
     from: Option<NaiveDate>,
     days: Option<u32>,
 }
@@ -87,7 +90,15 @@ pub async fn free(
     ApiQuery(query): ApiQuery<SlotsQuery>,
 ) -> Result<Json<Slots>, ApiError> {
     let (from, days) = range(&state.config, query.from, query.days)?;
-    let list = service::booking::free_days(&state.config, &state.db, from, days).await?;
+    let who = match query.who {
+        None => None,
+        Some(raw) => {
+            let who: WhoDto = serde_json::from_str(&raw)
+                .map_err(|_| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
+            Some(who.into())
+        }
+    };
+    let list = service::booking::free_days(&state.config, &state.db, who, from, days).await?;
     Ok(Json(slots(list)))
 }
 
@@ -220,6 +231,68 @@ mod tests {
             get("/api/slots".into(), Some(42)).await,
             (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
         );
+    }
+
+    #[tokio::test]
+    async fn booking_slots_who() {
+        let app = testing::app("slots-booking-who").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        state.db.set_student_lesson_minutes(ivan.id, Some(90)).await.unwrap();
+        let group = state.db.upsert_group("Python").await.unwrap();
+        state.db.set_group_lesson_minutes(group.id, Some(180)).await.unwrap();
+        let petr = student(&state.db, 43, "Пётр").await;
+        state.db.set_student_lesson_minutes(petr.id, Some(90)).await.unwrap();
+        state.db.deactivate_student(petr.user_id).await.unwrap();
+        let day = tomorrow(config, 10).date();
+        let router = &app.router;
+        let get = |uri: String| async move {
+            testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await
+        };
+        // Кандидаты 09:00–20:00 с шагом 60; длительность обрезает хвост.
+        let expected = |last: u32| -> Vec<String> {
+            (9..=last).map(|h| iso(tomorrow(config, h))).collect()
+        };
+        let query = |raw: &str| {
+            url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("who", raw)
+                .finish()
+        };
+
+        // Кто с полем 90: последний старт 19:00.
+        let who = format!(r#"{{"kind":"student","id":{}}}"#, ivan.id);
+        let (status, body) = get(format!("/api/slots?{}&from={day}&days=1", query(&who))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(starts(&body), expected(19));
+
+        // Группа 180: последний старт 18:00.
+        let who = format!(r#"{{"kind":"group","id":{}}}"#, group.id);
+        let (status, body) = get(format!("/api/slots?{}&from={day}&days=1", query(&who))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(starts(&body), expected(18));
+
+        // Без who, неизвестный и неактивный — прежняя сетка до 20:00.
+        let (status, body) = get(format!("/api/slots?from={day}&days=1")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(starts(&body), expected(20));
+        for raw in [
+            r#"{"kind":"student","id":999}"#.to_string(),
+            format!(r#"{{"kind":"student","id":{}}}"#, petr.id),
+        ] {
+            let (status, body) = get(format!("/api/slots?{}&from={day}&days=1", query(&raw))).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(starts(&body), expected(20));
+        }
+
+        // Битый who — 400, не 500.
+        let bad = (StatusCode::BAD_REQUEST, json!({"error": BAD}));
+        for raw in ["not-json", "", r#"{"kind":"teacher","id":1}"#, r#"{"kind":"student"}"#] {
+            assert_eq!(
+                get(format!("/api/slots?{}&from={day}&days=1", query(raw))).await,
+                bad,
+                "{raw}"
+            );
+        }
     }
 
     #[tokio::test]

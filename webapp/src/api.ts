@@ -138,8 +138,11 @@ export const api = {
   // репетитор: уроки
   week: (start?: DateStr) => request<Week>('GET', '/week', undefined, { start }),
   lesson: (id: number) => request<LessonCard>('GET', `/lessons/${id}`),
-  slots: (from?: DateStr, days?: number) =>
-    request<Slots>('GET', '/slots', undefined, { from, days }),
+  /** Свободное время; who — JSON WhoDto в query (кодирует request), без who — глобальная длительность. */
+  slots: (who?: Who, from?: DateStr, days?: number) =>
+    request<Slots>('GET', '/slots', undefined, {
+      who: who === undefined ? undefined : JSON.stringify(who), from, days,
+    }),
   moveSlots: (lessonId: number, wholeSeries: boolean, from?: DateStr, days?: number) =>
     request<Slots>('GET', `/lessons/${lessonId}/move/slots`, undefined, {
       whole_series: wholeSeries, from, days,
