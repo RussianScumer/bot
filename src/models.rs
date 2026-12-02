@@ -427,6 +427,74 @@ pub struct LessonWarning {
     pub warned_at: DateTime<Utc>,
 }
 
+/// Причина строки журнала списаний. Пары причина/delta фиксированы планом:
+/// attended −1, absence_burn −1, paid −1, pending 0, forgiven 0, manual ±1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, serde::Serialize, serde::Deserialize)]
+#[sqlx(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum ConsumptionReason {
+    Attended,
+    AbsenceBurn,
+    Paid,
+    Manual,
+    Forgiven,
+    Pending,
+}
+
+/// Строка журнала списаний: автоматическая (урок задан) или ручная правка.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct Consumption {
+    pub id: i64,
+    pub payment_id: i64,
+    /// Урок автоматической строки; None у ручной правки.
+    pub lesson_id: Option<i64>,
+    pub student_id: i64,
+    pub delta: i64,
+    pub reason: ConsumptionReason,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Строка журнала с началом урока для истории списаний ученика.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct ConsumptionHistory {
+    pub id: i64,
+    pub payment_id: i64,
+    pub lesson_id: Option<i64>,
+    pub student_id: i64,
+    pub delta: i64,
+    pub reason: ConsumptionReason,
+    pub created_at: DateTime<Utc>,
+    /// Начало урока (LEFT JOIN lessons); None у ручных строк.
+    pub lesson_start: Option<DateTime<Utc>>,
+}
+
+/// Очередь «списать или простить»: pending-строка с именем ученика и уроком.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PendingConsumption {
+    pub id: i64,
+    pub student_id: i64,
+    pub student_name: String,
+    pub lesson_id: i64,
+    pub lesson_start: DateTime<Utc>,
+    /// Имя ученика или `👥 <группа>`.
+    pub lesson_title: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Кандидат для фонового автосписания: прошедший отмеченный урок × активный
+/// участник в режиме package, без строки журнала.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct ConsumptionCandidate {
+    pub lesson_id: i64,
+    pub student_id: i64,
+    pub student_name: String,
+    pub lesson_title: String,
+    pub starts_at: DateTime<Utc>,
+    pub attendance: Attendance,
+    /// Есть предупреждение «не смогу» по этому уроку и ученику.
+    pub warned: bool,
+}
+
 /// Сдача ДЗ одним активным получателем урока: `submitted_at` — `None`, пока не сдал.
 #[derive(Debug, Clone, FromRow)]
 pub struct HomeworkStudentStatus {

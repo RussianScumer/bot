@@ -1,9 +1,10 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    AssignmentInfo, Attendance, DraftKind, Group, HomeworkLesson, HomeworkOverdue,
-    HomeworkReminder, HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails,
-    LessonWarning, Material, MaterialKind, Parent, Payment, PaymentMode, PaymentReminder,
-    PaymentSettings, PaymentStats, ReminderRecipient, SeriesOption, Student, StudentComment, Test,
+    AssignmentInfo, Attendance, Consumption, ConsumptionCandidate, ConsumptionHistory,
+    ConsumptionReason, DraftKind, Group, HomeworkLesson, HomeworkOverdue, HomeworkReminder,
+    HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails, LessonWarning, Material,
+    MaterialKind, Parent, Payment, PaymentMode, PaymentReminder, PaymentSettings, PaymentStats,
+    PendingConsumption, ReminderRecipient, SeriesOption, Student, StudentComment, Test,
     TestAssignment, TestSubmission, TestUpload, UpcomingLesson, User, WebLogin, Who, Work,
 };
 use crate::schedule::Interval;
@@ -2526,6 +2527,38 @@ impl Db {
         Ok(payment)
     }
 
+    /// Остаток счёта: lessons плюс сумма delta журнала (списания отрицательны,
+    /// ручная правка +1 возвращает занятие). None — счёта нет.
+    /// Оплаченность не проверяется: остаток считается у любого счёта.
+    pub async fn payment_balance(&self, payment_id: i64) -> Result<Option<i64>> {
+        let balance = sqlx::query_scalar::<_, i64>(
+            "SELECT p.lessons + COALESCE((SELECT SUM(c.delta) FROM payment_consumptions c
+             WHERE c.payment_id = p.id), 0) FROM payments p WHERE p.id = ?",
+        )
+        .bind(payment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(balance)
+    }
+
+    /// FIFO: старейший оплаченный счёт с остатком > 0 (ORDER BY paid_at, id).
+    /// `None`, если таких счетов нет.
+    pub async fn fifo_payment(&self, student_id: i64) -> Result<Option<Payment>> {
+        let payment = sqlx::query_as::<_, Payment>(
+            "SELECT p.id, p.student_id, p.series_id, p.lessons, p.amount, p.due, p.paid, p.paid_at,
+                    p.created_at
+             FROM payments p
+             WHERE p.student_id = ? AND p.paid = 1
+               AND p.lessons + COALESCE((SELECT SUM(c.delta) FROM payment_consumptions c
+                                         WHERE c.payment_id = p.id), 0) > 0
+             ORDER BY p.paid_at, p.id LIMIT 1",
+        )
+        .bind(student_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(payment)
+    }
+
     /// Статистика оплат: оплачено за `[from, to)` по `paid_at` (границы месяца в UTC
     /// считает сервис) и не оплачено сейчас, без периода. Убранные из списка ученики
     /// тоже считаются: долг остаётся.
@@ -2722,6 +2755,184 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(warning)
+    }
+
+    /// INSERT OR IGNORE; true — строка создана этим вызовом, false — уже была
+    /// (UNIQUE (lesson_id, student_id)). Пары причина/delta фиксированы планом:
+    /// attended −1, absence_burn −1, paid −1, pending 0, forgiven 0, manual ±1.
+    pub async fn insert_consumption(
+        &self,
+        payment_id: i64,
+        lesson_id: Option<i64>,
+        student_id: i64,
+        delta: i64,
+        reason: ConsumptionReason,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO payment_consumptions
+                (payment_id, lesson_id, student_id, delta, reason, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(payment_id)
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(delta)
+        .bind(reason)
+        .bind(now.trunc_subsecs(0))
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Ручная правка ±1: reason 'manual', урок NULL. Проверки «счёт ученика,
+    /// оплачен, остаток» — в сервисе, не в базе.
+    pub async fn add_manual_consumption(
+        &self,
+        payment_id: i64,
+        student_id: i64,
+        delta: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Consumption> {
+        let consumption = sqlx::query_as::<_, Consumption>(
+            "INSERT INTO payment_consumptions
+                (payment_id, lesson_id, student_id, delta, reason, created_at)
+             VALUES (?, NULL, ?, ?, 'manual', ?)
+             RETURNING id, payment_id, lesson_id, student_id, delta, reason, created_at",
+        )
+        .bind(payment_id)
+        .bind(student_id)
+        .bind(delta)
+        .bind(now.trunc_subsecs(0))
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(consumption)
+    }
+
+    /// «Списать»: pending → absence_burn/−1, payment_id заменяется на переданный
+    /// (FIFO на момент решения). None — строки нет или она не pending.
+    pub async fn burn_pending(&self, id: i64, payment_id: i64) -> Result<Option<Consumption>> {
+        let consumption = sqlx::query_as::<_, Consumption>(
+            "UPDATE payment_consumptions SET reason = 'absence_burn', delta = -1, payment_id = ?
+             WHERE id = ? AND reason = 'pending'
+             RETURNING id, payment_id, lesson_id, student_id, delta, reason, created_at",
+        )
+        .bind(payment_id)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(consumption)
+    }
+
+    /// «Простить»: pending → forgiven/0; payment_id и created_at не меняются.
+    /// None — строки нет или она не pending.
+    pub async fn forgive_pending(&self, id: i64) -> Result<Option<Consumption>> {
+        let consumption = sqlx::query_as::<_, Consumption>(
+            "UPDATE payment_consumptions SET reason = 'forgiven', delta = 0
+             WHERE id = ? AND reason = 'pending'
+             RETURNING id, payment_id, lesson_id, student_id, delta, reason, created_at",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(consumption)
+    }
+
+    /// Строка журнала по id; `None`, если её нет.
+    pub async fn consumption_by_id(&self, id: i64) -> Result<Option<Consumption>> {
+        let consumption = sqlx::query_as::<_, Consumption>(
+            "SELECT id, payment_id, lesson_id, student_id, delta, reason, created_at
+             FROM payment_consumptions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(consumption)
+    }
+
+    /// Строка журнала по уроку и ученику (UNIQUE — не больше одной).
+    pub async fn consumption_for_lesson(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+    ) -> Result<Option<Consumption>> {
+        let consumption = sqlx::query_as::<_, Consumption>(
+            "SELECT id, payment_id, lesson_id, student_id, delta, reason, created_at
+             FROM payment_consumptions WHERE lesson_id = ? AND student_id = ?",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(consumption)
+    }
+
+    /// История списаний ученика, новые сверху, с началом урока.
+    pub async fn consumptions_for_student(
+        &self,
+        student_id: i64,
+    ) -> Result<Vec<ConsumptionHistory>> {
+        let rows = sqlx::query_as::<_, ConsumptionHistory>(
+            "SELECT c.id, c.payment_id, c.lesson_id, c.student_id, c.delta, c.reason, c.created_at,
+                    l.starts_at AS lesson_start
+             FROM payment_consumptions c
+             LEFT JOIN lessons l ON l.id = c.lesson_id
+             WHERE c.student_id = ?
+             ORDER BY c.created_at DESC, c.id DESC",
+        )
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Очередь pending-строк ученика, новые сверху, с именем и уроком.
+    pub async fn pending_consumptions(&self, student_id: i64) -> Result<Vec<PendingConsumption>> {
+        let rows = sqlx::query_as::<_, PendingConsumption>(
+            "SELECT c.id, c.student_id, s.name AS student_name, c.lesson_id,
+                    l.starts_at AS lesson_start,
+                    COALESCE(ls.name, '👥 ' || g.name) AS lesson_title, c.created_at
+             FROM payment_consumptions c
+             JOIN students s ON s.id = c.student_id
+             JOIN lessons l ON l.id = c.lesson_id
+             LEFT JOIN students ls ON ls.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE c.student_id = ? AND c.reason = 'pending' AND c.lesson_id IS NOT NULL
+             ORDER BY c.created_at DESC, c.id DESC",
+        )
+        .bind(student_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Кандидаты для фоновой задачи: прошедшие (ends_at <= now) активные уроки
+    /// с отметкой × активные участники в режиме package, без строки журнала.
+    /// Предупреждённые пропуски возвращаются с warned = true — задача их пропускает.
+    pub async fn consumption_candidates(&self, now: DateTime<Utc>) -> Result<Vec<ConsumptionCandidate>> {
+        let rows = sqlx::query_as::<_, ConsumptionCandidate>(
+            "SELECT l.id AS lesson_id, s.id AS student_id, s.name AS student_name,
+                    COALESCE(ls.name, '👥 ' || g.name) AS lesson_title, l.starts_at, l.attendance,
+                    EXISTS (SELECT 1 FROM lesson_warnings w
+                            WHERE w.lesson_id = l.id AND w.student_id = s.id) AS warned
+             FROM lessons l
+             JOIN students s
+               ON s.id = l.student_id
+               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
+             LEFT JOIN students ls ON ls.id = l.student_id
+             LEFT JOIN groups g ON g.id = l.group_id
+             WHERE l.status = 'active' AND s.active = 1
+               AND l.ends_at <= ? AND l.attendance IS NOT NULL
+               AND (CASE WHEN l.group_id IS NULL THEN s.payment_mode_individual
+                         ELSE s.payment_mode_group END) = 'package'
+               AND NOT EXISTS (SELECT 1 FROM payment_consumptions c
+                               WHERE c.lesson_id = l.id AND c.student_id = s.id)
+             ORDER BY l.ends_at, l.id, s.name, s.id",
+        )
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 }
 
@@ -3752,6 +3963,584 @@ mod tests {
         let lid2 = more[0].id;
         assert!(db.cancel_lesson(lid2).await.unwrap());
         assert!(db.add_lesson_warning(lid2, ivan.id, now).await.unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn consumptions_insert_idempotent_and_guards() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("consumptions-insert").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2) = (ls[0].id, ls[1].id);
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
+        db.update_payment(
+            p1.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Первая автоматическая строка создаётся с переданными полями.
+        assert!(
+            db.insert_consumption(p1.id, Some(l1), ivan.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        let row = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        assert_eq!(row.payment_id, p1.id);
+        assert_eq!(row.lesson_id, Some(l1));
+        assert_eq!(row.delta, -1);
+        assert_eq!(row.reason, ConsumptionReason::Attended);
+        assert_eq!(row.created_at, now);
+
+        // UNIQUE (lesson_id, student_id) важнее причины и delta: повтор не меняет строку.
+        assert!(
+            !db.insert_consumption(
+                p1.id,
+                Some(l1),
+                ivan.id,
+                0,
+                ConsumptionReason::Pending,
+                now + TimeDelta::hours(1),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap(), Some(row.clone()));
+
+        // Другой урок и другой ученик — свои строки.
+        assert!(
+            db.insert_consumption(p1.id, Some(l2), ivan.id, 0, ConsumptionReason::Pending, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.insert_consumption(p1.id, Some(l1), maria.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        // Одна строка на пару при любой причине: у (l2, ivan) уже pending.
+        assert!(
+            !db.insert_consumption(p1.id, Some(l2), ivan.id, -1, ConsumptionReason::Paid, now)
+                .await
+                .unwrap()
+        );
+
+        // Ручные правки: урок NULL, UNIQUE их не задевает.
+        let m1 = db.add_manual_consumption(p1.id, ivan.id, -1, now).await.unwrap();
+        let m2 = db.add_manual_consumption(p1.id, ivan.id, 1, now).await.unwrap();
+        assert_ne!(m1.id, m2.id);
+        for m in [&m1, &m2] {
+            assert_eq!(m.lesson_id, None);
+            assert_eq!(m.reason, ConsumptionReason::Manual);
+        }
+
+        // Чтение по id и по несуществующим парам.
+        assert_eq!(db.consumption_by_id(m1.id).await.unwrap(), Some(m1.clone()));
+        assert!(db.consumption_by_id(999).await.unwrap().is_none());
+        assert!(db.consumption_for_lesson(999, ivan.id).await.unwrap().is_none());
+
+        // CHECK: delta только -1/0/1, причина только из списка.
+        let raw = "INSERT INTO payment_consumptions
+                   (payment_id, lesson_id, student_id, delta, reason, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)";
+        assert!(
+            sqlx::query(raw)
+                .bind(p1.id)
+                .bind(l2)
+                .bind(maria.id)
+                .bind(2)
+                .bind("attended")
+                .bind(now)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query(raw)
+                .bind(p1.id)
+                .bind(l2)
+                .bind(maria.id)
+                .bind(-1)
+                .bind("refund")
+                .bind(now)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+
+        // Внешние ключи: OR IGNORE не глотает FK-ошибки.
+        assert!(
+            db.insert_consumption(999, Some(l2), maria.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.insert_consumption(p1.id, Some(999), maria.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .is_err()
+        );
+        assert!(
+            db.insert_consumption(p1.id, Some(l2), 999, -1, ConsumptionReason::Attended, now)
+                .await
+                .is_err()
+        );
+
+        // Plain INSERT без OR IGNORE: дубль пары — ошибка UNIQUE.
+        assert!(
+            sqlx::query(raw)
+                .bind(p1.id)
+                .bind(l1)
+                .bind(ivan.id)
+                .bind(-1)
+                .bind("attended")
+                .bind(now)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn consumptions_balance_fifo_manual() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("consumptions-fifo").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let Booking::Added(ls) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[at(10, 11), at(12, 13), at(14, 15), at(16, 17)],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2, l3, l4) = (ls[0].id, ls[1].id, ls[2].id, ls[3].id);
+        let p1 = db.add_payment(ivan.id, None, 2, 3000, due, now).await.unwrap();
+        // Два занятия: пара −1 ниже должна исчерпать счёт (остаток 0, FIFO уходит).
+        let p2 = db.add_payment(ivan.id, None, 2, 4500, due, now).await.unwrap();
+        let p3 = db.add_payment(ivan.id, None, 5, 7500, due, now).await.unwrap();
+
+        // Неоплаченные счета не участвуют в FIFO, но остаток считается.
+        assert!(db.fifo_payment(ivan.id).await.unwrap().is_none());
+        assert_eq!(db.payment_balance(p1.id).await.unwrap(), Some(2));
+
+        db.update_payment(
+            p2.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            now + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+        db.update_payment(
+            p1.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            now + TimeDelta::hours(2),
+        )
+        .await
+        .unwrap();
+        // Старейший paid_at важнее меньшего id.
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap().map(|p| p.id), Some(p2.id));
+        db.update_payment(
+            p3.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            now + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+        // При равном paid_at решает меньший id.
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap().map(|p| p.id), Some(p2.id));
+
+        assert!(
+            db.insert_consumption(p2.id, Some(l1), ivan.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.payment_balance(p2.id).await.unwrap(), Some(1));
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap().map(|p| p.id), Some(p2.id));
+        assert!(
+            db.insert_consumption(p2.id, Some(l2), ivan.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.payment_balance(p2.id).await.unwrap(), Some(0));
+        // p2 исчерпан; p3 оплачен раньше p1.
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap().map(|p| p.id), Some(p3.id));
+
+        // Ручные ±1 сосуществуют (урок NULL) и меняют остаток в обе стороны.
+        let m1 = db.add_manual_consumption(p3.id, ivan.id, -1, now).await.unwrap();
+        assert_eq!(m1.reason, ConsumptionReason::Manual);
+        assert_eq!(m1.lesson_id, None);
+        assert_eq!(m1.delta, -1);
+        assert_eq!(db.payment_balance(p3.id).await.unwrap(), Some(4));
+        let m2 = db.add_manual_consumption(p3.id, ivan.id, 1, now).await.unwrap();
+        assert_ne!(m1.id, m2.id);
+        assert_eq!(db.payment_balance(p3.id).await.unwrap(), Some(5));
+
+        // Снятие оплаты убирает счёт из FIFO, но не меняет остаток.
+        db.update_payment(
+            p3.id,
+            &PaymentPatch { paid: Some(false), ..Default::default() },
+            now + TimeDelta::hours(3),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap().map(|p| p.id), Some(p1.id));
+        assert_eq!(db.payment_balance(p1.id).await.unwrap(), Some(2));
+        assert_eq!(db.payment_balance(p3.id).await.unwrap(), Some(5));
+
+        assert!(
+            db.insert_consumption(p1.id, Some(l3), ivan.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.insert_consumption(p1.id, Some(l4), ivan.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        assert!(db.fifo_payment(ivan.id).await.unwrap().is_none());
+
+        assert!(db.payment_balance(999).await.unwrap().is_none());
+        assert!(db.fifo_payment(999).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn consumptions_resolve_and_lists() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("consumptions-resolve").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        let Booking::Added(ind) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11), at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l3) = (ind[0].id, ind[1].id);
+        let Booking::Added(gr) = db
+            .add_lessons(Who::Group(g.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let l2 = gr[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 16, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
+        let p2 = db.add_payment(ivan.id, None, 2, 3000, due, now).await.unwrap();
+        for p in [&p1, &p2] {
+            db.update_payment(
+                p.id,
+                &PaymentPatch { paid: Some(true), ..Default::default() },
+                now,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Очередь: две pending-строки, новые сверху, с именем и уроком.
+        assert!(
+            db.insert_consumption(p1.id, Some(l1), ivan.id, 0, ConsumptionReason::Pending, now)
+                .await
+                .unwrap()
+        );
+        let r1 = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        assert!(
+            db.insert_consumption(
+                p1.id,
+                Some(l2),
+                ivan.id,
+                0,
+                ConsumptionReason::Pending,
+                now + TimeDelta::hours(1),
+            )
+            .await
+            .unwrap()
+        );
+        let r2 = db.consumption_for_lesson(l2, ivan.id).await.unwrap().unwrap();
+        let queue = db.pending_consumptions(ivan.id).await.unwrap();
+        assert_eq!(queue.iter().map(|r| r.id).collect::<Vec<_>>(), [r2.id, r1.id]);
+        assert_eq!(queue[0].student_name, "Иван");
+        assert_eq!(queue[0].lesson_id, l2);
+        assert_eq!(queue[0].lesson_title, "👥 Python");
+        assert_eq!(queue[0].lesson_start, at(12, 13).start);
+        assert_eq!(queue[0].created_at, now + TimeDelta::hours(1));
+        assert_eq!(queue[1].lesson_title, "Иван");
+        assert_eq!(queue[1].lesson_start, at(10, 11).start);
+
+        // «Простить»: причина и delta меняются, счёт и время — нет; повтор не трогает.
+        let forgiven = db.forgive_pending(r1.id).await.unwrap().unwrap();
+        assert_eq!(forgiven.reason, ConsumptionReason::Forgiven);
+        assert_eq!(forgiven.delta, 0);
+        assert_eq!(forgiven.payment_id, p1.id);
+        assert_eq!(forgiven.created_at, now);
+        assert_eq!(
+            db.pending_consumptions(ivan.id).await.unwrap().iter().map(|r| r.id).collect::<Vec<_>>(),
+            [r2.id]
+        );
+        assert!(db.forgive_pending(r1.id).await.unwrap().is_none());
+        assert!(db.burn_pending(r1.id, p2.id).await.unwrap().is_none());
+
+        // «Списать»: FIFO на момент решения заменяет payment_id.
+        let burned = db.burn_pending(r2.id, p2.id).await.unwrap().unwrap();
+        assert_eq!(burned.reason, ConsumptionReason::AbsenceBurn);
+        assert_eq!(burned.delta, -1);
+        assert_eq!(burned.payment_id, p2.id);
+        assert_eq!(burned.lesson_id, Some(l2));
+        assert_eq!(burned.created_at, now + TimeDelta::hours(1));
+        assert_eq!(db.payment_balance(p1.id).await.unwrap(), Some(4));
+        assert_eq!(db.payment_balance(p2.id).await.unwrap(), Some(1));
+
+        assert!(db.burn_pending(999, p1.id).await.unwrap().is_none());
+        assert!(db.forgive_pending(999).await.unwrap().is_none());
+
+        // Не-pending строки не решаются.
+        assert!(
+            db.insert_consumption(
+                p1.id,
+                Some(l3),
+                ivan.id,
+                -1,
+                ConsumptionReason::Attended,
+                now + TimeDelta::hours(2),
+            )
+            .await
+            .unwrap()
+        );
+        let r3 = db.consumption_for_lesson(l3, ivan.id).await.unwrap().unwrap();
+        assert!(db.burn_pending(r3.id, p1.id).await.unwrap().is_none());
+        assert!(db.forgive_pending(r3.id).await.unwrap().is_none());
+        let r4 = db.add_manual_consumption(p1.id, ivan.id, 1, now + TimeDelta::hours(3)).await.unwrap();
+
+        // История: новые сверху, с началом урока; у ручной строки урока нет.
+        let history = db.consumptions_for_student(ivan.id).await.unwrap();
+        assert_eq!(
+            history.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [r4.id, r3.id, r2.id, r1.id]
+        );
+        assert_eq!(
+            history.iter().map(|r| r.lesson_start).collect::<Vec<_>>(),
+            [None, Some(at(14, 15).start), Some(at(12, 13).start), Some(at(10, 11).start)]
+        );
+        assert_eq!(
+            history.iter().map(|r| r.reason).collect::<Vec<_>>(),
+            [
+                ConsumptionReason::Manual,
+                ConsumptionReason::Attended,
+                ConsumptionReason::AbsenceBurn,
+                ConsumptionReason::Forgiven,
+            ]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn consumption_candidates_group_and_modes() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("consumptions-scan-group").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let petr = pupil(&db, 3, "Пётр").await;
+        let sasha = pupil(&db, 4, "Саша").await;
+        let olga = pupil(&db, 5, "Ольга").await;
+        db.update_student_payment_settings(
+            maria.id,
+            &StudentPaymentPatch { group: Some(PaymentMode::PerLesson), ..Default::default() },
+        )
+        .await
+        .unwrap();
+        db.update_student_payment_settings(
+            olga.id,
+            &StudentPaymentPatch { individual: Some(PaymentMode::PerLesson), ..Default::default() },
+        )
+        .await
+        .unwrap();
+        db.deactivate_student(3).await.unwrap();
+        let g = db.upsert_group("Python").await.unwrap();
+        for s in [&ivan, &maria, &petr, &sasha] {
+            db.toggle_member(g.id, s.id).await.unwrap();
+        }
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 18, 0, 0).unwrap();
+        let Booking::Added(group_lessons) = db
+            .add_lessons(Who::Group(g.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (gl1, gl2) = (group_lessons[0].id, group_lessons[1].id);
+        let Booking::Added(ind) = db
+            .add_lessons(Who::Student(ivan.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let il = ind[0].id;
+        let Booking::Added(ol_lessons) = db
+            .add_lessons(Who::Student(olga.id), &[at(16, 17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let ol = ol_lessons[0].id;
+        db.set_attendance(gl1, Some(Attendance::Attended)).await.unwrap();
+        db.set_attendance(gl2, Some(Attendance::Absent)).await.unwrap();
+        db.set_attendance(il, Some(Attendance::Attended)).await.unwrap();
+        db.set_attendance(ol, Some(Attendance::Attended)).await.unwrap();
+        db.add_lesson_warning(gl2, ivan.id, now).await.unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let p1 = db.add_payment(ivan.id, None, 8, 12000, due, now).await.unwrap();
+        db.update_payment(
+            p1.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Режим per_lesson, неактивный ученик и предупреждённый пропуск
+        // фильтруются по-разному: warned=true остаётся в выборке, задача пропустит.
+        let rows = db.consumption_candidates(now).await.unwrap();
+        let pairs: Vec<_> = rows
+            .iter()
+            .map(|r| (r.lesson_id, r.student_id, r.attendance, r.warned))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (gl1, ivan.id, Attendance::Attended, false),
+                (gl1, sasha.id, Attendance::Attended, false),
+                (gl2, ivan.id, Attendance::Absent, true),
+                (gl2, sasha.id, Attendance::Absent, false),
+                (il, ivan.id, Attendance::Attended, false),
+            ]
+        );
+        for r in &rows[..4] {
+            assert_eq!(r.lesson_title, "👥 Python");
+        }
+        assert_eq!(rows[0].student_name, "Иван");
+        assert_eq!(rows[1].student_name, "Саша");
+        assert_eq!(rows[0].starts_at, at(10, 11).start);
+        assert_eq!(rows[2].starts_at, at(12, 13).start);
+        assert_eq!(rows[4].lesson_title, "Иван");
+        assert_eq!(rows[4].starts_at, at(14, 15).start);
+
+        // Списанная пара исчезает из выборки, остальные не меняются.
+        assert!(
+            db.insert_consumption(p1.id, Some(gl1), ivan.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        let after = db.consumption_candidates(now).await.unwrap();
+        let pairs: Vec<_> = after
+            .iter()
+            .map(|r| (r.lesson_id, r.student_id, r.attendance, r.warned))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (gl1, sasha.id, Attendance::Attended, false),
+                (gl2, ivan.id, Attendance::Absent, true),
+                (gl2, sasha.id, Attendance::Absent, false),
+                (il, ivan.id, Attendance::Attended, false),
+            ]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn consumption_candidates_filters() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("consumptions-scan-filters").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 16, 0, 0).unwrap();
+        let Booking::Added(ls) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[at(10, 11), at(18, 19), at(15, 16), at(8, 9), at(6, 7)],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2, l3, _l4, l5) = (ls[0].id, ls[1].id, ls[2].id, ls[3].id, ls[4].id);
+        db.set_attendance(l1, Some(Attendance::Attended)).await.unwrap();
+        db.set_attendance(l2, Some(Attendance::Attended)).await.unwrap();
+        db.set_attendance(l3, Some(Attendance::Attended)).await.unwrap();
+        db.set_attendance(l5, Some(Attendance::Attended)).await.unwrap();
+        db.cancel_lesson(l5).await.unwrap();
+        let Booking::Added(mls) = db
+            .add_lessons(Who::Student(maria.id), &[at(13, 14)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.set_attendance(mls[0].id, Some(Attendance::Attended)).await.unwrap();
+        db.deactivate_student(2).await.unwrap();
+
+        // Будущие, неотмеченные, отменённые уроки и неактивные ученики — мимо;
+        // ends_at <= now включительно.
+        let rows = db.consumption_candidates(now).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| (r.lesson_id, r.student_id)).collect::<Vec<_>>(),
+            [(l1, ivan.id), (l3, ivan.id)]
+        );
+
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        let p1 = db.add_payment(ivan.id, None, 4, 6000, due, now).await.unwrap();
+        db.update_payment(
+            p1.id,
+            &PaymentPatch { paid: Some(true), ..Default::default() },
+            now,
+        )
+        .await
+        .unwrap();
+        // Pending-строка тоже убирает пару из выборки (NOT EXISTS любой строки).
+        assert!(
+            db.insert_consumption(p1.id, Some(l1), ivan.id, 0, ConsumptionReason::Pending, now)
+                .await
+                .unwrap()
+        );
+        let rows = db.consumption_candidates(now).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|r| (r.lesson_id, r.student_id)).collect::<Vec<_>>(),
+            [(l3, ivan.id)]
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);
