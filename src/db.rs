@@ -65,6 +65,17 @@ pub struct LessonMove {
     pub to: UtcInterval,
 }
 
+/// Правка конца одного урока для `set_lesson_ends`: начало не меняется.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LessonEnd {
+    pub lesson_id: i64,
+    /// Начало урока, как оно лежит в базе: по нему урок ищется при обновлении.
+    pub starts_at: DateTime<Utc>,
+    /// Конец, который был у урока, когда репетитор выбирал длительность.
+    pub old_end: DateTime<Utc>,
+    pub new_end: DateTime<Utc>,
+}
+
 /// Частичная правка счёта: `None` — поле не меняется.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PaymentPatch {
@@ -1092,6 +1103,54 @@ impl Db {
                 .bind(lesson_id)
                 .execute(&mut *tx)
                 .await?;
+        }
+
+        tx.commit().await?;
+        Ok(Moving::Moved)
+    }
+
+    /// Меняет только концы уроков, если новое время свободно. Как и в `move_lessons`,
+    /// проверка и запись идут в одной транзакции; правимые уроки себе не мешают.
+    ///
+    /// Защита от двойного нажатия — оптимистическая блокировка по обоим старым
+    /// временам: урок обновляется, только если он всё ещё активен, начинается в
+    /// `starts_at` и заканчивается в `old_end`. Повторное нажатие или уже изменённый
+    /// урок получит `Stale`, и ничего не записано.
+    ///
+    /// Начало, серия и отметки напоминаний не трогаются: напоминания привязаны к
+    /// началу, а урок остаётся в своей серии даже при правке по одному.
+    pub async fn set_lesson_ends(&self, ends: &[LessonEnd]) -> Result<Moving> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let editing: HashSet<i64> = ends.iter().map(|e| e.lesson_id).collect();
+        let mut conflicts = Vec::new();
+        for e in ends {
+            let mut busy = busy_lessons(&mut *tx, e.starts_at, e.new_end).await?;
+            busy.retain(|b| !editing.contains(&b.lesson_id));
+            if !busy.is_empty() {
+                conflicts.push(Interval::new(e.starts_at, e.new_end));
+            }
+        }
+        if !conflicts.is_empty() {
+            // Выходим без commit: Drop у `tx` откатит транзакцию сам.
+            return Ok(Moving::Conflicts(conflicts));
+        }
+
+        for e in ends {
+            let updated = sqlx::query(
+                "UPDATE lessons SET ends_at = ?
+                 WHERE id = ? AND starts_at = ? AND ends_at = ? AND status = 'active'",
+            )
+            .bind(e.new_end)
+            .bind(e.lesson_id)
+            .bind(e.starts_at)
+            .bind(e.old_end)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 0 {
+                // Без commit: уже изменённые в этой транзакции уроки откатятся.
+                return Ok(Moving::Stale);
+            }
         }
 
         tx.commit().await?;
@@ -4489,6 +4548,165 @@ mod tests {
         let first = db.lesson(series[0].id).await.unwrap().unwrap();
         assert_eq!(first.starts_at, nov(3).start);
         assert_eq!(first.series_id, Some(series_id));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn setting_lesson_ends() {
+        let path = std::env::temp_dir().join(format!("bot-test-ends-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(2, None, "Мария")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let maria = db.add_student(2, "Мария", None).await.unwrap();
+
+        // Серия Ивана по вторникам 10–11 и урок Марии во вторник 12–13.
+        let Booking::Added(series) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10), nov(17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        db.add_lessons(Who::Student(maria.id), &[nov_at(3, 12, 13)])
+            .await
+            .unwrap();
+        let series_id = series[0].series_id.unwrap();
+        db.mark_reminded(series[0].id, 1440).await.unwrap();
+        db.mark_reminded(series[0].id, 30).await.unwrap();
+
+        let end = |l: &Lesson, minutes: i64| LessonEnd {
+            lesson_id: l.id,
+            starts_at: l.starts_at,
+            old_end: l.ends_at,
+            new_end: l.starts_at + TimeDelta::minutes(minutes),
+        };
+
+        // Один урок: меняется только конец; начало, серия и напоминания целы.
+        assert_eq!(
+            db.set_lesson_ends(&[end(&series[0], 90)]).await.unwrap(),
+            Moving::Moved
+        );
+        let first = db.lesson(series[0].id).await.unwrap().unwrap();
+        assert_eq!(first.starts_at, nov(3).start);
+        assert_eq!(first.ends_at, nov(3).start + TimeDelta::minutes(90));
+        assert_eq!(first.series_id, Some(series_id));
+        // Напоминания не забыты: отправленные отметки остались (ср. move_lessons).
+        let upcoming = db
+            .upcoming_lessons(nov(3).start - TimeDelta::days(1), nov(3).end)
+            .await
+            .unwrap();
+        assert_eq!(upcoming[0].sent_min, Some(30));
+
+        // Пакет: оставшиеся уроки серии удлиняются, себе и друг другу не мешают.
+        let batch: Vec<_> = series[1..].iter().map(|l| end(l, 90)).collect();
+        assert_eq!(db.set_lesson_ends(&batch).await.unwrap(), Moving::Moved);
+        for l in &series[1..] {
+            let got = db.lesson(l.id).await.unwrap().unwrap();
+            assert_eq!(got.starts_at, l.starts_at);
+            assert_eq!(got.ends_at, l.starts_at + TimeDelta::minutes(90));
+            assert_eq!(got.series_id, Some(series_id));
+        }
+
+        // Повторное нажатие теми же строками: конец уже другой — Stale.
+        assert_eq!(db.set_lesson_ends(&batch).await.unwrap(), Moving::Stale);
+        assert_eq!(
+            db.lesson(series[1].id).await.unwrap().unwrap().ends_at,
+            nov(10).start + TimeDelta::minutes(90)
+        );
+
+        // Конфликт хотя бы у одного урока: не записывается ничего, даже свободная строка.
+        // Первый урок (уже 90 минут) тянется до 12:30 и задевает урок Марии 12–13.
+        let first = db.lesson(series[0].id).await.unwrap().unwrap();
+        let second = db.lesson(series[1].id).await.unwrap().unwrap();
+        let conflict = LessonEnd {
+            lesson_id: first.id,
+            starts_at: first.starts_at,
+            old_end: first.ends_at,
+            new_end: first.starts_at + TimeDelta::minutes(150),
+        };
+        let free = LessonEnd {
+            lesson_id: second.id,
+            starts_at: second.starts_at,
+            old_end: second.ends_at,
+            new_end: second.starts_at + TimeDelta::minutes(120),
+        };
+        assert_eq!(
+            db.set_lesson_ends(&[conflict, free]).await.unwrap(),
+            Moving::Conflicts(vec![Interval::new(conflict.starts_at, conflict.new_end)])
+        );
+        assert_eq!(db.lesson(first.id).await.unwrap().unwrap().ends_at, first.ends_at);
+        assert_eq!(db.lesson(second.id).await.unwrap().unwrap().ends_at, second.ends_at);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_ends_stale_and_check() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-ends-stale-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let Booking::Added(series) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10), nov(17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let end = |l: &Lesson, minutes: i64| LessonEnd {
+            lesson_id: l.id,
+            starts_at: l.starts_at,
+            old_end: l.ends_at,
+            new_end: l.starts_at + TimeDelta::minutes(minutes),
+        };
+
+        // Отменённый урок: блокировка не находит активный урок — Stale, конец прежний.
+        db.cancel_lesson(series[0].id).await.unwrap();
+        assert_eq!(
+            db.set_lesson_ends(&[end(&series[0], 90)]).await.unwrap(),
+            Moving::Stale
+        );
+        assert_eq!(db.lesson(series[0].id).await.unwrap().unwrap().ends_at, nov(3).end);
+
+        // Перенесённый урок: начало уже другое — Stale, конец не тронут.
+        let shifted = Interval::new(
+            nov(10).start + TimeDelta::minutes(30),
+            nov(10).end + TimeDelta::minutes(30),
+        );
+        db.move_lessons(
+            &[LessonMove { lesson_id: series[1].id, from: nov(10).start, to: shifted }],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.set_lesson_ends(&[end(&series[1], 90)]).await.unwrap(),
+            Moving::Stale
+        );
+        let moved = db.lesson(series[1].id).await.unwrap().unwrap();
+        assert_eq!(moved.starts_at, shifted.start);
+        assert_eq!(moved.ends_at, shifted.end);
+
+        // CHECK базы: конец не позже начала — ошибка, ничего не записано.
+        let zero = LessonEnd { new_end: series[2].starts_at, ..end(&series[2], 90) };
+        assert!(db.set_lesson_ends(&[zero]).await.is_err());
+        let negative = LessonEnd {
+            new_end: series[2].starts_at - TimeDelta::minutes(1),
+            ..end(&series[2], 90)
+        };
+        assert!(db.set_lesson_ends(&[negative]).await.is_err());
+        assert_eq!(db.lesson(series[2].id).await.unwrap().unwrap().ends_at, nov(17).end);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
