@@ -288,6 +288,42 @@ pub async fn submit_done(
     )
 }
 
+/// Обзор сдачи ДЗ для репетитора (/homework): строка на урок и кнопка карточки.
+/// Порядок, лимит и местные времена — из сервиса: по сроку, без срока в конце,
+/// не больше OVERVIEW_LIMIT; отменённые уроки и уроки без задания уже отсеяны.
+pub async fn overview_screen(config: &Config, db: &Db) -> Result<Screen> {
+    let items = homework::overview(config, db).await?;
+    if items.is_empty() {
+        return Ok(Screen::new(
+            "📝 ДЗ пока нет: прикрепите задание кнопкой «📝 ДЗ» у урока",
+            none(),
+        ));
+    }
+    let mut lines = vec!["📝 ДЗ: кто сдал, кто нет".to_string()];
+    let mut rows = Vec::new();
+    for item in &items {
+        let start = text::short_moment(item.start);
+        let due = match item.due {
+            Some(due) => text::short_moment(due),
+            None => "без срока".to_string(),
+        };
+        lines.push(format!(
+            "{} — {} — ⏰ {} — Сдали: {} из {}",
+            item.title, start, due, item.submitted, item.total
+        ));
+        rows.push(vec![button(
+            format!("{start} {}", item.title),
+            Action::OpenLesson {
+                lesson_id: item.lesson_id,
+            },
+        )]);
+    }
+    Ok(Screen::new(
+        lines.join("\n"),
+        InlineKeyboardMarkup::new(rows),
+    ))
+}
+
 /// Сохраняет сообщение репетитора как задание урока из черновика.
 /// Вызывается из `materials::attach`, пока жив черновик `Homework`.
 pub(super) async fn attach(
@@ -1101,6 +1137,139 @@ mod tests {
         assert_eq!(db.homework_count(id).await.unwrap(), 0);
 
         let _ = std::fs::remove_dir_all(&config.uploads_dir);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn overview_screen_lines_buttons_and_order() {
+        let (db, path) = open("overview-screen").await;
+        let config = config();
+
+        // Пусто: подсказка без кнопок.
+        let screen = overview_screen(&config, &db).await.unwrap();
+        assert_eq!(
+            screen.text,
+            "📝 ДЗ пока нет: прикрепите задание кнопкой «📝 ДЗ» у урока"
+        );
+        assert!(buttons(&screen).is_empty());
+
+        let ivan = student(&db, 1, "Иван").await;
+        let maria = student(&db, 2, "Мария").await;
+        let a = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let b = lesson_of(&db, &maria, tomorrow(13)).await;
+        for id in [a, b] {
+            db.add_homework(
+                id,
+                MaterialKind::Text,
+                None,
+                Some("Читать гл. 1"),
+                now_utc(&config),
+            )
+            .await
+            .unwrap();
+        }
+        db.set_homework_due(b, Some(tomorrow(18).and_utc()))
+            .await
+            .unwrap();
+        // Урок без задания в обзор не попадает.
+        lesson_of(&db, &ivan, tomorrow(15)).await;
+
+        let screen = overview_screen(&config, &db).await.unwrap();
+        let lines: Vec<_> = screen.text.lines().collect();
+        assert_eq!(lines[0], "📝 ДЗ: кто сдал, кто нет");
+        assert_eq!(lines.len(), 3);
+        // Со сроком — раньше; без срока — в конце (порядок базы, NULLS LAST).
+        assert_eq!(
+            lines[1],
+            format!(
+                "Мария — {} — ⏰ {} — Сдали: 0 из 1",
+                text::short_moment(tomorrow(13)),
+                text::short_moment(tomorrow(18))
+            )
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "Иван — {} — ⏰ без срока — Сдали: 0 из 1",
+                text::short_moment(tomorrow(11))
+            )
+        );
+        assert_eq!(
+            buttons(&screen),
+            [
+                (
+                    format!("{} Мария", text::short_moment(tomorrow(13))),
+                    format!("ls:{b}"),
+                ),
+                (
+                    format!("{} Иван", text::short_moment(tomorrow(11))),
+                    format!("ls:{a}"),
+                ),
+            ]
+        );
+
+        // Сдача меняет счётчик в строке.
+        db.mark_submitted(b, maria.id, now_utc(&config))
+            .await
+            .unwrap();
+        let screen = overview_screen(&config, &db).await.unwrap();
+        assert!(screen.text.contains(&format!(
+            "Мария — {} — ⏰ {} — Сдали: 1 из 1",
+            text::short_moment(tomorrow(13)),
+            text::short_moment(tomorrow(18))
+        )));
+
+        // Отменённый урок исчезает; групповой — «👥» и счётчики по участникам.
+        cancel(&bot(), &config, &db, b, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let group = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(group.id, ivan.id).await.unwrap();
+        db.toggle_member(group.id, maria.id).await.unwrap();
+        let g = booking::commit(
+            &bot(),
+            &config,
+            &db,
+            Who::Group(group.id),
+            tomorrow(16),
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+            .id;
+        db.add_homework(
+            g,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 2"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        let screen = overview_screen(&config, &db).await.unwrap();
+        let lines: Vec<_> = screen.text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[1],
+            format!(
+                "Иван — {} — ⏰ без срока — Сдали: 0 из 1",
+                text::short_moment(tomorrow(11))
+            )
+        );
+        assert_eq!(
+            lines[2],
+            format!(
+                "👥 Python — {} — ⏰ без срока — Сдали: 0 из 2",
+                text::short_moment(tomorrow(16))
+            )
+        );
+        assert!(!screen.text.contains("Мария"));
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -1,5 +1,5 @@
 use super::role::Role;
-use super::{flow, keyboards, lessons};
+use super::{flow, homework, keyboards, lessons};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -34,6 +34,8 @@ pub enum Command {
     Week,
     /// Мои уроки и ДЗ: ученику ближайшие, репетитору на сегодня
     My,
+    /// ДЗ: кто сдал, кто нет
+    Homework,
     /// Добавить ученика: @username или id, опционально добавить имя
     AddStudent(String),
     /// Показать всех учеников
@@ -66,6 +68,7 @@ impl Command {
             Command::Add
                 | Command::AddGroup(_)
                 | Command::Week
+                | Command::Homework
                 | Command::AddStudent(_)
                 | Command::Students
                 | Command::DelStudent(_)
@@ -327,6 +330,17 @@ pub async fn answer(
         }
         Command::My => {
             let screen = my(&config, &db, &msg).await;
+            bot.send_message(msg.chat.id, screen.text)
+                .reply_markup(screen.keyboard)
+                .await?;
+        }
+        Command::Homework => {
+            let screen = homework::overview_screen(&config, &db)
+                .await
+                .unwrap_or_else(|err| {
+                    log::error!("Не удалось получить обзор ДЗ: {err:#}");
+                    flow::Screen::new("Не удалось получить обзор ДЗ", keyboards::none())
+                });
             bot.send_message(msg.chat.id, screen.text)
                 .reply_markup(screen.keyboard)
                 .await?;
@@ -924,6 +938,12 @@ mod tests {
     use super::*;
     use crate::web::testing;
     use teloxide::types::InlineKeyboardButtonKind;
+    use crate::db::{Booking, UtcInterval};
+    use crate::models::MaterialKind;
+    use crate::service::now_utc;
+    use crate::text;
+    use chrono::TimeDelta;
+    use std::sync::Mutex;
 
     fn buttons(screen: &flow::Screen) -> Vec<(String, String)> {
         screen
@@ -1177,6 +1197,120 @@ mod tests {
             Command::parse("/delparent 55", "").unwrap() == Command::DelParent("55".to_string())
         );
         assert!(Command::parse("/children", "").unwrap() == Command::Children);
+    }
+
+    #[test]
+    fn homework_command_is_tutor_only() {
+        assert!(Command::Homework.is_tutor_only());
+        // Command не реализует Debug, поэтому сравнение через PartialEq.
+        assert!(Command::parse("/homework", "").unwrap() == Command::Homework);
+        // Меню репетитора: команда есть, описание — из doc-комментария.
+        let all = Command::bot_commands();
+        let hw = all.iter().find(|c| c.command == "/homework").unwrap();
+        assert_eq!(hw.description, "ДЗ: кто сдал, кто нет");
+        // Публичное и родительское меню команду не показывают.
+        assert!(!Command::public_commands().iter().any(|c| c.command == "/homework"));
+        assert!(!Command::parent_commands().iter().any(|c| c.command == "/homework"));
+    }
+
+    #[tokio::test]
+    async fn homework_answer_overview_and_guard() {
+        let (db, path) = open("homework-answer").await;
+        let config = Arc::new(config());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        // Пустой обзор: дружелюбная подсказка, кнопок нет.
+        answer(
+            bot.clone(),
+            text_message(1, "/homework"),
+            Command::Homework,
+            config.clone(),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![(
+                1,
+                "📝 ДЗ пока нет: прикрепите задание кнопкой «📝 ДЗ» у урока".to_string()
+            )]
+        );
+
+        // Урок с заданием и сроком: строка обзора и кнопка карточки.
+        let masha = testing::student(&db, 42, "Маша").await;
+        let start = testing::tomorrow(&config, 11);
+        let due = testing::tomorrow(&config, 18);
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(masha.id),
+                &[UtcInterval::new(
+                    start.and_utc(),
+                    start.and_utc() + TimeDelta::hours(1),
+                )],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        db.add_homework(
+            id,
+            MaterialKind::Text,
+            None,
+            Some("Читать гл. 1"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+        db.set_homework_due(id, Some(due.and_utc())).await.unwrap();
+
+        answer(
+            bot.clone(),
+            text_message(1, "/homework"),
+            Command::Homework,
+            config.clone(),
+            db.clone(),
+        )
+        .await
+        .unwrap();
+        let expected = format!(
+            "📝 ДЗ: кто сдал, кто нет\nМаша — {} — ⏰ {} — Сдали: 0 из 1",
+            text::short_moment(start),
+            text::short_moment(due)
+        );
+        assert_eq!(testing::sent(&log).last().unwrap(), &(1, expected));
+        let entry = log.lock().unwrap().last().unwrap().clone();
+        let rows = entry["reply_markup"]["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].as_array().unwrap().len(), 1);
+        assert_eq!(
+            rows[0][0]["text"],
+            format!("{} Маша", text::short_moment(start))
+        );
+        assert_eq!(rows[0][0]["callback_data"], format!("ls:{id}"));
+
+        // Ученик и посторонний: команда только для репетитора.
+        for user_id in [42, 777] {
+            answer(
+                bot.clone(),
+                text_message(user_id, "/homework"),
+                Command::Homework,
+                config.clone(),
+                db.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                testing::sent(&log).last().unwrap(),
+                &(user_id, "Эта команда только для репетитора".to_string())
+            );
+        }
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn config() -> Config {
