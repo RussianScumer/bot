@@ -193,6 +193,8 @@ pub struct StudentDto {
     pub login: Option<String>,
     /// Цена занятия в целых рублях; `null` — не задана.
     pub price: Option<i64>,
+    /// Длительность занятия в целых минутах; `null` — глобальная длительность.
+    pub lesson_minutes: Option<i64>,
     /// Текущий счёт: последний неоплаченный, иначе последний вообще.
     pub payment: Option<PaymentSummary>,
 }
@@ -207,6 +209,7 @@ impl StudentDto {
             stream_url: db.stream_url(Who::Student(student.id)).await?,
             login: db.login_by_user_id(student.user_id).await?,
             price: student.price,
+            lesson_minutes: student.lesson_minutes,
             payment: db
                 .current_payment(student.id)
                 .await?
@@ -220,6 +223,8 @@ impl StudentDto {
 pub struct GroupDto {
     pub id: i64,
     pub name: String,
+    /// Длительность занятия в целых минутах; `null` — глобальная длительность.
+    pub lesson_minutes: Option<i64>,
     pub stream_url: Option<String>,
     pub member_ids: Vec<i64>,
 }
@@ -229,6 +234,7 @@ impl GroupDto {
         Ok(GroupDto {
             id: group.id,
             name: group.name.clone(),
+            lesson_minutes: group.lesson_minutes,
             stream_url: db.stream_url(Who::Group(group.id)).await?,
             member_ids: db.group_member_ids(group.id).await?,
         })
@@ -413,16 +419,22 @@ mod tests {
             value,
             json!({"id": student.id, "user_id": 5, "name": "Иван", "note": null,
                 "stream_url": "https://zoom.us/j/1", "login": null,
-                "price": null, "payment": null})
+                "price": null, "lesson_minutes": null, "payment": null})
         );
         let value = serde_json::to_value(GroupDto::load(db, &group).await.unwrap()).unwrap();
         assert_eq!(
             value,
-            json!({"id": group.id, "name": "Python", "stream_url": null,
-                "member_ids": [student.id]})
+            json!({"id": group.id, "name": "Python", "lesson_minutes": null,
+                "stream_url": null, "member_ids": [student.id]})
         );
-        // Цена и текущий счёт видны в сводке ученика.
+        // Длительность группы видна в её DTO.
+        db.set_group_lesson_minutes(group.id, Some(45)).await.unwrap();
+        let group = db.group_by_id(group.id).await.unwrap().unwrap();
+        let value = serde_json::to_value(GroupDto::load(db, &group).await.unwrap()).unwrap();
+        assert_eq!(value["lesson_minutes"], 45);
+        // Цена, длительность и текущий счёт видны в сводке ученика.
         db.set_student_price(student.id, Some(1500)).await.unwrap();
+        db.set_student_lesson_minutes(student.id, Some(90)).await.unwrap();
         let student = db.student_by_id(student.id).await.unwrap().unwrap();
         let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let payment = db
@@ -431,6 +443,7 @@ mod tests {
             .unwrap();
         let value = serde_json::to_value(StudentDto::load(db, &student).await.unwrap()).unwrap();
         assert_eq!(value["price"], 1500);
+        assert_eq!(value["lesson_minutes"], 90);
         assert_eq!(
             value["payment"],
             json!({"id": payment.id, "lessons": 4, "amount": 6000,
@@ -447,7 +460,7 @@ mod tests {
             value,
             json!({"id": web.student.id, "user_id": -1, "name": "Оля", "note": null,
                 "stream_url": null, "login": "79991112233",
-                "price": null, "payment": null})
+                "price": null, "lesson_minutes": null, "payment": null})
         );
     }
 }

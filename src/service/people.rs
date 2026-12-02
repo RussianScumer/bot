@@ -1,7 +1,7 @@
 //! Ученики, приглашения, состав групп и ссылка на трансляцию: проверки, запись в базу
 //! и сообщения. Экранов здесь нет.
 
-use super::{Refusal, now_utc};
+use super::{BAD_MINUTES, Refusal, now_utc};
 use crate::config::Config;
 use crate::db::{Db, WebParent, WebStudent};
 use crate::models::{Group, InviteKind, Parent, Student, StudentComment, User, Who};
@@ -500,6 +500,39 @@ pub async fn set_stream_url(
     Ok(Ok(url.map(String::from)))
 }
 
+/// Длительность занятия ученика в целых минутах; `None` возвращает глобальную
+/// длительность. Ноль и отрицательные — отказ. Ученика нет — `STUDENT_GONE`.
+/// Неактивного ученика длительность тоже касается: видимость решает список, как у цены.
+pub async fn set_student_lesson_minutes(
+    db: &Db,
+    student_id: i64,
+    minutes: Option<i64>,
+) -> Result<Result<Option<i64>, Refusal>> {
+    if minutes.is_some_and(|v| v <= 0) {
+        return Ok(Err(Refusal::Invalid(BAD_MINUTES.to_string())));
+    }
+    if !db.set_student_lesson_minutes(student_id, minutes).await? {
+        return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
+    }
+    Ok(Ok(minutes))
+}
+
+/// Длительность занятия группы в целых минутах; `None` возвращает глобальную
+/// длительность. Ноль и отрицательные — отказ. Группы нет — `GROUP_GONE`.
+pub async fn set_group_lesson_minutes(
+    db: &Db,
+    group_id: i64,
+    minutes: Option<i64>,
+) -> Result<Result<Option<i64>, Refusal>> {
+    if minutes.is_some_and(|v| v <= 0) {
+        return Ok(Err(Refusal::Invalid(BAD_MINUTES.to_string())));
+    }
+    if !db.set_group_lesson_minutes(group_id, minutes).await? {
+        return Ok(Err(Refusal::NotFound(GROUP_GONE)));
+    }
+    Ok(Ok(minutes))
+}
+
 /// Ближайшие занятия группы: «lessons_summary» на каждую серию и на каждое разовое, через «; ».
 /// У группы может быть несколько серий, а lessons_summary описывает одну.
 fn upcoming_summary(lessons: &[(Option<i64>, NaiveDateTime)]) -> String {
@@ -806,6 +839,109 @@ mod tests {
                 .unwrap(),
             Err(Refusal::NotFound("Ученик или группа не найдены"))
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn student_lesson_minutes_set_and_validated() {
+        let (db, path) = open("student-minutes").await;
+        user(&db, 1, None, "Иван").await;
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+
+        // Ноль и отрицательная длительность — отказ, в базе ничего не меняется.
+        for minutes in [0, -5] {
+            assert_eq!(
+                set_student_lesson_minutes(&db, ivan.id, Some(minutes))
+                    .await
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::Invalid(BAD_MINUTES.to_string())
+            );
+        }
+        assert_eq!(
+            db.student_by_id(ivan.id).await.unwrap().unwrap().lesson_minutes,
+            None
+        );
+        // Несуществующий ученик.
+        assert_eq!(
+            set_student_lesson_minutes(&db, 999, Some(90))
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+        // Установка и очистка.
+        assert_eq!(
+            set_student_lesson_minutes(&db, ivan.id, Some(90)).await.unwrap().unwrap(),
+            Some(90)
+        );
+        assert_eq!(
+            db.student_by_id(ivan.id).await.unwrap().unwrap().lesson_minutes,
+            Some(90)
+        );
+        assert_eq!(
+            set_student_lesson_minutes(&db, ivan.id, None).await.unwrap().unwrap(),
+            None
+        );
+        assert_eq!(
+            db.student_by_id(ivan.id).await.unwrap().unwrap().lesson_minutes,
+            None
+        );
+        // Неактивного ученика длительность тоже касается: видимость решает список.
+        db.deactivate_student(ivan.user_id).await.unwrap();
+        assert_eq!(
+            set_student_lesson_minutes(&db, ivan.id, Some(45)).await.unwrap().unwrap(),
+            Some(45)
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_lesson_minutes_set_and_validated() {
+        let (db, path) = open("group-minutes").await;
+        let python = db.upsert_group("Python").await.unwrap();
+
+        // Ноль и отрицательная длительность — отказ, в базе ничего не меняется.
+        for minutes in [0, -10] {
+            assert_eq!(
+                set_group_lesson_minutes(&db, python.id, Some(minutes))
+                    .await
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::Invalid(BAD_MINUTES.to_string())
+            );
+        }
+        assert_eq!(
+            db.group_by_id(python.id).await.unwrap().unwrap().lesson_minutes,
+            None
+        );
+        // Несуществующая группа.
+        assert_eq!(
+            set_group_lesson_minutes(&db, 999, Some(45))
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(GROUP_GONE)
+        );
+        // Установка и очистка.
+        assert_eq!(
+            set_group_lesson_minutes(&db, python.id, Some(45)).await.unwrap().unwrap(),
+            Some(45)
+        );
+        assert_eq!(
+            db.group_by_id(python.id).await.unwrap().unwrap().lesson_minutes,
+            Some(45)
+        );
+        assert_eq!(
+            set_group_lesson_minutes(&db, python.id, None).await.unwrap().unwrap(),
+            None
+        );
+        assert_eq!(
+            db.group_by_id(python.id).await.unwrap().unwrap().lesson_minutes,
+            None
+        );
+
         let _ = std::fs::remove_file(&path);
     }
 

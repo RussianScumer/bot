@@ -18,6 +18,9 @@ use crate::storage;
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
 
+/// Длительность должна быть целым числом минут больше нуля. HTTP 422.
+pub const BAD_MINUTES: &str = "Длительность — целое число минут больше нуля";
+
 /// Почему действие не выполнено. Это не сбой, а ответ пользователю.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {

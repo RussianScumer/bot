@@ -9,7 +9,7 @@ use crate::{
         auth::Tutor,
         dto::{GroupDto, StudentDto, WhoDto},
         error::ApiError,
-        extract::{ApiJson, ApiPath},
+        extract::{ApiJson, ApiPath, BAD_REQUEST, double_option},
     },
 };
 use axum::{Json, extract::State, http::StatusCode};
@@ -95,6 +95,20 @@ pub struct StreamBody {
 #[derive(Serialize)]
 pub struct StreamDto {
     url: Option<String>,
+}
+
+/// Тело `PUT /api/students/{id}/lesson-minutes` и `PUT /api/groups/{id}/lesson-minutes`;
+/// `null` возвращает глобальную длительность. Поле обязательно: внешний `Option`
+/// отличает «поля нет» (400) от `null`.
+#[derive(Deserialize)]
+pub struct LessonMinutesBody {
+    #[serde(default, deserialize_with = "double_option")]
+    lesson_minutes: Option<Option<i64>>,
+}
+
+#[derive(Serialize)]
+pub struct LessonMinutesDto {
+    lesson_minutes: Option<i64>,
 }
 
 /// Ребёнок родителя в списках: только id и имя.
@@ -417,14 +431,42 @@ pub async fn set_stream_url(
     Ok(Json(StreamDto { url }))
 }
 
+pub async fn set_student_lesson_minutes(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<LessonMinutesBody>,
+) -> Result<Json<LessonMinutesDto>, ApiError> {
+    let minutes = body
+        .lesson_minutes
+        .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
+    let minutes = people::set_student_lesson_minutes(&state.db, id, minutes).await??;
+    Ok(Json(LessonMinutesDto { lesson_minutes: minutes }))
+}
+
+pub async fn set_group_lesson_minutes(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<LessonMinutesBody>,
+) -> Result<Json<LessonMinutesDto>, ApiError> {
+    let minutes = body
+        .lesson_minutes
+        .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
+    let minutes = people::set_group_lesson_minutes(&state.db, id, minutes).await??;
+    Ok(Json(LessonMinutesDto { lesson_minutes: minutes }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::NO_GROUP_NAME;
     use crate::service::people::{
-        BAD_PHONE, NO_PARENT_WEB_ACCOUNT, NO_WEB_ACCOUNT, PARENT_GONE, PHONE_TAKEN, STUDENT_GONE,
+        BAD_PHONE, GROUP_GONE, NO_PARENT_WEB_ACCOUNT, NO_WEB_ACCOUNT, PARENT_GONE, PHONE_TAKEN,
+        STUDENT_GONE,
     };
     use crate::{
         models::User,
+        service::BAD_MINUTES,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
             testing::{self, BOT_USERNAME, TUTOR_ID, parent, student},
@@ -506,8 +548,8 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": id, "user_id": 77, "name": "Маша", "note": null,
-                "stream_url": null, "login": null, "price": null, "payment": null,
-                "delivered": false})
+                "stream_url": null, "login": null, "price": null, "lesson_minutes": null,
+                "payment": null, "delivered": false})
         );
         let (status, again) = send(
             &app,
@@ -523,7 +565,8 @@ mod tests {
         assert_eq!(
             list,
             json!([{"id": id, "user_id": 77, "name": "Мария", "note": null,
-                "stream_url": null, "login": null, "price": null, "payment": null}])
+                "stream_url": null, "login": null, "price": null, "lesson_minutes": null,
+                "payment": null}])
         );
 
         assert_eq!(
@@ -632,7 +675,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let g = body["id"].as_i64().unwrap();
-        let empty = json!({"id": g, "name": "Python", "stream_url": null, "member_ids": []});
+        let empty = json!({"id": g, "name": "Python", "lesson_minutes": null,
+            "stream_url": null, "member_ids": []});
         assert_eq!(body, empty);
         assert_eq!(
             send(
@@ -680,7 +724,8 @@ mod tests {
             send(&app, Method::GET, "/api/groups", None).await,
             (
                 StatusCode::OK,
-                json!([{"id": g, "name": "Python", "stream_url": null, "member_ids": [s]}])
+                json!([{"id": g, "name": "Python", "lesson_minutes": null,
+                    "stream_url": null, "member_ids": [s]}])
             )
         );
         assert_eq!(
@@ -776,10 +821,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lesson_minutes_set_and_clear() {
+        let app = testing::app("people-minutes").await;
+        let ivan = student(&app.state.db, 42, "Иван").await;
+        let group = app.state.db.upsert_group("Python").await.unwrap();
+        let student_uri = format!("/api/students/{}/lesson-minutes", ivan.id);
+        let group_uri = format!("/api/groups/{}/lesson-minutes", group.id);
+
+        assert_eq!(
+            send(&app, Method::PUT, &student_uri, Some(json!({"lesson_minutes": 90}))).await,
+            (StatusCode::OK, json!({"lesson_minutes": 90}))
+        );
+        // Длительность видна в списке учеников.
+        let (_, list) = send(&app, Method::GET, "/api/students", None).await;
+        assert_eq!(list[0]["lesson_minutes"], 90);
+        assert_eq!(
+            send(&app, Method::PUT, &student_uri, Some(json!({"lesson_minutes": null}))).await,
+            (StatusCode::OK, json!({"lesson_minutes": null}))
+        );
+        // Группа: установка, видимость в списке, очистка.
+        assert_eq!(
+            send(&app, Method::PUT, &group_uri, Some(json!({"lesson_minutes": 45}))).await,
+            (StatusCode::OK, json!({"lesson_minutes": 45}))
+        );
+        let (_, list) = send(&app, Method::GET, "/api/groups", None).await;
+        assert_eq!(list[0]["lesson_minutes"], 45);
+        assert_eq!(
+            send(&app, Method::PUT, &group_uri, Some(json!({"lesson_minutes": null}))).await,
+            (StatusCode::OK, json!({"lesson_minutes": null}))
+        );
+        // Ноль и отрицательные — 422 с текстом BAD_MINUTES, у обоих маршрутов.
+        for minutes in [0, -5] {
+            assert_eq!(
+                send(&app, Method::PUT, &student_uri,
+                    Some(json!({"lesson_minutes": minutes}))).await,
+                (StatusCode::UNPROCESSABLE_ENTITY, err(BAD_MINUTES))
+            );
+            assert_eq!(
+                send(&app, Method::PUT, &group_uri,
+                    Some(json!({"lesson_minutes": minutes}))).await,
+                (StatusCode::UNPROCESSABLE_ENTITY, err(BAD_MINUTES))
+            );
+        }
+        // Несуществующие ученик и группа — 404 со своими текстами.
+        assert_eq!(
+            send(&app, Method::PUT, "/api/students/999/lesson-minutes",
+                Some(json!({"lesson_minutes": 90}))).await,
+            (StatusCode::NOT_FOUND, err(STUDENT_GONE))
+        );
+        assert_eq!(
+            send(&app, Method::PUT, "/api/groups/999/lesson-minutes",
+                Some(json!({"lesson_minutes": 45}))).await,
+            (StatusCode::NOT_FOUND, err(GROUP_GONE))
+        );
+        // Битое тело: нет поля, строка, дробное — 400 у обоих маршрутов.
+        for body in [json!({}), json!({"lesson_minutes": "x"}), json!({"lesson_minutes": 1.5})] {
+            assert_eq!(
+                send(&app, Method::PUT, &student_uri, Some(body.clone())).await,
+                (StatusCode::BAD_REQUEST, err(BAD))
+            );
+            assert_eq!(
+                send(&app, Method::PUT, &group_uri, Some(body)).await,
+                (StatusCode::BAD_REQUEST, err(BAD))
+            );
+        }
+        // Битый id в пути.
+        assert_eq!(
+            send(&app, Method::PUT, "/api/students/abc/lesson-minutes",
+                Some(json!({"lesson_minutes": 90}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            send(&app, Method::PUT, "/api/groups/abc/lesson-minutes",
+                Some(json!({"lesson_minutes": 45}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+    }
+
+    #[tokio::test]
     async fn people_auth_and_bad_body() {
         let app = testing::app("people-auth").await;
         testing::student(&app.state.db, 42, "Иван").await;
-        let routes: [(Method, &str, Option<Value>); 10] = [
+        let routes: [(Method, &str, Option<Value>); 12] = [
             (Method::GET, "/api/students", None),
             (
                 Method::POST,
@@ -788,6 +911,11 @@ mod tests {
             ),
             (Method::DELETE, "/api/students/1", None),
             (Method::POST, "/api/students/1/password", None),
+            (
+                Method::PUT,
+                "/api/students/1/lesson-minutes",
+                Some(json!({"lesson_minutes": 90})),
+            ),
             (
                 Method::POST,
                 "/api/web-students",
@@ -800,6 +928,11 @@ mod tests {
                 Method::PUT,
                 "/api/groups/1/members/1",
                 Some(json!({"member": true})),
+            ),
+            (
+                Method::PUT,
+                "/api/groups/1/lesson-minutes",
+                Some(json!({"lesson_minutes": 45})),
             ),
             (
                 Method::PUT,
@@ -853,8 +986,8 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
-                "stream_url": null, "login": "79991234567", "price": null, "payment": null,
-                "password": password})
+                "stream_url": null, "login": "79991234567", "price": null,
+                "lesson_minutes": null, "payment": null, "password": password})
         );
         assert_eq!(
             send(&app, Method::GET, "/api/students", None).await,
@@ -862,7 +995,7 @@ mod tests {
                 StatusCode::OK,
                 json!([{"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
                     "stream_url": null, "login": "79991234567",
-                    "price": null, "payment": null}])
+                    "price": null, "lesson_minutes": null, "payment": null}])
             )
         );
         // Тот же телефон в форме «8» нормализуется в тот же логин.

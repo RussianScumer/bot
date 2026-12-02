@@ -65,6 +65,16 @@ where
     }
 }
 
+/// Присутствующий `null` — это `Some(None)`, а не `None`: иначе serde
+/// не отличает «поля нет» от `null` (см. `PriceBody`, `LessonMinutesBody`).
+pub(crate) fn double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(de).map(Some)
+}
+
 /// Насколько далеко от сегодняшнего дня можно спрашивать: дальше — 400, а не паника в арифметике дат.
 pub const MAX_DATE_DISTANCE_DAYS: i64 = 3660;
 

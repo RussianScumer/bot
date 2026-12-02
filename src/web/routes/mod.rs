@@ -96,6 +96,7 @@ pub fn api() -> Router<AppState> {
             get(people::student_comments).post(people::add_comment),
         )
         .route("/students/{id}/price", put(payments::set_price))
+        .route("/students/{id}/lesson-minutes", put(people::set_student_lesson_minutes))
         .route(
             "/students/{id}/payments",
             get(payments::list).post(payments::create),
@@ -117,6 +118,7 @@ pub fn api() -> Router<AppState> {
         .route("/invites", post(people::create_invite))
         .route("/groups", get(people::groups).post(people::add_group))
         .route("/groups/{id}/members/{student}", put(people::set_member))
+        .route("/groups/{id}/lesson-minutes", put(people::set_group_lesson_minutes))
         .route("/stream-url", put(people::set_stream_url))
         .route("/tests", get(tests::list).post(tests::create))
         .route(

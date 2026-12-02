@@ -7,7 +7,7 @@ use crate::{
         auth::Tutor,
         dto::{PaymentDto, SeriesDto},
         error::ApiError,
-        extract::{ApiJson, ApiPath, ApiQuery, BAD_REQUEST, near_date},
+        extract::{ApiJson, ApiPath, ApiQuery, BAD_REQUEST, double_option, near_date},
     },
 };
 use axum::{Json, extract::State, http::StatusCode};
@@ -20,16 +20,6 @@ use serde::{Deserialize, Serialize};
 pub struct PriceBody {
     #[serde(default, deserialize_with = "double_option")]
     price: Option<Option<i64>>,
-}
-
-/// Присутствующий `null` — это `Some(None)`, а не `None`: иначе serde
-/// не отличает «поля нет» от `null` (см. `PriceBody`).
-fn double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
 }
 
 #[derive(Serialize)]
