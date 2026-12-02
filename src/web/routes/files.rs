@@ -102,7 +102,7 @@ pub struct TextBody {
 
 /// Разбирает multipart загрузки: поле `file` обязательно, `text` — необязательная
 /// подпись. Пустая после обрезки подпись не сохраняется.
-async fn parse_upload(
+pub(super) async fn parse_upload(
     mut multipart: Multipart,
 ) -> Result<(String, String, axum::body::Bytes, Option<String>), ApiError> {
     let bad = || ApiError::BadRequest("Неверный запрос".into());

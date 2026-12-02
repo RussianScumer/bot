@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     db::Db,
     models::{Attendance, Group, LessonDetails, LessonStatus, Payment, Student, Who},
-    service::{locked, payments::LessonPaid},
+    service::{locked, payments::{LessonPaid, PaymentDetails}},
 };
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -171,6 +171,22 @@ impl From<&Payment> for PaymentSummary {
             amount: payment.amount,
             due: payment.due,
             paid: payment.paid,
+        }
+    }
+}
+
+/// Реквизиты оплаты репетитора: телефон и адрес QR-файла (null, когда не сохранён).
+#[derive(Debug, Clone, Serialize)]
+pub struct PaymentDetailsDto {
+    pub phone: Option<String>,
+    pub qr_url: Option<String>,
+}
+
+impl From<PaymentDetails> for PaymentDetailsDto {
+    fn from(details: PaymentDetails) -> Self {
+        PaymentDetailsDto {
+            phone: details.phone,
+            qr_url: details.qr_url.map(str::to_string),
         }
     }
 }
