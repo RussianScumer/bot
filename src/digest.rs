@@ -1,6 +1,10 @@
 //! Ежедневная сводка репетитору в `DIGEST_TIME`: уроки дня и сколько к каждому
 //! прикреплено материалов, чтобы заранее видеть, к чему ещё не готов.
 //!
+//! В сводку также входит блок ДЗ: уроки со сроком в этот день или уже
+//! просроченным и не сдавшими учениками; если уроков нет, но есть ДЗ, сводка
+//! всё равно отправляется.
+//!
 //! Если сводка приходит до конца рабочего дня (`WORK_END`), она про сегодня,
 //! иначе — про завтра: вечерняя сводка нужна, чтобы подготовиться к следующему дню.
 
@@ -8,9 +12,10 @@ use crate::bot::keyboards::button;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
+use crate::service::homework;
 use crate::{notify, text};
 use anyhow::Result;
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
 use std::{sync::Arc, time::Duration};
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 use tokio::time::MissedTickBehavior;
@@ -33,7 +38,8 @@ pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<()> {
-    let now = config.now().naive_local();
+    let now_utc = config.now().with_timezone(&Utc);
+    let now = now_utc.with_timezone(&config.timezone).naive_local();
     if now.time() < at {
         return Ok(());
     }
@@ -60,10 +66,6 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<
         .into_iter()
         .filter(|l| config.local(l.starts_at).date() == day)
         .collect();
-    // В день без уроков сводка была бы лишним сообщением.
-    if lessons.is_empty() {
-        return Ok(());
-    }
 
     let mut items = Vec::new();
     let mut rows = Vec::new();
@@ -82,7 +84,45 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<
             },
         )]);
     }
-    let digest = digest_text(day, day == now.date(), &items);
+    // Блок ДЗ: срок в этот день или уже просрочен. Просроченные, где сдали все,
+    // не показываем; сегодняшний срок со всеми сдачами — «сдали все».
+    let mut homework_items = Vec::new();
+    for hw in db
+        .homework_due_between(
+            from.and_utc() - TimeDelta::days(1),
+            to.and_utc() + TimeDelta::days(1),
+            now_utc,
+        )
+        .await?
+    {
+        let Some(due) = hw.due else { continue };
+        let overdue = due < now_utc;
+        // Запас в день мог захватить соседние даты: оставляем только срок дня или просрочку.
+        if !overdue && config.local(due).date() != day {
+            continue;
+        }
+        let Some(status) = homework::status(config, db, hw.lesson_id).await? else {
+            continue;
+        };
+        if overdue && status.submitted == status.total {
+            continue;
+        }
+        homework_items.push(DigestHomework {
+            title: hw.title,
+            due: config.local(due),
+            names: status
+                .students
+                .iter()
+                .filter(|s| s.submitted_at.is_none())
+                .map(|s| s.name.clone())
+                .collect(),
+        });
+    }
+    // В день без уроков и без ДЗ сводка была бы лишним сообщением.
+    if items.is_empty() && homework_items.is_empty() {
+        return Ok(());
+    }
+    let digest = digest_text(day, day == now.date(), &items, &homework_items);
     notify::send_with(bot, config.id, digest, InlineKeyboardMarkup::new(rows)).await;
     Ok(())
 }
@@ -103,18 +143,36 @@ struct DigestItem<'a> {
     materials: i64,
 }
 
-/// «Сводка на сегодня, вторник, 3.11: 2 урока», затем строка на урок.
-fn digest_text(day: NaiveDate, today: bool, items: &[DigestItem]) -> String {
+/// Строка блока ДЗ сводки: `names` пуст — сдали все (так показываем только срок
+/// сегодня; просроченные, где сдали все, в блок не попадают).
+struct DigestHomework {
+    title: String,
+    due: NaiveDateTime,
+    names: Vec<String>,
+}
+
+/// «Сводка на сегодня, вторник, 3.11: 2 урока», затем строка на урок, затем блок ДЗ:
+/// строка на урок со сроком в этот день или просроченным.
+fn digest_text(
+    day: NaiveDate,
+    today: bool,
+    items: &[DigestItem],
+    homework: &[DigestHomework],
+) -> String {
     let when = if today {
         "сегодня"
     } else {
         "завтра"
     };
+    let lessons_part = if items.is_empty() {
+        "уроков нет".to_string()
+    } else {
+        text::count(items.len(), ["урок", "урока", "уроков"])
+    };
     let mut lines = vec![format!(
-        "Сводка на {when}, {}, {}: {}",
+        "Сводка на {when}, {}, {}: {lessons_part}",
         text::weekday_name(day.weekday()),
         text::date(day),
-        text::count(items.len(), ["урок", "урока", "уроков"])
     )];
     for item in items {
         let materials = match item.materials {
@@ -131,12 +189,29 @@ fn digest_text(day: NaiveDate, today: bool, items: &[DigestItem]) -> String {
     if unprepared > 0 && unprepared < items.len() {
         lines.push(format!("Без материалов: {unprepared} из {}", items.len()));
     }
+    if !homework.is_empty() {
+        lines.push("📝 ДЗ:".to_string());
+        for hw in homework {
+            let tail = if hw.names.is_empty() {
+                "сдали все".to_string()
+            } else {
+                format!("не сдали: {}", hw.names.join(", "))
+            };
+            lines.push(format!("{} — ⏰ {} — {tail}", hw.title, text::moment(hw.due)));
+        }
+    }
     lines.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{Booking, UtcInterval};
+    use crate::models::{MaterialKind, Student, User, Who};
+    use crate::schedule::Interval;
+    use crate::web::testing;
+    use chrono::SubsecRound;
+    use std::sync::Mutex;
 
     fn t(s: &str) -> NaiveTime {
         NaiveTime::parse_from_str(s, "%H:%M").unwrap()
@@ -144,6 +219,37 @@ mod tests {
 
     fn date(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir()
+            .join(format!("bot-test-digest-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    async fn pupil(db: &Db, user_id: i64, name: &str) -> Student {
+        db.upsert_user(&User {
+            id: user_id,
+            username: None,
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(user_id, name, None).await.unwrap()
+    }
+
+    /// Урок на час от `start` (пояс тестов UTC, поэтому and_utc корректен).
+    async fn lesson(db: &Db, who: Who, start: NaiveDateTime) -> i64 {
+        let slot: UtcInterval =
+            Interval::new(start.and_utc(), start.and_utc() + TimeDelta::hours(1));
+        let Booking::Added(lessons) = db.add_lessons(who, &[slot]).await.unwrap() else {
+            panic!("свободное время должно записаться");
+        };
+        lessons[0].id
     }
 
     #[test]
@@ -172,15 +278,325 @@ mod tests {
             },
         ];
         assert_eq!(
-            digest_text(day, true, &items),
+            digest_text(day, true, &items, &[]),
             "Сводка на сегодня, вторник, 3.11: 2 урока\n\
              10:00 Иван — 📎 2\n\
              14:00 Маша — без материалов\n\
              Без материалов: 1 из 2"
         );
         assert_eq!(
-            digest_text(day, false, &items[..1]),
+            digest_text(day, false, &items[..1], &[]),
             "Сводка на завтра, вторник, 3.11: 1 урок\n10:00 Иван — 📎 2"
         );
+    }
+
+    #[test]
+    fn text_homework_block_after_lessons_and_footer() {
+        let day = date("2026-11-03");
+        let items = [
+            DigestItem {
+                start: day.and_time(t("10:00")),
+                student: "Иван",
+                materials: 2,
+            },
+            DigestItem {
+                start: day.and_time(t("14:00")),
+                student: "Маша",
+                materials: 0,
+            },
+        ];
+        let homework = [
+            DigestHomework {
+                title: "Иван".into(),
+                due: day.and_time(t("18:00")),
+                names: vec!["Иван".into()],
+            },
+            DigestHomework {
+                title: "Маша".into(),
+                due: day.and_time(t("20:00")),
+                names: vec![],
+            },
+            DigestHomework {
+                title: "Пётр".into(),
+                due: date("2026-11-02").and_time(t("18:00")),
+                names: vec!["Пётр".into(), "Сидор".into()],
+            },
+        ];
+        assert_eq!(
+            digest_text(day, true, &items, &homework),
+            "Сводка на сегодня, вторник, 3.11: 2 урока\n\
+             10:00 Иван — 📎 2\n\
+             14:00 Маша — без материалов\n\
+             Без материалов: 1 из 2\n\
+             📝 ДЗ:\n\
+             Иван — ⏰ вторник, 3.11 в 18:00 — не сдали: Иван\n\
+             Маша — ⏰ вторник, 3.11 в 20:00 — сдали все\n\
+             Пётр — ⏰ понедельник, 2.11 в 18:00 — не сдали: Пётр, Сидор"
+        );
+    }
+
+    #[test]
+    fn text_homework_only_without_lessons() {
+        let day = date("2026-11-03");
+        let homework = [DigestHomework {
+            title: "Иван".into(),
+            due: day.and_time(t("18:00")),
+            names: vec!["Иван".into()],
+        }];
+        assert_eq!(
+            digest_text(day, true, &[], &homework),
+            "Сводка на сегодня, вторник, 3.11: уроков нет\n\
+             📝 ДЗ:\n\
+             Иван — ⏰ вторник, 3.11 в 18:00 — не сдали: Иван"
+        );
+        // Оба списка пусты: только заголовок (send_due в таком случае ничего не шлёт).
+        assert_eq!(
+            digest_text(day, true, &[], &[]),
+            "Сводка на сегодня, вторник, 3.11: уроков нет"
+        );
+    }
+
+    #[tokio::test]
+    async fn homework_only_day_sends_digest() {
+        let (db, path) = open("homework-only").await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = Utc::now().trunc_subsecs(0);
+        // day_end == at == 00:00: сводка всегда «про завтра» при любом часе запуска.
+        let config = Config { day_end: t("00:00"), ..testing::config() };
+        let at = t("00:00");
+        let day = now.date_naive() + TimeDelta::days(1);
+
+        let ivan = pupil(&db, 10, "Иван").await;
+        // Урок в прошлом, срок ДЗ — завтра: уроков в сводке нет, блок ДЗ есть.
+        let past = lesson(
+            &db,
+            Who::Student(ivan.id),
+            (now - TimeDelta::days(1)).date_naive().and_time(t("10:00")),
+        )
+        .await;
+        db.add_homework(past, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(past, Some(day.and_time(t("18:00")).and_utc()))
+            .await
+            .unwrap();
+
+        send_due(&bot, &config, &db, at).await.unwrap();
+        let expected = format!(
+            "Сводка на завтра, {}, {}: уроков нет\n📝 ДЗ:\nИван — ⏰ {} — не сдали: Иван",
+            text::weekday_name(day.weekday()),
+            text::date(day),
+            text::moment(day.and_time(t("18:00"))),
+        );
+        assert_eq!(testing::sent(&log), vec![(1, expected.clone())]);
+        assert!(log.lock().unwrap()[0]["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        // Отметка потреблена до отправки: повторный проход ничего не шлёт.
+        send_due(&bot, &config, &db, at).await.unwrap();
+        assert_eq!(testing::sent(&log), vec![(1, expected)]);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn empty_day_sends_nothing() {
+        let (db, path) = open("empty-day").await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = Utc::now().trunc_subsecs(0);
+        let config = Config { day_end: t("00:00"), ..testing::config() };
+        let at = t("00:00");
+        let day = now.date_naive() + TimeDelta::days(1);
+
+        let ivan = pupil(&db, 10, "Иван").await;
+        // ДЗ без срока в выборку не попадает.
+        let no_due = lesson(
+            &db,
+            Who::Student(ivan.id),
+            (now - TimeDelta::days(1)).date_naive().and_time(t("10:00")),
+        )
+        .await;
+        db.add_homework(no_due, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        // Срок послезавтра: внутри расширенного окна, но не срок дня и не просрочка —
+        // его должен отсечь фильтр по местной дате.
+        let far = lesson(
+            &db,
+            Who::Student(ivan.id),
+            (now - TimeDelta::days(2)).date_naive().and_time(t("10:00")),
+        )
+        .await;
+        db.add_homework(far, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(
+            far,
+            Some((day + TimeDelta::days(1)).and_time(t("12:00")).and_utc()),
+        )
+        .await
+        .unwrap();
+
+        send_due(&bot, &config, &db, at).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+        // Пустой день всё равно потребляет отметку.
+        assert!(!db.mark_digest(now.date_naive()).await.unwrap());
+        send_due(&bot, &config, &db, at).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn homework_block_filters_and_names() {
+        let (db, path) = open("filters-names").await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = Utc::now().trunc_subsecs(0);
+        let config = Config { day_end: t("00:00"), ..testing::config() };
+        let at = t("00:00");
+        let day = now.date_naive() + TimeDelta::days(1);
+
+        let ivan = pupil(&db, 10, "Иван").await;
+        let petr = pupil(&db, 11, "Пётр").await;
+        let g = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        db.toggle_member(g.id, petr.id).await.unwrap();
+
+        // Восемь уроков завтра с шагом в час, без пересечений.
+        let start = day.and_time(t("10:00"));
+        let group_partial = lesson(&db, Who::Group(g.id), start).await;
+        let solo_all = lesson(&db, Who::Student(ivan.id), start + TimeDelta::hours(1)).await;
+        let overdue_partial = lesson(&db, Who::Student(petr.id), start + TimeDelta::hours(2)).await;
+        let overdue_all = lesson(&db, Who::Student(ivan.id), start + TimeDelta::hours(3)).await;
+        let future = lesson(&db, Who::Student(petr.id), start + TimeDelta::hours(4)).await;
+        let no_due = lesson(&db, Who::Student(ivan.id), start + TimeDelta::hours(5)).await;
+        let cancelled = lesson(&db, Who::Student(petr.id), start + TimeDelta::hours(6)).await;
+        let no_hw = lesson(&db, Who::Student(ivan.id), start + TimeDelta::hours(7)).await;
+
+        // Групповой урок: сдал только Иван, материал есть.
+        db.add_homework(group_partial, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(group_partial, Some(day.and_time(t("18:00")).and_utc()))
+            .await
+            .unwrap();
+        db.mark_submitted(group_partial, ivan.id, now).await.unwrap();
+        db.add_material(group_partial, MaterialKind::Text, None, Some("Материал"), now)
+            .await
+            .unwrap();
+        // Одиночный урок: сдал единственный ученик — «сдали все».
+        db.add_homework(solo_all, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(solo_all, Some(day.and_time(t("19:00")).and_utc()))
+            .await
+            .unwrap();
+        db.mark_submitted(solo_all, ivan.id, now).await.unwrap();
+        // Просрочен без сдач — показываем.
+        db.add_homework(overdue_partial, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(overdue_partial, Some(now - TimeDelta::hours(2)))
+            .await
+            .unwrap();
+        // Просрочен, но сдали все — в блок не попадает.
+        db.add_homework(overdue_all, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(overdue_all, Some(now - TimeDelta::hours(3)))
+            .await
+            .unwrap();
+        db.mark_submitted(overdue_all, ivan.id, now).await.unwrap();
+        // Срок послезавтра — за окном дня.
+        db.add_homework(future, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(
+            future,
+            Some((day + TimeDelta::days(1)).and_time(t("12:00")).and_utc()),
+        )
+        .await
+        .unwrap();
+        // ДЗ без срока.
+        db.add_homework(no_due, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        // Отменённый урок: нет ни в списке уроков, ни в блоке ДЗ.
+        db.add_homework(cancelled, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.set_homework_due(cancelled, Some(day.and_time(t("18:00")).and_utc()))
+            .await
+            .unwrap();
+        db.cancel_lesson(cancelled).await.unwrap();
+        // Срок есть, задания нет: урок в списке, но не в блоке ДЗ.
+        db.set_homework_due(no_hw, Some(day.and_time(t("18:00")).and_utc()))
+            .await
+            .unwrap();
+
+        send_due(&bot, &config, &db, at).await.unwrap();
+        let expected = format!(
+            "Сводка на завтра, {}, {}: 7 уроков\n\
+             10:00 👥 Python — 📎 1\n\
+             11:00 Иван — без материалов\n\
+             12:00 Пётр — без материалов\n\
+             13:00 Иван — без материалов\n\
+             14:00 Пётр — без материалов\n\
+             15:00 Иван — без материалов\n\
+             17:00 Иван — без материалов\n\
+             Без материалов: 6 из 7\n\
+             📝 ДЗ:\n\
+             Пётр — ⏰ {} — не сдали: Пётр\n\
+             👥 Python — ⏰ {} — не сдали: Пётр\n\
+             Иван — ⏰ {} — сдали все",
+            text::weekday_name(day.weekday()),
+            text::date(day),
+            text::moment((now - TimeDelta::hours(2)).naive_utc()),
+            text::moment(day.and_time(t("18:00"))),
+            text::moment(day.and_time(t("19:00"))),
+        );
+        assert_eq!(testing::sent(&log), vec![(1, expected.clone())]);
+        // Кнопки только у уроков дня, по времени начала; отменённого нет.
+        {
+            let sent = log.lock().unwrap();
+            let rows = sent[0]["reply_markup"]["inline_keyboard"].as_array().unwrap();
+            let ids = [
+                group_partial,
+                solo_all,
+                overdue_partial,
+                overdue_all,
+                future,
+                no_due,
+                no_hw,
+            ];
+            let labels = [
+                "10:00 👥 Python",
+                "11:00 Иван",
+                "12:00 Пётр",
+                "13:00 Иван",
+                "14:00 Пётр",
+                "15:00 Иван",
+                "17:00 Иван",
+            ];
+            assert_eq!(rows.len(), ids.len());
+            for ((row, id), label) in rows.iter().zip(ids).zip(labels) {
+                assert_eq!(row[0]["callback_data"].as_str().unwrap(), format!("ls:{id}"));
+                assert_eq!(row[0]["text"].as_str().unwrap(), label);
+            }
+        }
+
+        // Повторный проход: отметка уже потреблена.
+        send_due(&bot, &config, &db, at).await.unwrap();
+        assert_eq!(testing::sent(&log), vec![(1, expected)]);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }
