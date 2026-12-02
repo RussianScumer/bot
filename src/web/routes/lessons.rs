@@ -119,7 +119,16 @@ pub async fn lesson(
                 works += state.db.student_work_count(id, child.id).await?;
                 tests += state.db.student_lesson_test_count(id, child.id).await?;
             }
-            LessonDto::new(&state.config, &lesson, materials, homework, works, tests)
+            let payment_status = service::payments::lesson_status(&state.db, &lesson).await?;
+            LessonDto::new(
+                &state.config,
+                &lesson,
+                materials,
+                homework,
+                works,
+                tests,
+                payment_status,
+            )
         }
         Role::Student(_) => unreachable!("отказ ученику выше"),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
@@ -369,7 +378,7 @@ pub async fn set_attendance(
 #[cfg(test)]
 mod tests {
     use crate::{
-        db::{Booking, UtcInterval},
+        db::{Booking, PaymentPatch, UtcInterval},
         models::{Attendance, DraftKind, MaterialKind, Who},
         schedule::week_start,
         service::now_utc,
@@ -441,6 +450,7 @@ mod tests {
                 "homework": 0,
                 "works": 0,
                 "tests": 0,
+                "payment_status": "no_invoices",
                 "locked": null,
             })
         );
@@ -538,6 +548,7 @@ mod tests {
                 "homework": 0,
                 "works": 0,
                 "tests": 0,
+                "payment_status": "no_invoices",
                 "locked": null,
             })
         );
@@ -593,6 +604,26 @@ mod tests {
         let c = book(state, Who::Student(ivan.id), tomorrow(config, 16)).await;
         state.db.cancel_lesson(c).await.unwrap();
 
+        // Оплаченный счёт Ивана: родитель видит статус оплаты в карточках.
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let inv = state
+            .db
+            .add_payment(ivan.id, None, 4, 6000, due, now)
+            .await
+            .unwrap();
+        state
+            .db
+            .update_payment(
+                inv.id,
+                &PaymentPatch {
+                    paid: Some(true),
+                    ..Default::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+
         // Работы в групповом уроке: одна Ивана, две Петра.
         state
             .db
@@ -637,6 +668,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["lesson"]["attendance"], "absent");
         assert_eq!(body["lesson"]["locked"], "Урок уже прошёл");
+        assert_eq!(body["lesson"]["payment_status"], "paid");
         assert_eq!(body["members"], json!([]));
 
         // Счётчики работ и тестов — сумма по детям-получателям, не по всему уроку.
@@ -644,6 +676,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["lesson"]["works"], 1);
         assert_eq!(body["lesson"]["tests"], 1);
+        // Группа смешанная: Иван оплатил, у Петра счёта нет.
+        assert_eq!(body["lesson"]["payment_status"], "unpaid");
         assert_eq!(body["members"], json!(["Иван", "Пётр"]));
         let (_, body) = get(format!("/api/lessons/{g}"), Some(TUTOR_ID)).await;
         assert_eq!(body["lesson"]["works"], 3);
@@ -669,6 +703,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["lesson"]["status"], "cancelled");
         assert_eq!(body["lesson"]["locked"], "Урок отменён");
+        assert_eq!(body["lesson"]["payment_status"], "paid");
 
         // Роли: ученику по-прежнему отказ до поиска урока.
         assert_eq!(
@@ -1459,5 +1494,236 @@ mod tests {
             post(&app, "/api/lessons/abc/attendance", valid).await,
             (StatusCode::BAD_REQUEST, err(BAD))
         );
+    }
+
+    #[tokio::test]
+    async fn week_payment_status() {
+        let app = testing::app("lessons-week-paid").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let maria = student(&state.db, 43, "Мария").await;
+        let petr = student(&state.db, 44, "Пётр").await;
+        // Счета: у Ивана неоплаченный, у Марии оплаченный, у Петра нет.
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let inv_ivan = state
+            .db
+            .add_payment(ivan.id, None, 4, 6000, due, now_utc(config))
+            .await
+            .unwrap();
+        let inv_maria = state
+            .db
+            .add_payment(maria.id, None, 4, 6000, due, now_utc(config))
+            .await
+            .unwrap();
+        state
+            .db
+            .update_payment(
+                inv_maria.id,
+                &PaymentPatch {
+                    paid: Some(true),
+                    ..Default::default()
+                },
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let python = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(python.id, ivan.id).await.unwrap();
+        state.db.toggle_member(python.id, maria.id).await.unwrap();
+        let empty = state.db.upsert_group("Пустая").await.unwrap();
+        let own = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let maria_lesson = book(state, Who::Student(maria.id), tomorrow(config, 11)).await;
+        let petr_lesson = book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+        let in_group = book(state, Who::Group(python.id), tomorrow(config, 13)).await;
+        let in_empty = book(state, Who::Group(empty.id), tomorrow(config, 14)).await;
+
+        let day = tomorrow(config, 10).date();
+        let router = &app.router;
+        let get = |uri: String| async move {
+            testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await
+        };
+        let (status, body) = get(format!("/api/week?start={day}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            ids(&body),
+            [own, maria_lesson, petr_lesson, in_group, in_empty]
+        );
+        let lessons = body["lessons"].as_array().unwrap();
+        assert_eq!(lessons[0]["payment_status"], "unpaid");
+        assert_eq!(lessons[1]["payment_status"], "paid");
+        assert_eq!(lessons[2]["payment_status"], "no_invoices");
+        // Группа смешанная: Иван не оплатил, Мария оплатила. В пустой группе счетов нет.
+        assert_eq!(lessons[3]["payment_status"], "unpaid");
+        assert_eq!(lessons[4]["payment_status"], "no_invoices");
+
+        // Оплата Ивана делает группу полностью оплаченной.
+        state
+            .db
+            .update_payment(
+                inv_ivan.id,
+                &PaymentPatch {
+                    paid: Some(true),
+                    ..Default::default()
+                },
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let (_, body) = get(format!("/api/week?start={day}")).await;
+        let lessons = body["lessons"].as_array().unwrap();
+        assert_eq!(lessons[0]["payment_status"], "paid");
+        assert_eq!(lessons[3]["payment_status"], "paid");
+    }
+
+    #[tokio::test]
+    async fn lesson_card_payment_status() {
+        let app = testing::app("lessons-card-paid").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let own = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let cancelled = book(state, Who::Student(ivan.id), tomorrow(config, 12)).await;
+        state.db.cancel_lesson(cancelled).await.unwrap();
+        let router = &app.router;
+        let get = |id: i64| async move {
+            testing::call(
+                router,
+                Method::GET,
+                &format!("/api/lessons/{id}"),
+                Some(TUTOR_ID),
+                None,
+            )
+            .await
+        };
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+
+        // Счетов нет — и у активного, и у отменённого урока.
+        let (status, body) = get(own).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["payment_status"], "no_invoices");
+        let (_, body) = get(cancelled).await;
+        assert_eq!(body["lesson"]["payment_status"], "no_invoices");
+
+        let p1 = state
+            .db
+            .add_payment(ivan.id, None, 4, 6000, due, now_utc(config))
+            .await
+            .unwrap();
+        let (_, body) = get(own).await;
+        assert_eq!(body["lesson"]["payment_status"], "unpaid");
+        let (_, body) = get(cancelled).await;
+        assert_eq!(body["lesson"]["payment_status"], "unpaid");
+
+        state
+            .db
+            .update_payment(
+                p1.id,
+                &PaymentPatch {
+                    paid: Some(true),
+                    ..Default::default()
+                },
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let (_, body) = get(own).await;
+        assert_eq!(body["lesson"]["payment_status"], "paid");
+
+        // Новый неоплаченный счёт важнее старого оплаченного.
+        state
+            .db
+            .add_payment(ivan.id, None, 1, 1500, due, now_utc(config))
+            .await
+            .unwrap();
+        let (_, body) = get(own).await;
+        assert_eq!(body["lesson"]["payment_status"], "unpaid");
+    }
+
+    #[tokio::test]
+    async fn lesson_card_group_payment_status() {
+        let app = testing::app("lessons-card-group-paid").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let maria = student(&state.db, 43, "Мария").await;
+        let python = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(python.id, ivan.id).await.unwrap();
+        state.db.toggle_member(python.id, maria.id).await.unwrap();
+        let empty = state.db.upsert_group("Пустая").await.unwrap();
+        let g = book(state, Who::Group(python.id), tomorrow(config, 12)).await;
+        let e = book(state, Who::Group(empty.id), tomorrow(config, 14)).await;
+        let router = &app.router;
+        let get = |id: i64| async move {
+            testing::call(
+                router,
+                Method::GET,
+                &format!("/api/lessons/{id}"),
+                Some(TUTOR_ID),
+                None,
+            )
+            .await
+        };
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+
+        // Счетов нет ни у кого; пустая группа — тоже «не выставлены счета».
+        let (status, body) = get(g).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["payment_status"], "no_invoices");
+        let (_, body) = get(e).await;
+        assert_eq!(body["lesson"]["payment_status"], "no_invoices");
+
+        // Смесь: у Ивана оплаченный счёт, у Марии счёта нет.
+        let p_ivan = state
+            .db
+            .add_payment(ivan.id, None, 4, 6000, due, now_utc(config))
+            .await
+            .unwrap();
+        state
+            .db
+            .update_payment(
+                p_ivan.id,
+                &PaymentPatch {
+                    paid: Some(true),
+                    ..Default::default()
+                },
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let (_, body) = get(g).await;
+        assert_eq!(body["lesson"]["payment_status"], "unpaid");
+
+        // Все активные участники оплатили.
+        let p_maria = state
+            .db
+            .add_payment(maria.id, None, 4, 6000, due, now_utc(config))
+            .await
+            .unwrap();
+        state
+            .db
+            .update_payment(
+                p_maria.id,
+                &PaymentPatch {
+                    paid: Some(true),
+                    ..Default::default()
+                },
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let (_, body) = get(g).await;
+        assert_eq!(body["lesson"]["payment_status"], "paid");
+
+        // Новый неоплаченный счёт Марии снова делает группу неоплаченной.
+        state
+            .db
+            .add_payment(maria.id, None, 1, 1500, due, now_utc(config))
+            .await
+            .unwrap();
+        let (_, body) = get(g).await;
+        assert_eq!(body["lesson"]["payment_status"], "unpaid");
+
+        // Неактивная участница не считается: остался только оплаченный Иван.
+        state.db.deactivate_student(maria.user_id).await.unwrap();
+        let (_, body) = get(g).await;
+        assert_eq!(body["lesson"]["payment_status"], "paid");
     }
 }

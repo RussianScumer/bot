@@ -3,7 +3,7 @@ use crate::{
     config::Config,
     db::Db,
     models::{Attendance, Group, LessonDetails, LessonStatus, Payment, Student, Who},
-    service::locked,
+    service::{locked, payments::LessonPaid},
 };
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,9 @@ pub struct LessonDto {
     pub works: i64,
     /// Назначенные тесты: репетитору все к уроку, ученику его.
     pub tests: i64,
+    /// Статус оплаты: "paid" | "unpaid" | "no_invoices". Своего флага у урока нет:
+    /// решает текущий счёт ученика, у группы — счета всех активных участников.
+    pub payment_status: &'static str,
     pub locked: Option<&'static str>,
 }
 
@@ -38,6 +41,7 @@ impl LessonDto {
         homework: i64,
         works: i64,
         tests: i64,
+        payment_status: LessonPaid,
     ) -> Self {
         LessonDto {
             id: lesson.id,
@@ -57,6 +61,7 @@ impl LessonDto {
             homework,
             works,
             tests,
+            payment_status: payment_status.code(),
             locked: locked(config, lesson),
         }
     }
@@ -77,7 +82,16 @@ impl LessonDto {
             Some(s) => db.student_lesson_test_count(lesson.id, s.id).await?,
             None => db.lesson_test_count(lesson.id).await?,
         };
-        Ok(Self::new(config, lesson, materials, homework, works, tests))
+        let payment_status = crate::service::payments::lesson_status(db, lesson).await?;
+        Ok(Self::new(
+            config,
+            lesson,
+            materials,
+            homework,
+            works,
+            tests,
+            payment_status,
+        ))
     }
 
     /// Порядок уроков сохраняется.
@@ -278,7 +292,16 @@ mod tests {
             stream_url: Some("https://meet.example/x".into()),
             attendance: None,
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &lesson, 2, 0, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(
+            &config,
+            &lesson,
+            2,
+            0,
+            0,
+            0,
+            LessonPaid::NoInvoices,
+        ))
+        .unwrap();
         assert_eq!(
             value,
             json!({
@@ -296,6 +319,7 @@ mod tests {
                 "homework": 0,
                 "works": 0,
                 "tests": 0,
+                "payment_status": "no_invoices",
                 "locked": null,
             })
         );
@@ -304,15 +328,42 @@ mod tests {
             status: LessonStatus::Cancelled,
             ..lesson.clone()
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &cancelled, 0, 0, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(
+            &config,
+            &cancelled,
+            0,
+            0,
+            0,
+            0,
+            LessonPaid::NoInvoices,
+        ))
+        .unwrap();
         assert_eq!(value["status"], "cancelled");
         assert_eq!(value["locked"], "Урок отменён");
 
         let marked = LessonDetails { attendance: Some(Attendance::Absent), ..lesson.clone() };
-        let value = serde_json::to_value(LessonDto::new(&config, &marked, 0, 0, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(
+            &config,
+            &marked,
+            0,
+            0,
+            0,
+            0,
+            LessonPaid::NoInvoices,
+        ))
+        .unwrap();
         assert_eq!(value["attendance"], "absent");
         let attended = LessonDetails { attendance: Some(Attendance::Attended), ..lesson.clone() };
-        let value = serde_json::to_value(LessonDto::new(&config, &attended, 0, 0, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(
+            &config,
+            &attended,
+            0,
+            0,
+            0,
+            0,
+            LessonPaid::NoInvoices,
+        ))
+        .unwrap();
         assert_eq!(value["attendance"], "attended");
 
         let past = LessonDetails {
@@ -320,7 +371,16 @@ mod tests {
             ends_at: start - TimeDelta::days(5) + TimeDelta::hours(1),
             ..lesson
         };
-        let value = serde_json::to_value(LessonDto::new(&config, &past, 0, 0, 0, 0)).unwrap();
+        let value = serde_json::to_value(LessonDto::new(
+            &config,
+            &past,
+            0,
+            0,
+            0,
+            0,
+            LessonPaid::NoInvoices,
+        ))
+        .unwrap();
         assert_eq!(value["locked"], "Урок уже прошёл");
     }
 

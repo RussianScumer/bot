@@ -253,6 +253,7 @@ mod tests {
                 "homework": 0,
                 "works": 0,
                 "tests": 0,
+                "payment_status": "no_invoices",
                 "locked": null,
             })
         );
