@@ -185,7 +185,7 @@ mod tests {
         web::{
             auth::{NO_AUTH, PARENT_ONLY, STRANGER},
             routes::auth::BAD_CREDENTIALS,
-            testing::{self, TUTOR_ID, book, parent, student, tomorrow},
+            testing::{self, TUTOR_ID, book, iso, parent, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -499,6 +499,11 @@ mod tests {
             .await
             .unwrap();
 
+        // Срок ДЗ виден во встроенном уроке; сдача — только своего ребёнка.
+        let hw_due = tomorrow(config, 18).and_utc();
+        state.db.set_homework_due(p, Some(hw_due)).await.unwrap();
+        state.db.set_homework_due(g, Some(hw_due)).await.unwrap();
+
         // Только уроки с заданием или работами ребёнка; работы — только его.
         let uri = format!("/api/parent/children/{}/homework", ivan.id);
         let (status, body) = get(&app, &uri, Some(55)).await;
@@ -506,12 +511,16 @@ mod tests {
         let items = body["items"].as_array().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0]["lesson"]["id"], p);
+        assert_eq!(items[0]["lesson"]["homework_due"], iso(tomorrow(config, 18)));
+        assert_eq!(items[0]["lesson"]["homework_submitted"], false);
         assert_eq!(items[0]["homework"], json!([]));
         let works = items[0]["works"].as_array().unwrap();
         assert_eq!(works.len(), 1);
         assert_eq!(works[0]["text"], "Решение");
         assert!(works[0]["comment"].is_null());
         assert_eq!(items[1]["lesson"]["id"], g);
+        assert_eq!(items[1]["lesson"]["homework_due"], iso(tomorrow(config, 18)));
+        assert_eq!(items[1]["lesson"]["homework_submitted"], false);
         let homework = items[1]["homework"].as_array().unwrap();
         assert_eq!(homework.len(), 1);
         assert_eq!(homework[0]["kind"], "text");
@@ -522,6 +531,13 @@ mod tests {
         assert_eq!(works[0]["student_name"], "Иван");
         assert_eq!(works[0]["text"], "Решение Ивана");
         assert_eq!(works[0]["comment"], "Молодец");
+
+        // «Готово» Ивана поднимает флаг только у урока g; у p сдачи нет.
+        state.db.mark_submitted(g, ivan.id, now_utc(config)).await.unwrap();
+        let (_, body) = get(&app, &uri, Some(55)).await;
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items[0]["lesson"]["homework_submitted"], false);
+        assert_eq!(items[1]["lesson"]["homework_submitted"], true);
 
         // Старый урок с ДЗ вне окна: по умолчанию не виден, с from — первый.
         let now = chrono::Utc::now();
@@ -549,6 +565,7 @@ mod tests {
         let items = body["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0]["lesson"]["id"], old);
+        assert!(items[0]["lesson"]["homework_due"].is_null());
     }
 
     #[tokio::test]

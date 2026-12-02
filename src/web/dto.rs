@@ -23,6 +23,11 @@ pub struct LessonDto {
     pub attendance: Option<Attendance>,
     pub materials: i64,
     pub homework: i64,
+    /// Срок сдачи ДЗ в поясе репетитора; `null` — срок не задан.
+    pub homework_due: Option<NaiveDateTime>,
+    /// Сдано ли ДЗ тем, для кого собран DTO: ученику — его сдача («Готово»),
+    /// родителю — сдача всех его детей в уроке; репетитору — `false`.
+    pub homework_submitted: bool,
     /// Работы: репетитору всего, ученику его собственных.
     pub works: i64,
     /// Назначенные тесты: репетитору все к уроку, ученику его.
@@ -42,6 +47,7 @@ impl LessonDto {
         works: i64,
         tests: i64,
         payment_status: LessonPaid,
+        homework_submitted: bool,
     ) -> Self {
         LessonDto {
             id: lesson.id,
@@ -59,6 +65,8 @@ impl LessonDto {
             attendance: lesson.attendance,
             materials,
             homework,
+            homework_due: lesson.homework_due.map(|due| config.local(due)),
+            homework_submitted,
             works,
             tests,
             payment_status: payment_status.code(),
@@ -82,6 +90,10 @@ impl LessonDto {
             Some(s) => db.student_lesson_test_count(lesson.id, s.id).await?,
             None => db.lesson_test_count(lesson.id).await?,
         };
+        let homework_submitted = match student {
+            Some(s) => db.submission(lesson.id, s.id).await?.is_some(),
+            None => false,
+        };
         let payment_status = crate::service::payments::lesson_status(db, lesson).await?;
         Ok(Self::new(
             config,
@@ -91,6 +103,7 @@ impl LessonDto {
             works,
             tests,
             payment_status,
+            homework_submitted,
         ))
     }
 
@@ -307,6 +320,7 @@ mod tests {
             0,
             0,
             LessonPaid::NoInvoices,
+            false,
         ))
         .unwrap();
         assert_eq!(
@@ -324,6 +338,8 @@ mod tests {
                 "attendance": null,
                 "materials": 2,
                 "homework": 0,
+                "homework_due": null,
+                "homework_submitted": false,
                 "works": 0,
                 "tests": 0,
                 "payment_status": "no_invoices",
@@ -343,6 +359,7 @@ mod tests {
             0,
             0,
             LessonPaid::NoInvoices,
+            false,
         ))
         .unwrap();
         assert_eq!(value["status"], "cancelled");
@@ -357,6 +374,7 @@ mod tests {
             0,
             0,
             LessonPaid::NoInvoices,
+            false,
         ))
         .unwrap();
         assert_eq!(value["attendance"], "absent");
@@ -369,9 +387,27 @@ mod tests {
             0,
             0,
             LessonPaid::NoInvoices,
+            false,
         ))
         .unwrap();
         assert_eq!(value["attendance"], "attended");
+
+        // Срок виден в местном поясе тем же форматом, что и start; флаг сдачи проброшен.
+        let due = start + TimeDelta::days(1);
+        let with_due = LessonDetails { homework_due: Some(due), ..lesson.clone() };
+        let value = serde_json::to_value(LessonDto::new(
+            &config,
+            &with_due,
+            0,
+            0,
+            0,
+            0,
+            LessonPaid::NoInvoices,
+            true,
+        ))
+        .unwrap();
+        assert_eq!(value["homework_due"], fmt(&config, due));
+        assert_eq!(value["homework_submitted"], true);
 
         let past = LessonDetails {
             starts_at: start - TimeDelta::days(5),
@@ -386,9 +422,38 @@ mod tests {
             0,
             0,
             LessonPaid::NoInvoices,
+            false,
         ))
         .unwrap();
         assert_eq!(value["locked"], "Урок уже прошёл");
+    }
+
+    #[tokio::test]
+    async fn lesson_dto_load_submission() {
+        let app = testing::app("dto-lesson-load").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let id = testing::book(state, Who::Student(ivan.id), testing::tomorrow(config, 10)).await;
+        let due = testing::tomorrow(config, 18).and_utc();
+        state.db.set_homework_due(id, Some(due)).await.unwrap();
+        let lesson = state.db.lesson(id).await.unwrap().unwrap();
+
+        // Без ученика (репетитор): срок местный, флаг false.
+        let dto = LessonDto::load(config, &state.db, &lesson, None).await.unwrap();
+        assert_eq!(dto.homework_due, Some(config.local(due)));
+        assert!(!dto.homework_submitted);
+
+        // Ученик ещё не сдавал.
+        let dto = LessonDto::load(config, &state.db, &lesson, Some(&ivan)).await.unwrap();
+        assert!(!dto.homework_submitted);
+
+        // «Готово» поднимает флаг; очистка сдачи опускает.
+        state.db.mark_submitted(id, ivan.id, crate::service::now_utc(config)).await.unwrap();
+        let dto = LessonDto::load(config, &state.db, &lesson, Some(&ivan)).await.unwrap();
+        assert!(dto.homework_submitted);
+        state.db.clear_submission(id, ivan.id).await.unwrap();
+        let dto = LessonDto::load(config, &state.db, &lesson, Some(&ivan)).await.unwrap();
+        assert!(!dto.homework_submitted);
     }
 
     #[test]

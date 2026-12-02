@@ -251,6 +251,8 @@ mod tests {
                 "attendance": null,
                 "materials": 1,
                 "homework": 0,
+                "homework_due": null,
+                "homework_submitted": false,
                 "works": 0,
                 "tests": 0,
                 "payment_status": "no_invoices",

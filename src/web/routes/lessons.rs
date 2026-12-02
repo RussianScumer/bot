@@ -115,9 +115,12 @@ pub async fn lesson(
             let homework = state.db.homework_count(id).await?;
             let mut works = 0;
             let mut tests = 0;
+            // Родителю флаг общий: ДЗ сдано, когда сдали все его дети в уроке.
+            let mut homework_submitted = true;
             for child in &children {
                 works += state.db.student_work_count(id, child.id).await?;
                 tests += state.db.student_lesson_test_count(id, child.id).await?;
+                homework_submitted &= state.db.submission(id, child.id).await?.is_some();
             }
             let payment_status = service::payments::lesson_status(&state.db, &lesson).await?;
             LessonDto::new(
@@ -128,6 +131,7 @@ pub async fn lesson(
                 works,
                 tests,
                 payment_status,
+                homework_submitted,
             )
         }
         Role::Student(_) => unreachable!("отказ ученику выше"),
@@ -486,6 +490,8 @@ mod tests {
                 "attendance": null,
                 "materials": 0,
                 "homework": 0,
+                "homework_due": null,
+                "homework_submitted": false,
                 "works": 0,
                 "tests": 0,
                 "payment_status": "no_invoices",
@@ -584,6 +590,8 @@ mod tests {
                 "attendance": null,
                 "materials": 0,
                 "homework": 0,
+                "homework_due": null,
+                "homework_submitted": false,
                 "works": 0,
                 "tests": 0,
                 "payment_status": "no_invoices",
@@ -721,11 +729,28 @@ mod tests {
         assert_eq!(body["lesson"]["works"], 3);
         assert_eq!(body["lesson"]["tests"], 2);
 
+        // Срок ДЗ и сдача: родителю флаг общий по его детям, репетитору — false.
+        let hw_due = tomorrow(config, 18).and_utc();
+        state.db.set_homework_due(g, Some(hw_due)).await.unwrap();
+        let (_, body) = get(format!("/api/lessons/{g}"), Some(55)).await;
+        assert_eq!(body["lesson"]["homework_due"], iso(tomorrow(config, 18)));
+        assert_eq!(body["lesson"]["homework_submitted"], false);
+        state.db.mark_submitted(g, ivan.id, now_utc(config)).await.unwrap();
+        let (_, body) = get(format!("/api/lessons/{g}"), Some(55)).await;
+        assert_eq!(body["lesson"]["homework_submitted"], true);
+        let (_, body) = get(format!("/api/lessons/{g}"), Some(TUTOR_ID)).await;
+        assert_eq!(body["lesson"]["homework_submitted"], false);
+
         // Второй ребёнок в группе: счётчики растут до уроковых.
         state.db.link_child(olga.id, petr.id).await.unwrap();
         let (_, body) = get(format!("/api/lessons/{g}"), Some(55)).await;
         assert_eq!(body["lesson"]["works"], 3);
         assert_eq!(body["lesson"]["tests"], 2);
+        // Пётр не сдал: общий флаг снова false; сдача Петра поднимает его.
+        assert_eq!(body["lesson"]["homework_submitted"], false);
+        state.db.mark_submitted(g, petr.id, now_utc(config)).await.unwrap();
+        let (_, body) = get(format!("/api/lessons/{g}"), Some(55)).await;
+        assert_eq!(body["lesson"]["homework_submitted"], true);
         state.db.unlink_child(olga.id, petr.id).await.unwrap();
         assert_eq!(
             get(format!("/api/lessons/{f}"), Some(55)).await,
