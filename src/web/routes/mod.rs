@@ -28,6 +28,7 @@ pub fn api() -> Router<AppState> {
         .route("/auth/telegram", post(auth::telegram))
         .route("/auth/link", post(auth::link))
         .route("/auth/password", post(auth::password))
+        .route("/auth/password/change", post(auth::change_password))
         .route("/auth/info", get(auth::info))
         .route("/me", get(me::me))
         .route("/my", get(my::lessons))

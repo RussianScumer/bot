@@ -10,6 +10,10 @@ export type Role = 'tutor' | 'student' | 'parent'
 export interface Me {
   role: Role
   name: string
+  /** Telegram id или синтетический отрицательный id web-аккаунта. */
+  id: number
+  /** Логин входа по паролю; null — вход только через Telegram. */
+  login: string | null
   tz: string
   /** "HH:MM" */
   work_start: string

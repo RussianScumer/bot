@@ -634,6 +634,51 @@ impl Db {
         Ok(Some(password))
     }
 
+    /// Argon2-хеш входа по паролю; None — входа нет.
+    pub async fn web_password_hash(&self, user_id: i64) -> Result<Option<String>> {
+        let hash = sqlx::query_scalar("SELECT password_hash FROM web_accounts WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(hash)
+    }
+
+    /// Смена пароля: новый хеш + отзыв всех сессий + новая сессия, одной BEGIN IMMEDIATE.
+    /// false — у пользователя нет входа по паролю (ничего не меняется).
+    pub async fn change_web_password(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+        token_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query("UPDATE web_accounts SET password_hash = ? WHERE user_id = ?")
+            .bind(password_hash)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(false); // откат: у пользователя нет входа по паролю
+        }
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// `(user_id, password_hash)` по логину; логин уже нормализован вызывающей стороной.
     pub async fn web_account_by_login(&self, login: &str) -> Result<Option<(i64, String)>> {
         let row = sqlx::query_as::<_, (i64, String)>(
@@ -6006,6 +6051,46 @@ mod tests {
         db.create_session(1, "h-tg", now, expires).await.unwrap();
         assert_eq!(db.reset_web_password(1).await.unwrap(), None);
         assert_eq!(db.session_user("h-tg", now).await.unwrap(), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn change_web_password_revokes_and_replaces() {
+        let (db, path) = open_web("change-password").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let ws = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_session(-1, "h-old", now, expires).await.unwrap();
+        let old_hash = db.web_password_hash(-1).await.unwrap().unwrap();
+
+        let new_hash = web_account::hash_password("новыйпароль").unwrap();
+        assert!(
+            db.change_web_password(-1, &new_hash, "h-new", now, expires)
+                .await
+                .unwrap()
+        );
+
+        // Старая сессия умерла, новая живёт; хеш заменён.
+        assert_eq!(db.session_user("h-old", now).await.unwrap(), None);
+        assert_eq!(db.session_user("h-new", now).await.unwrap(), Some(-1));
+        let stored = db.web_password_hash(-1).await.unwrap().unwrap();
+        assert!(web_account::verify_password("новыйпароль", &stored));
+        assert!(!web_account::verify_password(&ws.password, &stored));
+        assert_ne!(stored, old_hash);
+
+        // Нет входа по паролю — false и ничего не меняется.
+        assert!(
+            !db.change_web_password(999, &new_hash, "h-999", now, expires)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.session_user("h-999", now).await.unwrap(), None);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

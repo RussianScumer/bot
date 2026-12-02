@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { api, errorText } from '../api'
+import { useAction, type Note } from '../action'
 import FilesBlock from '../components/FilesBlock.vue'
 import { count, date, moment } from '../format'
+import { useSessionStore } from '../stores/session'
 import { confirm, haptic, inTelegram, openLink } from '../telegram'
 import type { Lesson, Message, Payment } from '../types'
 
@@ -72,6 +74,31 @@ function sendWorks(l: Lesson): Promise<void> {
 function join(l: Lesson): void {
   if (l.stream_url) openLink(l.stream_url)
 }
+
+// Смена пароля: своя пара busy/run, чтобы не пересекаться с действиями уроков.
+const session = useSessionStore()
+const { busy: accountBusy, run: runAccount } = useAction()
+const current = ref('')
+const newPassword = ref('')
+const repeat = ref('')
+const note = ref<Note | null>(null)
+
+async function changePassword(): Promise<void> {
+  const len = [...newPassword.value].length
+  if (len < 8 || len > 128) {
+    note.value = { text: 'Новый пароль — от 8 до 128 символов', ok: false }
+    return
+  }
+  if (newPassword.value !== repeat.value) {
+    note.value = { text: 'Пароли не совпадают', ok: false }
+    return
+  }
+  await runAccount(note, async () => {
+    await api.changePassword(current.value, newPassword.value)
+    current.value = newPassword.value = repeat.value = ''
+    return 'Пароль изменён'
+  })
+}
 </script>
 
 <template>
@@ -121,5 +148,15 @@ function join(l: Lesson): void {
         <FilesBlock v-if="l.status !== 'cancelled'" :lesson-id="l.id" source="works" mode="edit" title="Домашнее задание" @changed="load" />
       </li>
     </ul>
+    <section v-if="session.me && session.me.login !== null">
+      <h2 class="h6 text-uppercase mt-4 mb-2">Сменить пароль</h2>
+      <form class="vstack gap-2" @submit.prevent="changePassword">
+        <input v-model="current" type="password" class="form-control" placeholder="Текущий пароль" autocomplete="current-password" />
+        <input v-model="newPassword" type="password" class="form-control" placeholder="Новый пароль" autocomplete="new-password" />
+        <input v-model="repeat" type="password" class="form-control" placeholder="Повторите новый пароль" autocomplete="new-password" />
+        <button type="submit" class="btn btn-outline-primary btn-sm" :disabled="accountBusy || !current || !newPassword || !repeat">Сменить пароль</button>
+        <p v-if="note" class="mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
+      </form>
+    </section>
   </main>
 </template>

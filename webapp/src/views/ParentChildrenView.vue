@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { api, errorText } from '../api'
+import { useAction, type Note } from '../action'
+import { useSessionStore } from '../stores/session'
 import type { Child } from '../types'
 
 const children = ref<Child[] | null>(null)
@@ -15,6 +17,31 @@ async function load(): Promise<void> {
   }
 }
 load()
+
+// Смена пароля: только у входа по паролю (login != null).
+const session = useSessionStore()
+const { busy, run } = useAction()
+const current = ref('')
+const newPassword = ref('')
+const repeat = ref('')
+const note = ref<Note | null>(null)
+
+async function changePassword(): Promise<void> {
+  const len = [...newPassword.value].length
+  if (len < 8 || len > 128) {
+    note.value = { text: 'Новый пароль — от 8 до 128 символов', ok: false }
+    return
+  }
+  if (newPassword.value !== repeat.value) {
+    note.value = { text: 'Пароли не совпадают', ok: false }
+    return
+  }
+  await run(note, async () => {
+    await api.changePassword(current.value, newPassword.value)
+    current.value = newPassword.value = repeat.value = ''
+    return 'Пароль изменён'
+  })
+}
 </script>
 
 <template>
@@ -40,5 +67,15 @@ load()
         <span class="text-body-secondary"><i class="bi bi-arrow-right" aria-hidden="true"></i></span>
       </RouterLink>
     </div>
+    <section v-if="session.me && session.me.login !== null">
+      <h2 class="h6 text-uppercase mt-4 mb-2">Сменить пароль</h2>
+      <form class="vstack gap-2" @submit.prevent="changePassword">
+        <input v-model="current" type="password" class="form-control" placeholder="Текущий пароль" autocomplete="current-password" />
+        <input v-model="newPassword" type="password" class="form-control" placeholder="Новый пароль" autocomplete="new-password" />
+        <input v-model="repeat" type="password" class="form-control" placeholder="Повторите новый пароль" autocomplete="new-password" />
+        <button type="submit" class="btn btn-outline-primary btn-sm" :disabled="busy || !current || !newPassword || !repeat">Сменить пароль</button>
+        <p v-if="note" class="mb-0" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>
+      </form>
+    </section>
   </main>
 </template>

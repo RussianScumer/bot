@@ -50,6 +50,15 @@ export const useSessionStore = defineStore('session', () => {
     needLogin.value = false
   }
 
+  /** Свежий /api/me после смены пароля или привязки Telegram (id мог измениться). */
+  async function refresh(): Promise<void> {
+    try {
+      me.value = await api.me()
+    } catch (err) {
+      fail(err)
+    }
+  }
+
   /** Выход браузерной сессии: сервер стирает cookie, экран входа показывается сразу. */
   async function logout(): Promise<void> {
     try {
@@ -61,5 +70,5 @@ export const useSessionStore = defineStore('session', () => {
     needLogin.value = true
   }
 
-  return { me, fatal, needLogin, isTutor, isParent, load, fail, retry, logout }
+  return { me, fatal, needLogin, isTutor, isParent, load, fail, retry, refresh, logout }
 })

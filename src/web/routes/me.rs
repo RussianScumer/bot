@@ -1,7 +1,7 @@
 //! `GET /api/me`: кто вызывает и настройки расписания.
 use crate::{
     bot::role::Role,
-    web::{AppState, auth::Caller},
+    web::{AppState, auth::Caller, error::ApiError},
 };
 use axum::{Json, extract::State};
 use chrono::NaiveDate;
@@ -11,6 +11,10 @@ use serde::Serialize;
 pub struct Me {
     role: &'static str,
     name: String,
+    /// Telegram id или синтетический отрицательный id web-аккаунта.
+    id: i64,
+    /// Логин входа по паролю; null — вход только через Telegram.
+    login: Option<String>,
     tz: &'static str,
     work_start: String,
     work_end: String,
@@ -19,7 +23,10 @@ pub struct Me {
     today: NaiveDate,
 }
 
-pub async fn me(State(state): State<AppState>, caller: Caller) -> Json<Me> {
+pub async fn me(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<Me>, ApiError> {
     let (role, name) = match caller.role {
         Role::Tutor => ("tutor", caller.user.full_name()),
         Role::Student(student) => ("student", student.name),
@@ -27,16 +34,18 @@ pub async fn me(State(state): State<AppState>, caller: Caller) -> Json<Me> {
         Role::Stranger => unreachable!("Caller не пропускает посторонних"),
     };
     let config = &state.config;
-    Json(Me {
+    Ok(Json(Me {
         role,
         name,
+        id: caller.user.id,
+        login: state.db.login_by_user_id(caller.user.id).await?,
         tz: config.timezone.name(),
         work_start: config.day_start.format("%H:%M").to_string(),
         work_end: config.day_end.format("%H:%M").to_string(),
         step_minutes: config.step_minutes,
         lesson_minutes: config.lesson_minutes,
         today: config.now().date_naive(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -73,7 +82,7 @@ mod tests {
             (
                 StatusCode::OK,
                 json!({
-                    "role": "tutor", "name": "Анна Петрова", "tz": "UTC",
+                    "role": "tutor", "name": "Анна Петрова", "id": TUTOR_ID, "login": null, "tz": "UTC",
                     "work_start": "09:00", "work_end": "21:00",
                     "step_minutes": 60, "lesson_minutes": 60, "today": today,
                 })
@@ -94,6 +103,20 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["role"], "student");
         assert_eq!(body["name"], "Маша");
+        assert_eq!(body["id"], 42);
+        assert_eq!(body["login"], Value::Null);
+
+        // Web-ученик: отрицательный id и логин по паролю; tma подписывает его тоже.
+        app.state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, body) = get(Some(-1)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], -1);
+        assert_eq!(body["login"], "79991234567");
 
         app.state.db.deactivate_student(42).await.unwrap();
         assert_eq!(

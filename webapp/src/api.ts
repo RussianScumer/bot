@@ -90,6 +90,9 @@ export const api = {
   authLink: (token: string) => request<void>('POST', '/auth/link', { token }),
   authPassword: (login: string, password: string) =>
     request<void>('POST', '/auth/password', { login, password }),
+  /** Самостоятельная смена пароля: сервер отзовёт старые сессии и выдаст новую. */
+  changePassword: (current: string, newPassword: string) =>
+    request<void>('POST', '/auth/password/change', { current, new: newPassword }),
   logout: () => request<void>('POST', '/auth/logout'),
 
   // ученик

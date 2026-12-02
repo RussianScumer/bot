@@ -154,6 +154,80 @@ pub async fn password(
     ))
 }
 
+/// У вызывающего нет входа по паролю: только Telegram.
+pub const NO_WEB_LOGIN: &str = "У вас нет входа по паролю";
+/// Текущий пароль не совпал с хешем (422, не 401: иначе webapp выкинет на экран входа).
+pub const BAD_CURRENT: &str = "Текущий пароль неверен";
+/// Новый пароль вне 8..=128 символов.
+pub const BAD_NEW_PASSWORD: &str = "Новый пароль — от 8 до 128 символов";
+/// Новый пароль совпадает с текущим.
+pub const SAME_PASSWORD: &str = "Новый пароль должен отличаться от текущего";
+
+/// Тело `POST /api/auth/password/change`: текущий и новый пароли.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ChangePasswordBody {
+    current: String,
+    new: String,
+}
+
+/// Самостоятельная смена пароля: проверки, новый хеш и одна свежая сессия.
+///
+/// Порядок проверок — часть контракта: наличие входа, ограничение частоты по
+/// `user:<id>`, длина и отличие нового пароля (не считаются неудачами), проверка
+/// текущего (неудача считается). Все прочие сессии пользователя отзываются.
+pub async fn change_password(
+    State(state): State<AppState>,
+    caller: auth::Caller,
+    ApiJson(body): ApiJson<ChangePasswordBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let now = service::now_utc(&state.config);
+    let Some(hash) = state.db.web_password_hash(caller.user.id).await? else {
+        return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
+    };
+    let key = format!("user:{}", caller.user.id);
+    if let Some(retry_after) = state
+        .db
+        .throttle_check(&key, login_throttle::MAX_LOGIN_FAILURES, now)
+        .await?
+    {
+        return Err(ApiError::TooManyRequests {
+            text: TOO_MANY.to_string(),
+            retry_after,
+        });
+    }
+    let len = body.new.chars().count();
+    if !(8..=128).contains(&len) {
+        return Err(Refusal::Invalid(BAD_NEW_PASSWORD.to_string()).into());
+    }
+    if body.new == body.current {
+        return Err(Refusal::Invalid(SAME_PASSWORD.to_string()).into());
+    }
+    if !web_account::verify_password(&body.current, &hash) {
+        state.db.throttle_record(&key, now).await?;
+        return Err(Refusal::Invalid(BAD_CURRENT.to_string()).into());
+    }
+    state.db.throttle_clear(&key).await?;
+    let new_hash = web_account::hash_password(&body.new)?;
+    let token = auth::new_session_token();
+    let ok = state
+        .db
+        .change_web_password(
+            caller.user.id,
+            &new_hash,
+            &auth::session_hash(&token),
+            now,
+            now + chrono::TimeDelta::days(auth::SESSION_DAYS),
+        )
+        .await?;
+    if !ok {
+        return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
+    }
+    Ok((
+        StatusCode::NO_CONTENT,
+        [(header::SET_COOKIE, auth::session_cookie(&token))],
+    ))
+}
+
 /// Экран входа: включён ли вход по ссылке бота и имя бота для кнопки и виджета.
 pub async fn info(State(state): State<AppState>) -> impl IntoResponse {
     let enabled = state.config.site_url.is_some();
@@ -841,6 +915,232 @@ mod tests {
             );
         }
         let (status, _, _) = post_password(&app.router, login, "пароль").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// POST /api/auth/password/change с cookie и JSON-телом.
+    async fn post_change(
+        router: &axum::Router,
+        cookie: &str,
+        current: &str,
+        new: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        testing::call_cookie(
+            router,
+            Method::POST,
+            "/api/auth/password/change",
+            Some(cookie),
+            Some("application/json"),
+            json!({ "current": current, "new": new }).to_string().into_bytes(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn password_change_success() {
+        let app = testing::app("auth-password-change").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let old_token = session_token(&headers);
+        let old_cookie = format!("session={old_token}");
+
+        let new_password = "новыйпароль123";
+        let (status, headers, bytes) =
+            post_change(&app.router, &old_cookie, &web.password, new_password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        let new_token = session_token(&headers);
+        assert_eq!(
+            headers["set-cookie"].to_str().unwrap(),
+            auth::session_cookie(&new_token)
+        );
+        assert_ne!(new_token, old_token);
+
+        // Старая cookie умерла в той же транзакции, новая работает.
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&old_cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NO_SESSION })
+        );
+        let new_cookie = format!("session={new_token}");
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&new_cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["login"],
+            "79991234567"
+        );
+
+        // Новый пароль пускает, старый — нет.
+        let (status, _, _) = post_password(&app.router, &web.login, new_password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _, bytes) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": BAD_CREDENTIALS })
+        );
+    }
+
+    #[tokio::test]
+    async fn password_change_rejections() {
+        let app = testing::app("auth-password-change-reject").await;
+
+        // Репетитор и Telegram-ученик: входа по паролю нет.
+        let tutor = tutor_session(&app).await;
+        let (status, _, bytes) =
+            post_change(&app.router, &format!("session={tutor}"), "старый", "новыйпароль").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NO_WEB_LOGIN })
+        );
+
+        testing::student(&app.state.db, 42, "Маша").await;
+        assert_eq!(
+            testing::call(
+                &app.router,
+                Method::POST,
+                "/api/auth/password/change",
+                Some(42),
+                Some(json!({ "current": "старый", "new": "новыйпароль" })),
+            )
+            .await,
+            (StatusCode::NOT_FOUND, json!({ "error": NO_WEB_LOGIN }))
+        );
+
+        // Web-ученик: отдельные отказы на каждый вид ошибки.
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let cookie = format!("session={}", session_token(&headers));
+
+        let (status, _, bytes) = post_change(&app.router, &cookie, "неверный", "новыйпароль").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": BAD_CURRENT })
+        );
+
+        for len in [7usize, 129] {
+            let new = "а".repeat(len);
+            let (status, _, bytes) = post_change(&app.router, &cookie, &web.password, &new).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{len}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": BAD_NEW_PASSWORD })
+            );
+        }
+
+        let (status, _, bytes) =
+            post_change(&app.router, &cookie, &web.password, &web.password).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": SAME_PASSWORD })
+        );
+
+        // Битая форма — 400, и она ничего не считает.
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/password/change",
+            Some(&cookie),
+            Some("application/json"),
+            b"{".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": BAD_REQUEST })
+        );
+
+        // Без авторизации — 401.
+        let (status, _, _) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/password/change",
+            None,
+            Some("application/json"),
+            json!({ "current": "старый", "new": "новыйпароль" }).to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Один неверный текущий был, длина/совпадение не добавили неудач:
+        // верная смена проходит, а не упирается в лимит.
+        let (status, _, _) =
+            post_change(&app.router, &cookie, &web.password, "новыйпароль123").await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn password_change_throttle() {
+        let app = testing::app("auth-password-change-throttle").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let cookie = format!("session={}", session_token(&headers));
+
+        for _ in 0..5 {
+            let (status, _, bytes) = post_change(&app.router, &cookie, "неверный", "новыйпароль").await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": BAD_CURRENT })
+            );
+        }
+
+        // Шестая неудача — 429 с Retry-After.
+        let (status, headers, bytes) =
+            post_change(&app.router, &cookie, "неверный", "новыйпароль").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": TOO_MANY })
+        );
+        assert!((1..=900).contains(&retry_after(&headers)));
+
+        // Верный текущий, пока счётчик не истёк, тоже не пускает.
+        let (status, _, _) =
+            post_change(&app.router, &cookie, &web.password, "новыйпароль123").await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
