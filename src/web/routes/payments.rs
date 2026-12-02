@@ -130,6 +130,7 @@ pub async fn create(
         &state.db,
         id,
         body.series_id,
+        None,
         body.lessons,
         body.amount,
         body.due,

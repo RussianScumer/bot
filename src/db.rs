@@ -2474,32 +2474,40 @@ impl Db {
         patch: &PaymentPatch,
         now: DateTime<Utc>,
     ) -> Result<Option<Payment>> {
-        // В CASE сравнивается СТАРОЕ значение paid: SQLite вычисляет правые части
-        // SET по строке до обновления, поэтому порядок присваиваний не важен.
-        let payment = sqlx::query_as::<_, Payment>(
-            "UPDATE payments SET
-                paid_at = CASE
-                    WHEN ? = 1 AND paid = 0 THEN ?
-                    WHEN ? = 0 THEN NULL
-                    ELSE paid_at
-                END,
-                paid = COALESCE(?, paid),
-                amount = COALESCE(?, amount),
-                due = COALESCE(?, due),
-                lessons = COALESCE(?, lessons)
-             WHERE id = ?
-             RETURNING id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at",
-        )
-        .bind(patch.paid)
-        .bind(now.trunc_subsecs(0))
-        .bind(patch.paid)
-        .bind(patch.paid)
-        .bind(patch.amount)
-        .bind(patch.due)
-        .bind(patch.lessons)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        update_payment(&self.pool, id, patch, now).await
+    }
+
+    /// Частичная правка счёта с per_lesson-списанием в одной транзакции
+    /// `BEGIN IMMEDIATE`: если после правки счёт за урок (`lesson_id`) оплачен,
+    /// добавляется строка журнала `paid`/−1 (INSERT OR IGNORE — повторная оплата
+    /// вторую строку не создаёт). Снятие оплаты строку не убирает. `None` — счёта нет.
+    pub async fn update_payment_with_consumption(
+        &self,
+        id: i64,
+        patch: &PaymentPatch,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Payment>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let payment = update_payment(&mut *tx, id, patch, now).await?;
+        if let Some(p) = &payment {
+            if p.paid {
+                if let Some(lesson_id) = p.lesson_id {
+                    // Пара фиксирована планом: paid/−1. bool не нужен: false — пара
+                    // уже имела строку (идемпотентный пропуск, UNIQUE).
+                    insert_consumption(
+                        &mut *tx,
+                        p.id,
+                        Some(lesson_id),
+                        p.student_id,
+                        -1,
+                        ConsumptionReason::Paid,
+                        now,
+                    )
+                    .await?;
+                }
+            }
+        }
+        tx.commit().await?;
         Ok(payment)
     }
 
@@ -2799,20 +2807,7 @@ impl Db {
         reason: ConsumptionReason,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let result = sqlx::query(
-            "INSERT OR IGNORE INTO payment_consumptions
-                (payment_id, lesson_id, student_id, delta, reason, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(payment_id)
-        .bind(lesson_id)
-        .bind(student_id)
-        .bind(delta)
-        .bind(reason)
-        .bind(now.trunc_subsecs(0))
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+        insert_consumption(&self.pool, payment_id, lesson_id, student_id, delta, reason, now).await
     }
 
     /// Ручная правка ±1: reason 'manual', урок NULL. Проверки «счёт ученика,
@@ -3045,6 +3040,75 @@ async fn assignment_infos(
         .fetch_all(pool)
         .await?;
     Ok(rows)
+}
+
+/// `Db::update_payment` для любого executor: и пула, и открытой транзакции.
+async fn update_payment<'e, E>(
+    executor: E,
+    id: i64,
+    patch: &PaymentPatch,
+    now: DateTime<Utc>,
+) -> Result<Option<Payment>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    // В CASE сравнивается СТАРОЕ значение paid: SQLite вычисляет правые части
+    // SET по строке до обновления, поэтому порядок присваиваний не важен.
+    let payment = sqlx::query_as::<_, Payment>(
+        "UPDATE payments SET
+            paid_at = CASE
+                WHEN ? = 1 AND paid = 0 THEN ?
+                WHEN ? = 0 THEN NULL
+                ELSE paid_at
+            END,
+            paid = COALESCE(?, paid),
+            amount = COALESCE(?, amount),
+            due = COALESCE(?, due),
+            lessons = COALESCE(?, lessons)
+         WHERE id = ?
+         RETURNING id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at",
+    )
+    .bind(patch.paid)
+    .bind(now.trunc_subsecs(0))
+    .bind(patch.paid)
+    .bind(patch.paid)
+    .bind(patch.amount)
+    .bind(patch.due)
+    .bind(patch.lessons)
+    .bind(id)
+    .fetch_optional(executor)
+    .await?;
+    Ok(payment)
+}
+
+/// `Db::insert_consumption` для любого executor: и пула, и открытой транзакции.
+/// Контракт bool — в доке метода.
+async fn insert_consumption<'e, E>(
+    executor: E,
+    payment_id: i64,
+    lesson_id: Option<i64>,
+    student_id: i64,
+    delta: i64,
+    reason: ConsumptionReason,
+    now: DateTime<Utc>,
+) -> Result<bool>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let result = sqlx::query(
+        "INSERT OR IGNORE INTO payment_consumptions
+            (payment_id, lesson_id, student_id, delta, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(payment_id)
+    .bind(lesson_id)
+    .bind(student_id)
+    .bind(delta)
+    .bind(reason)
+    .bind(now.trunc_subsecs(0))
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// `Db::add_student` для любого executor: и пула, и открытой транзакции.

@@ -5,7 +5,9 @@ use super::people::STUDENT_GONE;
 use super::{Refusal, now_utc, save_upload};
 use crate::config::Config;
 use crate::db::{Db, PaymentPatch, StudentPaymentPatch};
-use crate::models::{LessonDetails, Payment, PaymentMode, PaymentStats, ReminderRecipient};
+use crate::models::{
+    LessonDetails, LessonStatus, Payment, PaymentMode, PaymentStats, ReminderRecipient,
+};
 use crate::storage;
 use anyhow::Result;
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
@@ -22,6 +24,12 @@ pub const BAD_LESSONS: &str = "Число занятий должно быть �
 pub const BAD_AMOUNT: &str = "Сумма не может быть отрицательной";
 /// Месяц вне 1..=12. HTTP 422.
 pub const BAD_MONTH: &str = "Неверный месяц";
+/// Урока нет. HTTP 404.
+pub const LESSON_GONE: &str = "Урок не найден";
+/// Урок отменён: счёт за него не выставить. HTTP 409.
+pub const LESSON_CANCELLED: &str = "Урок отменён";
+/// Урок не адресован ученику: не его и не его группы. HTTP 422.
+pub const LESSON_FOREIGN: &str = "Урок не принадлежит ученику";
 /// Адрес отдачи QR-файла реквизитов (фиксирован планом, item 7).
 pub const QR_URL: &str = "/api/payment-settings/qr";
 
@@ -72,12 +80,16 @@ pub async fn series(config: &Config, db: &Db, student_id: i64) -> Result<Vec<Ser
 
 /// Новый счёт. Ученик должен быть активным; число занятий и сумма проверяются,
 /// серия — принадлежать ученику (своя или его группы, только активные уроки).
+/// `lesson_id` — счёт за один урок (per_lesson): занятий ровно 1, урок активен,
+/// ученик — получатель урока; групповой урок допустим (счёт на одного участника,
+/// создаётся вручную). `due` остаётся клиентским.
 /// Сумма и число занятий берутся как переданы: система ручная, цена×N не считается.
 pub async fn create(
     config: &Config,
     db: &Db,
     student_id: i64,
     series_id: Option<i64>,
+    lesson_id: Option<i64>,
     lessons: i64,
     amount: i64,
     due: NaiveDate,
@@ -100,14 +112,31 @@ pub async fn create(
             return Ok(Err(Refusal::NotFound(SERIES_GONE)));
         }
     }
+    if let Some(lid) = lesson_id {
+        // per_lesson: ровно одно занятие, урок активен, ученик — получатель.
+        if lessons != 1 {
+            return Ok(Err(Refusal::Invalid(BAD_LESSONS.to_string())));
+        }
+        let Some(lesson) = db.lesson(lid).await? else {
+            return Ok(Err(Refusal::NotFound(LESSON_GONE)));
+        };
+        if lesson.status == LessonStatus::Cancelled {
+            return Ok(Err(Refusal::Locked(LESSON_CANCELLED)));
+        }
+        if !db.lesson_recipients(lid).await?.contains(&student.user_id) {
+            return Ok(Err(Refusal::Invalid(LESSON_FOREIGN.to_string())));
+        }
+    }
     let payment = db
-        .add_payment(student.id, series_id, None, lessons, amount, due, now_utc(config))
+        .add_payment(student.id, series_id, lesson_id, lessons, amount, due, now_utc(config))
         .await?;
     Ok(Ok(payment))
 }
 
 /// Частичная правка счёта. Переход оплаты ставит/очищает `paid_at` атомарно в базе;
-/// сервис проверяет только число занятий и сумму. Счёта нет — `PAYMENT_GONE`.
+/// счёт за урок (per_lesson) при оплате сразу получает строку журнала `paid`/−1
+/// в той же транзакции (повторная оплата строку не дублирует, снятие оплаты не
+/// убирает). Сервис проверяет только число занятий и сумму. Счёта нет — `PAYMENT_GONE`.
 pub async fn update(
     config: &Config,
     db: &Db,
@@ -120,7 +149,10 @@ pub async fn update(
     if patch.amount.is_some_and(|v| v < 0) {
         return Ok(Err(Refusal::Invalid(BAD_AMOUNT.to_string())));
     }
-    let Some(payment) = db.update_payment(payment_id, patch, now_utc(config)).await? else {
+    let Some(payment) = db
+        .update_payment_with_consumption(payment_id, patch, now_utc(config))
+        .await?
+    else {
         return Ok(Err(Refusal::NotFound(PAYMENT_GONE)));
     };
     Ok(Ok(payment))
@@ -367,7 +399,9 @@ fn aggregate(states: &[Option<bool>]) -> LessonPaid {
 mod tests {
     use super::*;
     use crate::db::{Booking, UtcInterval};
-    use crate::models::{LessonStatus, PaymentSettings, ReceiptRole, Student, User, Who};
+    use crate::models::{
+        ConsumptionReason, LessonStatus, PaymentSettings, ReceiptRole, Student, User, Who,
+    };
     use crate::web::testing;
     use chrono::{NaiveTime, TimeDelta, TimeZone};
 
@@ -520,50 +554,50 @@ mod tests {
 
         // Ученик: несуществующий и неактивный.
         assert_eq!(
-            create(&config, &db, 999, None, 1, 100, due()).await.unwrap().unwrap_err(),
+            create(&config, &db, 999, None, None, 1, 100, due()).await.unwrap().unwrap_err(),
             Refusal::NotFound(STUDENT_GONE)
         );
         db.deactivate_student(maria.user_id).await.unwrap();
         assert_eq!(
-            create(&config, &db, maria.id, None, 1, 100, due()).await.unwrap().unwrap_err(),
+            create(&config, &db, maria.id, None, None, 1, 100, due()).await.unwrap().unwrap_err(),
             Refusal::NotFound(STUDENT_GONE)
         );
         // Число занятий и сумма.
         assert_eq!(
-            create(&config, &db, ivan.id, None, 0, 100, due()).await.unwrap().unwrap_err(),
+            create(&config, &db, ivan.id, None, None, 0, 100, due()).await.unwrap().unwrap_err(),
             Refusal::Invalid(BAD_LESSONS.to_string())
         );
         assert_eq!(
-            create(&config, &db, ivan.id, None, -2, 100, due()).await.unwrap().unwrap_err(),
+            create(&config, &db, ivan.id, None, None, -2, 100, due()).await.unwrap().unwrap_err(),
             Refusal::Invalid(BAD_LESSONS.to_string())
         );
         assert_eq!(
-            create(&config, &db, ivan.id, None, 1, -1, due()).await.unwrap().unwrap_err(),
+            create(&config, &db, ivan.id, None, None, 1, -1, due()).await.unwrap().unwrap_err(),
             Refusal::Invalid(BAD_AMOUNT.to_string())
         );
         // Серия: чужая и несуществующая.
         assert_eq!(
-            create(&config, &db, ivan.id, Some(foreign[0].id), 1, 100, due())
+            create(&config, &db, ivan.id, Some(foreign[0].id), None, 1, 100, due())
                 .await.unwrap().unwrap_err(),
             Refusal::NotFound(SERIES_GONE)
         );
         assert_eq!(
-            create(&config, &db, ivan.id, Some(99999), 1, 100, due())
+            create(&config, &db, ivan.id, Some(99999), None, 1, 100, due())
                 .await.unwrap().unwrap_err(),
             Refusal::NotFound(SERIES_GONE)
         );
         // Без серии, со своей и с групповой — создаются; сумма 0 допустима.
-        let p = create(&config, &db, ivan.id, None, 4, 6000, due()).await.unwrap().unwrap();
+        let p = create(&config, &db, ivan.id, None, None, 4, 6000, due()).await.unwrap().unwrap();
         assert_eq!(p.student_id, ivan.id);
         assert_eq!(p.series_id, None);
         assert_eq!(p.lessons, 4);
         assert_eq!(p.amount, 6000);
         assert!(!p.paid);
         assert_eq!(p.paid_at, None);
-        let own_p = create(&config, &db, ivan.id, Some(own[0].id), 2, 3000, due())
+        let own_p = create(&config, &db, ivan.id, Some(own[0].id), None, 2, 3000, due())
             .await.unwrap().unwrap();
         assert_eq!(own_p.series_id, Some(own[0].id));
-        let group_p = create(&config, &db, ivan.id, Some(group[0].id), 2, 0, due())
+        let group_p = create(&config, &db, ivan.id, Some(group[0].id), None, 2, 0, due())
             .await.unwrap().unwrap();
         assert_eq!(group_p.series_id, Some(group[0].id));
         assert_eq!(group_p.amount, 0);
@@ -576,7 +610,7 @@ mod tests {
         let (db, path) = open("update").await;
         let config = config();
         let ivan = pupil(&db, 1, "Иван").await;
-        let p = create(&config, &db, ivan.id, None, 4, 6000, due()).await.unwrap().unwrap();
+        let p = create(&config, &db, ivan.id, None, None, 4, 6000, due()).await.unwrap().unwrap();
 
         // Несуществующий счёт и проверки полей.
         assert_eq!(
@@ -1162,6 +1196,337 @@ mod tests {
             banner(&db, ivan.id).await.unwrap().details,
             PaymentDetails { phone: Some("+7 999 000-00-00".to_string()), qr_url: Some(QR_URL) }
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn create_per_lesson_invoice() {
+        let (db, path) = open("create-per-lesson").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let (l1, l2) = (ls[0].id, ls[1].id);
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        db.toggle_member(python.id, maria.id).await.unwrap();
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(python.id), &[nov(4)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let gl = group[0].id;
+
+        // Счёт за урок: поля как переданы, due клиентский, оплаты нет.
+        let p = create(&config, &db, ivan.id, None, Some(l1), 1, 1500, due())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.student_id, ivan.id);
+        assert_eq!(p.series_id, None);
+        assert_eq!(p.lesson_id, Some(l1));
+        assert_eq!(p.lessons, 1);
+        assert_eq!(p.amount, 1500);
+        assert_eq!(p.due, due());
+        assert!(!p.paid);
+        assert_eq!(p.paid_at, None);
+        assert_eq!(db.payment_for_lesson(ivan.id, l1).await.unwrap(), Some(p.clone()));
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(1));
+        // Создание не списывает: журнал пишется только при оплате.
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap(), None);
+
+        // Групповой урок: счёт на одного участника, второму не создаётся.
+        let gp = create(&config, &db, ivan.id, None, Some(gl), 1, 1500, due())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gp.lesson_id, Some(gl));
+        assert_eq!(db.payment_for_lesson(maria.id, gl).await.unwrap(), None);
+        let mp = create(&config, &db, maria.id, None, Some(gl), 1, 1500, due())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.payment_for_lesson(maria.id, gl).await.unwrap(), Some(mp));
+        assert_eq!(db.payment_for_lesson(ivan.id, gl).await.unwrap(), Some(gp));
+
+        // Нулевая сумма допустима, как у пакетного счёта.
+        let zero = create(&config, &db, ivan.id, None, Some(l2), 1, 0, due())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(zero.amount, 0);
+        // Пакетный счёт по-прежнему без урока.
+        let pack = create(&config, &db, ivan.id, None, None, 4, 6000, due())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pack.lesson_id, None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn create_per_lesson_refusals() {
+        let (db, path) = open("create-per-lesson-bad").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let maria = pupil(&db, 2, "Мария").await;
+
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let (l1, l2) = (ls[0].id, ls[1].id);
+        db.cancel_lesson(l2).await.unwrap();
+        let Booking::Added(mls) = db
+            .add_lessons(Who::Student(maria.id), &[nov(5)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let ml = mls[0].id;
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, maria.id).await.unwrap();
+        let Booking::Added(group) = db
+            .add_lessons(Who::Group(python.id), &[nov(6)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let gl = group[0].id;
+
+        // Число занятий у счёта за урок всегда 1: 0, отрицательное и больше одного.
+        for lessons in [0, -1, 2, 4] {
+            assert_eq!(
+                create(&config, &db, ivan.id, None, Some(l1), lessons, 100, due())
+                    .await
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::Invalid(BAD_LESSONS.to_string())
+            );
+        }
+        // Урока нет и урок отменён.
+        assert_eq!(
+            create(&config, &db, ivan.id, None, Some(999), 1, 100, due())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(LESSON_GONE)
+        );
+        assert_eq!(
+            create(&config, &db, ivan.id, None, Some(l2), 1, 100, due())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Locked(LESSON_CANCELLED)
+        );
+        // Чужой личный урок и чужой групповой: ученик не получатель.
+        assert_eq!(
+            create(&config, &db, ivan.id, None, Some(ml), 1, 100, due())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(LESSON_FOREIGN.to_string())
+        );
+        assert_eq!(
+            create(&config, &db, ivan.id, None, Some(gl), 1, 100, due())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(LESSON_FOREIGN.to_string())
+        );
+        // Проверка суммы работает и со счётом за урок.
+        assert_eq!(
+            create(&config, &db, ivan.id, None, Some(l1), 1, -1, due())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid(BAD_AMOUNT.to_string())
+        );
+        // Ни один отказ ничего не записал.
+        assert!(db.payments_for_student(ivan.id).await.unwrap().is_empty());
+        assert!(db.payments_for_student(maria.id).await.unwrap().is_empty());
+        // Неактивный ученик отсекается первой проверкой.
+        db.deactivate_student(ivan.user_id).await.unwrap();
+        assert_eq!(
+            create(&config, &db, ivan.id, None, Some(l1), 1, 100, due())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::NotFound(STUDENT_GONE)
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn update_per_lesson_paid_consumes_once() {
+        let (db, path) = open("update-per-lesson").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3), nov(10)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let (l1, l2) = (ls[0].id, ls[1].id);
+        let p = create(&config, &db, ivan.id, None, Some(l1), 1, 1500, due())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Правка неоплаченного счёта журнал не трогает.
+        update(&config, &db, p.id, &PaymentPatch { amount: Some(1600), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap(), None);
+
+        // Оплата: одна строка paid/−1, остаток 0, FIFO больше не видит счёт.
+        let paid = update(&config, &db, p.id, &PaymentPatch { paid: Some(true), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(paid.paid);
+        assert!(paid.paid_at.is_some());
+        let c = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        assert_eq!(c.payment_id, p.id);
+        assert_eq!(c.lesson_id, Some(l1));
+        assert_eq!(c.student_id, ivan.id);
+        assert_eq!(c.delta, -1);
+        assert_eq!(c.reason, ConsumptionReason::Paid);
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(0));
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap(), None);
+
+        // Повторная оплата вторую строку не создаёт, created_at не меняется.
+        update(&config, &db, p.id, &PaymentPatch { paid: Some(true), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap(), c);
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+
+        // Правка суммы у оплаченного счёта строку не дублирует.
+        update(&config, &db, p.id, &PaymentPatch { amount: Some(1700), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap(), c);
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+
+        // Снятие оплаты строку не убирает; остаток считается независимо от paid.
+        let unpaid = update(&config, &db, p.id, &PaymentPatch { paid: Some(false), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!unpaid.paid);
+        assert_eq!(unpaid.paid_at, None);
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap(), c);
+        assert_eq!(db.payment_balance(p.id).await.unwrap(), Some(0));
+
+        // Повторная оплата сохраняет первую строку.
+        update(&config, &db, p.id, &PaymentPatch { paid: Some(true), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap(), c);
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+
+        // Прямой путь через базу не списывает: списание — только в сервисе.
+        let p2 = db.add_payment(ivan.id, None, Some(l2), 1, 1500, due(), Utc::now()).await.unwrap();
+        db.update_payment(p2.id, &PaymentPatch { paid: Some(true), ..Default::default() }, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(db.consumption_for_lesson(l2, ivan.id).await.unwrap(), None);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn update_package_invoice_writes_no_row() {
+        let (db, path) = open("update-package").await;
+        let config = config();
+        let ivan = pupil(&db, 1, "Иван").await;
+        let pack = create(&config, &db, ivan.id, None, None, 4, 6000, due())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Пакетный счёт оплачивается без строк журнала.
+        update(&config, &db, pack.id, &PaymentPatch { paid: Some(true), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.consumptions_for_student(ivan.id).await.unwrap().is_empty());
+        assert_eq!(db.payment_balance(pack.id).await.unwrap(), Some(4));
+        assert_eq!(db.fifo_payment(ivan.id).await.unwrap().unwrap().id, pack.id);
+        // Снятие оплаты тоже ничего не пишет.
+        update(&config, &db, pack.id, &PaymentPatch { paid: Some(false), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.consumptions_for_student(ivan.id).await.unwrap().is_empty());
+
+        // Пара (урок, ученик) уже занята строкой pending: второй строки не будет.
+        let Booking::Added(ls) = db
+            .add_lessons(Who::Student(ivan.id), &[nov(3)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться")
+        };
+        let l1 = ls[0].id;
+        update(&config, &db, pack.id, &PaymentPatch { paid: Some(true), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            db.insert_consumption(
+                pack.id,
+                Some(l1),
+                ivan.id,
+                0,
+                ConsumptionReason::Pending,
+                Utc::now()
+            )
+            .await
+            .unwrap()
+        );
+        let per = create(&config, &db, ivan.id, None, Some(l1), 1, 1500, due())
+            .await
+            .unwrap()
+            .unwrap();
+        let paid = update(&config, &db, per.id, &PaymentPatch { paid: Some(true), ..Default::default() })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(paid.paid);
+        // Отказа нет, но строка пары осталась прежней — pending от пакетного счёта.
+        let row = db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        assert_eq!(row.reason, ConsumptionReason::Pending);
+        assert_eq!(row.delta, 0);
+        assert_eq!(row.payment_id, pack.id);
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+        // Второй строки нет — остаток счёта за урок не списан.
+        assert_eq!(db.payment_balance(per.id).await.unwrap(), Some(1));
 
         let _ = std::fs::remove_file(&path);
     }
