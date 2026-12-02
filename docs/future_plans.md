@@ -38,7 +38,9 @@ packaging/sales.
    for the market:** rate limiting on password login (brute force is open
    today), self-service password change, session revocation on student
    deletion, linking a web account to Telegram later. Cheap, but required
-   before public launch.
+   before public launch. **Update 2026-12-03: done** — login rate limiting,
+   self-service password change, session revocation on deletion and Telegram
+   linking are implemented; see PROGRESS.md, section "Вход без Telegram".
 
 ### P1 — retention and competitiveness
 
