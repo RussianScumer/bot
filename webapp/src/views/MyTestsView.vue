@@ -40,7 +40,7 @@ load()
           назначен {{ moment(t.created_at) }}
         </p>
         <p v-if="scoreText(t.auto_score, t.auto_total)" class="small mb-1">
-          Выбор: {{ scoreText(t.auto_score, t.auto_total) }}
+          Авто: {{ scoreText(t.auto_score, t.auto_total) }}
         </p>
         <p v-if="t.grade" class="small mb-1">Оценка: {{ t.grade }}</p>
         <RouterLink :to="{ name: 'test-take', params: { assignmentId: t.id } }" class="btn btn-sm" :class="t.status === 'assigned' ? 'btn-primary' : 'btn-outline-secondary'">

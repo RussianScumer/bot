@@ -85,7 +85,7 @@ packaging/sales.
     questions. In 2026 this is an expected feature and a real differentiator
     against YClients; the server-side auto-grading and assignment snapshots
     are already ready to accept such tests.
-14. **Typed-answer questions with auto-grading.** A fourth question type
+14. **Typed-answer questions with auto-grading.** (done) A fourth question type
     beside single/multiple choice and text+file: the tutor enters the
     expected answer, the student types their answer, and the server grades
     it by comparison instead of manual review. SurveyJS `text` input; the

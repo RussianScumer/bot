@@ -16,7 +16,7 @@ use teloxide::{
 /// Вопрос с выбором: одиночный или множественный.
 const CHOICE_TYPES: [&str; 2] = ["radiogroup", "checkbox"];
 /// Типы элементов, которые собирает конструктор.
-const ELEMENT_TYPES: [&str; 4] = ["radiogroup", "checkbox", "comment", "file"];
+const ELEMENT_TYPES: [&str; 5] = ["radiogroup", "checkbox", "comment", "file", "text"];
 
 /// Итог назначения: строки на учеников и дошли ли уведомления.
 pub struct Assigned {
@@ -102,6 +102,21 @@ pub fn strip_explanations(json: &mut Value) {
     }
 }
 
+/// Ключ только вопросов с точным ответом (`text`): для показа ученику и родителю
+/// после сдачи. Пустой объект, если таких вопросов нет.
+pub fn typed_key(json: &Value, key: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for item in elements(json) {
+        if item.kind != "text" {
+            continue;
+        }
+        if let Some(value) = key.get(item.name) {
+            out.insert(item.name.to_string(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 /// Проверяет JSON конструктора и ключ правильных ответов.
 /// Ошибки — `Refusal::Invalid` с текстом для репетитора.
 pub fn validate_test(json: &Value, answers: &Value) -> Result<(), Refusal> {
@@ -158,11 +173,25 @@ pub fn validate_test(json: &Value, answers: &Value) -> Result<(), Refusal> {
             }
         }
     }
-    // Ключ: ровно вопросы с выбором, значения из их вариантов.
+    // Ключ: ровно вопросы с выбором и точным ответом; у выбора — значения из вариантов.
     let Some(key) = answers.as_object() else {
         return Err(bad("Правильные ответы должны быть объектом".into()));
     };
     for item in &items {
+        if item.kind == "text" {
+            // Точный ответ: непустая строка; пробелы значимы, храним как есть.
+            let ok = key
+                .get(item.name)
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.trim().is_empty());
+            if !ok {
+                return Err(bad(format!(
+                    "Укажите правильный ответ вопроса «{}»",
+                    item.title
+                )));
+            }
+            continue;
+        }
         if !CHOICE_TYPES.contains(&item.kind) {
             continue;
         }
@@ -202,7 +231,7 @@ pub fn validate_test(json: &Value, answers: &Value) -> Result<(), Refusal> {
         }
     }
     for name in key.keys() {
-        if !items.iter().any(|e| e.name == name && CHOICE_TYPES.contains(&e.kind)) {
+        if !items.iter().any(|e| e.name == name && (CHOICE_TYPES.contains(&e.kind) || e.kind == "text")) {
             return Err(bad(format!("Лишний ключ в правильных ответах: {name}")));
         }
     }
@@ -235,7 +264,7 @@ fn validate_data(json: &Value, data: &Value) -> Result<(), Refusal> {
                         .iter()
                         .all(|v| v.as_str().is_some_and(|v| item.choices.contains(&v)))
             }),
-            "comment" => value
+            "comment" | "text" => value
                 .and_then(Value::as_str)
                 .is_some_and(|v| !v.trim().is_empty()),
             // Файл не обязателен; значение проверяет check_files.
@@ -258,14 +287,15 @@ fn validate_data(json: &Value, data: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Автопроверка вопросов с выбором: одиночный — равенство, множественный —
-/// равенство множеств. Текстовые вопросы и файлы не считаются.
-/// `None`, если автоматически проверять нечего.
+/// Автопроверка вопросов с выбором и точным ответом: одиночный — равенство,
+/// множественный — равенство множеств, точный — посимвольное равенство строк.
+/// Текстовые вопросы (`comment`) и файлы не считаются. `None`, если автоматически
+/// проверять нечего.
 pub fn auto_grade(json: &Value, key: &Value, data: &Value) -> (Option<i64>, Option<i64>) {
     let mut total = 0i64;
     let mut score = 0i64;
     for item in elements(json) {
-        if !CHOICE_TYPES.contains(&item.kind) {
+        if !CHOICE_TYPES.contains(&item.kind) && item.kind != "text" {
             continue;
         }
         total += 1;
@@ -273,6 +303,9 @@ pub fn auto_grade(json: &Value, key: &Value, data: &Value) -> (Option<i64>, Opti
         let given = data.get(item.name);
         let right = match item.kind {
             "radiogroup" => correct == given,
+            "text" => correct
+                .and_then(Value::as_str)
+                .is_some_and(|c| given.and_then(Value::as_str) == Some(c)),
             _ => {
                 let set = |v: Option<&Value>| {
                     let mut list: Vec<String> = v
@@ -536,7 +569,8 @@ async fn check_files(
     Ok(Ok(()))
 }
 
-/// Сдача теста: проверка обязательных вопросов, автопроверка выбора, запись.
+/// Сдача теста: проверка обязательных вопросов, автопроверка выбора и точных
+/// ответов, запись.
 /// Родители ученика получают сообщение о сдаче.
 pub async fn submit(
     bot: &Bot,
@@ -736,6 +770,17 @@ mod tests {
         json!({"q1": "a", "q2": ["c", "a"], "q3": "Моё решение"})
     }
 
+    /// Тест с точным ответом: одиночный выбор + точный ответ.
+    fn typed_survey() -> Value {
+        json!({
+            "pages": [{"name": "page1", "elements": [
+                {"type": "radiogroup", "name": "q1", "title": "Столица?", "isRequired": true,
+                 "choices": [{"value": "a", "text": "Париж"}, {"value": "b", "text": "Лондон"}]},
+                {"type": "text", "name": "q2", "title": "Корень уравнения?", "isRequired": true}
+            ]}]
+        })
+    }
+
     #[test]
     fn validate_accepts_builder_shape() {
         assert_eq!(validate_test(&survey(), &key()), Ok(()));
@@ -900,6 +945,127 @@ mod tests {
         // Файл не обязателен.
         let no_file = data();
         assert_eq!(validate_data(&survey(), &no_file), Ok(()));
+    }
+
+    #[test]
+    fn validate_typed_key() {
+        // Ключ покрывает выбор и точный ответ; пробелы в ключе допустимы.
+        assert_eq!(
+            validate_test(&typed_survey(), &json!({"q1": "a", "q2": "12,5"})),
+            Ok(())
+        );
+        assert_eq!(question_count(&typed_survey()), 2);
+        assert_eq!(
+            validate_test(&typed_survey(), &json!({"q1": "a", "q2": " 12,5 "})),
+            Ok(())
+        );
+        // Нет ключа, пустая или пробельная строка, нестроковое значение — отказ.
+        let bad = Refusal::Invalid("Укажите правильный ответ вопроса «Корень уравнения?»".into());
+        assert_eq!(validate_test(&typed_survey(), &json!({"q1": "a"})), Err(bad.clone()));
+        for value in [json!(""), json!("   "), json!(42), json!(["12,5"]), json!(null)] {
+            assert_eq!(
+                validate_test(&typed_survey(), &json!({"q1": "a", "q2": value})),
+                Err(bad.clone())
+            );
+        }
+        // Тест только из точных вопросов валиден.
+        let text_only = json!({"pages": [{"elements": [
+            {"type": "text", "name": "q1", "title": "Ответ?"}
+        ]}]});
+        assert_eq!(validate_test(&text_only, &json!({"q1": "42"})), Ok(()));
+        // Лишний ключ по-прежнему отклоняется.
+        assert_eq!(
+            validate_test(&typed_survey(), &json!({"q1": "a", "q2": "12,5", "q9": "x"})),
+            Err(Refusal::Invalid("Лишний ключ в правильных ответах: q9".into()))
+        );
+    }
+
+    #[test]
+    fn grading_typed_strict() {
+        let key = json!({"q1": "a", "q2": "12,5"});
+        // Точное совпадение: 2 из 2.
+        assert_eq!(
+            auto_grade(&typed_survey(), &key, &json!({"q1": "a", "q2": "12,5"})),
+            (Some(2), Some(2))
+        );
+        // Краевые пробелы и другой символ — ошибка, но вопрос считается.
+        for value in [json!("12,5 "), json!(" 12,5"), json!("12.5")] {
+            assert_eq!(
+                auto_grade(&typed_survey(), &key, &json!({"q1": "a", "q2": value})),
+                (Some(1), Some(2))
+            );
+        }
+        // Регистр значим.
+        assert_eq!(
+            auto_grade(
+                &typed_survey(),
+                &json!({"q1": "a", "q2": "ОГЭ"}),
+                &json!({"q1": "a", "q2": "огэ"})
+            ),
+            (Some(1), Some(2))
+        );
+        // Внутренние пробелы значимы.
+        assert_eq!(
+            auto_grade(
+                &typed_survey(),
+                &json!({"q1": "a", "q2": "a  b"}),
+                &json!({"q1": "a", "q2": "a b"})
+            ),
+            (Some(1), Some(2))
+        );
+        // Пропущенный точный ответ — ошибка, но входит в итог.
+        assert_eq!(
+            auto_grade(&typed_survey(), &key, &json!({"q1": "a"})),
+            (Some(1), Some(2))
+        );
+        // Только точные вопросы: автопроверка есть, не (None, None).
+        let text_only = json!({"pages": [{"elements": [
+            {"type": "text", "name": "q1", "title": "Ответ?"}
+        ]}]});
+        let text_key = json!({"q1": "42"});
+        assert_eq!(
+            auto_grade(&text_only, &text_key, &json!({"q1": "42"})),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            auto_grade(&text_only, &text_key, &json!({"q1": "43"})),
+            (Some(0), Some(1))
+        );
+    }
+
+    #[test]
+    fn data_validation_typed() {
+        // Сырые пробелы в ответе ученика допустимы.
+        assert_eq!(
+            validate_data(&typed_survey(), &json!({"q1": "a", "q2": " 12,5 "})),
+            Ok(())
+        );
+        // Только пробелы — значение есть, но пустое: отказ как у comment.
+        assert_eq!(
+            validate_data(&typed_survey(), &json!({"q1": "a", "q2": "   "})),
+            Err(Refusal::Invalid("Неверный ответ на вопрос «Корень уравнения?»".into()))
+        );
+        // Пропущенный обязательный вопрос — просьба ответить.
+        assert_eq!(
+            validate_data(&typed_survey(), &json!({"q1": "a"})),
+            Err(Refusal::Invalid("Ответьте на вопросы: «Корень уравнения?»".into()))
+        );
+        // Нестроковое значение отклоняется.
+        assert_eq!(
+            validate_data(&typed_survey(), &json!({"q1": "a", "q2": 42})),
+            Err(Refusal::Invalid("Неверный ответ на вопрос «Корень уравнения?»".into()))
+        );
+    }
+
+    #[test]
+    fn typed_key_only_text_entries() {
+        // Только точные вопросы, значение как есть; ключ выбора не попадает.
+        assert_eq!(
+            typed_key(&typed_survey(), &json!({"q1": "a", "q2": " 12,5 "})),
+            json!({"q2": " 12,5 "})
+        );
+        // В тесте без точных вопросов — пустой объект.
+        assert_eq!(typed_key(&survey(), &key()), json!({}));
     }
 
     #[test]
@@ -1148,6 +1314,62 @@ mod tests {
             submit(&bot(), &config, &db, &ivan, rid, data()).await.unwrap().err(),
             Some(Refusal::Locked("Тест уже проверен"))
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn submit_grades_typed() {
+        let (db, path) = open("submit-typed").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let test = create(
+            &config,
+            &db,
+            "Точный",
+            &typed_survey(),
+            &json!({"q1": "a", "q2": "12,5"}),
+            true,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap();
+        let assigned = db
+            .assign_test(test.id, &[ivan.id], None, &test.json, &test.answers, now_utc(&config))
+            .await
+            .unwrap();
+        let id = assigned[0].id;
+
+        // Точная сдача: автопроверка 2 из 2.
+        let submission = submit(
+            &bot(),
+            &config,
+            &db,
+            &ivan,
+            id,
+            json!({"q1": "a", "q2": "12,5"}),
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert_eq!(submission.auto_score, Some(2));
+        assert_eq!(submission.auto_total, Some(2));
+        // Пересдача с краевым пробелом: точный ответ неверен, 1 из 2.
+        let second = submit(
+            &bot(),
+            &config,
+            &db,
+            &ivan,
+            id,
+            json!({"q1": "a", "q2": "12,5 "}),
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap();
+        assert_eq!(second.auto_score, Some(1));
+        assert_eq!(second.auto_total, Some(2));
         let _ = std::fs::remove_file(&path);
     }
 

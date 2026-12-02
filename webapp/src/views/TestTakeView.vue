@@ -52,6 +52,10 @@ const canRetake = computed(() =>
   && submission.value !== null
   && submission.value.status !== 'reviewed',
 )
+// Есть ли вопросы с ручной проверкой (текст + файл): только они ждут репетитора.
+const hasManual = computed(() =>
+  detail.value?.json.pages.some((p) => p.elements.some((el) => el.type === 'comment')) ?? false,
+)
 
 let seq = 0
 
@@ -149,11 +153,19 @@ function showResult(saved: Submission): void {
   // Пояснения репетитора — под каждым вопросом, только в модели результата.
   for (const el of detail.value.json.pages.flatMap((p) => p.elements)) {
     if (el.type === 'file') continue // приложение текстового вопроса
-    const text = (el.explanation ?? '').trim()
-    if (!text) continue
+    const parts: string[] = []
+    // Ожидаемый ответ точного вопроса виден только после сдачи (typed_answers с сервера).
+    // Кавычки показывают краевые пробелы; pre-wrap ниже сохраняет остальные.
+    if (el.type === 'text') {
+      const expected = detail.value.typed_answers?.[el.name]
+      if (typeof expected === 'string') parts.push(`Правильный ответ: «${expected}»`)
+    }
+    const explanation = (el.explanation ?? '').trim()
+    if (explanation) parts.push(explanation)
+    if (parts.length === 0) continue
     const q = survey.getQuestionByName(el.name)
     if (!q) continue
-    q.description = text
+    q.description = parts.join('\n')
     q.descriptionLocation = 'underInput'
   }
   survey.onDownloadFile.add((_, options) => {
@@ -212,9 +224,9 @@ function retake(): void {
       <template v-else-if="result && submission">
         <div class="alert alert-info">
           <p v-if="scoreText(submission.auto_score, submission.auto_total)" class="mb-1">
-            Вопросы с выбором: <span class="fw-semibold">{{ scoreText(submission.auto_score, submission.auto_total) }}</span>
+            Автопроверка: <span class="fw-semibold">{{ scoreText(submission.auto_score, submission.auto_total) }}</span>
           </p>
-          <p v-if="submission.status === 'submitted'" class="mb-0">
+          <p v-if="submission.status === 'submitted' && hasManual" class="mb-0">
             Текстовые ответы ждут проверки репетитора.
           </p>
           <template v-else>

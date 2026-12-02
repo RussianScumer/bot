@@ -1,12 +1,12 @@
 // SurveyJS: модель конструктора ↔ JSON опроса и ключ правильных ответов.
-// Форму JSON проверяет сервер (src/service/tests.rs): radiogroup/checkbox/comment,
+// Форму JSON проверяет сервер (src/service/tests.rs): radiogroup/checkbox/comment/text,
 // у текстового вопроса файл-приложение с именем «qN_file».
 import 'survey-core/survey-core.css'
 import 'survey-core/i18n/russian'
 import { SurveyModel } from 'survey-core'
 import type { SurveyElement, SurveyJson, TestFull } from './types'
 
-export type QuestionType = 'single' | 'multiple' | 'text'
+export type QuestionType = 'single' | 'multiple' | 'typed' | 'text'
 
 export interface BuilderOption {
   value: string
@@ -18,7 +18,7 @@ export interface BuilderQuestion {
   type: QuestionType
   title: string
   options: BuilderOption[]
-  /** значения правильных вариантов (для выбора) */
+  /** значения правильных вариантов (для выбора); у точного ответа — ожидаемая строка в correct[0] */
   correct: string[]
   /** пояснение к вопросу; ученик видит его только после сдачи */
   explanation: string
@@ -27,6 +27,7 @@ export interface BuilderQuestion {
 export const TYPE_LABELS: Record<QuestionType, string> = {
   single: 'Один вариант',
   multiple: 'Несколько вариантов',
+  typed: 'Точный ответ',
   text: 'Текст + файл',
 }
 
@@ -71,6 +72,11 @@ export function buildSurvey(questions: BuilderQuestion[]): SurveyJson {
         // Превью картинок ходит по ссылке без подписи — выключаем.
         allowImagesPreview: false,
       })
+    } else if (q.type === 'typed') {
+      elements.push({
+        type: 'text', name: q.name, title: q.title, isRequired: true,
+        ...(explanation ? { explanation } : {}),
+      })
     } else {
       elements.push({
         type: q.type === 'single' ? 'radiogroup' : 'checkbox',
@@ -85,12 +91,13 @@ export function buildSurvey(questions: BuilderQuestion[]): SurveyJson {
   return { pages: [{ name: 'page1', elements }] }
 }
 
-/** Ключ правильных ответов: только вопросы с выбором. */
+/** Ключ правильных ответов: выбор и точный ответ. */
 export function buildKey(questions: BuilderQuestion[]): Record<string, string | string[]> {
   const key: Record<string, string | string[]> = {}
   for (const q of questions) {
     if (q.type === 'single') key[q.name] = q.correct[0] ?? ''
     else if (q.type === 'multiple') key[q.name] = [...q.correct]
+    else if (q.type === 'typed') key[q.name] = q.correct[0] ?? ''
   }
   return key
 }
@@ -103,7 +110,9 @@ export function parseTest(test: TestFull): BuilderQuestion[] {
     const correct = test.answers[el.name]
     questions.push({
       name: el.name,
-      type: el.type === 'radiogroup' ? 'single' : el.type === 'checkbox' ? 'multiple' : 'text',
+      type: el.type === 'radiogroup' ? 'single'
+        : el.type === 'checkbox' ? 'multiple'
+        : el.type === 'text' ? 'typed' : 'text',
       title: el.title,
       options: (el.choices ?? []).map((c) => ({ value: c.value, text: c.text })),
       correct: correct === undefined ? [] : Array.isArray(correct) ? [...correct] : [correct],
@@ -120,6 +129,10 @@ export function builderError(title: string, questions: BuilderQuestion[]): strin
   for (const [i, q] of questions.entries()) {
     const n = i + 1
     if (!q.title.trim()) return `Укажите текст вопроса ${n}`
+    if (q.type === 'typed') {
+      if (!(q.correct[0] ?? '').trim()) return `Укажите правильный ответ вопроса ${n}`
+      continue
+    }
     if (q.type === 'text') continue
     const filled = q.options.filter((o) => o.text.trim())
     if (filled.length < 2) return `У вопроса ${n} нужно не меньше двух вариантов ответа`

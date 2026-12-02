@@ -443,6 +443,8 @@ export interface AssignmentDetail {
   json: SurveyJson
   /** правильные ответы, только репетитору */
   answers?: Record<string, string | string[]>
+  /** ожидаемые ответы точных вопросов; ученику и родителю только после сдачи */
+  typed_answers?: Record<string, string>
   submission: Submission | null
   uploads: TestUpload[]
 }
@@ -495,7 +497,7 @@ export interface SurveyChoice {
 }
 
 export interface SurveyElement {
-  type: 'radiogroup' | 'checkbox' | 'comment' | 'file'
+  type: 'radiogroup' | 'checkbox' | 'comment' | 'file' | 'text'
   name: string
   title: string
   isRequired?: boolean
