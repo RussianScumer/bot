@@ -2757,8 +2757,11 @@ impl Db {
         Ok(warning)
     }
 
-    /// INSERT OR IGNORE; true — строка создана этим вызовом, false — уже была
-    /// (UNIQUE (lesson_id, student_id)). Пары причина/delta фиксированы планом:
+    /// INSERT OR IGNORE. `true` — строка создана этим вызовом; `false` — пара
+    /// (lesson_id, student_id) уже имела строку журнала (идемпотентный пропуск,
+    /// UNIQUE). Вызывающий обязан передавать допустимые пары delta/reason:
+    /// INSERT OR IGNORE молча пропускает и нарушения CHECK (delta вне −1/0/1,
+    /// неизвестный reason), возвращая тот же `false`. Пары фиксированы планом:
     /// attended −1, absence_burn −1, paid −1, pending 0, forgiven 0, manual ±1.
     pub async fn insert_consumption(
         &self,
