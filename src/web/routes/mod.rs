@@ -110,11 +110,16 @@ pub fn api() -> Router<AppState> {
             "/students/{id}/payments",
             get(payments::list).post(payments::create),
         )
+        .route(
+            "/students/{id}/consumptions",
+            post(payments::adjust),
+        )
         .route("/payments/stats", get(payments::stats))
         .route(
             "/payments/{id}",
             put(payments::update).delete(payments::remove),
         )
+        .route("/consumptions/{id}/resolve", post(payments::resolve))
         .route(
             "/payment-settings",
             get(payment_settings::details).put(payment_settings::set_phone),

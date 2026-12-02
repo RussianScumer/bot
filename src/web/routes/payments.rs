@@ -72,11 +72,14 @@ pub struct StudentPayments {
     pending: Vec<PendingItem>,
 }
 
-/// Тело `POST /api/students/{id}/payments`; серия необязательна.
+/// Тело `POST /api/students/{id}/payments`; серия и урок необязательны.
+/// `lesson_id` — счёт за один урок (per_lesson): проверки в сервисе (item 5).
 #[derive(Deserialize)]
 pub struct NewPaymentBody {
     #[serde(default)]
     series_id: Option<i64>,
+    #[serde(default)]
+    lesson_id: Option<i64>,
     lessons: i64,
     amount: i64,
     due: NaiveDate,
@@ -93,6 +96,21 @@ pub struct PatchBody {
     due: Option<NaiveDate>,
     #[serde(default)]
     lessons: Option<i64>,
+}
+
+/// Тело `POST /api/students/{id}/consumptions`: ручная правка ±1 (решение 7).
+/// Оба поля обязательны; значение delta проверяет сервис (`BAD_DELTA`), не serde.
+#[derive(Deserialize)]
+pub struct ManualBody {
+    payment_id: i64,
+    delta: i64,
+}
+
+/// Тело `POST /api/consumptions/{id}/resolve`: решение по пропуску без предупреждения.
+/// Строки `consume`/`forgive` разбирает serde (`Resolution`); неизвестная — 400.
+#[derive(Deserialize)]
+pub struct ResolveBody {
+    decision: payments::Resolution,
 }
 
 #[derive(Deserialize)]
@@ -193,7 +211,7 @@ pub async fn create(
         &state.db,
         id,
         body.series_id,
-        None,
+        body.lesson_id,
         body.lessons,
         body.amount,
         body.due,
@@ -230,6 +248,31 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Ручная правка остатка счёта ±1. Проверки (принадлежность, оплата, границы
+/// остатка) — в сервисе; ответ — строка журнала в форме истории списаний.
+pub async fn adjust(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<ManualBody>,
+) -> Result<Json<ConsumptionDto>, ApiError> {
+    let row =
+        payments::manual(&state.config, &state.db, id, body.payment_id, body.delta).await??;
+    Ok(Json(ConsumptionDto::new(&state.config, &row)))
+}
+
+/// Решение по pending-строке: «списать» или «простить». Только pending; FIFO при
+/// списании выбирается заново в сервисе. Ответ — та же строка журнала после решения.
+pub async fn resolve(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<ResolveBody>,
+) -> Result<Json<ConsumptionDto>, ApiError> {
+    let row = payments::resolve(&state.db, id, body.decision).await??;
+    Ok(Json(ConsumptionDto::new(&state.config, &row)))
+}
+
 pub async fn stats(
     State(state): State<AppState>,
     _tutor: Tutor,
@@ -258,7 +301,11 @@ mod tests {
         models::{ConsumptionReason, ReceiptRole, ReminderRecipient, Who},
         service::{
             now_utc,
-            payments::{BAD_AMOUNT, BAD_LESSONS, BAD_PRICE, PAYMENT_GONE, SERIES_GONE},
+            payments::{
+                BAD_AMOUNT, BAD_DELTA, BAD_LESSONS, BAD_PRICE, BALANCE_EMPTY, BALANCE_FULL,
+                CONSUMPTION_GONE, LESSON_CANCELLED, LESSON_FOREIGN, LESSON_GONE, NO_BALANCE,
+                NOT_PENDING, PAYMENT_GONE, PAYMENT_UNPAID, SERIES_GONE,
+            },
         },
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
@@ -672,8 +719,9 @@ mod tests {
     #[tokio::test]
     async fn payments_auth_and_bad_body() {
         let app = testing::app("payments-auth").await;
-        testing::student(&app.state.db, 42, "Иван").await;
-        let routes: [(Method, &str, Option<Value>); 7] = [
+        let state = &app.state;
+        testing::student(&state.db, 42, "Иван").await;
+        let routes: [(Method, &str, Option<Value>); 9] = [
             (Method::PUT, "/api/students/1/price", Some(json!({"price": 100}))),
             (
                 Method::PUT,
@@ -689,6 +737,16 @@ mod tests {
             (Method::PUT, "/api/payments/1", Some(json!({"paid": true}))),
             (Method::DELETE, "/api/payments/1", None),
             (Method::GET, "/api/payments/stats?month=2026-11", None),
+            (
+                Method::POST,
+                "/api/students/1/consumptions",
+                Some(json!({"payment_id": 1, "delta": -1})),
+            ),
+            (
+                Method::POST,
+                "/api/consumptions/1/resolve",
+                Some(json!({"decision": "consume"})),
+            ),
         ];
         for (method, uri, body) in routes {
             assert_eq!(
@@ -709,6 +767,35 @@ mod tests {
                 );
             }
         }
+        // Роли на трёх пишущих маршрутах: ученик, родитель и посторонний — 403.
+        // Экстрактор `Tutor` отказывает раньше тела и сервиса, id могут не существовать.
+        let _olga = testing::parent(&state.db, 55, "Ольга").await;
+        let writes = [
+            (
+                Method::POST,
+                "/api/students/1/payments",
+                json!({"lesson_id": 1, "lessons": 1, "amount": 100, "due": "2026-12-15"}),
+            ),
+            (
+                Method::POST,
+                "/api/students/1/consumptions",
+                json!({"payment_id": 1, "delta": -1}),
+            ),
+            (
+                Method::POST,
+                "/api/consumptions/1/resolve",
+                json!({"decision": "consume"}),
+            ),
+        ];
+        for (method, uri, body) in writes {
+            for user in [Some(42), Some(55), Some(777)] {
+                assert_eq!(
+                    testing::call(&app.router, method.clone(), uri, user, Some(body.clone())).await,
+                    (StatusCode::FORBIDDEN, err(TUTOR_ONLY)),
+                    "{method} {uri}"
+                );
+            }
+        }
         // Битый id в пути. GET /api/payments/{id} не существует (405), поэтому PUT/DELETE.
         assert_eq!(
             send(&app, Method::GET, "/api/students/abc/payments", None).await,
@@ -720,6 +807,16 @@ mod tests {
         );
         assert_eq!(
             send(&app, Method::DELETE, "/api/payments/abc", None).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            send(&app, Method::POST, "/api/students/abc/consumptions",
+                Some(json!({"payment_id": 1, "delta": -1}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            send(&app, Method::POST, "/api/consumptions/abc/resolve",
+                Some(json!({"decision": "consume"}))).await,
             (StatusCode::BAD_REQUEST, err(BAD))
         );
     }
@@ -923,7 +1020,7 @@ mod tests {
         );
         let p1r = state.db.payment_by_id(p1).await.unwrap().unwrap();
 
-        // per_lesson счёт через сервис: в теле маршрута `lesson_id` ещё нет.
+        // per_lesson счёт через сервис: сервисный путь; маршрутный — в put_paid_per_lesson_consumes.
         let p2 = crate::service::payments::create(
             config, &state.db, ivan.id, None, Some(l1), 1, 1500, due(),
         )
@@ -1021,5 +1118,576 @@ mod tests {
         // Остаток по базе: 4 − 1 + 1 + 0 и 1 − 1.
         assert_eq!(state.db.payment_balance(p1).await.unwrap(), Some(4));
         assert_eq!(state.db.payment_balance(p2.id).await.unwrap(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn payments_create_per_lesson() {
+        let app = testing::app("payments-per-lesson").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let maria = student(&state.db, 43, "Мария").await;
+        let l1 = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let l2 = book(state, Who::Student(ivan.id), tomorrow(config, 11)).await;
+        let ml = book(state, Who::Student(maria.id), tomorrow(config, 13)).await;
+        let python = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(python.id, ivan.id).await.unwrap();
+        state.db.toggle_member(python.id, maria.id).await.unwrap();
+        let gl = book(state, Who::Group(python.id), tomorrow(config, 12)).await;
+        let others = state.db.upsert_group("Другие").await.unwrap();
+        state.db.toggle_member(others.id, maria.id).await.unwrap();
+        let fl = book(state, Who::Group(others.id), tomorrow(config, 14)).await;
+        let uri = format!("/api/students/{}/payments", ivan.id);
+        let muri = format!("/api/students/{}/payments", maria.id);
+
+        // Счёт за свой урок: точная форма ответа и привязка к уроку.
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lesson_id": l1, "lessons": 1, "amount": 1500, "due": "2026-12-15"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let stored = state.db.payment_by_id(body["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert_eq!(
+            body,
+            json!({"id": stored.id, "student_id": ivan.id, "series_id": null,
+                "lesson_id": l1, "lessons": 1, "amount": 1500, "due": "2026-12-15",
+                "paid": false, "paid_at": null,
+                "created_at": iso(config.local(stored.created_at)),
+                "remaining": 1, "receipt_count": 0})
+        );
+        assert_eq!(state.db.payment_for_lesson(ivan.id, l1).await.unwrap(), Some(stored));
+        // Выставление счёта ничего не списывает.
+        assert_eq!(state.db.consumption_for_lesson(l1, ivan.id).await.unwrap(), None);
+
+        // Групповой урок: каждому участнику свой счёт, автоматом не создаётся.
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lesson_id": gl, "lessons": 1, "amount": 1500, "due": "2026-12-15"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_id"], gl);
+        assert_eq!(state.db.payment_for_lesson(maria.id, gl).await.unwrap(), None);
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &muri,
+            Some(json!({"lesson_id": gl, "lessons": 1, "amount": 1500, "due": "2026-12-15"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_id"], gl);
+
+        // За урок — ровно одно занятие.
+        for lessons in [0, -1, 2, 4] {
+            assert_eq!(
+                send(&app, Method::POST, &uri,
+                    Some(json!({"lesson_id": l2, "lessons": lessons, "amount": 1500,
+                        "due": "2026-12-15"}))).await,
+                (StatusCode::UNPROCESSABLE_ENTITY, err(BAD_LESSONS)),
+                "{lessons}"
+            );
+        }
+        // Урока нет, урок отменён, урок чужой (личный и групповой).
+        assert_eq!(
+            send(&app, Method::POST, &uri,
+                Some(json!({"lesson_id": 99999, "lessons": 1, "amount": 1500,
+                    "due": "2026-12-15"}))).await,
+            (StatusCode::NOT_FOUND, err(LESSON_GONE))
+        );
+        state.db.cancel_lesson(l2).await.unwrap();
+        assert_eq!(
+            send(&app, Method::POST, &uri,
+                Some(json!({"lesson_id": l2, "lessons": 1, "amount": 1500,
+                    "due": "2026-12-15"}))).await,
+            (StatusCode::CONFLICT, err(LESSON_CANCELLED))
+        );
+        for lesson in [ml, fl] {
+            assert_eq!(
+                send(&app, Method::POST, &uri,
+                    Some(json!({"lesson_id": lesson, "lessons": 1, "amount": 1500,
+                        "due": "2026-12-15"}))).await,
+                (StatusCode::UNPROCESSABLE_ENTITY, err(LESSON_FOREIGN)),
+                "{lesson}"
+            );
+        }
+        // Проверка суммы остаётся.
+        assert_eq!(
+            send(&app, Method::POST, &uri,
+                Some(json!({"lesson_id": l1, "lessons": 1, "amount": -1,
+                    "due": "2026-12-15"}))).await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(BAD_AMOUNT))
+        );
+        // Тип поля и явный null: null — тот же пакетный счёт, что и отсутствие поля.
+        assert_eq!(
+            send(&app, Method::POST, &uri,
+                Some(json!({"lesson_id": "x", "lessons": 1, "amount": 100,
+                    "due": "2026-12-15"}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lesson_id": null, "lessons": 2, "amount": 3000, "due": "2026-12-15"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson_id"], Value::Null);
+        assert_eq!(body["remaining"], 2);
+        // Отказы ничего не записали: у Ивана свои три счёта, у Марии — один.
+        assert_eq!(state.db.payments_for_student(ivan.id).await.unwrap().len(), 3);
+        assert_eq!(state.db.payments_for_student(maria.id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_adjust_route() {
+        let app = testing::app("payments-manual").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let maria = student(&state.db, 43, "Мария").await;
+        let ivan_uri = format!("/api/students/{}/payments", ivan.id);
+        let maria_uri = format!("/api/students/{}/payments", maria.id);
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            &ivan_uri,
+            Some(json!({"lessons": 4, "amount": 6000, "due": "2026-12-15"})),
+        )
+        .await;
+        let p = body["id"].as_i64().unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &format!("/api/payments/{p}"),
+                Some(json!({"paid": true}))).await.0,
+            StatusCode::OK
+        );
+        let muri = format!("/api/students/{}/consumptions", ivan.id);
+
+        // −1: точная форма строки журнала, урок у ручной правки пуст.
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &muri,
+            Some(json!({"payment_id": p, "delta": -1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let stored = state.db.consumption_by_id(body["id"].as_i64().unwrap()).await.unwrap().unwrap();
+        assert_eq!(
+            body,
+            json!({"id": stored.id, "payment_id": p, "lesson_id": null,
+                "student_id": ivan.id, "delta": -1, "reason": "manual",
+                "created_at": iso(config.local(stored.created_at)),
+                "lesson_start": null})
+        );
+        assert_eq!(state.db.payment_balance(p).await.unwrap(), Some(3));
+
+        // +1: возврат занятия в остаток.
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &muri,
+            Some(json!({"payment_id": p, "delta": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["delta"], 1);
+        assert_eq!(state.db.payment_balance(p).await.unwrap(), Some(4));
+        // Ручные строки без урока сосуществуют (UNIQUE только по паре урока и ученика).
+        assert_eq!(state.db.consumptions_for_student(ivan.id).await.unwrap().len(), 2);
+
+        // Правка не ±1 — отказ сервиса (не serde): целые 0/2/−2 доходят до проверки.
+        for delta in [0, 2, -2] {
+            assert_eq!(
+                send(&app, Method::POST, &muri,
+                    Some(json!({"payment_id": p, "delta": delta}))).await,
+                (StatusCode::UNPROCESSABLE_ENTITY, err(BAD_DELTA)),
+                "{delta}"
+            );
+        }
+        // Счёта нет и счёт чужой (чужой выглядит как отсутствующий).
+        assert_eq!(
+            send(&app, Method::POST, &muri,
+                Some(json!({"payment_id": 999, "delta": -1}))).await,
+            (StatusCode::NOT_FOUND, err(PAYMENT_GONE))
+        );
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            &maria_uri,
+            Some(json!({"lessons": 4, "amount": 6000, "due": "2026-12-15"})),
+        )
+        .await;
+        let mp = body["id"].as_i64().unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &format!("/api/payments/{mp}"),
+                Some(json!({"paid": true}))).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, Method::POST, &muri,
+                Some(json!({"payment_id": mp, "delta": -1}))).await,
+            (StatusCode::NOT_FOUND, err(PAYMENT_GONE))
+        );
+        assert_eq!(state.db.payment_balance(mp).await.unwrap(), Some(4));
+
+        // Неоплаченный счёт: и −1, и +1 — 409.
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            &ivan_uri,
+            Some(json!({"lessons": 2, "amount": 3000, "due": "2026-12-15"})),
+        )
+        .await;
+        let pu = body["id"].as_i64().unwrap();
+        for delta in [-1, 1] {
+            assert_eq!(
+                send(&app, Method::POST, &muri,
+                    Some(json!({"payment_id": pu, "delta": delta}))).await,
+                (StatusCode::CONFLICT, err(PAYMENT_UNPAID)),
+                "{delta}"
+            );
+        }
+        // Неизвестный ученик в пути: отдельной проверки нет, решает принадлежность счёта.
+        assert_eq!(
+            send(&app, Method::POST, "/api/students/999/consumptions",
+                Some(json!({"payment_id": p, "delta": -1}))).await,
+            (StatusCode::NOT_FOUND, err(PAYMENT_GONE))
+        );
+
+        // Границы остатка: 4 × −1 до нуля, дальше отказ; +1 возвращает занятие.
+        for _ in 0..4 {
+            assert_eq!(
+                send(&app, Method::POST, &muri,
+                    Some(json!({"payment_id": p, "delta": -1}))).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(state.db.payment_balance(p).await.unwrap(), Some(0));
+        assert_eq!(
+            send(&app, Method::POST, &muri,
+                Some(json!({"payment_id": p, "delta": -1}))).await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(BALANCE_EMPTY))
+        );
+        assert_eq!(
+            send(&app, Method::POST, &muri,
+                Some(json!({"payment_id": p, "delta": 1}))).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(state.db.payment_balance(p).await.unwrap(), Some(1));
+        // И до полного: 3 × +1, дальше отказ.
+        for _ in 0..3 {
+            assert_eq!(
+                send(&app, Method::POST, &muri,
+                    Some(json!({"payment_id": p, "delta": 1}))).await.0,
+                StatusCode::OK
+            );
+        }
+        assert_eq!(state.db.payment_balance(p).await.unwrap(), Some(4));
+        assert_eq!(
+            send(&app, Method::POST, &muri,
+                Some(json!({"payment_id": p, "delta": 1}))).await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(BALANCE_FULL))
+        );
+
+        // Отказы ничего не записали: 2 начальные + 4 до нуля + 1 возврат + 3 до полного.
+        assert_eq!(state.db.consumptions_for_student(ivan.id).await.unwrap().len(), 10);
+
+        // Битые тела, отсутствие тела и битый id в пути.
+        for body in [
+            json!({}),
+            json!({"payment_id": p}),
+            json!({"delta": -1}),
+            json!({"payment_id": "x", "delta": -1}),
+            json!({"payment_id": p, "delta": "x"}),
+            json!({"payment_id": p, "delta": 1.5}),
+            json!("x"),
+        ] {
+            assert_eq!(
+                send(&app, Method::POST, &muri, Some(body.clone())).await,
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            testing::call(&app.router, Method::POST, &muri, Some(TUTOR_ID), None).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            send(&app, Method::POST, "/api/students/abc/consumptions",
+                Some(json!({"payment_id": p, "delta": -1}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_route() {
+        let app = testing::app("payments-resolve").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let uri = format!("/api/students/{}/payments", ivan.id);
+        let l1 = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let l2 = book(state, Who::Student(ivan.id), tomorrow(config, 11)).await;
+        let l3 = book(state, Who::Student(ivan.id), tomorrow(config, 13)).await;
+        let l4 = book(state, Who::Student(ivan.id), tomorrow(config, 14)).await;
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lessons": 4, "amount": 6000, "due": "2026-12-15"})),
+        )
+        .await;
+        let p1 = body["id"].as_i64().unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &format!("/api/payments/{p1}"),
+                Some(json!({"paid": true}))).await.0,
+            StatusCode::OK
+        );
+        let t0 = now_utc(config) - TimeDelta::days(10);
+        let ruri = |id: i64| format!("/api/consumptions/{id}/resolve");
+
+        // «Списать»: обновляется та же строка, время очереди сохраняется.
+        assert!(
+            state.db.insert_consumption(p1, Some(l1), ivan.id, 0,
+                ConsumptionReason::Pending, t0).await.unwrap()
+        );
+        let r1 = state.db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        assert_eq!(
+            send(&app, Method::POST, &ruri(r1.id),
+                Some(json!({"decision": "consume"}))).await,
+            (StatusCode::OK, json!({"id": r1.id, "payment_id": p1, "lesson_id": l1,
+                "student_id": ivan.id, "delta": -1, "reason": "absence_burn",
+                "created_at": iso(config.local(t0)),
+                "lesson_start": iso(config.local(tomorrow(config, 10).and_utc()))}))
+        );
+        assert_eq!(state.db.payment_balance(p1).await.unwrap(), Some(3));
+        let (_, list) = send(&app, Method::GET, &uri, None).await;
+        assert_eq!(list["pending"], json!([]));
+
+        // «Простить»: delta 0, счёт и время очереди не меняются.
+        assert!(
+            state.db.insert_consumption(p1, Some(l2), ivan.id, 0,
+                ConsumptionReason::Pending, t0 + TimeDelta::hours(1)).await.unwrap()
+        );
+        let r2 = state.db.consumption_for_lesson(l2, ivan.id).await.unwrap().unwrap();
+        assert_eq!(
+            send(&app, Method::POST, &ruri(r2.id),
+                Some(json!({"decision": "forgive"}))).await,
+            (StatusCode::OK, json!({"id": r2.id, "payment_id": p1, "lesson_id": l2,
+                "student_id": ivan.id, "delta": 0, "reason": "forgiven",
+                "created_at": iso(config.local(t0 + TimeDelta::hours(1))),
+                "lesson_start": iso(config.local(tomorrow(config, 11).and_utc()))}))
+        );
+        assert_eq!(state.db.payment_balance(p1).await.unwrap(), Some(3));
+
+        // Повторное решение и не-pending строки: 409, строка не меняется.
+        for id in [r1.id, r2.id] {
+            for decision in ["consume", "forgive"] {
+                assert_eq!(
+                    send(&app, Method::POST, &ruri(id),
+                        Some(json!({"decision": decision}))).await,
+                    (StatusCode::CONFLICT, err(NOT_PENDING)),
+                    "{id} {decision}"
+                );
+            }
+        }
+        assert!(
+            state.db.insert_consumption(p1, Some(l3), ivan.id, -1,
+                ConsumptionReason::Attended, t0 + TimeDelta::hours(2)).await.unwrap()
+        );
+        let ra = state.db.consumption_for_lesson(l3, ivan.id).await.unwrap().unwrap();
+        let rm = state.db.add_manual_consumption(p1, ivan.id, 1, t0 + TimeDelta::hours(3))
+            .await
+            .unwrap();
+        for id in [ra.id, rm.id] {
+            let before = state.db.consumption_by_id(id).await.unwrap().unwrap();
+            for decision in ["consume", "forgive"] {
+                assert_eq!(
+                    send(&app, Method::POST, &ruri(id),
+                        Some(json!({"decision": decision}))).await,
+                    (StatusCode::CONFLICT, err(NOT_PENDING)),
+                    "{id} {decision}"
+                );
+            }
+            assert_eq!(state.db.consumption_by_id(id).await.unwrap(), Some(before), "{id}");
+        }
+
+        // Строки нет — 404 на любое решение.
+        for decision in ["consume", "forgive"] {
+            assert_eq!(
+                send(&app, Method::POST, "/api/consumptions/999/resolve",
+                    Some(json!({"decision": decision}))).await,
+                (StatusCode::NOT_FOUND, err(CONSUMPTION_GONE))
+            );
+        }
+
+        // Остатка нет: списание отказывает, строка остаётся в очереди.
+        assert!(
+            state.db.insert_consumption(p1, Some(l4), ivan.id, 0,
+                ConsumptionReason::Pending, t0 + TimeDelta::hours(4)).await.unwrap()
+        );
+        let r3 = state.db.consumption_for_lesson(l4, ivan.id).await.unwrap().unwrap();
+        // 4 − 1 (списание) − 1 (посещение) + 1 (ручная правка) = 3.
+        assert_eq!(state.db.payment_balance(p1).await.unwrap(), Some(3));
+        for _ in 0..3 {
+            state.db.add_manual_consumption(p1, ivan.id, -1, t0).await.unwrap();
+        }
+        assert_eq!(state.db.payment_balance(p1).await.unwrap(), Some(0));
+        assert_eq!(state.db.fifo_payment(ivan.id).await.unwrap(), None);
+        assert_eq!(
+            send(&app, Method::POST, &ruri(r3.id),
+                Some(json!({"decision": "consume"}))).await,
+            (StatusCode::CONFLICT, err(NO_BALANCE))
+        );
+        let pending = state.db.consumption_by_id(r3.id).await.unwrap().unwrap();
+        assert_eq!(pending.reason, ConsumptionReason::Pending);
+        assert_eq!(pending.delta, 0);
+        assert_eq!(pending.payment_id, p1);
+        assert_eq!(pending.created_at, t0 + TimeDelta::hours(4));
+        // Новый оплаченный счёт: FIFO выбирается заново на момент решения.
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lessons": 4, "amount": 6000, "due": "2026-12-15"})),
+        )
+        .await;
+        let p2 = body["id"].as_i64().unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &format!("/api/payments/{p2}"),
+                Some(json!({"paid": true}))).await.0,
+            StatusCode::OK
+        );
+        let (status, body) = send(&app, Method::POST, &ruri(r3.id),
+            Some(json!({"decision": "consume"}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], r3.id);
+        assert_eq!(body["payment_id"], p2);
+        assert_eq!(body["reason"], "absence_burn");
+        assert_eq!(body["delta"], -1);
+        assert_eq!(body["created_at"], iso(config.local(t0 + TimeDelta::hours(4))));
+        assert_eq!(state.db.payment_balance(p1).await.unwrap(), Some(0));
+        assert_eq!(state.db.payment_balance(p2).await.unwrap(), Some(3));
+
+        // Неизвестное решение и битые тела/пути — 400 на границе.
+        for body in [
+            json!({"decision": "burn"}),
+            json!({"decision": "Consume"}),
+            json!({"decision": 5}),
+            json!({"decision": null}),
+            json!({}),
+            json!("x"),
+        ] {
+            assert_eq!(
+                send(&app, Method::POST, &ruri(r1.id), Some(body.clone())).await,
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            testing::call(&app.router, Method::POST, &ruri(r1.id), Some(TUTOR_ID), None).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            send(&app, Method::POST, "/api/consumptions/abc/resolve",
+                Some(json!({"decision": "consume"}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+    }
+
+    #[tokio::test]
+    async fn put_paid_per_lesson_consumes() {
+        let app = testing::app("payments-put-per-lesson").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let uri = format!("/api/students/{}/payments", ivan.id);
+        let l1 = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+
+        // Весь путь только через маршруты: счёт за урок, затем отметка оплаты.
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lesson_id": l1, "lessons": 1, "amount": 1500, "due": "2026-12-15"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let p = body["id"].as_i64().unwrap();
+        assert_eq!(body["remaining"], 1);
+        assert_eq!(body["paid"], false);
+
+        let (status, body) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/payments/{p}"),
+            Some(json!({"paid": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let stored = state.db.payment_by_id(p).await.unwrap().unwrap();
+        assert_eq!(
+            body,
+            json!({"id": p, "student_id": ivan.id, "series_id": null,
+                "lesson_id": l1, "lessons": 1, "amount": 1500, "due": "2026-12-15",
+                "paid": true, "paid_at": iso(config.local(stored.paid_at.unwrap())),
+                "created_at": iso(config.local(stored.created_at)),
+                "remaining": 0, "receipt_count": 0})
+        );
+
+        // Ровно одна строка `paid`/−1 с уроком счёта.
+        let c = state.db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        assert_eq!(c.payment_id, p);
+        assert_eq!(c.student_id, ivan.id);
+        assert_eq!(c.delta, -1);
+        assert_eq!(c.reason, ConsumptionReason::Paid);
+        assert_eq!(c.lesson_id, Some(l1));
+        assert_eq!(state.db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+
+        // Повторная оплата: без второй строки и без нового paid_at.
+        let (_, again) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/payments/{p}"),
+            Some(json!({"paid": true})),
+        )
+        .await;
+        assert_eq!(again["paid_at"], body["paid_at"]);
+        assert_eq!(state.db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+        let same = state.db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        assert_eq!(same.created_at, c.created_at);
+
+        // Снятие оплаты строку журнала не отменяет.
+        let (status, body) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/payments/{p}"),
+            Some(json!({"paid": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["paid"], false);
+        assert_eq!(body["paid_at"], Value::Null);
+        assert_eq!(body["remaining"], 0);
+        assert_eq!(state.db.consumption_for_lesson(l1, ivan.id).await.unwrap(), Some(c));
+
+        // Пакетный счёт при оплате строк не пишет.
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lessons": 4, "amount": 6000, "due": "2026-12-15"})),
+        )
+        .await;
+        let package = body["id"].as_i64().unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &format!("/api/payments/{package}"),
+                Some(json!({"paid": true}))).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(state.db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
     }
 }
