@@ -444,6 +444,61 @@ impl Db {
         Ok(Ok(login.user_id))
     }
 
+    /// Проверка ограничения частоты ключа: удаляет его строки старше окна и считает
+    /// оставшиеся. `Some(retry_seconds)` — попыток не меньше лимита, повторить можно
+    /// через столько целых секунд (не меньше одной); `None` — можно пробовать.
+    /// Одна транзакция `BEGIN IMMEDIATE`: чистка и подсчёт — по одному состоянию.
+    pub async fn throttle_check(
+        &self,
+        key: &str,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let cutoff =
+            (now - TimeDelta::minutes(crate::login_throttle::WINDOW_MINUTES)).trunc_subsecs(0);
+        sqlx::query("DELETE FROM login_attempts WHERE key = ? AND at < ?")
+            .bind(key)
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+        let (count, first) = sqlx::query_as::<_, (i64, Option<DateTime<Utc>>)>(
+            "SELECT COUNT(*), MIN(at) FROM login_attempts WHERE key = ?",
+        )
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        let retry = match first {
+            Some(first) if count >= limit => Some(
+                (first + TimeDelta::minutes(crate::login_throttle::WINDOW_MINUTES) - now)
+                    .num_seconds()
+                    .max(1),
+            ),
+            _ => None,
+        };
+        tx.commit().await?;
+        Ok(retry)
+    }
+
+    /// Записывает попытку входа под ключом; считаются и успешные попытки.
+    pub async fn throttle_record(&self, key: &str, now: DateTime<Utc>) -> Result<()> {
+        sqlx::query("INSERT INTO login_attempts (key, at) VALUES (?, ?)")
+            .bind(key)
+            .bind(now.trunc_subsecs(0))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Сбрасывает счётчик ключа: успешный вход по паролю.
+    pub async fn throttle_clear(&self, key: &str) -> Result<()> {
+        sqlx::query("DELETE FROM login_attempts WHERE key = ?")
+            .bind(key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Создаёт ученика без Telegram: синтетический отрицательный id (Telegram id всегда
     /// положительны), активная запись ученика и вход по нормализованному телефону.
     /// Всё в одной транзакции `BEGIN IMMEDIATE`: отказ не оставляет строк. Логин остаётся
@@ -3526,6 +3581,44 @@ mod tests {
 
         // Токен — первичный ключ: дубликат не вставляется.
         assert!(db.create_web_login("tok1", 43, now, expires).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn throttle_window_pruning_and_retry() {
+        let (db, path) = open_web("throttle").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let key = "ip:203.0.113.7";
+
+        // Строки старше окна проверка удаляет: они не блокируют.
+        for _ in 0..5 {
+            db.throttle_record(key, now - TimeDelta::minutes(16))
+                .await
+                .unwrap();
+        }
+        assert_eq!(db.throttle_check(key, 5, now).await.unwrap(), None);
+
+        // Пять свежих попыток: ждать до конца окна от самой старой.
+        for _ in 0..5 {
+            db.throttle_record(key, now).await.unwrap();
+        }
+        assert_eq!(db.throttle_check(key, 5, now).await.unwrap(), Some(900));
+        // Через 10 минут до выхода самой старой строки из окна остаётся 5 минут.
+        assert_eq!(
+            db.throttle_check(key, 5, now + TimeDelta::minutes(10))
+                .await
+                .unwrap(),
+            Some(300)
+        );
+
+        // Очистка снимает блокировку и не трогает другие ключи.
+        let other = "login:79991234567";
+        db.throttle_record(other, now).await.unwrap();
+        db.throttle_clear(key).await.unwrap();
+        assert_eq!(db.throttle_check(key, 5, now).await.unwrap(), None);
+        assert_eq!(db.throttle_check(other, 1, now).await.unwrap(), Some(900));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

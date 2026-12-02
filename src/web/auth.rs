@@ -203,6 +203,27 @@ pub(crate) fn cookie_session(headers: &axum::http::HeaderMap) -> Option<String> 
     None
 }
 
+/// IP клиента для ограничения частоты входа; без ConnectInfo (тесты oneshot) — по заголовкам.
+pub struct ClientIp(pub String);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|connect| connect.0);
+        Ok(ClientIp(crate::login_throttle::client_ip(
+            &parts.headers,
+            peer,
+        )))
+    }
+}
+
 async fn authenticate(parts: &Parts, state: &AppState) -> Result<InitUser, ApiError> {
     if let Some(data) = parts
         .headers

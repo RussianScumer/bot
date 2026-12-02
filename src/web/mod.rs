@@ -40,7 +40,12 @@ pub async fn serve(state: AppState) {
         }
     };
     log::info!("Веб-приложение слушает {addr}");
-    if let Err(err) = axum::serve(listener, router(state)).await {
+    if let Err(err) = axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    {
         log::error!("Веб-сервер остановился: {err}");
     }
 }

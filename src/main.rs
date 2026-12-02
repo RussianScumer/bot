@@ -17,6 +17,7 @@ mod db;
 mod digest;
 mod homework_reminders;
 mod invite;
+mod login_throttle;
 mod models;
 mod notify;
 mod payment_reminders;

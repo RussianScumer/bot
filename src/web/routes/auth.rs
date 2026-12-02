@@ -3,6 +3,7 @@ use super::NOT_FOUND;
 use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
 use crate::{
     bot::role::Role,
+    login_throttle,
     models::User,
     service::{self, Refusal},
     web_account,
@@ -90,6 +91,9 @@ pub async fn link(
 /// Единый отказ входа по паролю: не раскрывает, что именно неверно.
 pub const BAD_CREDENTIALS: &str = "Неверный логин или пароль";
 
+/// Единый отказ ограничения частоты: не раскрывает, какой ключ сработал.
+pub const TOO_MANY: &str = "Слишком много попыток входа. Попробуйте позже";
+
 /// Тело `POST /api/auth/password`: логин-телефон и пароль.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct PasswordBody {
@@ -100,16 +104,46 @@ pub struct PasswordBody {
 /// Вход по паролю для ученика без Telegram: телефон → хеш → роль → сессия в cookie.
 pub async fn password(
     State(state): State<AppState>,
+    auth::ClientIp(ip): auth::ClientIp,
     ApiJson(body): ApiJson<PasswordBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let login = web_account::normalize_phone(&body.login)
-        .ok_or(ApiError::Unauthorized(BAD_CREDENTIALS))?;
+    let now = service::now_utc(&state.config);
+    let ip_key = format!("ip:{ip}");
+    if let Some(retry_after) = state
+        .db
+        .throttle_check(&ip_key, login_throttle::MAX_IP_ATTEMPTS, now)
+        .await?
+    {
+        return Err(ApiError::TooManyRequests {
+            text: TOO_MANY.to_string(),
+            retry_after,
+        });
+    }
+    // Считаем каждую разобранную попытку, включая успешную: лимит — на перебор.
+    state.db.throttle_record(&ip_key, now).await?;
+    let Some(login) = web_account::normalize_phone(&body.login) else {
+        return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
+    };
+    let login_key = format!("login:{login}");
+    if let Some(retry_after) = state
+        .db
+        .throttle_check(&login_key, login_throttle::MAX_LOGIN_FAILURES, now)
+        .await?
+    {
+        return Err(ApiError::TooManyRequests {
+            text: TOO_MANY.to_string(),
+            retry_after,
+        });
+    }
     let Some((user_id, password_hash)) = state.db.web_account_by_login(&login).await? else {
+        state.db.throttle_record(&login_key, now).await?;
         return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
     };
     if !web_account::verify_password(&body.password, &password_hash) {
+        state.db.throttle_record(&login_key, now).await?;
         return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
     }
+    state.db.throttle_clear(&login_key).await?;
     if matches!(Role::of(&state.config, &state.db, user_id).await?, Role::Stranger) {
         return Err(ApiError::Forbidden(auth::STRANGER));
     }
@@ -147,9 +181,10 @@ mod tests {
         testing::{self, TOKEN, TUTOR_ID},
     };
     use crate::{invite, web_login};
-    use axum::http::Method;
+    use axum::{body::Body, http::Method};
     use serde_json::{Value, json};
     use std::sync::Arc;
+    use tower::ServiceExt;
 
     async fn tutor_session(app: &testing::TestApp) -> String {
         app.state
@@ -659,6 +694,154 @@ mod tests {
             json!({ "login": login, "password": password }).to_string().into_bytes(),
         )
         .await
+    }
+
+    /// Вход по паролю с явным IP: `cf-connecting-ip` задаёт ключ `ip:<ip>`.
+    async fn post_password_from(
+        router: &axum::Router,
+        ip: &str,
+        login: &str,
+        password: &str,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        let body = json!({ "login": login, "password": password }).to_string();
+        let request = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/password")
+            .header("content-type", "application/json")
+            .header("cf-connecting-ip", ip)
+            .body(Body::from(body))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (parts.status, parts.headers, bytes)
+    }
+
+    fn retry_after(headers: &axum::http::HeaderMap) -> i64 {
+        headers["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn password_lockout_after_five_failures() {
+        let app = testing::app("auth-password-lockout").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let bad_credentials = json!({ "error": BAD_CREDENTIALS });
+
+        for _ in 0..5 {
+            let (status, headers, bytes) =
+                post_password(&app.router, &web.login, "непароль").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                bad_credentials
+            );
+            assert!(headers.get("set-cookie").is_none());
+        }
+
+        // Шестая неудача — блокировка с Retry-After в пределах окна.
+        let (status, headers, bytes) = post_password(&app.router, &web.login, "непароль").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": TOO_MANY })
+        );
+        assert!((1..=900).contains(&retry_after(&headers)));
+        assert!(headers.get("set-cookie").is_none());
+
+        // Верный пароль, пока счётчик логина не истёк, тоже не пускает.
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.get("set-cookie").is_none());
+    }
+
+    #[tokio::test]
+    async fn password_success_clears_failures() {
+        let app = testing::app("auth-password-clear").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+
+        for _ in 0..4 {
+            let (status, _, bytes) = post_password(&app.router, &web.login, "непароль").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": BAD_CREDENTIALS })
+            );
+        }
+        let (status, _, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        // Успех очистил счётчик логина: одна новая ошибка — снова 401, не 429.
+        let (status, _, _) = post_password(&app.router, &web.login, "непароль").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn password_ip_limit_and_header() {
+        let app = testing::app("auth-password-ip").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let ip = "203.0.113.7";
+
+        // Двадцать разных неизвестных логинов с одного IP — все 401.
+        for n in 1..=20 {
+            let login = format!("700000000{n:02}");
+            let (status, _, _) = post_password_from(&app.router, ip, &login, "пароль").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{login}");
+        }
+
+        // Двадцать первая попытка, даже с верными данными, — 429 и Retry-After.
+        let (status, headers, bytes) =
+            post_password_from(&app.router, ip, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": TOO_MANY })
+        );
+        assert!((1..=900).contains(&retry_after(&headers)));
+        assert!(headers.get("set-cookie").is_none());
+
+        // Другой IP — своё ведро: верные данные пускают.
+        let (status, headers, _) =
+            post_password_from(&app.router, "203.0.113.8", &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(headers.get("set-cookie").is_some());
+    }
+
+    #[tokio::test]
+    async fn password_unknown_login_counts() {
+        let app = testing::app("auth-password-unknown").await;
+        let login = "70000000000";
+        for _ in 0..5 {
+            let (status, _, bytes) = post_password(&app.router, login, "пароль").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": BAD_CREDENTIALS })
+            );
+        }
+        let (status, _, _) = post_password(&app.router, login, "пароль").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

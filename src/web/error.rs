@@ -2,7 +2,7 @@
 use crate::service::Refusal;
 use axum::{
     Json,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -17,6 +17,8 @@ pub enum ApiError {
     Forbidden(&'static str),
     /// 404 / 409 / 422: отказ сервиса.
     Refused(Refusal),
+    /// 429: слишком много попыток; retry_after — секунды до заголовка Retry-After.
+    TooManyRequests { text: String, retry_after: i64 },
     /// 500: сбой инфраструктуры, подробности только в лог.
     Internal(anyhow::Error),
 }
@@ -30,6 +32,7 @@ impl ApiError {
             ApiError::Refused(Refusal::NotFound(_)) => StatusCode::NOT_FOUND,
             ApiError::Refused(Refusal::Locked(_) | Refusal::Changed) => StatusCode::CONFLICT,
             ApiError::Refused(Refusal::Invalid(_)) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -38,16 +41,27 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
-        let text = match self {
-            ApiError::BadRequest(text) => text,
-            ApiError::Unauthorized(text) | ApiError::Forbidden(text) => text.to_string(),
-            ApiError::Refused(refusal) => refusal.text(),
-            ApiError::Internal(err) => {
-                log::error!("Сбой в веб-запросе: {err:#}");
-                "Внутренняя ошибка".to_string()
+        match self {
+            ApiError::TooManyRequests { text, retry_after } => (
+                status,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(json!({ "error": text })),
+            )
+                .into_response(),
+            other => {
+                let text = match other {
+                    ApiError::BadRequest(text) => text,
+                    ApiError::Unauthorized(text) | ApiError::Forbidden(text) => text.to_string(),
+                    ApiError::Refused(refusal) => refusal.text(),
+                    ApiError::TooManyRequests { .. } => unreachable!(),
+                    ApiError::Internal(err) => {
+                        log::error!("Сбой в веб-запросе: {err:#}");
+                        "Внутренняя ошибка".to_string()
+                    }
+                };
+                (status, Json(json!({ "error": text }))).into_response()
             }
-        };
-        (status, Json(json!({ "error": text }))).into_response()
+        }
     }
 }
 
@@ -111,5 +125,21 @@ mod tests {
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body, json!({ "error": text }));
         }
+    }
+
+    #[tokio::test]
+    async fn too_many_requests_has_retry_after() {
+        let response = ApiError::TooManyRequests {
+            text: "Слишком много попыток".to_string(),
+            retry_after: 42,
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "42");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body, json!({ "error": "Слишком много попыток" }));
     }
 }
