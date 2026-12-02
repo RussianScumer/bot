@@ -1,11 +1,12 @@
 //! Репетитор: цена ученика, счета за пакеты занятий и статистика оплат.
 use crate::{
-    db::PaymentPatch,
+    db::{PaymentPatch, StudentPaymentPatch},
+    models::{PaymentMode, ReminderRecipient},
     service::{self, Refusal, payments},
     web::{
         AppState,
         auth::Tutor,
-        dto::{PaymentDto, SeriesDto},
+        dto::{ConsumptionDto, PaymentDto, PendingItem, SeriesDto},
         error::ApiError,
         extract::{ApiJson, ApiPath, ApiQuery, BAD_REQUEST, double_option, near_date},
     },
@@ -27,12 +28,48 @@ pub struct PriceDto {
     price: Option<i64>,
 }
 
-/// Ответ `GET /api/students/{id}/payments`: цена, история и серии для формы.
+/// Тело `PUT /api/students/{id}/payment-settings`: отсутствующие поля не меняются.
+/// Строки enum проверяет serde: неверное значение — 400 на границе (`ApiJson`).
+#[derive(Deserialize)]
+pub struct SettingsBody {
+    #[serde(default)]
+    individual: Option<PaymentMode>,
+    #[serde(default)]
+    group: Option<PaymentMode>,
+    #[serde(default)]
+    recipient: Option<ReminderRecipient>,
+}
+
+/// Настройки оплаты ученика; `parent_linked` — привязан активный родитель.
+#[derive(Serialize)]
+pub struct SettingsDto {
+    individual: PaymentMode,
+    group: PaymentMode,
+    recipient: ReminderRecipient,
+    parent_linked: bool,
+}
+
+impl From<payments::StudentSettings> for SettingsDto {
+    fn from(settings: payments::StudentSettings) -> Self {
+        SettingsDto {
+            individual: settings.individual,
+            group: settings.group,
+            recipient: settings.recipient,
+            parent_linked: settings.parent_linked,
+        }
+    }
+}
+
+/// Ответ `GET /api/students/{id}/payments`: цена, история, серии для формы,
+/// настройки оплаты, журнал списаний и очередь «списать или простить».
 #[derive(Serialize)]
 pub struct StudentPayments {
     price: Option<i64>,
     payments: Vec<PaymentDto>,
     series: Vec<SeriesDto>,
+    settings: SettingsDto,
+    consumptions: Vec<ConsumptionDto>,
+    pending: Vec<PendingItem>,
 }
 
 /// Тело `POST /api/students/{id}/payments`; серия необязательна.
@@ -101,6 +138,22 @@ pub async fn set_price(
     Ok(Json(PriceDto { price }))
 }
 
+/// Настройки оплаты ученика. Неактивного тоже касаются (как цена); ученика нет — 404.
+pub async fn set_settings(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<SettingsBody>,
+) -> Result<Json<SettingsDto>, ApiError> {
+    let patch = StudentPaymentPatch {
+        individual: body.individual,
+        group: body.group,
+        recipient: body.recipient,
+    };
+    let settings = payments::set_student_settings(&state.db, id, &patch).await??;
+    Ok(Json(settings.into()))
+}
+
 pub async fn list(
     State(state): State<AppState>,
     _tutor: Tutor,
@@ -110,11 +163,21 @@ pub async fn list(
         return Err(Refusal::NotFound(service::people::STUDENT_GONE).into());
     };
     let history = state.db.payments_for_student(student.id).await?;
+    let mut payments = Vec::with_capacity(history.len());
+    for p in &history {
+        payments.push(PaymentDto::load(&state.config, &state.db, p).await?);
+    }
     let series = payments::series(&state.config, &state.db, student.id).await?;
+    let settings = payments::student_settings(&state.db, student.id).await??;
+    let consumptions = payments::history(&state.db, student.id).await?;
+    let pending = payments::pending(&state.db, student.id).await?;
     Ok(Json(StudentPayments {
         price: student.price,
-        payments: history.iter().map(|p| PaymentDto::new(&state.config, p)).collect(),
+        payments,
         series: series.into_iter().map(SeriesDto::from).collect(),
+        settings: settings.into(),
+        consumptions: consumptions.iter().map(|r| ConsumptionDto::new(&state.config, r)).collect(),
+        pending: pending.iter().map(|r| PendingItem::new(&state.config, r)).collect(),
     }))
 }
 
@@ -136,7 +199,7 @@ pub async fn create(
         body.due,
     )
     .await??;
-    Ok(Json(PaymentDto::new(&state.config, &payment)))
+    Ok(Json(PaymentDto::load(&state.config, &state.db, &payment).await?))
 }
 
 pub async fn update(
@@ -155,7 +218,7 @@ pub async fn update(
         lessons: body.lessons,
     };
     let payment = payments::update(&state.config, &state.db, id, &patch).await??;
-    Ok(Json(PaymentDto::new(&state.config, &payment)))
+    Ok(Json(PaymentDto::load(&state.config, &state.db, &payment).await?))
 }
 
 pub async fn remove(
@@ -192,14 +255,14 @@ mod tests {
     use super::parse_month;
     use crate::{
         db::{Booking, UtcInterval},
-        models::Who,
+        models::{ConsumptionReason, ReceiptRole, ReminderRecipient, Who},
         service::{
             now_utc,
             payments::{BAD_AMOUNT, BAD_LESSONS, BAD_PRICE, PAYMENT_GONE, SERIES_GONE},
         },
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, iso, student, tomorrow},
+            testing::{self, TUTOR_ID, book, iso, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -299,7 +362,13 @@ mod tests {
         // Пустая история.
         assert_eq!(
             send(&app, Method::GET, &uri, None).await,
-            (StatusCode::OK, json!({"price": null, "payments": [], "series": []}))
+            (
+                StatusCode::OK,
+                json!({"price": null, "payments": [], "series": [],
+                    "settings": {"individual": "package", "group": "package",
+                        "recipient": "student", "parent_linked": false},
+                    "consumptions": [], "pending": []})
+            )
         );
         state.db.set_student_price(ivan.id, Some(1500)).await.unwrap();
 
@@ -317,9 +386,11 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": first, "student_id": ivan.id, "series_id": null,
+                "lesson_id": null,
                 "lessons": 4, "amount": 6000, "due": "2026-12-15",
                 "paid": false, "paid_at": null,
-                "created_at": iso(config.local(stored.created_at))})
+                "created_at": iso(config.local(stored.created_at)),
+                "remaining": 4, "receipt_count": 0})
         );
 
         // Второй счёт: список по убыванию id, сводка в списке учеников — текущий.
@@ -602,8 +673,13 @@ mod tests {
     async fn payments_auth_and_bad_body() {
         let app = testing::app("payments-auth").await;
         testing::student(&app.state.db, 42, "Иван").await;
-        let routes: [(Method, &str, Option<Value>); 6] = [
+        let routes: [(Method, &str, Option<Value>); 7] = [
             (Method::PUT, "/api/students/1/price", Some(json!({"price": 100}))),
+            (
+                Method::PUT,
+                "/api/students/1/payment-settings",
+                Some(json!({"individual": "package"})),
+            ),
             (Method::GET, "/api/students/1/payments", None),
             (
                 Method::POST,
@@ -658,5 +734,292 @@ mod tests {
         ] {
             assert_eq!(parse_month(bad), None, "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn settings_patch_and_roles() {
+        let app = testing::app("payments-settings").await;
+        let state = &app.state;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let uri = format!("/api/students/{}/payment-settings", ivan.id);
+        let defaults = json!({"individual": "package", "group": "package",
+            "recipient": "student", "parent_linked": false});
+
+        // Пустой патч — не ошибка и ничего не меняет.
+        assert_eq!(
+            send(&app, Method::PUT, &uri, Some(json!({}))).await,
+            (StatusCode::OK, defaults.clone())
+        );
+        // Частичная правка: остальные поля не меняются.
+        assert_eq!(
+            send(&app, Method::PUT, &uri, Some(json!({"recipient": "both"}))).await,
+            (
+                StatusCode::OK,
+                json!({"individual": "package", "group": "package",
+                    "recipient": "both", "parent_linked": false})
+            )
+        );
+        assert_eq!(
+            state.db.student_by_id(ivan.id).await.unwrap().unwrap().payment_reminder_recipient,
+            ReminderRecipient::Both
+        );
+        // Полная правка.
+        assert_eq!(
+            send(
+                &app,
+                Method::PUT,
+                &uri,
+                Some(json!({"individual": "per_lesson", "group": "per_lesson",
+                    "recipient": "parent"}))
+            )
+            .await,
+            (
+                StatusCode::OK,
+                json!({"individual": "per_lesson", "group": "per_lesson",
+                    "recipient": "parent", "parent_linked": false})
+            )
+        );
+        // Ещё одна частичная: меняется только названное поле.
+        assert_eq!(
+            send(&app, Method::PUT, &uri, Some(json!({"individual": "package"}))).await,
+            (
+                StatusCode::OK,
+                json!({"individual": "package", "group": "per_lesson",
+                    "recipient": "parent", "parent_linked": false})
+            )
+        );
+        // Явный null — то же, что отсутствие поля.
+        assert_eq!(
+            send(&app, Method::PUT, &uri, Some(json!({"group": null}))).await,
+            (
+                StatusCode::OK,
+                json!({"individual": "package", "group": "per_lesson",
+                    "recipient": "parent", "parent_linked": false})
+            )
+        );
+        // Неверные строки enum, тип и не-объект — 400 на границе.
+        for body in [
+            json!({"individual": "weekly"}),
+            json!({"group": "PerLesson"}),
+            json!({"recipient": "tutor"}),
+            json!({"individual": 5}),
+            json!("x"),
+        ] {
+            assert_eq!(
+                send(&app, Method::PUT, &uri, Some(body.clone())).await,
+                (StatusCode::BAD_REQUEST, err(BAD)),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            testing::call(&app.router, Method::PUT, &uri, Some(TUTOR_ID), None).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        // Ученика нет и битый id.
+        assert_eq!(
+            send(&app, Method::PUT, "/api/students/999/payment-settings",
+                Some(json!({"individual": "package"}))).await,
+            (StatusCode::NOT_FOUND, err("Ученика нет в списке"))
+        );
+        assert_eq!(
+            send(&app, Method::PUT, "/api/students/abc/payment-settings",
+                Some(json!({"individual": "package"}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        // Роли: только репетитор (ученик ещё активен — деактивация ниже).
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        for user in [Some(42), Some(55), Some(777)] {
+            assert_eq!(
+                testing::call(
+                    &app.router,
+                    Method::PUT,
+                    &uri,
+                    user,
+                    Some(json!({"individual": "package"}))
+                )
+                .await,
+                (StatusCode::FORBIDDEN, err(TUTOR_ONLY))
+            );
+        }
+        assert_eq!(
+            testing::call(&app.router, Method::PUT, &uri, None,
+                Some(json!({"individual": "package"}))).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
+        );
+        // Привязанный родитель виден, отвязка — нет.
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &uri, Some(json!({}))).await,
+            (
+                StatusCode::OK,
+                json!({"individual": "package", "group": "per_lesson",
+                    "recipient": "parent", "parent_linked": true})
+            )
+        );
+        state.db.unlink_child(olga.id, ivan.id).await.unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &uri, Some(json!({}))).await,
+            (
+                StatusCode::OK,
+                json!({"individual": "package", "group": "per_lesson",
+                    "recipient": "parent", "parent_linked": false})
+            )
+        );
+        // Неактивному ученику настройки правятся (как цена), список — нет.
+        state.db.deactivate_student(ivan.user_id).await.unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &uri, Some(json!({"recipient": "student"}))).await,
+            (
+                StatusCode::OK,
+                json!({"individual": "package", "group": "per_lesson",
+                    "recipient": "student", "parent_linked": false})
+            )
+        );
+        assert_eq!(
+            send(&app, Method::GET, &format!("/api/students/{}/payments", ivan.id), None).await,
+            (StatusCode::NOT_FOUND, err("Ученика нет в списке"))
+        );
+    }
+
+    #[tokio::test]
+    async fn payments_extended_read_shape() {
+        let app = testing::app("payments-extended").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let uri = format!("/api/students/{}/payments", ivan.id);
+        let defaults = json!({"individual": "package", "group": "package",
+            "recipient": "student", "parent_linked": false});
+        let l1 = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let l2 = book(state, Who::Student(ivan.id), tomorrow(config, 11)).await;
+        let python = state.db.upsert_group("Python").await.unwrap();
+        state.db.toggle_member(python.id, ivan.id).await.unwrap();
+        let g1 = book(state, Who::Group(python.id), tomorrow(config, 12)).await;
+        // Фиксированная база в прошлом: строка `paid`, созданная сейчас, всегда новее.
+        let t0 = now_utc(config) - TimeDelta::days(10);
+
+        // Пустая история: настройки по умолчанию, журнала и очереди нет.
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            (
+                StatusCode::OK,
+                json!({"price": null, "payments": [], "series": [],
+                    "settings": defaults.clone(), "consumptions": [], "pending": []})
+            )
+        );
+
+        // Пакетный счёт: оплата не создаёт строк журнала (урока у счёта нет).
+        let (_, created) = send(
+            &app,
+            Method::POST,
+            &uri,
+            Some(json!({"lessons": 4, "amount": 6000, "due": "2026-12-15"})),
+        )
+        .await;
+        let p1 = created["id"].as_i64().unwrap();
+        assert_eq!(
+            send(&app, Method::PUT, &format!("/api/payments/{p1}"),
+                Some(json!({"paid": true}))).await.0,
+            StatusCode::OK
+        );
+        let p1r = state.db.payment_by_id(p1).await.unwrap().unwrap();
+
+        // per_lesson счёт через сервис: в теле маршрута `lesson_id` ещё нет.
+        let p2 = crate::service::payments::create(
+            config, &state.db, ivan.id, None, Some(l1), 1, 1500, due(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (status, p2dto) = send(
+            &app,
+            Method::PUT,
+            &format!("/api/payments/{}", p2.id),
+            Some(json!({"paid": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let p2r = state.db.payment_by_id(p2.id).await.unwrap().unwrap();
+        assert_eq!(
+            p2dto,
+            json!({"id": p2.id, "student_id": ivan.id, "series_id": null,
+                "lesson_id": l1, "lessons": 1, "amount": 1500, "due": "2026-12-15",
+                "paid": true, "paid_at": iso(config.local(p2r.paid_at.unwrap())),
+                "created_at": iso(config.local(p2r.created_at)),
+                "remaining": 0, "receipt_count": 0})
+        );
+
+        // Журнал: −1 посещение, +1 ручная правка, 0 очередь; чек на пакетный счёт.
+        assert!(
+            state.db.insert_consumption(p1, Some(l2), ivan.id, -1,
+                ConsumptionReason::Attended, t0).await.unwrap()
+        );
+        let rm = state.db.add_manual_consumption(p1, ivan.id, 1, t0 + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        assert!(
+            state.db.insert_consumption(p1, Some(g1), ivan.id, 0,
+                ConsumptionReason::Pending, t0 + TimeDelta::hours(2)).await.unwrap()
+        );
+        let ra = state.db.consumption_for_lesson(l2, ivan.id).await.unwrap().unwrap();
+        let rp = state.db.consumption_for_lesson(g1, ivan.id).await.unwrap().unwrap();
+        let pr = state.db.consumption_for_lesson(l1, ivan.id).await.unwrap().unwrap();
+        state.db.add_receipt(p1, "rand", "check.png", "image/png", 10,
+            ReceiptRole::Student, ivan.user_id, t0).await.unwrap();
+
+        let p1dto = json!({"id": p1, "student_id": ivan.id, "series_id": null,
+            "lesson_id": null, "lessons": 4, "amount": 6000, "due": "2026-12-15",
+            "paid": true, "paid_at": iso(config.local(p1r.paid_at.unwrap())),
+            "created_at": iso(config.local(p1r.created_at)),
+            "remaining": 4, "receipt_count": 1});
+        // 4 − 1 посещение + 1 ручная правка + 0 очередь = 4.
+        let consumption = |id: i64, payment_id: i64, lesson_id: Option<i64>, delta: i64,
+                           reason: &str, created_at: chrono::DateTime<chrono::Utc>,
+                           lesson_start: Option<chrono::DateTime<chrono::Utc>>| {
+            json!({"id": id, "payment_id": payment_id, "lesson_id": lesson_id,
+                "student_id": ivan.id, "delta": delta, "reason": reason,
+                "created_at": iso(config.local(created_at)),
+                "lesson_start": lesson_start.map(|at| iso(config.local(at)))})
+        };
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            (
+                StatusCode::OK,
+                json!({
+                    "price": null,
+                    "payments": [p2dto, p1dto],
+                    "series": [],
+                    "settings": defaults.clone(),
+                    "consumptions": [
+                        consumption(pr.id, p2.id, Some(l1), -1, "paid", pr.created_at,
+                            Some(tomorrow(config, 10).and_utc())),
+                        consumption(rp.id, p1, Some(g1), 0, "pending", rp.created_at,
+                            Some(tomorrow(config, 12).and_utc())),
+                        consumption(rm.id, p1, None, 1, "manual", rm.created_at, None),
+                        consumption(ra.id, p1, Some(l2), -1, "attended", ra.created_at,
+                            Some(tomorrow(config, 11).and_utc())),
+                    ],
+                    "pending": [
+                        {"id": rp.id, "student_id": ivan.id, "student_name": "Иван",
+                            "lesson_id": g1,
+                            "lesson_start": iso(config.local(tomorrow(config, 12).and_utc())),
+                            "lesson_title": "👥 Python",
+                            "created_at": iso(config.local(rp.created_at))},
+                    ],
+                })
+            )
+        );
+
+        // Настройки, сохранённые маршрутом, видны и в чтении списка.
+        assert_eq!(
+            send(&app, Method::PUT, &format!("/api/students/{}/payment-settings", ivan.id),
+                Some(json!({"individual": "per_lesson"}))).await.0,
+            StatusCode::OK
+        );
+        let (_, body) = send(&app, Method::GET, &uri, None).await;
+        assert_eq!(body["settings"]["individual"], "per_lesson");
+
+        // Остаток по базе: 4 − 1 + 1 + 0 и 1 − 1.
+        assert_eq!(state.db.payment_balance(p1).await.unwrap(), Some(4));
+        assert_eq!(state.db.payment_balance(p2.id).await.unwrap(), Some(0));
     }
 }

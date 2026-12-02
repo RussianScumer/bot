@@ -2,7 +2,10 @@
 use crate::{
     config::Config,
     db::Db,
-    models::{Attendance, Group, LessonDetails, LessonStatus, Payment, Student, Who},
+    models::{
+        Attendance, ConsumptionHistory, ConsumptionReason, Group, LessonDetails, LessonStatus,
+        Payment, PendingConsumption, Student, Who,
+    },
     service::{locked, payments::{LessonPaid, PaymentDetails}},
 };
 use chrono::{NaiveDate, NaiveDateTime};
@@ -124,32 +127,41 @@ impl LessonDto {
 }
 
 /// Счёт за пакет занятий; время — в местном поясе репетитора.
+/// `remaining` — остаток (lessons плюс сумма delta журнала), `receipt_count` — число чеков.
 #[derive(Debug, Clone, Serialize)]
 pub struct PaymentDto {
     pub id: i64,
     pub student_id: i64,
     pub series_id: Option<i64>,
+    pub lesson_id: Option<i64>,
     pub lessons: i64,
     pub amount: i64,
     pub due: NaiveDate,
     pub paid: bool,
     pub paid_at: Option<NaiveDateTime>,
     pub created_at: NaiveDateTime,
+    pub remaining: i64,
+    pub receipt_count: i64,
 }
 
 impl PaymentDto {
-    pub fn new(config: &Config, payment: &Payment) -> Self {
-        PaymentDto {
+    /// Остаток и число чеков читаются из базы. Счёт только что создан или прочитан,
+    /// поэтому остаток есть; `None` (параллельное удаление) — запасной lessons.
+    pub async fn load(config: &Config, db: &Db, payment: &Payment) -> anyhow::Result<Self> {
+        Ok(PaymentDto {
             id: payment.id,
             student_id: payment.student_id,
             series_id: payment.series_id,
+            lesson_id: payment.lesson_id,
             lessons: payment.lessons,
             amount: payment.amount,
             due: payment.due,
             paid: payment.paid,
             paid_at: payment.paid_at.map(|at| config.local(at)),
             created_at: config.local(payment.created_at),
-        }
+            remaining: db.payment_balance(payment.id).await?.unwrap_or(payment.lessons),
+            receipt_count: db.receipt_count(payment.id).await?,
+        })
     }
 }
 
@@ -191,6 +203,33 @@ impl From<PaymentDetails> for PaymentDetailsDto {
     }
 }
 
+/// Баннер оплат: последний неоплаченный счёт, реквизиты и «чек отправлен».
+/// Общая форма `GET /api/my/payments` и родительского маршрута (slice 7).
+#[derive(Debug, Clone, Serialize)]
+pub struct PaymentsBanner {
+    pub payment: Option<PaymentDto>,
+    pub details: PaymentDetailsDto,
+    pub receipt_sent: bool,
+}
+
+impl PaymentsBanner {
+    pub async fn load(
+        config: &Config,
+        db: &Db,
+        banner: crate::service::payments::PaymentsBanner,
+    ) -> anyhow::Result<Self> {
+        let payment = match &banner.payment {
+            Some(p) => Some(PaymentDto::load(config, db, p).await?),
+            None => None,
+        };
+        Ok(PaymentsBanner {
+            payment,
+            details: banner.details.into(),
+            receipt_sent: banner.receipt_sent,
+        })
+    }
+}
+
 /// Серия для формы создания счёта; `first` уже местная дата
 /// (`service::payments::series` переводит её сам).
 #[derive(Debug, Clone, Serialize)]
@@ -208,6 +247,60 @@ impl From<crate::service::payments::Series> for SeriesDto {
             title: series.title,
             lessons: series.lessons,
             first: series.first,
+        }
+    }
+}
+
+/// Строка журнала списаний для API; время — в местном поясе репетитора.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConsumptionDto {
+    pub id: i64,
+    pub payment_id: i64,
+    pub lesson_id: Option<i64>,
+    pub student_id: i64,
+    pub delta: i64,
+    pub reason: ConsumptionReason,
+    pub created_at: NaiveDateTime,
+    pub lesson_start: Option<NaiveDateTime>,
+}
+
+impl ConsumptionDto {
+    pub fn new(config: &Config, row: &ConsumptionHistory) -> Self {
+        ConsumptionDto {
+            id: row.id,
+            payment_id: row.payment_id,
+            lesson_id: row.lesson_id,
+            student_id: row.student_id,
+            delta: row.delta,
+            reason: row.reason,
+            created_at: config.local(row.created_at),
+            lesson_start: row.lesson_start.map(|at| config.local(at)),
+        }
+    }
+}
+
+/// Очередь «списать или простить»: pending-строка с именем ученика и уроком.
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingItem {
+    pub id: i64,
+    pub student_id: i64,
+    pub student_name: String,
+    pub lesson_id: i64,
+    pub lesson_start: NaiveDateTime,
+    pub lesson_title: String,
+    pub created_at: NaiveDateTime,
+}
+
+impl PendingItem {
+    pub fn new(config: &Config, row: &PendingConsumption) -> Self {
+        PendingItem {
+            id: row.id,
+            student_id: row.student_id,
+            student_name: row.student_name.clone(),
+            lesson_id: row.lesson_id,
+            lesson_start: config.local(row.lesson_start),
+            lesson_title: row.lesson_title.clone(),
+            created_at: config.local(row.created_at),
         }
     }
 }

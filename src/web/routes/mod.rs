@@ -101,6 +101,10 @@ pub fn api() -> Router<AppState> {
             get(people::student_comments).post(people::add_comment),
         )
         .route("/students/{id}/price", put(payments::set_price))
+        .route(
+            "/students/{id}/payment-settings",
+            put(payments::set_settings),
+        )
         .route("/students/{id}/lesson-minutes", put(people::set_student_lesson_minutes))
         .route(
             "/students/{id}/payments",

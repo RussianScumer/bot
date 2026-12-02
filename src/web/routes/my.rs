@@ -5,7 +5,7 @@ use crate::{
     web::{
         AppState,
         auth::{self, Caller, StudentCaller},
-        dto::{LessonDto, PaymentDto},
+        dto::{LessonDto, PaymentsBanner},
         error::ApiError,
         extract::ApiPath,
     },
@@ -21,12 +21,6 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub struct MyLessons {
     lessons: Vec<LessonDto>,
-}
-
-/// Ответ `GET /api/my/payments`: последний неоплаченный счёт или `null`.
-#[derive(Serialize)]
-pub struct MyPayments {
-    payment: Option<PaymentDto>,
 }
 
 #[derive(Serialize)]
@@ -46,15 +40,13 @@ pub async fn lessons(
     Ok(Json(MyLessons { lessons }))
 }
 
-/// Последний неоплаченный счёт ученика для баннера; `null`, если долгов нет.
+/// Баннер оплат ученика: последний неоплаченный счёт, реквизиты и «чек отправлен».
 pub async fn payments(
     State(state): State<AppState>,
     StudentCaller(student): StudentCaller,
-) -> Result<Json<MyPayments>, ApiError> {
-    let history = state.db.payments_for_student(student.id).await?;
-    let payment =
-        service::payments::last_unpaid(&history).map(|p| PaymentDto::new(&state.config, p));
-    Ok(Json(MyPayments { payment }))
+) -> Result<Json<PaymentsBanner>, ApiError> {
+    let banner = service::payments::banner(&state.db, student.id).await?;
+    Ok(Json(PaymentsBanner::load(&state.config, &state.db, banner).await?))
 }
 
 pub async fn cant_come(
@@ -193,7 +185,7 @@ pub async fn send_works(
 mod tests {
     use crate::{
         db::{Booking, PaymentPatch, UtcInterval},
-        models::{DraftKind, MaterialKind, Who},
+        models::{DraftKind, MaterialKind, ReceiptRole, Who},
         service::now_utc,
         web::{
             auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY},
@@ -671,7 +663,11 @@ mod tests {
         let ivan = student(&state.db, 42, "Иван").await;
         assert_eq!(
             get(Some(42)).await,
-            (StatusCode::OK, json!({"payment": null}))
+            (
+                StatusCode::OK,
+                json!({"payment": null, "details": {"phone": null, "qr_url": null},
+                    "receipt_sent": false})
+            )
         );
         let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
         let p1 = state.db.add_payment(ivan.id, None, None, 4, 6000, due, now_utc(config)).await.unwrap();
@@ -681,10 +677,12 @@ mod tests {
             get(Some(42)).await,
             (StatusCode::OK, json!({"payment": {
                 "id": p2.id, "student_id": ivan.id, "series_id": null,
+                "lesson_id": null,
                 "lessons": 1, "amount": 1500, "due": "2026-12-15",
                 "paid": false, "paid_at": null,
                 "created_at": iso(config.local(p2.created_at)),
-            }}))
+                "remaining": 1, "receipt_count": 0,
+            }, "details": {"phone": null, "qr_url": null}, "receipt_sent": false}))
         );
         // Оплата последнего возвращает баннеру предыдущий долг.
         state
@@ -702,7 +700,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             get(Some(42)).await,
-            (StatusCode::OK, json!({"payment": null}))
+            (
+                StatusCode::OK,
+                json!({"payment": null, "details": {"phone": null, "qr_url": null},
+                    "receipt_sent": false})
+            )
         );
     }
 
@@ -744,6 +746,105 @@ mod tests {
         assert_eq!(
             call(Method::POST, format!("/api/lessons/{id}/homework/works/send")).await,
             read_only
+        );
+    }
+
+    #[tokio::test]
+    async fn my_payments_details_and_receipts() {
+        let app = testing::app("my-payments-banner").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let get = |id| testing::call(&app.router, Method::GET, "/api/my/payments", id, None);
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let empty_details = json!({"phone": null, "qr_url": null});
+
+        // Долгов нет: счёта нет, реквизиты пусты, чек не отправлен.
+        assert_eq!(
+            get(Some(42)).await,
+            (
+                StatusCode::OK,
+                json!({"payment": null, "details": empty_details.clone(),
+                    "receipt_sent": false})
+            )
+        );
+        let p1 = state
+            .db
+            .add_payment(ivan.id, None, None, 4, 6000, due, now_utc(config))
+            .await
+            .unwrap();
+        assert_eq!(
+            get(Some(42)).await,
+            (
+                StatusCode::OK,
+                json!({"payment": {
+                    "id": p1.id, "student_id": ivan.id, "series_id": null,
+                    "lesson_id": null,
+                    "lessons": 4, "amount": 6000, "due": "2026-12-15",
+                    "paid": false, "paid_at": null,
+                    "created_at": iso(config.local(p1.created_at)),
+                    "remaining": 4, "receipt_count": 0,
+                }, "details": empty_details.clone(), "receipt_sent": false})
+            )
+        );
+        // Чек на счёт: «отправлен» и счётчик растут, форма счёта та же.
+        state
+            .db
+            .add_receipt(p1.id, "rand1", "check.png", "image/png", 10,
+                ReceiptRole::Student, ivan.user_id, now_utc(config))
+            .await
+            .unwrap();
+        let (_, body) = get(Some(42)).await;
+        assert_eq!(body["receipt_sent"], true);
+        assert_eq!(body["payment"]["receipt_count"], 1);
+        state
+            .db
+            .add_receipt(p1.id, "rand2", "check2.png", "image/png", 10,
+                ReceiptRole::Student, ivan.user_id, now_utc(config))
+            .await
+            .unwrap();
+        let (_, body) = get(Some(42)).await;
+        assert_eq!(body["receipt_sent"], true);
+        assert_eq!(body["payment"]["receipt_count"], 2);
+        // Реквизиты репетитора отдаются как есть (строка QR без файла на диске).
+        state.db.set_payment_phone(Some("+7 999 123-45-67")).await.unwrap();
+        state.db.set_payment_qr("rand", "qr.png", "image/png", 10).await.unwrap();
+        let (_, body) = get(Some(42)).await;
+        assert_eq!(
+            body["details"],
+            json!({"phone": "+7 999 123-45-67", "qr_url": "/api/payment-settings/qr"})
+        );
+        // Оплата убирает счёт из баннера; чеки по нему не дают «отправлен».
+        state
+            .db
+            .update_payment(p1.id, &PaymentPatch { paid: Some(true), ..Default::default() },
+                now_utc(config))
+            .await
+            .unwrap();
+        assert_eq!(
+            get(Some(42)).await,
+            (
+                StatusCode::OK,
+                json!({"payment": null,
+                    "details": {"phone": "+7 999 123-45-67",
+                        "qr_url": "/api/payment-settings/qr"},
+                    "receipt_sent": false})
+            )
+        );
+        // Новый долг показывается с нулём чеков, чеки прошлого счёта не считаются.
+        let p2 = state
+            .db
+            .add_payment(ivan.id, None, None, 1, 1500, due, now_utc(config))
+            .await
+            .unwrap();
+        let (_, body) = get(Some(42)).await;
+        assert_eq!(body["payment"]["id"], p2.id);
+        assert_eq!(body["receipt_sent"], false);
+        assert_eq!(body["payment"]["receipt_count"], 0);
+        // Родителю баннер недоступен.
+        testing::parent(&state.db, 55, "Ольга").await;
+        assert_eq!(
+            get(Some(55)).await,
+            (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}))
         );
     }
 }
