@@ -227,11 +227,7 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
             if lesson.status != LessonStatus::Cancelled {
                 rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
                 if let Some(status) = &due_status {
-                    let mut row = vec![button("⏰ Срок", Action::HomeworkDue { lesson_id })];
-                    if status.due.is_some() {
-                        row.push(button("Убрать срок", Action::ClearHomeworkDue { lesson_id }));
-                    }
-                    rows.push(row);
+                    rows.push(due_row(lesson_id, status.due.is_some()));
                 }
             }
             if works > 0 {
@@ -252,11 +248,7 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
             )]);
             rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
             if let Some(status) = &due_status {
-                let mut row = vec![button("⏰ Срок", Action::HomeworkDue { lesson_id })];
-                if status.due.is_some() {
-                    row.push(button("Убрать срок", Action::ClearHomeworkDue { lesson_id }));
-                }
-                rows.push(row);
+                rows.push(due_row(lesson_id, status.due.is_some()));
             }
             if works > 0 {
                 rows.push(vec![button(
@@ -483,6 +475,15 @@ fn attendance_buttons(lesson_id: i64, mark: Option<Attendance>) -> Vec<InlineKey
         Some(Attendance::Attended) => vec![set(Some(Attendance::Absent)), set(None)],
         Some(Attendance::Absent) => vec![set(Some(Attendance::Attended)), set(None)],
     }
+}
+
+/// Ряд срока ДЗ: «⏰ Срок» всегда, «Убрать срок» — только когда срок задан.
+fn due_row(lesson_id: i64, has_due: bool) -> Vec<InlineKeyboardButton> {
+    let mut row = vec![button("⏰ Срок", Action::HomeworkDue { lesson_id })];
+    if has_due {
+        row.push(button("Убрать срок", Action::ClearHomeworkDue { lesson_id }));
+    }
+    row
 }
 
 pub(super) fn back_to_lesson(text: &str, lesson_id: i64) -> Screen {
