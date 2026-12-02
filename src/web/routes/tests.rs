@@ -1392,7 +1392,7 @@ mod tests {
         )
         .await;
         let old_assignment = body["assignment_ids"][0].as_i64().unwrap();
-        testing::call(
+        let (status, body) = testing::call(
             router,
             Method::POST,
             &format!("/api/assignments/{old_assignment}/submit"),
@@ -1400,6 +1400,9 @@ mod tests {
             Some(json!({"answers": data()})),
         )
         .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auto_score"], 2);
+        assert_eq!(body["auto_total"], 2);
         let (status, body) = testing::call(
             router,
             Method::GET,

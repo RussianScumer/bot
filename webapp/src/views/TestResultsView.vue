@@ -82,13 +82,8 @@ function isCorrect(el: SurveyElement, value: string): boolean {
   return Array.isArray(key) ? key.includes(value) : key === value
 }
 
+/** Ответ ученика на вопрос-комментарий или точный вопрос: строка или прочерк. */
 function commentAnswer(name: string): string {
-  const answer = given(name)
-  return typeof answer === 'string' && answer.trim() ? answer : '—'
-}
-
-/** Ответ ученика на точный вопрос: строка или прочерк. */
-function typedAnswer(name: string): string {
   const answer = given(name)
   return typeof answer === 'string' && answer.trim() ? answer : '—'
 }
@@ -229,7 +224,7 @@ async function unassign(row: Assignment): Promise<void> {
                     <i v-if="typedCorrect(el)" class="bi bi-check-circle text-success" aria-hidden="true"></i>
                     <i v-else class="bi bi-x-circle text-danger" aria-hidden="true"></i>
                     <span class="visually-hidden">{{ typedCorrect(el) ? 'верно' : 'неверно' }}</span>
-                    «{{ typedAnswer(el.name) }}»
+                    «{{ commentAnswer(el.name) }}»
                   </p>
                   <p class="mb-0 small text-body-secondary" style="white-space: pre-wrap">
                     Правильный ответ: «{{ typedExpected(el) }}»
