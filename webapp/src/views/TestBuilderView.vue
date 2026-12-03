@@ -119,15 +119,19 @@ async function save(): Promise<void> {
     </template>
     <p v-else-if="!loaded" class="text-body-secondary">Загрузка…</p>
     <template v-else>
-      <div class="mb-3">
-        <label class="form-label" for="test-title">Название</label>
-        <input id="test-title" v-model="title" class="form-control" placeholder="Контрольная по алгебре" />
-      </div>
-      <div class="form-check mb-3">
-        <input id="test-retakes" v-model="allowRetakes" class="form-check-input" type="checkbox" />
-        <label class="form-check-label" for="test-retakes">
-          Разрешить пересдачи до проверки
-        </label>
+      <!-- Название и пересдачи — остров: у полей нет общего контейнера,
+           оборачиваем их; mb-3 переезжает с последнего поля на обёртку. -->
+      <div class="island mb-3">
+        <div class="mb-3">
+          <label class="form-label" for="test-title">Название</label>
+          <input id="test-title" v-model="title" class="form-control" placeholder="Контрольная по алгебре" />
+        </div>
+        <div class="form-check">
+          <input id="test-retakes" v-model="allowRetakes" class="form-check-input" type="checkbox" />
+          <label class="form-check-label" for="test-retakes">
+            Разрешить пересдачи до проверки
+          </label>
+        </div>
       </div>
 
       <div v-for="(q, i) in questions" :key="q.name" class="card mb-3">
