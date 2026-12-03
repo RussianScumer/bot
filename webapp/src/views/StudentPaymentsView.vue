@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { useAction, whole } from '../action'
 import type { Note } from '../action'
 import { api, errorText, openReceipt, saveReceipt } from '../api'
-import { count, date, dayOf, moment, shortMoment } from '../format'
+import { count, date, dayOf, moment, shortMoment, sizeText } from '../format'
 import { confirm } from '../telegram'
 import BackLink from '../components/BackLink.vue'
 import type {
@@ -182,11 +182,6 @@ async function confirmPayment(p: Payment): Promise<void> {
     return 'Оплата подтверждена'
   })
   await load()
-}
-
-function sizeText(size: number): string {
-  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
-  return `${(size / 1024 / 1024).toFixed(1)} МБ`
 }
 
 const consumptions = ref<Consumption[]>([])
@@ -501,8 +496,8 @@ async function add(): Promise<void> {
             </div>
           </li>
         </ul>
-        <p v-if="queueNote" class="mt-2 mb-0" :class="queueNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ queueNote.text }}</p>
       </template>
+      <p v-if="queueNote" class="mt-2 mb-0" :class="queueNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ queueNote.text }}</p>
 
       <h2 class="h6 text-uppercase mt-4 mb-2">Ручная правка остатка</h2>
       <p class="text-body-secondary mb-2">Списать или вернуть занятие вне автоматики — только по оплаченному счёту.</p>

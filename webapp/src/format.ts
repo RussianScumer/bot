@@ -153,3 +153,10 @@ export function paymentBadge(status: LessonPaymentStatus): string {
 export function scoreText(score: number | null, total: number | null): string {
   return score === null || total === null ? '' : `${score} из ${total}`
 }
+
+/** Размер файла: КБ/МБ; null — пустая строка. */
+export function sizeText(size: number | null): string {
+  if (size === null) return ''
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
+  return `${(size / 1024 / 1024).toFixed(1)} МБ`
+}

@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import {
   api, errorText, openFile, saveFile, uploadHomework, uploadMaterial, uploadWork,
 } from '../api'
+import { sizeText } from '../format'
 import { confirm } from '../telegram'
 import { useSessionStore } from '../stores/session'
 import type { FileAdded, FileItem, FileSource, WorkItem } from '../types'
@@ -215,12 +216,6 @@ async function saveComment(item: WorkItem): Promise<void> {
   } finally {
     busy.value = false
   }
-}
-
-function sizeText(size: number | null): string {
-  if (size === null) return ''
-  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
-  return `${(size / 1024 / 1024).toFixed(1)} МБ`
 }
 </script>
 
