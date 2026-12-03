@@ -26,6 +26,9 @@ const fileInput = ref<HTMLInputElement | null>(null)
 // Номер запроса превью: ответ про прежний QR не перекрывает новый.
 let qrSeq = 0
 
+// Экран размонтирован: запоздавшие ответы не создают blob-ссылки.
+let disposed = false
+
 function setQrSrc(url: string | null): void {
   if (qrSrc.value !== null) URL.revokeObjectURL(qrSrc.value)
   qrSrc.value = url
@@ -40,10 +43,10 @@ async function loadQr(): Promise<void> {
   }
   try {
     const blob = await downloadQr()
-    if (my !== qrSeq) return
+    if (disposed || my !== qrSeq) return
     setQrSrc(URL.createObjectURL(blob))
   } catch (err) {
-    if (my !== qrSeq) return
+    if (disposed || my !== qrSeq) return
     setQrSrc(null)
     qrError.value = errorText(err)
   }
@@ -53,6 +56,7 @@ async function load(): Promise<void> {
   error.value = null
   try {
     const res = await api.paymentDetails()
+    if (disposed) return
     details.value = res
     phoneDraft.value = res.phone ?? ''
     await loadQr()
@@ -63,6 +67,7 @@ async function load(): Promise<void> {
 load()
 
 onUnmounted(() => {
+  disposed = true
   qrSeq++
   setQrSrc(null)
 })

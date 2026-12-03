@@ -389,61 +389,6 @@ export function uploadQr(file: File): Promise<QrAdded> {
   return uploadLessonFile<QrAdded>('/payment-settings/qr', file)
 }
 
-/** Скачивание файла с подписью: ссылка без заголовка не откроется. */
-export async function downloadUpload(id: number): Promise<Blob> {
-  let res: Response
-  try {
-    res = await fetch(`/api/uploads/${id}`, { headers: authHeaders() })
-  } catch {
-    throw new ApiError(0, NETWORK_ERROR)
-  }
-  if (!res.ok) throw await responseError(res)
-  return await res.blob()
-}
-
-/** Открывает файл ответа в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
-export async function openUpload(id: number): Promise<void> {
-  const blob = await downloadUpload(id)
-  const url = URL.createObjectURL(blob)
-  window.open(url, '_blank', 'noopener')
-  setTimeout(() => URL.revokeObjectURL(url), 60_000)
-}
-
-/** Скачивание файла урока с подписью: ссылка без заголовка не откроется. */
-export async function downloadFile(source: FileSource, id: number): Promise<Blob> {
-  let res: Response
-  try {
-    res = await fetch(`/api/files/${source}/${id}`, { headers: authHeaders() })
-  } catch {
-    throw new ApiError(0, NETWORK_ERROR)
-  }
-  if (!res.ok) throw await responseError(res)
-  return await res.blob()
-}
-
-/** Открывает файл урока в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
-export async function openFile(source: FileSource, id: number): Promise<void> {
-  const blob = await downloadFile(source, id)
-  const url = URL.createObjectURL(blob)
-  window.open(url, '_blank', 'noopener')
-  setTimeout(() => URL.revokeObjectURL(url), 60_000)
-}
-
-/** Сохраняет файл урока: blob-ссылка и временная ссылка с атрибутом download. */
-export async function saveFile(
-  source: FileSource,
-  id: number,
-  filename?: string | null,
-): Promise<void> {
-  const blob = await downloadFile(source, id)
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename || 'файл'
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 60_000)
-}
-
 /** Скачивание файла по пути /api с подписью (образец downloadFile). */
 async function downloadPath(path: string): Promise<Blob> {
   let res: Response
@@ -456,6 +401,48 @@ async function downloadPath(path: string): Promise<Blob> {
   return await res.blob()
 }
 
+/** Открывает blob в новой вкладке; ссылка живёт минуту. */
+function openBlob(blob: Blob): void {
+  const url = URL.createObjectURL(blob)
+  window.open(url, '_blank', 'noopener')
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Сохраняет blob: временная ссылка с атрибутом download. */
+function saveBlob(blob: Blob, filename?: string | null): void {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename || 'файл'
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Скачивание файла ответа с подписью: ссылка без заголовка не откроется. */
+export function downloadUpload(id: number): Promise<Blob> {
+  return downloadPath(`/uploads/${id}`)
+}
+
+/** Открывает файл ответа в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
+export async function openUpload(id: number): Promise<void> {
+  openBlob(await downloadUpload(id))
+}
+
+/** Скачивание файла урока с подписью: ссылка без заголовка не откроется. */
+export function downloadFile(source: FileSource, id: number): Promise<Blob> {
+  return downloadPath(`/files/${source}/${id}`)
+}
+
+/** Открывает файл урока в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
+export async function openFile(source: FileSource, id: number): Promise<void> {
+  openBlob(await downloadFile(source, id))
+}
+
+/** Сохраняет файл урока: blob-ссылка и временная ссылка с атрибутом download. */
+export async function saveFile(source: FileSource, id: number, filename?: string | null): Promise<void> {
+  saveBlob(await downloadFile(source, id), filename)
+}
+
 /** Скачивание чека с подписью: ссылка без заголовка не откроется. */
 export function downloadReceipt(id: number): Promise<Blob> {
   return downloadPath(`/receipts/${id}/file`)
@@ -463,21 +450,12 @@ export function downloadReceipt(id: number): Promise<Blob> {
 
 /** Открывает чек в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
 export async function openReceipt(id: number): Promise<void> {
-  const blob = await downloadReceipt(id)
-  const url = URL.createObjectURL(blob)
-  window.open(url, '_blank', 'noopener')
-  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  openBlob(await downloadReceipt(id))
 }
 
 /** Сохраняет чек: blob-ссылка и временная ссылка с атрибутом download. */
 export async function saveReceipt(id: number, filename?: string | null): Promise<void> {
-  const blob = await downloadReceipt(id)
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename || 'файл'
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  saveBlob(await downloadReceipt(id), filename)
 }
 
 /** Скачивание QR-файла с подписью; 404 «Файл не найден», когда QR не сохранён. */
@@ -487,8 +465,5 @@ export function downloadQr(): Promise<Blob> {
 
 /** Открывает QR в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
 export async function openQr(): Promise<void> {
-  const blob = await downloadQr()
-  const url = URL.createObjectURL(blob)
-  window.open(url, '_blank', 'noopener')
-  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  openBlob(await downloadQr())
 }
