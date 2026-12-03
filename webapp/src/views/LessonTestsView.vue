@@ -5,6 +5,7 @@ import { api, errorText } from '../api'
 import { moment, scoreText, statusBadge, statusLabel } from '../format'
 import { useSessionStore } from '../stores/session'
 import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { LessonTests } from '../types'
 
 const route = useRoute()
@@ -61,7 +62,8 @@ const tests = computed(() => data.value?.tests ?? null)
 
 <template>
   <main class="lesson-tests container py-3">
-    <nav class="mb-3">
+    <RoleNav v-if="session.isTutor" />
+    <nav v-else class="mb-3">
       <BackLink :to="backTo" :label="backLabel" />
     </nav>
     <template v-if="data && tests">

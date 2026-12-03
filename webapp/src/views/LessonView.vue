@@ -5,6 +5,7 @@ import { api, errorText } from '../api'
 import { whole } from '../action'
 import FilesBlock from '../components/FilesBlock.vue'
 import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import { useSessionStore } from '../stores/session'
 import { dayOf, mondayOf, moment, paymentBadge, paymentLabel, time } from '../format'
 import { inTelegram, openLink } from '../telegram'
@@ -222,7 +223,8 @@ function saveDuration(): Promise<void> {
 
 <template>
   <main class="lesson container py-3">
-    <nav class="mb-3"><BackLink :to="backTo" :label="backLabel" /></nav>
+    <RoleNav v-if="session.isTutor" />
+    <nav v-else class="mb-3"><BackLink :to="backTo" :label="backLabel" /></nav>
     <template v-if="lesson && card">
       <h1 class="h4 mb-3">{{ lesson.title }}</h1>
       <!-- Сводка урока — остров: у строк с датой, повтором, ссылкой и счётчиками
