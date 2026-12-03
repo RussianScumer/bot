@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { api, errorText, openUpload } from '../api'
 import { moment, scoreText, statusBadge, statusLabel } from '../format'
 import { confirm, haptic } from '../telegram'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { Assignment, AssignmentDetail, SurveyElement } from '../types'
 
 const route = useRoute()
@@ -153,7 +153,7 @@ async function unassign(row: Assignment): Promise<void> {
 
 <template>
   <main class="test-results container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'tests' }" label="К тестам" /></nav>
+    <RoleNav />
     <h1 class="h4 mb-1">Результаты</h1>
     <p class="text-body-secondary mb-3">{{ title }}</p>
     <template v-if="error !== null">

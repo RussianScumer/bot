@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { api, errorText } from '../api'
 import { moment } from '../format'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { HomeworkOverviewItem } from '../types'
 
 // Обзор ДЗ репетитора: уроки с заданием по сроку, без срока — в конце; сортирует сервер.
@@ -23,7 +23,7 @@ load()
 
 <template>
   <main class="homework container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'week' }" label="К неделе" /></nav>
+    <RoleNav />
     <h1 class="h4 mb-3"><i class="bi bi-pencil-square" aria-hidden="true"></i> ДЗ</h1>
     <p v-if="items === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">

@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { api, errorText } from '../api'
 import { confirm, haptic } from '../telegram'
 import { count } from '../format'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { TestListItem } from '../types'
 
 const route = useRoute()
@@ -45,7 +45,7 @@ async function remove(t: TestListItem): Promise<void> {
 
 <template>
   <main class="tests container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'week' }" label="К неделе" /></nav>
+    <RoleNav />
     <h1 class="h4 mb-3"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</h1>
     <p v-if="lessonId" class="text-body-secondary">Назначение будет привязано к уроку.</p>
     <p v-if="tests === null && error === null" class="text-body-secondary">Загрузка…</p>
