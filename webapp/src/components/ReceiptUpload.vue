@@ -45,7 +45,8 @@ async function send(): Promise<void> {
 </script>
 
 <template>
-  <section class="mt-3">
+  <!-- Утопленный остров (уровень 2): блок чека живёт внутри баннера оплаты. -->
+  <section class="island island--inset mt-3">
     <h2 class="h6">Чек об оплате</h2>
     <p v-if="receiptSent" class="text-body-secondary mb-2">
       <i class="bi bi-check-circle text-success" aria-hidden="true"></i> Чек отправлен, ждёт подтверждения
