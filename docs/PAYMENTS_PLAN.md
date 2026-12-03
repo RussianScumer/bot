@@ -7,7 +7,44 @@ payment, and conducted lessons are consumed from paid packages. Covers
 `future_plans.md` items 7 (cancellation policy / prepaid packages) and 8
 (parent as payer), in the agreed manual-accounting scope.
 
-Status: plan agreed with the user (2026-12-02), implementation not started.
+Status: partially implemented (2026-12-03). Slices 1–7 of the implementation
+outline are committed and reviewed (543 tests passing); slices 8–11 pending.
+See «Implementation progress» below.
+
+## Implementation progress (2026-12-03)
+
+Run records (outline, per-task plans/reports/reviews):
+`~/.config/opencode/runs/bot/2026-12-02-payments/`.
+
+Done — Db → service → web:
+
+- Slice 1 — student payment modes/reminder recipient, `payment_settings`,
+  `lesson_warnings`, `payment_consumptions` ledger (`30b10b5`, `73031d7`, `19b58b5`).
+- Slice 2 — `payment_receipts`, `payments.lesson_id` (`feb2f49`).
+- Slice 3 — settings/banner service, per_lesson create + paid-transition
+  consumption, persistent `cant_come` (`50a5098`, `46667c5`, `c0af798`).
+- Slice 4 — manual ±1, resolve pending, history/queue, receipt upload +
+  disk-file cleanup on invoice delete (`01727aa`, `665b8b2`).
+- Slice 5 — lesson badge: coverage for future lessons, ledger state for past
+  (`consumed`/`pending`) (`3b13b1e`).
+- Slice 6 — payment-settings API, extended tutor reads, student banner
+  (`7c376fb`, `2a22aff`).
+- Slice 7 — per_lesson writes, receipts API, parent payments banner (the
+  first parent write operation) (`67af2a1`, `2373733`, `2180473`).
+
+Remaining:
+
+- Slice 8 — bot: QR/recipient payment reminders (plan written: `s8t1-plan.md`)
+  + the 15-minute consumption/soft-burn background job (not designed yet).
+- Slice 9 — webapp: types/API client, payment-details settings screen, tutor
+  payments screen (modes, per_lesson form, receipts, history, queue, manual ±1).
+- Slice 10 — webapp: student banner (MyView) + parent «Оплаты» tab with the
+  shared receipt-upload component.
+- Slice 11 — docs: PROGRESS.md section, RELEASES.md entry, final plan status.
+
+Note: the implemented balance formula is `payments.lessons + SUM(delta)`
+(delta is signed: consumption −1, restore +1, decisions 0); the «Schema
+additions» section below keeps the original agreed wording.
 
 ## Baseline (what exists today)
 
