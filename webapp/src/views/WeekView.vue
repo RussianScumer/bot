@@ -55,9 +55,25 @@ function go(monday?: DateStr): void {
   <main class="week container py-3">
     <template v-if="week">
       <h1 class="h4 mb-3">Неделя {{ date(week.monday) }} – {{ date(addDays(week.monday, 6)) }}</h1>
+
+      <!-- Было: два нижних <nav> после списка дней («Записать» и разделы).
+           Стало: одна панель-остров под заголовком; пагинация недели осталась у контента. -->
+      <nav class="island-nav mb-3" aria-label="Разделы">
+        <RouterLink :to="{ name: 'book' }" class="btn btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i> Записать</RouterLink>
+        <span class="island-nav-divider" aria-hidden="true"></span>
+        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-person-wheelchair" aria-hidden="true"></i> Ученики</RouterLink>
+        <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i> Группы</RouterLink>
+        <RouterLink :to="{ name: 'parents' }" class="btn btn-outline-secondary"><i class="bi bi-person-heart" aria-hidden="true"></i> Родители</RouterLink>
+        <RouterLink :to="{ name: 'payment-settings' }" class="btn btn-outline-secondary"><i class="bi bi-qr-code" aria-hidden="true"></i> Реквизиты</RouterLink>
+        <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</RouterLink>
+        <RouterLink :to="{ name: 'homework' }" class="btn btn-outline-secondary"><i class="bi bi-pencil-square" aria-hidden="true"></i> ДЗ</RouterLink>
+      </nav>
+
       <p v-if="week.lessons.length === 0" class="text-body-secondary">Уроков нет</p>
-      <section v-for="d in days" :key="d.day">
-        <h2 class="h6 text-uppercase mt-4 mb-2" :class="{ today: d.day === week.today, 'text-body-secondary': d.day !== week.today }">
+      <!-- Группа дня — остров; её .list-group — тело острова (§4.3/§4.11 main.scss),
+           поэтому у списка нет своих классов, а у h2 больше нет mt-4. -->
+      <section v-for="d in days" :key="d.day" class="island mb-4">
+        <h2 class="h6 text-uppercase mb-2" :class="{ today: d.day === week.today, 'text-body-secondary': d.day !== week.today }">
           {{ dayButton(d.day) }}<template v-if="d.day === week.today"> · сегодня</template>
         </h2>
         <div class="list-group">
@@ -72,21 +88,11 @@ function go(monday?: DateStr): void {
           </RouterLink>
         </div>
       </section>
+      <!-- Пагинация недели остаётся у контента недели, как была. -->
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, -7))">« Пред. неделя</button>
         <button v-if="!isCurrent" type="button" class="btn btn-outline-secondary" @click="go()">Сегодня</button>
         <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, 7))">След. неделя »</button>
-      </nav>
-      <nav class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink :to="{ name: 'book' }" class="btn btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i> Записать</RouterLink>
-      </nav>
-      <nav class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-person-wheelchair"></i>Ученики</RouterLink>
-        <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i>Группы</RouterLink>
-        <RouterLink :to="{ name: 'parents' }" class="btn btn-outline-secondary"><i class="bi bi-person-heart"></i>Родители</RouterLink>
-        <RouterLink :to="{ name: 'payment-settings' }" class="btn btn-outline-secondary"><i class="bi bi-qr-code" aria-hidden="true"></i>Реквизиты</RouterLink>
-        <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</RouterLink>
-        <RouterLink :to="{ name: 'homework' }" class="btn btn-outline-secondary"><i class="bi bi-pencil-square" aria-hidden="true"></i> ДЗ</RouterLink>
       </nav>
     </template>
     <p v-else-if="!error" class="text-body-secondary">Загрузка…</p>
