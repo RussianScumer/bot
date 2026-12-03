@@ -252,7 +252,7 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Parent;
+    use crate::models::{Parent, PaymentMode, ReminderRecipient};
 
     #[test]
     fn hint_by_role() {
@@ -268,6 +268,9 @@ mod tests {
             active: true,
             price: None,
             lesson_minutes: None,
+            payment_mode_individual: PaymentMode::Package,
+            payment_mode_group: PaymentMode::Package,
+            payment_reminder_recipient: ReminderRecipient::Student,
         };
         assert_eq!(
             hint(&Role::Student(student)),

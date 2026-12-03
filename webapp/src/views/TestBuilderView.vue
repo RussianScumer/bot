@@ -64,7 +64,7 @@ function move(i: number, delta: number): void {
 function setType(q: BuilderQuestion, type: QuestionType): void {
   q.type = type
   q.correct = []
-  if (type !== 'text' && q.options.length < 2) {
+  if ((type === 'single' || type === 'multiple') && q.options.length < 2) {
     q.options = [newOption(), newOption()]
   }
 }
@@ -119,15 +119,19 @@ async function save(): Promise<void> {
     </template>
     <p v-else-if="!loaded" class="text-body-secondary">Загрузка…</p>
     <template v-else>
-      <div class="mb-3">
-        <label class="form-label" for="test-title">Название</label>
-        <input id="test-title" v-model="title" class="form-control" placeholder="Контрольная по алгебре" />
-      </div>
-      <div class="form-check mb-3">
-        <input id="test-retakes" v-model="allowRetakes" class="form-check-input" type="checkbox" />
-        <label class="form-check-label" for="test-retakes">
-          Разрешить пересдачи до проверки
-        </label>
+      <!-- Название и пересдачи — остров: у полей нет общего контейнера,
+           оборачиваем их; mb-3 переезжает с последнего поля на обёртку. -->
+      <div class="island mb-3">
+        <div class="mb-3">
+          <label class="form-label" for="test-title">Название</label>
+          <input id="test-title" v-model="title" class="form-control" placeholder="Контрольная по алгебре" />
+        </div>
+        <div class="form-check">
+          <input id="test-retakes" v-model="allowRetakes" class="form-check-input" type="checkbox" />
+          <label class="form-check-label" for="test-retakes">
+            Разрешить пересдачи до проверки
+          </label>
+        </div>
       </div>
 
       <div v-for="(q, i) in questions" :key="q.name" class="card mb-3">
@@ -144,7 +148,7 @@ async function save(): Promise<void> {
             </div>
           </div>
           <textarea v-model="q.title" class="form-control mb-2" rows="2" placeholder="Текст вопроса"></textarea>
-          <template v-if="q.type !== 'text'">
+          <template v-if="q.type === 'single' || q.type === 'multiple'">
             <p class="text-body-secondary small mb-1">
               {{ q.type === 'single' ? 'Отметьте один правильный вариант' : 'Отметьте все правильные варианты' }}
             </p>
@@ -168,6 +172,17 @@ async function save(): Promise<void> {
               <button class="btn btn-outline-danger btn-sm" :disabled="q.options.length <= 2" @click="q.options = q.options.filter((x) => x.value !== o.value); q.correct = q.correct.filter((v) => v !== o.value)" aria-label="Удалить вариант"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
             </div>
             <button class="btn btn-outline-secondary btn-sm mt-1" @click="q.options.push(newOption())">Добавить вариант</button>
+          </template>
+          <template v-else-if="q.type === 'typed'">
+            <label class="form-label small mb-1" :for="`typed-${q.name}`">Правильный ответ</label>
+            <input
+              :id="`typed-${q.name}`"
+              class="form-control form-control-sm"
+              :value="q.correct[0] ?? ''"
+              placeholder="Ответ символ в символ, как должен ввести ученик"
+              @input="q.correct = [($event.target as HTMLInputElement).value]"
+            />
+            <p class="text-body-secondary small mb-0 mt-1">Сравнение посимвольное: регистр и пробелы важны</p>
           </template>
           <p v-else class="text-body-secondary small mb-0">
             Ученик ответит текстом и сможет приложить файлы. Ответ проверяет репетитор.

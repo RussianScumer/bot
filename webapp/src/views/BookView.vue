@@ -198,7 +198,7 @@ const telegram = inTelegram()
           <p class="text-body-secondary mb-2">Учеников пока нет</p>
           <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary">Добавить ученика</RouterLink>
         </template>
-        <div v-else class="d-flex flex-wrap gap-2 my-2">
+        <div v-else class="island d-flex flex-wrap gap-2 my-2">
           <button
             v-for="p in people"
             :key="p.who.kind + p.who.id"
@@ -213,6 +213,8 @@ const telegram = inTelegram()
         </div>
       </template>
 
+      <!-- «Когда?» — остров целиком даёт корень SlotPicker; своей обёртки здесь
+           нет (второй остров поверх острова запрещён), заголовок и статусы снаружи. -->
       <template v-if="who">
         <h2 class="h6 text-uppercase mt-4 mb-2">Когда?</h2>
         <p v-if="!slots && !slotsError" class="text-body-secondary mb-2">Загрузка…</p>
@@ -230,7 +232,7 @@ const telegram = inTelegram()
 
       <template v-if="who && start">
         <h2 class="h6 text-uppercase mt-4 mb-2">Повторять?</h2>
-        <div class="d-flex flex-wrap gap-2 my-2">
+        <div class="island d-flex flex-wrap gap-2 my-2">
           <button
             v-for="w in REPEATS"
             :key="w"

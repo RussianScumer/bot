@@ -124,45 +124,49 @@ async function assign(): Promise<void> {
     <template v-else>
       <p class="mb-3">Тест: <span class="fw-semibold">{{ test.title }}</span></p>
 
-      <div class="mb-3">
-        <label class="form-label d-block">Кому</label>
-        <div class="btn-group" role="group">
-          <input id="who-student" v-model="kind" type="radio" class="btn-check" value="student" />
-          <label class="btn btn-outline-primary" for="who-student">Ученику</label>
-          <input id="who-group" v-model="kind" type="radio" class="btn-check" value="group" />
-          <label class="btn btn-outline-primary" for="who-group">Группе</label>
-        </div>
-      </div>
-
-      <div v-if="kind === 'student'" class="mb-3">
-        <label class="form-label" for="assign-student">Ученик</label>
-        <select id="assign-student" v-model="studentId" class="form-select">
-          <option v-for="s in students" :key="s.id" :value="s.id">{{ s.name }}</option>
-        </select>
-      </div>
-      <template v-else>
+      <!-- Форма назначения — остров: у полей нет общего контейнера, оборачиваем
+           их; mb-3 переезжает с последнего поля на обёртку, заголовок и кнопки снаружи. -->
+      <div class="island mb-3">
         <div class="mb-3">
-          <label class="form-label" for="assign-group">Группа</label>
-          <select id="assign-group" v-model="groupId" class="form-select">
-            <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
-          </select>
-        </div>
-        <div class="mb-3">
-          <label class="form-label d-block">Участники</label>
-          <p v-if="members.length === 0" class="text-body-secondary">В группе нет активных учеников</p>
-          <div v-for="s in members" :key="s.id" class="form-check">
-            <input :id="`member-${s.id}`" v-model="selected" class="form-check-input" type="checkbox" :value="s.id" />
-            <label class="form-check-label" :for="`member-${s.id}`">{{ s.name }}</label>
+          <label class="form-label d-block">Кому</label>
+          <div class="btn-group" role="group">
+            <input id="who-student" v-model="kind" type="radio" class="btn-check" value="student" />
+            <label class="btn btn-outline-primary" for="who-student">Ученику</label>
+            <input id="who-group" v-model="kind" type="radio" class="btn-check" value="group" />
+            <label class="btn btn-outline-primary" for="who-group">Группе</label>
           </div>
         </div>
-      </template>
 
-      <div class="mb-3">
-        <label class="form-label" for="assign-lesson">Урок (необязательно)</label>
-        <select id="assign-lesson" v-model="lessonId" class="form-select">
-          <option :value="null">Без урока</option>
-          <option v-for="l in lessons" :key="l.id" :value="l.id">{{ shortMoment(l.start) }} {{ l.title }}</option>
-        </select>
+        <div v-if="kind === 'student'" class="mb-3">
+          <label class="form-label" for="assign-student">Ученик</label>
+          <select id="assign-student" v-model="studentId" class="form-select">
+            <option v-for="s in students" :key="s.id" :value="s.id">{{ s.name }}</option>
+          </select>
+        </div>
+        <template v-else>
+          <div class="mb-3">
+            <label class="form-label" for="assign-group">Группа</label>
+            <select id="assign-group" v-model="groupId" class="form-select">
+              <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
+            </select>
+          </div>
+          <div class="mb-3">
+            <label class="form-label d-block">Участники</label>
+            <p v-if="members.length === 0" class="text-body-secondary">В группе нет активных учеников</p>
+            <div v-for="s in members" :key="s.id" class="form-check">
+              <input :id="`member-${s.id}`" v-model="selected" class="form-check-input" type="checkbox" :value="s.id" />
+              <label class="form-check-label" :for="`member-${s.id}`">{{ s.name }}</label>
+            </div>
+          </div>
+        </template>
+
+        <div>
+          <label class="form-label" for="assign-lesson">Урок (необязательно)</label>
+          <select id="assign-lesson" v-model="lessonId" class="form-select">
+            <option :value="null">Без урока</option>
+            <option v-for="l in lessons" :key="l.id" :value="l.id">{{ shortMoment(l.start) }} {{ l.title }}</option>
+          </select>
+        </div>
       </div>
 
       <p v-if="note" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ note.text }}</p>

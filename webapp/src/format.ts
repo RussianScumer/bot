@@ -133,6 +133,8 @@ export function paymentLabel(status: LessonPaymentStatus): string {
     case 'paid': return 'Оплачено занятие'
     case 'unpaid': return 'Не оплачено'
     case 'no_invoices': return 'Не выставлены счета'
+    case 'consumed': return 'Списано занятие'
+    case 'pending': return 'Пропуск, ждёт решения'
   }
 }
 
@@ -142,10 +144,19 @@ export function paymentBadge(status: LessonPaymentStatus): string {
     case 'paid': return 'text-bg-success'
     case 'unpaid': return 'text-bg-secondary'
     case 'no_invoices': return 'text-bg-secondary'
+    case 'consumed': return 'text-bg-success'
+    case 'pending': return 'text-bg-warning'
   }
 }
 
 /** «2 из 2» или пустая строка, если автопроверки не было. */
 export function scoreText(score: number | null, total: number | null): string {
   return score === null || total === null ? '' : `${score} из ${total}`
+}
+
+/** Размер файла: КБ/МБ; null — пустая строка. */
+export function sizeText(size: number | null): string {
+  if (size === null) return ''
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
+  return `${(size / 1024 / 1024).toFixed(1)} МБ`
 }

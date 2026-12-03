@@ -1,17 +1,25 @@
-//! Напоминания ученику об оплате счёта: за сроки из `PAYMENT_REMINDER_DAYS`.
+//! Напоминания об оплате счёта: за сроки из `PAYMENT_REMINDER_DAYS`.
 //!
 //! Раз в 15 минут бот смотрит неоплаченные счета активных учеников и отправляет
-//! самое близкое к сроку напоминание, которое ещё не уходило. Что отправлено,
-//! хранится в базе, поэтому после перезапуска напоминания не дублируются,
-//! а пропущенные за время простоя сводятся к одному, самому свежему.
+//! самое близкое к сроку напоминание, которое ещё не уходило. Получатель — по
+//! настройке ученика (ученик, ученик с родителем или родитель); если родитель
+//! выбран, но не добавлен, напоминание уходит ученику. С QR-кодом реквизитов
+//! напоминание уходит фото с подписью, без QR — текстом; в подписи телефон для
+//! перевода, под сообщением кнопка в веб-приложение. Что отправлено, хранится
+//! в базе, поэтому после перезапуска напоминания не дублируются, а пропущенные
+//! за время простоя сводятся к одному, самому свежему.
 
 use crate::config::Config;
 use crate::db::Db;
 use crate::{notify, text};
+use crate::models::ReminderRecipient;
 use anyhow::Result;
 use chrono::NaiveDate;
 use std::{sync::Arc, time::Duration};
-use teloxide::prelude::*;
+use teloxide::{
+    prelude::*,
+    types::{InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo},
+};
 use tokio::time::MissedTickBehavior;
 
 const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -32,6 +40,8 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
     let Some(&longest) = config.payment_reminders.last() else {
         return Ok(());
     };
+    // Реквизиты одни на всех: читаем раз за проход.
+    let settings = db.payment_settings().await?;
     // Срок оплаты — локальная дата репетитора, поэтому и «сегодня» местное.
     let today = config.now().date_naive();
     for payment in db.unpaid_payments_due(today, longest).await? {
@@ -43,9 +53,48 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
         // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
         // чем слать одно и то же напоминание каждые 15 минут.
         db.mark_payment_reminded(payment.id, due).await?;
-        let message = reminder_text(payment.lessons, payment.amount, payment.due);
-        // Только ученику; без Telegram (user_id < 0) notify::send молча пропускает.
-        notify::send(bot, payment.user_id, message).await;
+        let message = reminder_text(
+            payment.lessons, payment.amount, payment.due, settings.phone.as_deref(),
+        );
+        // Получатель — настройка ученика; модель PaymentReminder её не несёт.
+        let recipient = db
+            .student_by_id(payment.student_id)
+            .await?
+            .map(|s| s.payment_reminder_recipient)
+            .unwrap_or(ReminderRecipient::Student);
+        let parents = match recipient {
+            ReminderRecipient::Student => Vec::new(),
+            _ => db.parents_of_student(payment.student_id).await?,
+        };
+        // (user_id, родитель?): ученик первым, затем родители; «родитель» без
+        // привязанных активных родителей — обратно ученику.
+        let mut targets: Vec<(i64, bool)> = Vec::new();
+        match recipient {
+            ReminderRecipient::Student => targets.push((payment.user_id, false)),
+            ReminderRecipient::Both => {
+                targets.push((payment.user_id, false));
+                targets.extend(parents.iter().map(|&id| (id, true)));
+            }
+            ReminderRecipient::Parent if parents.is_empty() => {
+                targets.push((payment.user_id, false));
+            }
+            ReminderRecipient::Parent => {
+                targets.extend(parents.iter().map(|&id| (id, true)));
+            }
+        }
+        for (user_id, is_parent) in targets {
+            let keyboard = reminder_button(config, payment.student_id, is_parent);
+            // Без Telegram (user_id < 0) notify молча пропускает.
+            if let Some(name) = &settings.qr_path {
+                notify::send_photo_with(
+                    bot, &config.uploads_dir, user_id, name, message.clone(), keyboard,
+                ).await;
+            } else if let Some(keyboard) = keyboard {
+                notify::send_with(bot, user_id, message.clone(), keyboard).await;
+            } else {
+                notify::send(bot, user_id, message.clone()).await;
+            }
+        }
     }
     Ok(())
 }
@@ -63,23 +112,49 @@ fn due_reminder(days: &[u64], left_days: i64, sent_days: Option<i64>) -> Option<
     }
 }
 
-/// Текст напоминания: «Пора оплатить: 4 занятия, 6000 ₽, до 3.11».
-fn reminder_text(lessons: i64, amount: i64, due: NaiveDate) -> String {
-    format!(
+/// Текст напоминания: «Пора оплатить: 4 занятия, 6000 ₽, до 3.11»; с телефоном
+/// реквизитов — второй строкой «Телефон для перевода: …».
+fn reminder_text(lessons: i64, amount: i64, due: NaiveDate, phone: Option<&str>) -> String {
+    let mut text = format!(
         "Пора оплатить: {}, {} ₽, до {}",
         text::count(lessons as usize, ["занятие", "занятия", "занятий"]),
         amount,
         text::date(due),
-    )
+    );
+    if let Some(phone) = phone {
+        text.push_str(&format!("\nТелефон для перевода: {phone}"));
+    }
+    text
+}
+
+/// Кнопка «🧾 Открыть оплаты» с глубокой ссылкой в веб-приложение: ученику —
+/// баннер «Мои оплаты» (`#/my`), родителю — вкладка «Оплаты» карточки ребёнка
+/// (`#/children/{id}?tab=payments`). Без WEBAPP_URL кнопки нет.
+fn reminder_button(config: &Config, student_id: i64, parent: bool) -> Option<InlineKeyboardMarkup> {
+    let base = config.webapp_url.as_ref()?;
+    let base = base.as_str().trim_end_matches('/');
+    let link = if parent {
+        format!("{base}#/children/{student_id}?tab=payments")
+    } else {
+        format!("{base}#/my")
+    };
+    let url = url::Url::parse(&link).ok()?;
+    Some(InlineKeyboardMarkup::new([vec![
+        InlineKeyboardButton::web_app("🧾 Открыть оплаты", WebAppInfo { url }),
+    ]]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::PaymentPatch;
+    use crate::db::StudentPaymentPatch;
     use crate::models::{PaymentReminder, Student, User};
+    use crate::storage;
     use crate::web::testing;
     use chrono::{SubsecRound, TimeDelta, Utc};
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
 
     const DAYS: [u64; 2] = [1, 3];
 
@@ -115,10 +190,15 @@ mod tests {
     #[test]
     fn text_template() {
         let day = NaiveDate::from_ymd_opt(2026, 11, 3).unwrap();
-        assert_eq!(reminder_text(4, 6000, day), "Пора оплатить: 4 занятия, 6000 ₽, до 3.11");
-        assert_eq!(reminder_text(1, 1500, day), "Пора оплатить: 1 занятие, 1500 ₽, до 3.11");
-        assert_eq!(reminder_text(5, 0, day), "Пора оплатить: 5 занятий, 0 ₽, до 3.11");
-        assert_eq!(reminder_text(11, 100, day), "Пора оплатить: 11 занятий, 100 ₽, до 3.11");
+        assert_eq!(reminder_text(4, 6000, day, None), "Пора оплатить: 4 занятия, 6000 ₽, до 3.11");
+        assert_eq!(reminder_text(1, 1500, day, None), "Пора оплатить: 1 занятие, 1500 ₽, до 3.11");
+        assert_eq!(reminder_text(5, 0, day, None), "Пора оплатить: 5 занятий, 0 ₽, до 3.11");
+        assert_eq!(reminder_text(11, 100, day, None), "Пора оплатить: 11 занятий, 100 ₽, до 3.11");
+        // Телефон реквизитов — второй строкой.
+        assert_eq!(
+            reminder_text(4, 6000, day, Some("+7 900 123-45-67")),
+            "Пора оплатить: 4 занятия, 6000 ₽, до 3.11\nТелефон для перевода: +7 900 123-45-67"
+        );
     }
 
     async fn pupil(db: &Db, user_id: i64, name: &str) -> Student {
@@ -126,6 +206,42 @@ mod tests {
             .await
             .unwrap();
         db.add_student(user_id, name, None).await.unwrap()
+    }
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir()
+            .join(format!("bot-test-payremind-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display())).await.unwrap();
+        (db, path)
+    }
+
+    #[test]
+    fn reminder_button_links() {
+        let config = testing::config(); // webapp_url https://app.example.ru
+        let link_of = |parent: bool| {
+            let kb = reminder_button(&config, 7, parent).unwrap();
+            let json = serde_json::to_value(&kb).unwrap();
+            assert_eq!(json["inline_keyboard"][0][0]["text"], "🧾 Открыть оплаты");
+            json["inline_keyboard"][0][0]["web_app"]["url"].as_str().unwrap().to_string()
+        };
+        // url::Url всегда вставляет корневой «/» перед «#» (как в receipt_button).
+        assert_eq!(link_of(false), "https://app.example.ru/#/my");
+        assert_eq!(link_of(true), "https://app.example.ru/#/children/7?tab=payments");
+        // Хвостовой слэш базы обрезан, двойного «/#» нет.
+        let slash = Config {
+            webapp_url: Some(url::Url::parse("https://app.example.ru/").unwrap()),
+            ..testing::config()
+        };
+        let kb = reminder_button(&slash, 7, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&kb).unwrap()["inline_keyboard"][0][0]["web_app"]["url"],
+            "https://app.example.ru/#/my"
+        );
+        // Без WEBAPP_URL кнопки нет.
+        let none = Config { webapp_url: None, ..testing::config() };
+        assert!(reminder_button(&none, 7, false).is_none());
+        assert!(reminder_button(&none, 7, true).is_none());
     }
 
     fn sent_days(rows: &[PaymentReminder], id: i64) -> Option<i64> {
@@ -150,24 +266,24 @@ mod tests {
         let now = Utc::now().trunc_subsecs(0);
 
         let overdue = db.add_payment(
-            ivan.id, None, 1, 1000, today - TimeDelta::days(5), now,
+            ivan.id, None, None, 1, 1000, today - TimeDelta::days(5), now,
         ).await.unwrap();
         let soon = db.add_payment(
-            ivan.id, None, 2, 2000, today + TimeDelta::days(2), now,
+            ivan.id, None, None, 2, 2000, today + TimeDelta::days(2), now,
         ).await.unwrap();
         // Далёкий счёт в окно не попадает; оплаченный не напоминает.
         let far = db.add_payment(
-            ivan.id, None, 3, 3000, today + TimeDelta::days(10), now,
+            ivan.id, None, None, 3, 3000, today + TimeDelta::days(10), now,
         ).await.unwrap();
         let paid = db.add_payment(
-            ivan.id, None, 1, 500, today + TimeDelta::days(1), now,
+            ivan.id, None, None, 1, 500, today + TimeDelta::days(1), now,
         ).await.unwrap();
         db.update_payment(
             paid.id, &PaymentPatch { paid: Some(true), ..Default::default() }, now,
         ).await.unwrap();
         // Ученик без Telegram: отметка ставится, отправка молча пропускается.
         let web_payment = db.add_payment(
-            web.id, None, 1, 700, today + TimeDelta::days(1), now,
+            web.id, None, None, 1, 700, today + TimeDelta::days(1), now,
         ).await.unwrap();
 
         send_due(&bot, &config, &db).await.unwrap();
@@ -199,5 +315,191 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn recipient_settings_route_the_reminder() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let uploads = std::env::temp_dir()
+            .join(format!("bot-test-payremind-qr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&uploads);
+        let config = Config {
+            payment_reminders: vec![1, 3], uploads_dir: uploads.clone(), ..testing::config()
+        };
+        let (db, path) = open("recipients").await;
+        // Реквизиты: QR на диске + телефон.
+        let stored = storage::save(&config.uploads_dir, b"qr-image-bytes").await.unwrap();
+        db.set_payment_qr(&stored.name, "qr.png", "image/png", stored.size as i64).await.unwrap();
+        const PHONE: &str = "+7 900 123-45-67";
+        db.set_payment_phone(Some(PHONE)).await.unwrap();
+
+        let ivan = pupil(&db, 10, "Иван").await;   // Student (default), родитель привязан — игнор
+        let maria = pupil(&db, 20, "Мария").await;  // Both
+        let petya = pupil(&db, 30, "Петя").await;   // Parent, родитель привязан
+        let sasha = pupil(&db, 40, "Саша").await;   // Parent, родителей нет — fallback ученику
+        let web = pupil(&db, -1, "Веб").await;      // Both, без Telegram — пропуск, родитель получает
+        let olga = testing::parent(&db, 55, "Ольга").await;
+        let petr = testing::parent(&db, 66, "Пётр").await;
+        db.link_child(olga.id, ivan.id).await.unwrap();
+        db.link_child(olga.id, maria.id).await.unwrap();
+        db.link_child(olga.id, web.id).await.unwrap();
+        db.link_child(petr.id, petya.id).await.unwrap();
+        for (id, r) in [
+            (maria.id, ReminderRecipient::Both),
+            (petya.id, ReminderRecipient::Parent),
+            (sasha.id, ReminderRecipient::Parent),
+            (web.id, ReminderRecipient::Both),
+        ] {
+            db.update_student_payment_settings(
+                id, &StudentPaymentPatch { recipient: Some(r), ..Default::default() },
+            ).await.unwrap();
+        }
+
+        let today = Utc::now().date_naive(); // пояс testing::config() — UTC
+        let now = Utc::now().trunc_subsecs(0);
+        let due_day = today + TimeDelta::days(1); // окно «за 1»
+        // ORDER BY p.due, p.id: одинаковый срок → порядок создания.
+        let p_ivan = db.add_payment(ivan.id, None, None, 1, 1000, due_day, now).await.unwrap();
+        let p_maria = db.add_payment(maria.id, None, None, 2, 2000, due_day, now).await.unwrap();
+        let p_petya = db.add_payment(petya.id, None, None, 3, 3000, due_day, now).await.unwrap();
+        let p_sasha = db.add_payment(sasha.id, None, None, 4, 4000, due_day, now).await.unwrap();
+        let p_web = db.add_payment(web.id, None, None, 5, 5000, due_day, now).await.unwrap();
+
+        send_due(&bot, &config, &db).await.unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (10, reminder_text(1, 1000, due_day, Some(PHONE))),
+                (20, reminder_text(2, 2000, due_day, Some(PHONE))),
+                (55, reminder_text(2, 2000, due_day, Some(PHONE))), // Ольга — родитель Марии
+                (66, reminder_text(3, 3000, due_day, Some(PHONE))), // Пётр — родитель Пети
+                (40, reminder_text(4, 4000, due_day, Some(PHONE))), // Саша — fallback
+                (55, reminder_text(5, 5000, due_day, Some(PHONE))), // Ольга — родитель веб-ученика
+            ]
+        );
+        let entries = log.lock().unwrap().clone();
+        // Все сообщения — фото с QR; кнопка одна, подпись единая, ссылка по получателю.
+        for entry in &entries {
+            assert_eq!(entry["photo"].as_str().unwrap(), stored.name);
+            let kb = &entry["reply_markup"]["inline_keyboard"];
+            assert_eq!(kb.as_array().unwrap().len(), 1);
+            assert_eq!(kb[0][0]["text"], "🧾 Открыть оплаты");
+        }
+        let url_of = |entry: &Value| {
+            entry["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"]
+                .as_str().unwrap().to_string()
+        };
+        assert_eq!(url_of(&entries[0]), "https://app.example.ru/#/my"); // Иван
+        assert_eq!(url_of(&entries[1]), "https://app.example.ru/#/my"); // Мария
+        assert_eq!(url_of(&entries[2]),
+            format!("https://app.example.ru/#/children/{}?tab=payments", maria.id)); // Ольга
+        assert_eq!(url_of(&entries[3]),
+            format!("https://app.example.ru/#/children/{}?tab=payments", petya.id)); // Пётр
+        assert_eq!(url_of(&entries[4]), "https://app.example.ru/#/my"); // Саша (fallback)
+        assert_eq!(url_of(&entries[5]),
+            format!("https://app.example.ru/#/children/{}?tab=payments", web.id)); // Ольга
+        // Отметки «за 1» у всех пяти счетов (хелпер sent_days уже есть в тест-модуле).
+        let rows = db.unpaid_payments_due(today, 3).await.unwrap();
+        assert_eq!(sent_days(&rows, p_ivan.id), Some(1));
+        assert_eq!(sent_days(&rows, p_maria.id), Some(1));
+        assert_eq!(sent_days(&rows, p_petya.id), Some(1));
+        assert_eq!(sent_days(&rows, p_sasha.id), Some(1));
+        assert_eq!(sent_days(&rows, p_web.id), Some(1));
+        // Повторный проход (перезапуск): новых сообщений нет.
+        let before = testing::sent(&log);
+        send_due(&bot, &config, &db).await.unwrap();
+        assert_eq!(testing::sent(&log), before);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&uploads);
+    }
+
+    #[tokio::test]
+    async fn no_qr_sends_text() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let config = Config { payment_reminders: vec![1, 3], ..testing::config() };
+        let (db, path) = open("no-qr").await;
+        const PHONE: &str = "+7 900 123-45-67";
+        db.set_payment_phone(Some(PHONE)).await.unwrap(); // QR НЕ сохраняем
+        let ivan = pupil(&db, 10, "Иван").await;
+        let maria = pupil(&db, 20, "Мария").await;
+        let today = Utc::now().date_naive();
+        let now = Utc::now().trunc_subsecs(0);
+        let due_day = today + TimeDelta::days(1);
+        db.add_payment(ivan.id, None, None, 2, 2000, due_day, now).await.unwrap();
+
+        send_due(&bot, &config, &db).await.unwrap();
+        // Без QR — текст (не фото), с телефоном и кнопкой ученику.
+        assert_eq!(
+            testing::sent(&log),
+            vec![(10, reminder_text(2, 2000, due_day, Some(PHONE)))]
+        );
+        {
+            let entries = log.lock().unwrap();
+            assert!(entries[0].get("photo").is_none());
+            assert_eq!(
+                entries[0]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"],
+                "https://app.example.ru/#/my"
+            );
+        }
+
+        // Стираем телефон и выключаем webapp: второй счёт уходит plain-текстом без кнопки.
+        db.set_payment_phone(None).await.unwrap();
+        let config2 = Config {
+            payment_reminders: vec![1, 3], webapp_url: None, ..testing::config()
+        };
+        db.add_payment(maria.id, None, None, 1, 1500, due_day, now).await.unwrap();
+        send_due(&bot, &config2, &db).await.unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (10, reminder_text(2, 2000, due_day, Some(PHONE))),
+                (20, reminder_text(1, 1500, due_day, None)),
+            ]
+        );
+        let entries = log.lock().unwrap();
+        assert!(entries[1].get("photo").is_none());
+        assert!(entries[1].get("reply_markup").is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn no_webapp_url_sends_photo_without_button() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let uploads = std::env::temp_dir()
+            .join(format!("bot-test-payremind-qr-nowebapp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&uploads);
+        let config = Config {
+            payment_reminders: vec![1, 3], webapp_url: None,
+            uploads_dir: uploads.clone(), ..testing::config()
+        };
+        let (db, path) = open("no-webapp").await;
+        let stored = storage::save(&config.uploads_dir, b"qr-image-bytes").await.unwrap();
+        db.set_payment_qr(&stored.name, "qr.png", "image/png", stored.size as i64).await.unwrap();
+        // Телефон НЕ задаём.
+        let ivan = pupil(&db, 10, "Иван").await;
+        let today = Utc::now().date_naive();
+        let now = Utc::now().trunc_subsecs(0);
+        let due_day = today + TimeDelta::days(1);
+        db.add_payment(ivan.id, None, None, 1, 1000, due_day, now).await.unwrap();
+
+        send_due(&bot, &config, &db).await.unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![(10, reminder_text(1, 1000, due_day, None))]
+        );
+        let entries = log.lock().unwrap();
+        assert_eq!(entries[0]["photo"].as_str().unwrap(), stored.name); // фото есть
+        assert!(entries[0].get("reply_markup").is_none());              // кнопки нет
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&uploads);
     }
 }

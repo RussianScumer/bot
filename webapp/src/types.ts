@@ -31,7 +31,7 @@ export interface Who {
 
 export type LessonStatus = 'active' | 'cancelled'
 
-export type LessonPaymentStatus = 'paid' | 'unpaid' | 'no_invoices'
+export type LessonPaymentStatus = 'paid' | 'unpaid' | 'no_invoices' | 'consumed' | 'pending'
 
 export type Attendance = 'attended' | 'absent'
 
@@ -59,7 +59,7 @@ export interface Lesson {
   works: number
   /** число назначенных тестов: репетитору всех к уроку, ученику своих */
   tests: number
-  /** Статус оплаты: текущий счёт ученика, у группы — счета всех активных участников. */
+  /** Статус оплаты: будущий урок — покрытие по счетам, прошлый — журнал списаний; у группы — свод по активным участникам. */
   payment_status: LessonPaymentStatus
   /** почему урок нельзя менять, или null */
   locked: string | null
@@ -307,13 +307,15 @@ export interface StreamUrl {
   url: string | null
 }
 
-// Оплаты (зеркало src/web/routes/payments.rs и src/web/dto.rs).
+// Оплаты (зеркало src/web/routes/payments.rs, payment_settings.rs, receipts.rs и src/web/dto.rs).
 
-/** Счёт за пакет занятий; время — местное время репетитора. */
+/** Счёт за пакет занятий или за урок; время — местное время репетитора. */
 export interface Payment {
   id: number
   student_id: number
   series_id: number | null
+  /** Урок счёта per_lesson; null у пакетного счёта. */
+  lesson_id: number | null
   /** число занятий в пакете, >= 1 */
   lessons: number
   /** сумма в целых рублях, >= 0 */
@@ -322,6 +324,10 @@ export interface Payment {
   paid: boolean
   paid_at: DateTimeStr | null
   created_at: DateTimeStr
+  /** Остаток: lessons плюс знаковая сумма delta журнала списаний. */
+  remaining: number
+  /** Число загруженных чеков. */
+  receipt_count: number
 }
 
 /** Сводка текущего счёта для столбца в списке учеников (Student.payment). */
@@ -352,9 +358,11 @@ export interface SeriesOption {
   first: DateStr
 }
 
-/** Тело POST /api/students/{id}/payments; серия необязательна. */
+/** Тело POST /api/students/{id}/payments; серия и урок необязательны. */
 export interface NewPayment {
   series_id?: number | null
+  /** Счёт за один урок (per_lesson): lessons должен быть 1, урок активный и этого ученика. */
+  lesson_id?: number | null
   lessons: number
   amount: number
   due: DateStr
@@ -366,6 +374,116 @@ export interface PaymentPatch {
   amount?: number
   due?: DateStr
   lessons?: number
+}
+
+/** Режим оплаты занятий ученика (models::PaymentMode, snake_case). */
+export type PaymentMode = 'package' | 'per_lesson'
+
+/** Получатель напоминаний об оплате (models::ReminderRecipient, lowercase). */
+export type ReminderRecipient = 'student' | 'both' | 'parent'
+
+/** Настройки оплаты ученика (SettingsDto); parent_linked — привязан активный родитель. */
+export interface StudentPaymentSettings {
+  individual: PaymentMode
+  group: PaymentMode
+  recipient: ReminderRecipient
+  parent_linked: boolean
+}
+
+/** Тело PUT /api/students/{id}/payment-settings: отсутствующие поля не меняются. */
+export interface StudentPaymentSettingsPatch {
+  individual?: PaymentMode
+  group?: PaymentMode
+  recipient?: ReminderRecipient
+}
+
+/** Реквизиты оплаты репетитора (PaymentDetailsDto); qr_url — "/api/payment-settings/qr" или null. */
+export interface PaymentDetails {
+  phone: string | null
+  qr_url: string | null
+}
+
+/** Причина строки журнала списаний (models::ConsumptionReason, snake_case). */
+export type ConsumptionReason = 'attended' | 'absence_burn' | 'paid' | 'manual' | 'forgiven' | 'pending'
+
+/** Строка журнала списаний (ConsumptionDto); время — местное репетитора. */
+export interface Consumption {
+  id: number
+  payment_id: number
+  /** Урок автоматической строки; null у ручной правки. */
+  lesson_id: number | null
+  student_id: number
+  /** Знаковая дельта: списание −1, возврат +1, решения (pending/forgiven) 0. */
+  delta: number
+  reason: ConsumptionReason
+  created_at: DateTimeStr
+  lesson_start: DateTimeStr | null
+}
+
+/** Очередь «списать или простить» (PendingItem): pending-строка с именем ученика и уроком. */
+export interface PendingItem {
+  id: number
+  student_id: number
+  student_name: string
+  lesson_id: number
+  lesson_start: DateTimeStr
+  lesson_title: string
+  created_at: DateTimeStr
+}
+
+/** Чек в списке репетитора (ReceiptDto); url — "/api/receipts/{id}/file". */
+export interface Receipt {
+  id: number
+  filename: string
+  mime: string
+  size: number
+  url: string
+  uploader_role: 'student' | 'parent'
+  created_at: DateTimeStr
+}
+
+/** Ответ на загрузку чека (201, ReceiptAdded). */
+export interface ReceiptAdded {
+  id: number
+  url: string
+}
+
+/** Ответ на загрузку QR (201, QrDto). */
+export interface QrAdded {
+  qr_url: string | null
+}
+
+/** Ответ GET /api/students/{id}/payments (StudentPayments). */
+export interface StudentPayments {
+  price: number | null
+  payments: Payment[]
+  series: SeriesOption[]
+  settings: StudentPaymentSettings
+  consumptions: Consumption[]
+  pending: PendingItem[]
+}
+
+/** Баннер оплат ученика/родителя (PaymentsBanner): последний неоплаченный счёт, реквизиты, «чек отправлен». */
+export interface PaymentsBanner {
+  payment: Payment | null
+  details: PaymentDetails
+  receipt_sent: boolean
+}
+
+/** Тело POST /api/students/{id}/consumptions: ручная правка ±1; оба поля обязательны. */
+export interface ManualBody {
+  payment_id: number
+  delta: number
+}
+
+/** Тело POST /api/consumptions/{id}/resolve (ResolveBody); неверная строка — 400. */
+export interface ResolveBody {
+  decision: 'consume' | 'forgive'
+}
+
+/** Тело PUT /api/payment-settings: поле обязательно, null стирает телефон. */
+export interface PhoneBody {
+  phone: string | null
 }
 
 // Тесты (зеркало src/web/routes/tests.rs).
@@ -447,6 +565,8 @@ export interface AssignmentDetail {
   json: SurveyJson
   /** правильные ответы, только репетитору */
   answers?: Record<string, string | string[]>
+  /** ожидаемые ответы точных вопросов; ученику и родителю только после сдачи */
+  typed_answers?: Record<string, string>
   submission: Submission | null
   uploads: TestUpload[]
 }
@@ -499,7 +619,7 @@ export interface SurveyChoice {
 }
 
 export interface SurveyElement {
-  type: 'radiogroup' | 'checkbox' | 'comment' | 'file'
+  type: 'radiogroup' | 'checkbox' | 'comment' | 'file' | 'text'
   name: string
   title: string
   isRequired?: boolean

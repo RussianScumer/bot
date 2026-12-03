@@ -14,8 +14,10 @@ pub mod lessons;
 pub mod me;
 pub mod my;
 pub mod parent;
+pub mod payment_settings;
 pub mod payments;
 pub mod people;
+pub mod receipts;
 pub mod slots;
 pub mod tests;
 
@@ -102,15 +104,40 @@ pub fn api() -> Router<AppState> {
             get(people::student_comments).post(people::add_comment),
         )
         .route("/students/{id}/price", put(payments::set_price))
+        .route(
+            "/students/{id}/payment-settings",
+            put(payments::set_settings),
+        )
         .route("/students/{id}/lesson-minutes", put(people::set_student_lesson_minutes))
         .route(
             "/students/{id}/payments",
             get(payments::list).post(payments::create),
         )
+        .route(
+            "/students/{id}/consumptions",
+            post(payments::adjust),
+        )
         .route("/payments/stats", get(payments::stats))
         .route(
             "/payments/{id}",
             put(payments::update).delete(payments::remove),
+        )
+        .route(
+            "/payments/{id}/receipts",
+            post(receipts::upload).layer(tests::upload_limit()).get(receipts::list),
+        )
+        .route("/receipts/{id}/file", get(receipts::download))
+        .route("/consumptions/{id}/resolve", post(payments::resolve))
+        .route(
+            "/payment-settings",
+            get(payment_settings::details).put(payment_settings::set_phone),
+        )
+        .route(
+            "/payment-settings/qr",
+            post(payment_settings::upload_qr)
+                .layer(tests::upload_limit())
+                .get(payment_settings::download_qr)
+                .delete(payment_settings::remove_qr),
         )
         .route("/web-students", post(people::add_web_student))
         .route("/parents", get(people::parents).post(people::add_web_parent))
@@ -152,6 +179,7 @@ pub fn api() -> Router<AppState> {
         .route("/parent/children/{id}/homework", get(parent::homework))
         .route("/parent/children/{id}/tests", get(parent::tests))
         .route("/parent/children/{id}/comments", get(parent::comments))
+        .route("/parent/children/{id}/payments", get(parent::payments))
         .fallback(not_found)
 }
 

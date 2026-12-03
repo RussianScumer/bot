@@ -3,6 +3,7 @@ import { ref, watch } from 'vue'
 import {
   api, errorText, openFile, saveFile, uploadHomework, uploadMaterial, uploadWork,
 } from '../api'
+import { sizeText } from '../format'
 import { confirm } from '../telegram'
 import { useSessionStore } from '../stores/session'
 import type { FileAdded, FileItem, FileSource, WorkItem } from '../types'
@@ -216,16 +217,13 @@ async function saveComment(item: WorkItem): Promise<void> {
     busy.value = false
   }
 }
-
-function sizeText(size: number | null): string {
-  if (size === null) return ''
-  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
-  return `${(size / 1024 / 1024).toFixed(1)} МБ`
-}
 </script>
 
 <template>
-  <section class="mt-3">
+  <!-- Утопленный остров (уровень 2): блок файлов живёт внутри острова урока —
+       строки списка в MyView или секции в LessonView. Список файлов — тело
+       острова (§4.3), поля загрузки остаются на поверхности (§4.5). -->
+  <section class="island island--inset mt-3">
     <h2 class="h6">{{ title }}</h2>
     <template v-if="items !== null">
       <p v-if="items.length === 0" class="text-body-secondary mb-0">Пока пусто</p>

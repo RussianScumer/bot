@@ -1,6 +1,11 @@
 // ============================================================================
 // main.scss — единственный источник дизайна мини-приложения (14islands).
-// Секции 1–6 заполнены (slice 1 + slice 4 task 1).
+// REFINE «острова везде»: каждый контентный блок — отдельный непрозрачный
+// остров на фоновой плоскости, с волосяным контуром и единым ритмом зазоров.
+// Правки волны «острова везде» помечены `// refine:`. Имя панели навигации
+// `.island-nav` закреплено outline; производные переименованы согласованно.
+// Секции 1–6 сохранены, добавлены 4.11 (.island), 4.12 (.island-nav),
+// 4.13 (touch), 4.14 (фокус внутри островов), 4.15 (sticky-панель репетитора).
 // ============================================================================
 
 // ============================================================================
@@ -33,9 +38,15 @@ $headings-font-family: "Avenir Next", Futura, "Century Gothic", "Segoe UI", syst
 $font-family-sans-serif: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 $small-font-size: 0.8125rem;
 
-// Поверхности (§4, SCSS-уровень). $btn-border-radius / $input-border-radius /
-// $card-border-radius уже равны var(--bs-border-radius) и наследуют $border-radius —
-// отдельные переопределения не нужны. $spacer и шкала spacing-утилит НЕ меняются.
+// Поверхности (§4, SCSS-уровень). refine(острова): радиус НЕ меняем — 4px и
+// есть «чёткость» 14islands; 6–8px размыли бы границы плотных списков на 320px.
+// Разделение даёт пара «заполнение + волосяной контур» (секции 3, 4.3, 4.11),
+// а не геометрия. $btn-border-radius / $input-border-radius /
+// $card-border-radius уже равны var(--bs-border-radius) и наследуют
+// $border-radius — отдельные переопределения не нужны.
+// $spacer и шкала spacing-утилит НЕ меняются: ритм островов выражен штатными
+// утилитами — 16px (mb-3) между островами, 24px (mt-4) между группами,
+// 8px (gap-2 / mb-2) внутри острова.
 $border-radius: 4px;
 $border-radius-sm: 4px;
 $border-radius-lg: 5px;
@@ -68,11 +79,29 @@ $container-padding-x: 1.25rem;
 :root,
 [data-bs-theme='light'] {
   // Island-токены, светлая схема.
-  --island-bg: var(--tg-theme-bg-color, #F2F2F2);
+  // refine(плоскость): #F2F2F2 → #E9E9EB. Белый остров над прежней плоскостью
+  // разделялся на ΔL* 4.5 (1.119:1) — фигура и фон читались одной поверхностью.
+  // Шаг на 6 единиц L* даёт ΔL* 7.6 (1.212:1) при том же белом заполнении;
+  // чернила на новой плоскости 16.61:1, то есть запас AA не пострадал.
+  --island-bg: var(--tg-theme-bg-color, #E9E9EB);
   --island-ink: var(--tg-theme-text-color, #070707);
-  --island-soft: var(--tg-theme-hint-color, #A2A2A9);
+  // refine(AA): #A2A2A9 → #63636B. Токен читается как --bs-secondary-color, то
+  // есть это весь .text-body-secondary (вторые строки списков, «Загрузка…»,
+  // подсказки форм) — body-текст. Старое значение: 2.54:1 на белом острове и
+  // 2.36:1 на плоскости — обе пары не проходили WCAG AA 1.4.3. Новое: 5.95:1 на
+  // поверхности, 4.91:1 на плоскости (плоскость теперь и утопленная заливка).
+  --island-soft: var(--tg-theme-hint-color, #63636B);
   --island-surface: var(--tg-theme-secondary-bg-color, #FFFFFF);
-  --island-line: var(--tg-theme-section-separator-color, rgba(7, 7, 7, 0.12));
+  // refine(контур): новый токен — волосяная рамка острова. Вторый признак
+  // границы после заполнения: без него тема Telegram с совпадающими bg и
+  // secondary-bg теряла бы разделение совсем. Мост общий с линией — у
+  // Telegram нет отдельной переменной для контура блока (известное
+  // ограничение, см. раздел «Ограничения моста» в design-system).
+  --island-edge: var(--tg-theme-section-separator-color, #D0D0D5);
+  // refine(линия): .12 → .14. Разделитель живёт ВНУТРИ непрозрачного острова, а
+  // не на полупрозрачной плоскости, и обязан читаться и на поверхности, и на
+  // утопленной заливке: ΔL* 12.2 над белым, 11.4 над #E9E9EB.
+  --island-line: var(--tg-theme-section-separator-color, rgba(7, 7, 7, 0.14));
   --island-danger: var(--tg-theme-destructive-text-color, #B42318);
   --island-btn-bg: var(--tg-theme-button-color, #070707);
   --island-btn-text: var(--tg-theme-button-text-color, #F2F2F2);
@@ -88,6 +117,20 @@ $container-padding-x: 1.25rem;
   --island-dur-3: 500ms;
   --island-ease: cubic-bezier(0.25, 0.46, 0.45, 0.94);
 
+  // refine(ритм острова): ширина волосяного контура и шаги. Значения кратны
+  // шкале Bootstrap ($spacer = 16px): 16px — между островами (mb-3), 8px —
+  // внутри острова (gap-2), 24px — между группами (mt-4); 16/12px — поля
+  // острова и утопленного острова; 44px — минимальная тач-цель (WCAG 2.5.5).
+  // Отдельного токена на радиус нет: острова круглятся тем же 4px, что кнопки
+  // и поля (§1).
+  --island-edge-width: 1px;
+  --island-gap: 16px;
+  --island-gap-sm: 8px;
+  --island-gap-lg: 24px;
+  --island-pad: 16px;
+  --island-pad-sm: 12px;
+  --island-touch: 44px;
+
   // Bootstrap runtime vars из island-токенов.
   --bs-body-bg: var(--island-bg);
   --bs-body-color: var(--island-ink);
@@ -102,12 +145,24 @@ $container-padding-x: 1.25rem;
 
 /* Должен идти после блока выше: :root совпадает с <html> и в тёмной схеме. */
 [data-bs-theme='dark'] {
-  --island-bg: var(--tg-theme-bg-color, #111113);
+  // refine(плоскость): #111113 → #0A0A0C — тот же шаг, что и в светлой схеме:
+  // поверхность #1C1C1F над плоскостью даёт ΔL* 7.6 (было 5.3).
+  --island-bg: var(--tg-theme-bg-color, #0A0A0C);
   --island-ink: var(--tg-theme-text-color, #F2F2F2);
+  // refine(AA): не меняется — 6.09:1 на поверхности и 7.08:1 на новой
+  // плоскости; в тёмной схеме soft проходил AA и раньше.
   --island-soft: var(--tg-theme-hint-color, #9A9AA2);
   --island-surface: var(--tg-theme-secondary-bg-color, #1C1C1F);
-  --island-line: var(--tg-theme-section-separator-color, rgba(242, 242, 242, 0.14));
-  --island-danger: var(--tg-theme-destructive-text-color, #E5534B);
+  // refine(контур): новый токен, ΔL* 15.2 над поверхностью.
+  --island-edge: var(--tg-theme-section-separator-color, #3C3C44);
+  // refine(линия): .14 → .16 — та же причина, что и в светлой схеме.
+  --island-line: var(--tg-theme-section-separator-color, rgba(242, 242, 242, 0.16));
+  // refine(AA, destructive): #E5534B → #EC6B63. На поверхности старый тон давал
+  // 4.59:1, а в красном оттенке алерта — 4.13:1: ниже 4.5:1 для body-текста
+  // (дефект и в прежней версии, проявился после перевода алертов на
+  // непрозрачную заливку). Новое значение: 5.55:1 на поверхности, 5.02:1 в
+  // оттенке 8%. Тот же красный тон, hue не добавляется (§5).
+  --island-danger: var(--tg-theme-destructive-text-color, #EC6B63);
   --island-btn-bg: var(--tg-theme-button-color, #F2F2F2);
   --island-btn-text: var(--tg-theme-button-text-color, #070707);
 
@@ -314,28 +369,47 @@ fieldset:disabled .btn.active {
 }
 
 // ----------------------------------------------------------------------------
-// 4.3 Списки (§4): прозрачные строки на плоскости, волосяная линия только
-// между строками, у последней — нет. Цвет строк-ссылок = цвет текста (§6.4):
-// переменные --bs-list-group-action-color/-hover-color заданы в секции 3 и
-// здесь НЕ трогаются. Padding меняем ТОЛЬКО через переменные на .list-group:
-// штатное объявление padding на .list-group-item остаётся в секции 2, и
-// утилиты px-2 py-1 вложенных списков (идут после компонентов внутри импорта
+// 4.3 Списки (§4) — ЗАМЕНА: прежняя схема «прозрачные строки на плоскости» с
+// волосяной линией между строками становится островом. Группа строк = один
+// непрозрачный остров (заполнение --island-surface, контур --island-edge,
+// радиус 4px), между строками остаётся волосяная линия.
+// Цвет строк-ссылок = цвет текста (§6.4): переменные
+// --bs-list-group-action-color/-hover-color заданы в секции 3 и здесь НЕ
+// трогаются. Padding меняем ТОЛЬКО через переменные на .list-group: штатное
+// объявление padding на .list-group-item остаётся в секции 2, и утилиты
+// px-2 py-1 вложенных списков (идут после компонентов внутри импорта
 // Bootstrap) продолжают побеждать.
+//
+// Контур рисует КОНТЕЙНЕР, а не строки: --bs-list-group-border-width остаётся
+// 0 — штатная рамка Bootstrap удвоила бы контур на каждой строке.
 // ----------------------------------------------------------------------------
 
 .list-group {
-  --bs-list-group-bg: transparent;
+  // refine(остров): локальная база строки — заполнение острова. Вложенный
+  // список переопределяет её на утопленную заливку, и все оттенки
+  // hover/active/disabled следуют за базой автоматически.
+  --island-row-base: var(--island-surface);
+  --bs-list-group-bg: var(--island-row-base);
   --bs-list-group-border-width: 0;
-  --bs-list-group-border-radius: 0;
+  --bs-list-group-border-radius: var(--island-radius-md);
   --bs-list-group-item-padding-y: 0.875rem;
-  --bs-list-group-item-padding-x: 0;
-  --bs-list-group-action-hover-bg: color-mix(in srgb, var(--island-ink) 4%, transparent);
-  --bs-list-group-action-active-bg: color-mix(in srgb, var(--island-ink) 8%, transparent);
+  // refine(остров): 0 → 1rem. Раньше строки лежали на плоскости и полей
+  // контейнера (1.25rem) хватало; теперь у группы есть собственный контур, и
+  // текст не должен касаться его. Утилиты px-*/py-* в шаблонах сильнее.
+  --bs-list-group-item-padding-x: 1rem;
+  --bs-list-group-action-hover-bg: color-mix(in srgb, var(--island-ink) 4%, var(--island-row-base));
+  --bs-list-group-action-active-bg: color-mix(in srgb, var(--island-ink) 8%, var(--island-row-base));
   --bs-list-group-disabled-color: var(--island-soft);
-  --bs-list-group-disabled-bg: transparent;
+  --bs-list-group-disabled-bg: var(--island-row-base);
   --bs-list-group-active-color: var(--island-btn-text);
   --bs-list-group-active-bg: var(--island-btn-bg);
   --bs-list-group-active-border-color: var(--island-btn-bg);
+  // refine(остров): непрозрачный контур + скругление у самой группы; overflow
+  // режет углы залитых строк (hover/active), чтобы остров остался радиусом 4px.
+  // Теней и подъёмов не появляется (§4: плоский язык).
+  border: var(--island-edge-width) solid var(--island-edge);
+  border-radius: var(--island-radius-md);
+  overflow: hidden;
 }
 
 .list-group-item {
@@ -346,19 +420,51 @@ fieldset:disabled .btn.active {
   border-bottom: 0;
 }
 
+// refine(вложенный остров уровня 2): список внутри строки списка (файлы ДЗ
+// внутри урока, лента заметок внутри ученика, «Задано»/«Сдано» у родителя).
+// Заполнение — цвет плоскости: ΔL* 7.6 относительно поверхности родителя,
+// 16.61:1 для чернил и 4.91:1 для soft внутри него. Глубина ограничена двумя
+// уровнями: третий уровень в разметке запрещён (см. per-view таблицу).
+.list-group .list-group {
+  --island-row-base: var(--island-bg);
+  --bs-list-group-item-padding-x: 0.75rem;
+  --bs-list-group-item-padding-y: 0.5rem;
+  margin-top: var(--island-gap-sm);
+}
+
+// refine(остров-секция): список — ТЕЛО острова §4.11 (напр. группа дня в
+// WeekView), а не отдельный остров: без своего контура и без двойных полей,
+// строки прижимаются к внутренним отступам родителя.
+.island > .list-group,
+.island--inset > .list-group {
+  --bs-list-group-item-padding-x: 0;
+  border: 0;
+}
+
+// список-тело утопленного острова: строки красятся по его же заливке, чтобы
+// hover/active не «выпрыгивали» на белое
+.island--inset > .list-group {
+  --island-row-base: var(--island-bg);
+}
+
 // ----------------------------------------------------------------------------
-// 4.4 Карточки-острова (§4): поверхность, без рамки и тени. Радиус 4px и
-// padding card-body 1rem уже скомпилированы из переменных секции 1.
-// Сюда же попадает .confirm (BookView/MoveView: confirm card card-body).
+// 4.4 Карточки-острова (§4): поверхность + волосяной контур, без тени.
+// Радиус 4px и padding card-body 1rem уже скомпилированы из переменных секции 1.
+// Сюда же попадает .confirm (BookView/MoveView: confirm card card-body) и
+// обёртки TestBuilderView.
 // ----------------------------------------------------------------------------
 
 .card {
   --bs-card-bg: var(--island-surface);
-  --bs-card-border-width: 0;
+  // refine(остров): было 0. Карточка получает тот же контур, что список и
+  // .island: разделение по-прежнему несёт заливка (ΔL* 7.6), контур только
+  // уточняет границу («почётче»).
+  --bs-card-border-width: var(--island-edge-width);
+  --bs-card-border-color: var(--island-edge);
 }
 
 // ----------------------------------------------------------------------------
-// 4.5 Поля форм (§4): поверхность, прозрачная рамка (ширина 1px сохраняется —
+// 4.5 Поля форм (§4): поверхность, волосяной контур (ширина 1px сохраняется —
 // иначе поля разъедутся по высоте с input-group-text и кнопками), placeholder
 // soft. Focus-тени Bootstrap литеральные — гасим объявлением; кольцо — outline.
 // ----------------------------------------------------------------------------
@@ -367,7 +473,12 @@ fieldset:disabled .btn.active {
 .form-select {
   color: var(--island-ink);
   background-color: var(--island-surface);
-  border-color: transparent;
+  // refine(остров): было прозрачно. После переворота §4.3 строки списков и
+  // острова — поверхность, поэтому поле-поверхность внутри них теряло
+  // разделение; волосяной контур var(--island-edge) (тот же токен, что у
+  // блоков) возвращает видимость в любом контексте — плоскость, поверхность,
+  // утопленный остров. Ширина 1px сохранена.
+  border-color: var(--island-edge);
 }
 
 .form-control::placeholder {
@@ -378,7 +489,7 @@ fieldset:disabled .btn.active {
 .form-select:focus {
   color: var(--island-ink);
   background-color: var(--island-surface);
-  border-color: transparent;
+  border-color: var(--island-edge);
   box-shadow: none;
 }
 
@@ -400,7 +511,19 @@ fieldset:disabled .btn.active {
 .input-group-text {
   color: var(--island-soft);
   background-color: var(--island-surface);
-  border-color: transparent;
+  border-color: var(--island-edge);
+}
+
+// refine(остров): поле и аддон внутри утопленного острова (§4.11 inset,
+// строка списка) остаются на поверхности — разность с утопленной заливкой
+// ΔL* 7.6 работает в обе стороны, поле не сливается с блоком.
+.island--inset .form-control,
+.island--inset .form-select,
+.island--inset .input-group-text,
+.list-group-item .form-control,
+.list-group-item .form-select,
+.list-group-item .input-group-text {
+  background-color: var(--island-surface);
 }
 
 // Чекбоксы/радио: unchecked — поверхность (рамка уже волосяная через мост),
@@ -447,6 +570,15 @@ fieldset:disabled .btn.active {
 // (helpers/_color-bg.scss), поэтому переопределение с !important и
 // специфичностью (0,2,0). Базовая рамка 1px transparent выравнивает высоту
 // контурного чипа с залитыми.
+//
+// refine(лестница состояний): четыре ступени вместо трёх, и ни одна не
+// различается только цветом (WCAG 1.4.1): признаки — заполнение, контур и
+// подпись. Литерал $info (#6E6E76) у text-bg-info не следовал мосту Telegram,
+// а $warning (#A2A2A9) давал soft-текст 2.54:1 внутри острова.
+//   success   — инверсивная заливка (самая сильная ступень)
+//   info      — утопленная заливка + чернила + средний контур
+//   warning   — без заполнения + чернила + чернильный контур
+//   secondary — без заполнения + soft + волосяная линия
 // ----------------------------------------------------------------------------
 
 .badge {
@@ -470,22 +602,54 @@ fieldset:disabled .btn.active {
   border-color: var(--island-line);
 }
 
-// text-bg-info (отправлен): после коллапса $info = #6E6E76 штатный цвет уже
-// средний серый с белым текстом (§5) — цветовое переопределение не нужно.
+// Сдан: заполнение плоскостью вместо литерала $info.
+.badge.text-bg-info {
+  color: var(--island-ink) !important;
+  background-color: var(--island-bg) !important;
+  border-color: var(--island-edge);
+}
+
+// Пропуск, ждёт решения: чернильный контур без заполнения.
+.badge.text-bg-warning {
+  color: var(--island-ink) !important;
+  background-color: transparent !important;
+  border-color: var(--island-btn-bg);
+}
+
+// Ошибочные состояния: красный — единственное исключение (§5).
+.badge.text-bg-danger {
+  color: var(--island-btn-text) !important;
+  background-color: var(--island-danger) !important;
+  border-color: var(--island-danger);
+}
+
+// text-bg-primary наследует пару btn-bg/btn-text из секции 3.
 
 // ----------------------------------------------------------------------------
-// 4.7 Алерты (§4): без рамок, радиус 4px уже скомпилирован. danger — лёгкий
-// красный оттенок + danger-текст; warning/info — поверхность + чернила.
+// 4.7 Алерты (§4): радиус 4px уже скомпилирован. danger — лёгкий красный
+// оттенок + danger-текст; warning/info — поверхность + чернила.
+//
+// refine(непрозрачность): раньше фон ложился на transparent, то есть на снег,
+// и просвечивал его (§4: остров полностью непрозрачен). Оттенок замешиваем НА
+// поверхности; контур — тот же island-тон, что у остальных островов (у danger
+// — destructive, второй признак состояния).
 // ----------------------------------------------------------------------------
 
 .alert {
-  --bs-alert-border: 0;
+  // Контур читается из --bs-alert-border-color (штатная цепочка Bootstrap),
+  // иначе варианты ниже не смогли бы перекрасить рамку danger-тоном.
+  --bs-alert-border-color: var(--island-edge);
+  --bs-alert-border: var(--island-edge-width) solid var(--bs-alert-border-color);
+  --bs-alert-bg: var(--island-surface);
+  --bs-alert-color: var(--island-ink);
+  --bs-alert-link-color: var(--island-ink);
 }
 
 .alert-danger {
-  --bs-alert-bg: color-mix(in srgb, var(--island-danger) 8%, transparent);
+  --bs-alert-bg: color-mix(in srgb, var(--island-danger) 8%, var(--island-surface));
   --bs-alert-color: var(--island-danger);
   --bs-alert-link-color: var(--island-danger);
+  --bs-alert-border-color: var(--island-danger);
 }
 
 .alert-warning,
@@ -493,14 +657,23 @@ fieldset:disabled .btn.active {
   --bs-alert-bg: var(--island-surface);
   --bs-alert-color: var(--island-ink);
   --bs-alert-link-color: var(--island-ink);
+  --bs-alert-border-color: var(--island-edge);
+}
+
+// Утопленный алерт: тот же статус внутри острова уровня 2 (чек об оплате).
+.alert--inset {
+  --bs-alert-bg: var(--island-bg);
 }
 
 // ----------------------------------------------------------------------------
 // 4.8 Вкладки (§4): волосяная линия под рядом, активная вкладка — чернильное
-// подчёркивание 1px, без коробок и верхних радиусов. Всё через переменные:
+// подчёркивание, без коробок и верхних радиусов. Всё через переменные:
 // штатные .nav-tabs .nav-link(.active) читают их, специфичность не растёт.
 // --bs-nav-link-color объявлен на .nav; .nav-tabs — тот же элемент, наше
 // правило позже при равной специфичности — побеждает.
+//
+// refine(панель): у ряда внутри верхней панели (§4.12 .nav-tabs.island-nav) нижнюю
+// линию заменяет контур панели — двойная линия не нужна.
 // ----------------------------------------------------------------------------
 
 .nav-tabs {
@@ -543,6 +716,21 @@ fieldset:disabled .btn.active {
 
 // text-danger-emphasis уже следует --island-danger через мост (секция 3).
 
+// Ripple-fix (refine «острова»): парные утилиты .text-success/.text-danger
+// читают литералы $success/$danger из секции 1 и мост НЕ наследуют. В тёмной
+// схеме это невидимые состояния: #070707 на поверхности 1.15:1 (глиф
+// «был» / «ДЗ сдано» исчезает), #B42318 — 2.62:1. Разворачиваем в те же
+// island-токены, что и emphasis-варианты выше; смысл по-прежнему держат глифы
+// bi-check-circle / bi-x-circle и подпись, а не цвет (§5, WCAG 1.4.1).
+// Утилиты с !important — переопределение тоже с !important, позже по порядку.
+.text-success {
+  color: var(--island-ink) !important;
+}
+
+.text-danger {
+  color: var(--island-danger) !important;
+}
+
 // Ripple-fix (slice 3 fix wave): зацепка `placeholder` (PlaceholderView.vue:9,
 // home/catch-all) совпадает с компонентом-скелетоном Bootstrap (_placeholders.scss):
 // inline-block, cursor wait, opacity .5, фон currentColor — экран выглядел
@@ -571,16 +759,268 @@ fieldset:disabled .btn.active {
 
 // ----------------------------------------------------------------------------
 // 4.10 Переключатель темы (ThemeToggle.vue): фиксированный бокс 32px в правом
-// верхнем углу (отступ 12px + safe-area, тач-цель 44px) занимает правые 56px
-// верхней полосы экрана. Резервируем колонку в первой строке каждого экрана —
-// заголовок или навигация назад: длинный русский заголовок переносится, а не
-// уезжает под кнопку. 56px = 32 (бокс) + 12 (отступ) + 12 (воздух); геометрия
-// кнопки — в ThemeToggle.vue, при изменении сверять оба места.
+// верхнем углу занимает правые 56px верхней полосы экрана. Резервируем колонку
+// в первой строке каждого экрана — заголовок или навигация назад: длинный
+// русский заголовок переносится, а не уезжает под кнопку. 56px = 32 (бокс) +
+// 12 (отступ) + 12 (воздух); геометрия кнопки — в ThemeToggle.vue, при
+// изменении сверять оба места.
+//
+// refine(sticky): отступы бокса пересчитаны: right 28px (20px поле контейнера +
+// 8px поле панели) вместо 12px, top 14px (safe-area + 14) вместо +12. Причина:
+// на экранах репетитора первой строкой идёт ЛИПКАЯ панель §4.15, и бокс должен
+// сидеть в её 44px-строке, а не наполовину над ней; резерв 56px ниже не
+// меняется — он покрывает и прежний, и новый случай.
 // ----------------------------------------------------------------------------
 
 main > nav:first-child,
 main > h1:first-child {
   padding-inline-end: 56px;
+}
+
+// ----------------------------------------------------------------------------
+// 4.11 (новая) Остров-блок .island — замена «голым» section/form/p на
+// плоскости: секции форм, блоки файлов, заметки, баннеры оплат, группы дней.
+// Плоский язык сохранён: заполнение + волосяной контур; ни теней, ни
+// подъёмов, ни градиентов, ни полупрозрачных фонов (снег не просвечивает).
+// ----------------------------------------------------------------------------
+
+.island {
+  background-color: var(--island-surface);
+  border: var(--island-edge-width) solid var(--island-edge);
+  border-radius: var(--island-radius-md);
+  padding: var(--island-pad);
+  color: var(--island-ink);
+}
+
+// Утопленный остров (уровень 2) — живёт внутри другого острова и заполняется
+// цветом плоскости: ΔL* 7.6 относительно поверхности родителя.
+.island--inset {
+  background-color: var(--island-bg);
+  padding: var(--island-pad-sm);
+}
+
+// Микро-подпись блока внутри острова (§4.1): h6.text-uppercase. Первая
+// подпись не удваивает верхний отступ острова.
+.island > .h6:first-child,
+.island > h2:first-child,
+.island > h3:first-child {
+  margin-top: 0;
+}
+
+// ----------------------------------------------------------------------------
+// 4.12 (новая) .island-nav — верхняя панель навигации экрана: один остров, та же
+// раскладка, что у вкладок карточки ребёнка (§4.8). Полная спека компонента
+// (структура, состояния, переполнение, safe-area) — design-system/index.html.
+//
+// Переполнение решено ОДНОЙ горизонтально прокручиваемой строкой: на 320px
+// перенос даёт три ряда ≈ 150px над контентом, а меню «Ещё» прячет разделы за
+// тапом. Маска-градиент не используется (плоский язык §4): подсказка
+// прокрутки — следующая кнопка, обрезанная краем панели.
+// ----------------------------------------------------------------------------
+
+.island-nav {
+  display: flex;
+  align-items: stretch;
+  gap: var(--island-gap-sm);
+  padding: var(--island-gap-sm);
+  background-color: var(--island-surface);
+  border: var(--island-edge-width) solid var(--island-edge);
+  border-radius: var(--island-radius-md);
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.island-nav::-webkit-scrollbar {
+  display: none;
+}
+
+// Элементы не сжимаются и не переносятся: иначе «Записать» и активный раздел
+// уезжают на вторую строку и ряд теряет общий baseline.
+.island-nav > * {
+  flex: none;
+  scroll-snap-align: start;
+}
+
+// Тач-цель 44px задаётся классом панели, а не .btn-sm (≈30px): WCAG 2.5.5.
+.island-nav .btn,
+.island-nav .nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-height: var(--island-touch);
+  min-width: var(--island-touch);
+  padding-inline: 0.75rem;
+  border-radius: var(--island-radius-sm);
+  white-space: nowrap;
+  text-align: center;
+}
+
+// Вертикальная волосяная черта между первичным действием и разделами.
+.island-nav-divider {
+  flex: none;
+  align-self: center;
+  width: var(--island-edge-width);
+  height: 24px;
+  background-color: var(--island-edge);
+}
+
+// Активный раздел — чернильное подчёркивание 2px + чернильный текст, НЕ
+// заливка: залипший hover и залитая кнопка «Записать» иначе не отличимы от
+// выбранного раздела (§6.2). Признака два — толщина/цвет контура и вес
+// признака не в цвете (WCAG 1.4.1).
+.island-nav .btn.active,
+.island-nav .btn[aria-current='page'] {
+  // refine(фикс переноса): §4.2 даёт контурным кнопкам полную заливку на
+  // .active (--bs-btn-active-bg = --island-btn-bg). Текущий раздел —
+  // подчёркивание, НЕ заливка: возвращаем поверхность и волосяной контур,
+  // иначе текст-чернила ложится на заливку того же тона. border-color идёт
+  // ДО border-bottom, чтобы нижняя сторона осталась чернильной.
+  background-color: var(--island-surface);
+  border-color: var(--island-line);
+  border-bottom: 2px solid var(--island-ink);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+  color: var(--island-ink);
+}
+
+// Ряд вкладок внутри панели: .nav nav-tabs island-nav — тот же элемент получает и
+// роль вкладки, и островную панель. Нижняя линия Bootstrap (§4.8) выключена,
+// перенос выключен, скролл как у чипов.
+.nav-tabs.island-nav {
+  flex-wrap: nowrap;
+  row-gap: 0;
+  padding: var(--island-gap-sm) var(--island-gap-sm) 0;
+  --bs-nav-tabs-border-width: 0;
+}
+
+.nav-tabs.island-nav > li {
+  flex: none;
+  scroll-snap-align: start;
+}
+
+.nav-tabs.island-nav .nav-link {
+  margin-bottom: 0;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--island-radius-sm) var(--island-radius-sm) 0 0;
+}
+
+.nav-tabs.island-nav .nav-link.active,
+.nav-tabs.island-nav .nav-item.show .nav-link {
+  background-color: transparent;
+  border: 0;
+  border-bottom: 2px solid var(--island-ink);
+  color: var(--island-ink);
+}
+
+// Страховка: если панель окажется первым элементом main, колонка ThemeToggle
+// (§4.10) резервируется и здесь — иначе рельс уходит под фиксированную кнопку.
+main > .island-nav:first-child {
+  padding-inline-end: 56px;
+}
+
+// ----------------------------------------------------------------------------
+// 4.13 (новая) Тач-устройства: hover-оттенок только там, где hover существует.
+// На сенсорном экране :hover залипает после касания (§6.2), поэтому на
+// hover-none-устройствах hover-переменные возвращаются к базовому виду, а
+// нажатие (:active) остаётся видимым.
+// ----------------------------------------------------------------------------
+
+@media (hover: none) {
+  .btn-outline-primary,
+  .btn-outline-secondary,
+  .btn-outline-success {
+    --bs-btn-hover-bg: var(--island-surface);
+    --bs-btn-hover-border-color: var(--island-line);
+  }
+
+  .btn-outline-danger {
+    --bs-btn-hover-bg: var(--island-surface);
+    --bs-btn-hover-border-color: var(--island-danger);
+  }
+
+  .list-group {
+    --bs-list-group-action-hover-bg: var(--island-row-base);
+  }
+
+  .island-nav .btn:hover,
+  .nav-tabs.island-nav .nav-link:hover {
+    background-color: var(--island-surface);
+    color: var(--island-ink);
+  }
+
+  .btn-link:hover {
+    opacity: 1;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// 4.14 (новая) Кольцо фокуса внутри острова. Список-остров и панель .island-nav
+// обрезают содержимое (overflow нужно для радиуса 4px и для рельса), поэтому
+// внешнее кольцо (offset 2px) у первой/последней строки резалось бы. Внутри
+// обрезанных контейнеров смещаем то же кольцо внутрь — оно остаётся
+// единственным кольцом системы (§4.2), цвет и толщина не меняются.
+// Блок идёт последним в секции 4: при равной специфичности он побеждает
+// порядком и распространяется на поля, кнопки, ссылки и вкладки внутри островов.
+// ----------------------------------------------------------------------------
+
+.list-group :focus-visible,
+.island-nav :focus-visible {
+  outline-offset: -2px;
+}
+
+// ----------------------------------------------------------------------------
+// 4.15 (новая, refine sticky) .island-nav--sticky — прилипает к верху экрана.
+// Решено для экранов роли «репетитор» (см. design-system/index.html, раздел
+// «Липкая панель репетитора»): 15 экранов, BackLink с них снят, панель — единственный
+// маршрут назад, поэтому она обязана быть доступна внизу длинного списка.
+// Ученик (MyView, MyTestsView) и родитель (ParentChildView, ParentChildrenView)
+// класс НЕ получают: у них остаётся нелипкая панель §4.12 и BackLink.
+//
+// Геометрия: панель — ПЕРВЫЙ ряд экрана, выше h1 (порядок вёрстки, а не порядок
+// чтения: заголовок экрана и так единственный на экран, а резерв 56px §4.10 уже
+// навешен на main > nav:first-child, то есть ровно на эту панель). h1 уходит
+// под панель при скролле — это осознанно: в липком состоянии важнее разделы.
+//
+// Разделение с проехавшим под панель контентом даёт тот же приём, что у
+// списков: непрозрачная поверхность + волосяной контур (§4.12), без теней и
+// без blur. Снег под панелью не виден: заполнение surface непрозрачно.
+// ----------------------------------------------------------------------------
+
+.island-nav--sticky {
+  position: sticky;
+  // ВПРИТЫКУ к краю вьюпорта (плюс safe-area TMA): между верхней кромкой и
+  // панелью не остаётся полосы, в которой строки списка мелькали бы над панелью.
+  top: env(safe-area-inset-top, 0px);
+  // Порядок слоёв: контент (auto) < панель (20) < ThemeToggle (30, §4.10) <
+  // диалоги Bootstrap (>=1000). Переключатель темы остаётся кликабельным НАД
+  // прилипшей панелью; его отступы пересчитаны под строку панели (top 14px,
+  // right 28px = 20px контейнер + 8px поле панели), геометрия — в
+  // ThemeToggle.vue, сверять оба места (§4.10).
+  z-index: 20;
+  // Строки списка под панелью того же тона, что её заполнение, поэтому нижняя
+  // грань — единственный разделитель. Она чуть плотнее обычного контура
+  // (22% чернил поверх поверхности, тот же монохром, непрозрачно), чтобы граница
+  // не исчезала на строке в hover-оттенке 4% и на залитом .active.
+  border-bottom-color: color-mix(in srgb, var(--island-ink) 22%, var(--island-surface));
+}
+
+// Ритм не ломается: 16px между панелью и заголовком держит утилита mb-3 в
+// разметке; здесь только резерв колонки ThemeToggle (§4.10) — панель теперь
+// всегда первый ряд экрана репетитора, и её правый край обязан обходить
+// фиксированный 32px-бокс с тач-кольцом 44px.
+main > .island-nav--sticky {
+  padding-inline-end: 56px;
+}
+
+// Прокрутка к якорю (возврат к выбранному дню в неделе) не прячется под панель:
+// 8px top + 60px панель + 8px воздух. Скролл-контейнер — документ.
+html {
+  scroll-padding-block-start: calc(env(safe-area-inset-top, 0px) + 76px);
 }
 
 // ============================================================================
@@ -612,12 +1052,24 @@ a {
   transition: none;
 }
 
+// refine(панель): плавная доводка рельса при фокусе с клавиатуры (скрипт
+// прокручивает активный раздел). Единственное движение top-nav; переходы
+// цвета/границ уже покрыты списком выше.
+.island-nav {
+  scroll-behavior: smooth;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .btn,
   .nav-link,
   .list-group-item-action,
   a {
     transition: none;
+  }
+
+  // refine(панель): скролл рельса становится мгновенным.
+  .island-nav {
+    scroll-behavior: auto;
   }
 }
 
@@ -636,6 +1088,10 @@ a {
 // Каскад: компонентные токены (radio/checkbox/formbox/action/message/...)
 // наследуются от семантических источников ниже — правим источники, не ~100
 // производных. Никаких не-токенных правил: вся видимая тема токенная.
+//
+// refine(острова): слой не меняется — все источники читают --island-*, а их
+// значения обновлены в секции 3. Опрос целиком переезжает в остров (§4.11),
+// поэтому корень и подложка остаются прозрачными, как и раньше.
 // ----------------------------------------------------------------------------
 
 .sd-theme-root {

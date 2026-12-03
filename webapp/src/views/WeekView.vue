@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api'
 import { addDays, date, dayButton, dayOf, mondayOf, paymentBadge, paymentLabel, time } from '../format'
+import RoleNav from '../components/RoleNav.vue'
 import type { DateStr, Lesson, Week } from '../types'
 
 const route = useRoute()
@@ -53,11 +54,17 @@ function go(monday?: DateStr): void {
 
 <template>
   <main class="week container py-3">
+    <!-- Панель разделов — общий компонент; первый ряд main, поэтому видна
+         и при загрузке, и при ошибке. Текущий раздел компонент берёт из маршрута. -->
+    <RoleNav />
     <template v-if="week">
       <h1 class="h4 mb-3">Неделя {{ date(week.monday) }} – {{ date(addDays(week.monday, 6)) }}</h1>
+
       <p v-if="week.lessons.length === 0" class="text-body-secondary">Уроков нет</p>
-      <section v-for="d in days" :key="d.day">
-        <h2 class="h6 text-uppercase mt-4 mb-2" :class="{ today: d.day === week.today, 'text-body-secondary': d.day !== week.today }">
+      <!-- Группа дня — остров; её .list-group — тело острова (§4.3/§4.11 main.scss),
+           поэтому у списка нет своих классов, а у h2 больше нет mt-4. -->
+      <section v-for="d in days" :key="d.day" class="island mb-4">
+        <h2 class="h6 text-uppercase mb-2" :class="{ today: d.day === week.today, 'text-body-secondary': d.day !== week.today }">
           {{ dayButton(d.day) }}<template v-if="d.day === week.today"> · сегодня</template>
         </h2>
         <div class="list-group">
@@ -72,20 +79,11 @@ function go(monday?: DateStr): void {
           </RouterLink>
         </div>
       </section>
+      <!-- Пагинация недели остаётся у контента недели, как была. -->
       <nav class="d-flex flex-wrap gap-2 mt-3">
         <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, -7))">« Пред. неделя</button>
         <button v-if="!isCurrent" type="button" class="btn btn-outline-secondary" @click="go()">Сегодня</button>
         <button type="button" class="btn btn-outline-secondary" @click="go(addDays(week.monday, 7))">След. неделя »</button>
-      </nav>
-      <nav class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink :to="{ name: 'book' }" class="btn btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i> Записать</RouterLink>
-      </nav>
-      <nav class="d-flex flex-wrap gap-2 mt-3">
-        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-person-wheelchair"></i>Ученики</RouterLink>
-        <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i>Группы</RouterLink>
-        <RouterLink :to="{ name: 'parents' }" class="btn btn-outline-secondary"><i class="bi bi-person-heart"></i>Родители</RouterLink>
-        <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</RouterLink>
-        <RouterLink :to="{ name: 'homework' }" class="btn btn-outline-secondary"><i class="bi bi-pencil-square" aria-hidden="true"></i> ДЗ</RouterLink>
       </nav>
     </template>
     <p v-else-if="!error" class="text-body-secondary">Загрузка…</p>
@@ -102,17 +100,5 @@ function go(monday?: DateStr): void {
 <style scoped>
 h2.today {
   color: var(--bs-link-color);
-}
-
-/* Список уроков недели — непрозрачный «остров» на поверхности над фоновым
-   снегом (как кнопки и карточки). Оттенок hover/active мешаем ПОВЕРХ
-   поверхности, чтобы строка не становилась прозрачной при наведении. */
-.week .list-group {
-  --bs-list-group-bg: var(--island-surface);
-  --bs-list-group-border-radius: var(--island-radius-md);
-  --bs-list-group-item-padding-x: 1rem;
-  --bs-list-group-action-hover-bg: color-mix(in srgb, var(--island-ink) 4%, var(--island-surface));
-  --bs-list-group-action-active-bg: color-mix(in srgb, var(--island-ink) 8%, var(--island-surface));
-  overflow: hidden;
 }
 </style>

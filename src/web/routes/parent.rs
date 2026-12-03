@@ -1,11 +1,12 @@
-//! Родитель: только чтение о своих детях — уроки, ДЗ, тесты и заметки репетитора.
+//! Родитель: чтение о своих детях — уроки, ДЗ, тесты, заметки и баннер оплат.
+//! Единственная запись родителя — загрузка чека (`routes::receipts`).
 use crate::{
     models::Student,
-    service::{Refusal, now_utc},
+    service::{self, Refusal, now_utc},
     web::{
         AppState,
         auth::ParentCaller,
-        dto::LessonDto,
+        dto::{LessonDto, PaymentsBanner},
         error::ApiError,
         extract::{ApiPath, ApiQuery, near_date},
     },
@@ -176,16 +177,28 @@ pub async fn comments(
     }))
 }
 
+/// Баннер оплат ребёнка: та же форма, что у ученика (`GET /api/my/payments`).
+/// `child()` до чтения: сервис баннер права не проверяет (item 11).
+pub async fn payments(
+    State(state): State<AppState>,
+    ParentCaller(parent): ParentCaller,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<PaymentsBanner>, ApiError> {
+    let student = child(&state, parent.id, id).await?;
+    let banner = service::payments::banner(&state.db, student.id).await?;
+    Ok(Json(PaymentsBanner::load(&state.config, &state.db, banner).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{
-        db::{Booking, UtcInterval},
+        db::{Booking, PaymentPatch, UtcInterval},
         models::{Attendance, MaterialKind, Who},
         service::now_utc,
         web::{
-            auth::{NO_AUTH, PARENT_ONLY, STRANGER},
+            auth::{NO_AUTH, PARENT_ONLY, PARENT_READ_ONLY, STRANGER},
             routes::auth::BAD_CREDENTIALS,
-            testing::{self, TUTOR_ID, book, iso, parent, student, tomorrow},
+            testing::{self, TUTOR_ID, book, iso, parent, student, tomorrow, upload_body},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -665,6 +678,170 @@ mod tests {
         assert_eq!(
             get(&app, &format!("/api/parent/children/{}/comments", masha.id), Some(55)).await,
             (StatusCode::OK, json!({"comments": []}))
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_payments_banner() {
+        let app = testing::app("parent-payments").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let olga = parent(&state.db, 55, "Ольга").await;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let maria = student(&state.db, 43, "Мария").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let l = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let uri = format!("/api/parent/children/{}/payments", ivan.id);
+        let empty_details = json!({"phone": null, "qr_url": null});
+
+        // Долгов нет: счёта нет, реквизиты пусты, чек не отправлен.
+        assert_eq!(
+            get(&app, &uri, Some(55)).await,
+            (
+                StatusCode::OK,
+                json!({"payment": null, "details": empty_details, "receipt_sent": false})
+            )
+        );
+
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let p1 = state
+            .db
+            .add_payment(ivan.id, None, None, 4, 6000, due, now_utc(config))
+            .await
+            .unwrap();
+        let p2 = state
+            .db
+            .add_payment(ivan.id, None, None, 1, 1500, due, now_utc(config))
+            .await
+            .unwrap();
+        // Баннер — последний неоплаченный; форма точь-в-точь как у ученика.
+        let (status, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"payment": {
+                "id": p2.id, "student_id": ivan.id, "series_id": null,
+                "lesson_id": null,
+                "lessons": 1, "amount": 1500, "due": "2026-12-15",
+                "paid": false, "paid_at": null,
+                "created_at": iso(config.local(p2.created_at)),
+                "remaining": 1, "receipt_count": 0,
+            }, "details": {"phone": null, "qr_url": null}, "receipt_sent": false})
+        );
+        let (_, mine) = testing::call(
+            &app.router,
+            Method::GET,
+            "/api/my/payments",
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(body, mine);
+
+        // Первая запись родителя: чек на счёт ребёнка виден в баннере.
+        let (content_type, bytes) = upload_body("чек.png", "image/png", b"parent-receipt", None);
+        let (status, _, _) = testing::call_raw(
+            &app.router,
+            Method::POST,
+            &format!("/api/payments/{}/receipts", p2.id),
+            Some(55),
+            Some(&content_type),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(body["receipt_sent"], true);
+        assert_eq!(body["payment"]["receipt_count"], 1);
+
+        // Реквизиты репетитора отдаются как есть.
+        state.db.set_payment_phone(Some("+7 999 123-45-67")).await.unwrap();
+        state.db.set_payment_qr("rand", "qr.png", "image/png", 10).await.unwrap();
+        let (_, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(
+            body["details"],
+            json!({"phone": "+7 999 123-45-67", "qr_url": "/api/payment-settings/qr"})
+        );
+
+        // Оплата последнего возвращает баннеру предыдущий долг; все оплачены — пусто.
+        state
+            .db
+            .update_payment(
+                p2.id,
+                &PaymentPatch { paid: Some(true), ..Default::default() },
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let (_, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(body["payment"]["id"], p1.id);
+        assert_eq!(body["receipt_sent"], false);
+        state
+            .db
+            .update_payment(
+                p1.id,
+                &PaymentPatch { paid: Some(true), ..Default::default() },
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let (_, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(body["payment"], Value::Null);
+        assert_eq!(body["receipt_sent"], false);
+
+        // Роли и битый путь.
+        for user in [Some(TUTOR_ID), Some(42)] {
+            assert_eq!(
+                get(&app, &uri, user).await,
+                (StatusCode::FORBIDDEN, err(PARENT_ONLY))
+            );
+        }
+        assert_eq!(
+            get(&app, &uri, Some(777)).await,
+            (StatusCode::FORBIDDEN, err(STRANGER))
+        );
+        assert_eq!(
+            get(&app, &uri, None).await,
+            (StatusCode::UNAUTHORIZED, err(NO_AUTH))
+        );
+        assert_eq!(
+            get(&app, "/api/parent/children/abc/payments", Some(55)).await,
+            (StatusCode::BAD_REQUEST, err("Неверный запрос"))
+        );
+
+        // PARENT_READ_ONLY у прочих родительских записей не тронут.
+        for suffix in ["homework/send", "materials/send"] {
+            assert_eq!(
+                testing::call(
+                    &app.router,
+                    Method::POST,
+                    &format!("/api/lessons/{l}/{suffix}"),
+                    Some(55),
+                    None,
+                )
+                .await,
+                (StatusCode::FORBIDDEN, err(PARENT_READ_ONLY))
+            );
+        }
+
+        // Чужой и несуществующий ребёнок.
+        for id in [maria.id, 999] {
+            assert_eq!(
+                get(&app, &format!("/api/parent/children/{id}/payments"), Some(55)).await,
+                (StatusCode::NOT_FOUND, err("Ученик не найден"))
+            );
+        }
+
+        // Связь ребёнка перепроверяется, неактивный ребёнок выпадает.
+        state.db.unlink_child(olga.id, ivan.id).await.unwrap();
+        assert_eq!(
+            get(&app, &uri, Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Ученик не найден"))
+        );
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.deactivate_student(42).await.unwrap();
+        assert_eq!(
+            get(&app, &uri, Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Ученик не найден"))
         );
     }
 }

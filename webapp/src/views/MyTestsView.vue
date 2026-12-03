@@ -23,6 +23,12 @@ load()
   <main class="my-tests container py-3">
     <nav class="mb-3"><BackLink :to="{ name: 'my' }" label="Мои уроки" /></nav>
     <h1 class="h4 mb-3"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</h1>
+    <!-- Та же панель разделов, что в MyView; текущий — «Мои тесты». BackLink выше
+         остаётся; панель после h1 — ниже резерва 56px (§4.10). -->
+    <nav class="island-nav mb-3" aria-label="Разделы">
+      <RouterLink :to="{ name: 'my' }" class="btn btn-outline-secondary">Мои уроки</RouterLink>
+      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary active" aria-current="page"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</RouterLink>
+    </nav>
     <p v-if="tests === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">
       <p class="alert alert-danger mb-2">{{ error }}</p>
@@ -40,7 +46,7 @@ load()
           назначен {{ moment(t.created_at) }}
         </p>
         <p v-if="scoreText(t.auto_score, t.auto_total)" class="small mb-1">
-          Выбор: {{ scoreText(t.auto_score, t.auto_total) }}
+          Авто: {{ scoreText(t.auto_score, t.auto_total) }}
         </p>
         <p v-if="t.grade" class="small mb-1">Оценка: {{ t.grade }}</p>
         <RouterLink :to="{ name: 'test-take', params: { assignmentId: t.id } }" class="btn btn-sm" :class="t.status === 'assigned' ? 'btn-primary' : 'btn-outline-secondary'">

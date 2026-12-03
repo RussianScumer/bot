@@ -165,13 +165,17 @@ impl From<&TestUpload> for UploadDto {
 }
 
 /// Детали назначения: снимок опроса, сдача и файлы.
-/// Правильные ответы (`answers`) получает только репетитор.
+/// Правильные ответы (`answers`) получает только репетитор; ожидаемые ответы
+/// точных вопросов (`typed_answers`) ученик и родитель видят после сдачи.
 #[derive(Serialize)]
 pub struct AssignmentDetail {
     assignment: AssignmentDto,
     json: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     answers: Option<Value>,
+    /// Ожидаемые ответы точных вопросов: ученику и родителю только после сдачи.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typed_answers: Option<Value>,
     submission: Option<SubmissionDto>,
     uploads: Vec<UploadDto>,
 }
@@ -399,10 +403,20 @@ pub async fn assignment(
     if !tutor && submission.is_none() {
         service::tests::strip_explanations(&mut json);
     }
+    // После сдачи ученик и родитель видят ожидаемые ответы точных вопросов,
+    // но не ключ выбора: он остаётся только у репетитора.
+    let typed_answers = if !tutor && submission.is_some() {
+        let key: Value = serde_json::from_str(&assignment.answers)?;
+        let typed = service::tests::typed_key(&json, &key);
+        if typed.as_object().is_some_and(|m| !m.is_empty()) { Some(typed) } else { None }
+    } else {
+        None
+    };
     Ok(Json(AssignmentDetail {
         assignment: AssignmentDto::new(&state.config, info),
         json,
         answers: if tutor { Some(serde_json::from_str(&assignment.answers)?) } else { None },
+        typed_answers,
         submission: submission
             .as_ref()
             .map(|s| SubmissionDto::new(&state.config, s))
@@ -1267,6 +1281,138 @@ mod tests {
         // Ученик до сдачи видит снимок без пояснений.
         let (_, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
         assert_eq!(body["json"], survey());
+    }
+
+    #[tokio::test]
+    async fn typed_answers_reveal_after_submit() {
+        let app = testing::app("tests-typed").await;
+        let state = &app.state;
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+
+        // Создание с точным вопросом: маршрут принимает новый тип.
+        let typed_json = json!({"pages": [{"name": "page1", "elements": [
+            {"type": "radiogroup", "name": "q1", "title": "Столица?", "isRequired": true,
+             "choices": [{"value": "a", "text": "Париж"}, {"value": "b", "text": "Лондон"}]},
+            {"type": "text", "name": "q2", "title": "Корень?", "isRequired": true,
+             "explanation": "Сравните посимвольно."}
+        ]}]});
+        let typed_key = json!({"q1": "a", "q2": "12,5"});
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            "/api/tests",
+            Some(TUTOR_ID),
+            Some(json!({
+                "title": "Точный",
+                "json": typed_json,
+                "answers": typed_key,
+                "allow_retakes": true
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_i64().unwrap();
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let uri = format!("/api/assignments/{assignment}");
+
+        // До сдачи: ученику и родителю нет ни ключа, ни ожидаемых ответов, ни пояснения.
+        for who in [42, 55] {
+            let (status, body) = testing::call(router, Method::GET, &uri, Some(who), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.get("answers").is_none());
+            assert!(body.get("typed_answers").is_none());
+            assert!(body["json"]["pages"][0]["elements"][1].get("explanation").is_none());
+        }
+        // Репетитор до сдачи: полный ключ, поля typed_answers нет.
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["answers"], typed_key);
+        assert!(body.get("typed_answers").is_none());
+
+        // Сдача с краевым пробелом: точный ответ неверен, 1 из 2.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/submit"),
+            Some(42),
+            Some(json!({"answers": {"q1": "a", "q2": "12,5 "}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auto_score"], 1);
+        assert_eq!(body["auto_total"], 2);
+
+        // После сдачи: ученику и родителю только ожидаемый ответ точного вопроса.
+        for who in [42, 55] {
+            let (status, body) = testing::call(router, Method::GET, &uri, Some(who), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["typed_answers"], json!({"q2": "12,5"}));
+            assert!(body.get("answers").is_none());
+            assert_eq!(
+                body["json"]["pages"][0]["elements"][1]["explanation"],
+                "Сравните посимвольно."
+            );
+        }
+        // Репетитору по-прежнему полный ключ, без typed_answers.
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await;
+        assert!(body.get("typed_answers").is_none());
+        assert_eq!(body["answers"], typed_key);
+
+        // Пересдача с точным ответом: 2 из 2.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/submit"),
+            Some(42),
+            Some(json!({"answers": {"q1": "a", "q2": "12,5"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auto_score"], 2);
+
+        // Тест только с выбором: ответ API не изменился, typed_answers отсутствует.
+        let old_id = create_test(&app).await;
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{old_id}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let old_assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{old_assignment}/submit"),
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["auto_score"], 2);
+        assert_eq!(body["auto_total"], 2);
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{old_assignment}"),
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("typed_answers").is_none());
     }
 
     #[tokio::test]

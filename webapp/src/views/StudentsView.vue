@@ -340,7 +340,7 @@ function share(): void {
   <main class="students container py-3">
     <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
     <h1 class="h4 mb-3">Ученики</h1>
-    <section class="mb-3">
+    <section class="island mb-3">
       <div class="d-flex align-items-center gap-2 mb-1">
         <button type="button" class="btn btn-outline-secondary btn-sm" aria-label="Предыдущий месяц" @click="shift(-1)">‹</button>
         <span class="fw-semibold">{{ monthName(month) }} {{ month.slice(0, 4) }}</span>
@@ -390,11 +390,13 @@ function share(): void {
             <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !s.payment || !s.payment.paid" aria-label="Вернуть в неоплаченные" @click="togglePaid(s, false)"><i class="bi bi-dash-lg" aria-hidden="true"></i></button>
           </div>
         </div>
-        <div v-if="feedOpen[s.id]" class="mt-2">
+        <!-- Лента заметок и форма заметки — один утопленный остров (уровень 2)
+             внутри строки ученика; список ленты становится его телом (§4.3). -->
+        <div v-if="feedOpen[s.id]" class="island island--inset mt-2">
           <template v-if="feeds[s.id].items !== null">
             <p v-if="feeds[s.id].items?.length === 0" class="text-body-secondary small mb-2">Заметок пока нет</p>
             <ul v-else class="list-group mb-2">
-              <li v-for="c in feeds[s.id].items" :key="c.id" class="list-group-item px-2 py-1">
+              <li v-for="c in feeds[s.id].items" :key="c.id" class="list-group-item">
                 <div class="d-flex justify-content-between align-items-start gap-2">
                   <div>
                     <div class="small text-body-secondary">{{ moment(c.created_at) }}</div>
@@ -420,7 +422,7 @@ function share(): void {
     </ul>
 
     <h2 class="h6 text-uppercase mt-4 mb-2">Добавить ученика</h2>
-    <form class="vstack gap-2" @submit.prevent="add">
+    <form class="island vstack gap-2" @submit.prevent="add">
       <input class="form-control" v-model="user" placeholder="@username или id" autocomplete="off">
       <input class="form-control" v-model="name" placeholder="Имя (необязательно)">
       <button type="submit" class="btn btn-primary" :disabled="busy || !user.trim()">Добавить</button>
@@ -429,13 +431,13 @@ function share(): void {
     <p v-if="addNote" class="mb-0" :class="addNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ addNote.text }}</p>
 
     <h2 class="h6 text-uppercase mt-4 mb-2">Приглашение</h2>
-    <form class="vstack gap-2" @submit.prevent="createInvite">
+    <form class="island vstack gap-2" @submit.prevent="createInvite">
       <input class="form-control" v-model="inviteName" placeholder="Имя ученика">
       <input class="form-control" v-model="inviteNoteText" placeholder="Заметка (необязательно)">
       <button type="submit" class="btn btn-primary" :disabled="busy || !inviteName.trim()">Создать ссылку</button>
     </form>
     <p v-if="inviteNote && !inviteNote.ok" class="text-danger-emphasis mt-2 mb-0">{{ inviteNote.text }}</p>
-    <div v-if="invite" class="invite mt-3">
+    <div v-if="invite" class="island invite mt-3">
       <p class="mb-2">Приглашение для ученика «{{ invite.name }}» действует до {{ moment(invite.expires) }}. Перешлите ему ссылку:</p>
       <div class="input-group">
         <input class="form-control" readonly :value="invite.link" @focus="selectAll">
@@ -446,7 +448,7 @@ function share(): void {
     </div>
 
     <h2 class="h6 text-uppercase mt-4 mb-2">Ученик без Telegram</h2>
-    <form class="vstack gap-2" @submit.prevent="addWeb">
+    <form class="island vstack gap-2" @submit.prevent="addWeb">
       <input class="form-control" v-model="webName" placeholder="Имя ученика">
       <input class="form-control" v-model="webPhone" placeholder="Телефон, например +7 999 123-45-67" autocomplete="off" inputmode="tel">
       <input class="form-control" v-model="webNoteText" placeholder="Заметка (необязательно)">
@@ -454,7 +456,9 @@ function share(): void {
     </form>
     <p class="text-body-secondary mt-2 mb-2">Ученик войдёт в браузере по телефону и паролю, без Telegram.</p>
     <p v-if="webNote" class="mb-0" :class="webNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ webNote.text }}</p>
-    <div v-if="creds" class="mt-3">
+    <!-- Выданные логин/пароль — остров, симметрично ParentsView: каждый блок
+         контента — отдельный остров (решение диспетчера сверх строки артефакта). -->
+    <div v-if="creds" class="island mt-3">
       <p class="mb-2">Вход для ученика «{{ creds.name }}»: передайте ему логин и пароль. Пароль показывается один раз.</p>
       <div class="input-group mb-2">
         <span class="input-group-text">Логин</span>

@@ -1,19 +1,21 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, errorText, openFile, saveFile } from '../api'
-import { moment, scoreText, statusBadge, statusLabel } from '../format'
+import { api, downloadQr, errorText, openFile, saveFile } from '../api'
+import { count, date, moment, scoreText, sizeText, statusBadge, statusLabel } from '../format'
 import BackLink from '../components/BackLink.vue'
+import ReceiptUpload from '../components/ReceiptUpload.vue'
 import type {
-  Assignment, Child, FileItem, FileSource, Lesson, ParentHomeworkItem, StudentComment, WorkItem,
+  Assignment, Child, FileItem, FileSource, Lesson, ParentHomeworkItem, PaymentsBanner, StudentComment, WorkItem,
 } from '../types'
 
-type Tab = 'lessons' | 'homework' | 'tests' | 'notes'
+type Tab = 'lessons' | 'homework' | 'tests' | 'notes' | 'payments'
 const TABS: { id: Tab; title: string }[] = [
   { id: 'lessons', title: 'Занятия' },
   { id: 'homework', title: 'ДЗ' },
   { id: 'tests', title: 'Тесты' },
   { id: 'notes', title: 'Заметки' },
+  { id: 'payments', title: 'Оплаты' },
 ]
 
 const route = useRoute()
@@ -22,7 +24,7 @@ const childId = computed(() => Number(route.params.id))
 // Активная вкладка — в query: возврат из карточки урока/теста попадает на нужную.
 const tab = computed<Tab>(() => {
   const q = route.query.tab
-  return q === 'homework' || q === 'tests' || q === 'notes' ? q : 'lessons'
+  return q === 'homework' || q === 'tests' || q === 'notes' || q === 'payments' ? q : 'lessons'
 })
 function openTab(t: Tab): void {
   void router.replace({ query: { ...route.query, tab: t } })
@@ -38,6 +40,9 @@ const tests = ref<Assignment[] | null>(null)
 const testsError = ref<string | null>(null)
 const comments = ref<StudentComment[] | null>(null)
 const commentsError = ref<string | null>(null)
+// Баннер оплат ребёнка: null — вкладка ещё не загружена (ленивая загрузка, как у остальных).
+const payments = ref<PaymentsBanner | null>(null)
+const paymentsError = ref<string | null>(null)
 // Открытие/скачивание файла: один запрос за раз, ошибка под списком ДЗ.
 const busy = ref(false)
 const fileError = ref<string | null>(null)
@@ -50,10 +55,35 @@ function line(l: Lesson): string {
   return l.group_id !== null ? `${moment(l.start)} ${l.title}` : moment(l.start)
 }
 
-function sizeText(size: number | null): string {
-  if (size === null) return ''
-  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} КБ`
-  return `${(size / 1024 / 1024).toFixed(1)} МБ`
+// QR-превью баннера оплат: blob с подписью → object URL; plain src="/api/..." в TMA не откроется.
+const qrSrc = ref<string | null>(null)
+const qrError = ref<string | null>(null)
+// Номер запроса превью: ответ про прежний QR или прежнего ребёнка не перекрывает новый.
+let qrSeq = 0
+// Экран размонтирован: запоздавшие ответы не создают blob-ссылки.
+let disposed = false
+
+function setQrSrc(url: string | null): void {
+  if (qrSrc.value !== null) URL.revokeObjectURL(qrSrc.value)
+  qrSrc.value = url
+}
+
+async function loadQr(): Promise<void> {
+  const my = ++qrSeq
+  qrError.value = null
+  if (payments.value === null || payments.value.details.qr_url === null) {
+    setQrSrc(null)
+    return
+  }
+  try {
+    const blob = await downloadQr()
+    if (disposed || my !== qrSeq) return
+    setQrSrc(URL.createObjectURL(blob))
+  } catch (err) {
+    if (disposed || my !== qrSeq) return
+    setQrSrc(null)
+    qrError.value = errorText(err)
+  }
 }
 
 async function loadLessons(): Promise<void> {
@@ -100,12 +130,26 @@ async function loadComments(): Promise<void> {
   }
 }
 
+async function loadPayments(): Promise<void> {
+  const my = seq
+  paymentsError.value = null
+  try {
+    const res = await api.parentPayments(childId.value)
+    if (my !== seq) return
+    payments.value = res
+    await loadQr()
+  } catch (err) {
+    if (my === seq) paymentsError.value = errorText(err)
+  }
+}
+
 // Ленивая загрузка: только если данных ещё нет и не было ошибки; иначе — кнопка «Повторить».
 function loadTab(t: Tab): Promise<void> {
   if (t === 'lessons' && lessons.value === null && lessonsError.value === null) return loadLessons()
   if (t === 'homework' && homework.value === null && homeworkError.value === null) return loadHomework()
   if (t === 'tests' && tests.value === null && testsError.value === null) return loadTests()
   if (t === 'notes' && comments.value === null && commentsError.value === null) return loadComments()
+  if (t === 'payments' && payments.value === null && paymentsError.value === null) return loadPayments()
   return Promise.resolve()
 }
 
@@ -140,12 +184,23 @@ watch(childId, () => {
   testsError.value = null
   comments.value = null
   commentsError.value = null
+  payments.value = null
+  paymentsError.value = null
+  qrError.value = null
+  qrSeq++
+  setQrSrc(null)
   fileError.value = null
   void init()
 }, { immediate: true })
 
 watch(tab, (t) => {
   if (child.value !== null) void loadTab(t)
+})
+
+onUnmounted(() => {
+  disposed = true
+  qrSeq++
+  setQrSrc(null)
 })
 
 // Файлы ДЗ: source передаётся явно — задание 'homework', работы 'works'.
@@ -181,7 +236,9 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
     <nav class="mb-3"><BackLink :to="{ name: 'parent-children' }" label="Мои дети" /></nav>
     <template v-if="child">
       <h1 class="h4 mb-3">{{ child.name }}</h1>
-      <ul class="nav nav-tabs mb-3">
+      <!-- Вкладки карточки ребёнка — островная панель (.island-nav, вариант вкладок
+           §4.12 main.scss): семантика вкладок и query-переключение сохранены. -->
+      <ul class="nav nav-tabs island-nav mb-3">
         <li v-for="t in TABS" :key="t.id" class="nav-item">
           <button type="button" class="nav-link" :class="{ active: tab === t.id }" @click="openTab(t.id)">{{ t.title }}</button>
         </li>
@@ -223,7 +280,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
             <template v-if="item.homework.length > 0">
               <h3 class="h6 mt-2 mb-1"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задано</h3>
               <ul class="list-group">
-                <li v-for="f in item.homework" :key="f.id" class="list-group-item px-2 py-1">
+                <li v-for="f in item.homework" :key="f.id" class="list-group-item">
                   <p v-if="f.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ f.text }}</p>
                   <template v-else>
                     <p class="mb-0 text-break">
@@ -242,7 +299,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
             <template v-if="item.works.length > 0">
               <h3 class="h6 mt-2 mb-1"><i class="bi bi-inbox" aria-hidden="true"></i> Сдано</h3>
               <ul class="list-group">
-                <li v-for="w in item.works" :key="w.id" class="list-group-item px-2 py-1">
+                <li v-for="w in item.works" :key="w.id" class="list-group-item">
                   <p v-if="w.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ w.text }}</p>
                   <template v-else>
                     <p class="mb-0 text-break">
@@ -300,6 +357,25 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
             <div class="text-break" style="white-space: pre-wrap">{{ c.text }}</div>
           </li>
         </ul>
+      </template>
+      <template v-if="tab === 'payments'">
+        <p v-if="payments === null && paymentsError === null" class="text-body-secondary">Загрузка…</p>
+        <template v-if="paymentsError !== null">
+          <p class="alert alert-danger mb-2">{{ paymentsError }}</p>
+          <button type="button" class="btn btn-outline-danger btn-sm" @click="loadPayments">Повторить</button>
+        </template>
+        <p v-if="payments !== null && payments.payment === null" class="text-body-secondary">Неоплаченных счетов нет</p>
+        <section v-if="payments !== null && payments.payment !== null" class="alert alert-warning">
+          <p class="mb-2">Пора оплатить: {{ count(payments.payment.lessons, ['занятие', 'занятия', 'занятий']) }}, {{ payments.payment.amount }} ₽, до {{ date(payments.payment.due) }}</p>
+          <p class="mb-2 small">Оплатите не позднее чем за 24 часа до занятия</p>
+          <p v-if="payments.details.phone !== null" class="mb-2">Телефон для перевода: {{ payments.details.phone }}</p>
+          <template v-if="payments.details.qr_url !== null">
+            <img v-if="qrSrc" :src="qrSrc" alt="QR-код для оплаты" class="img-fluid rounded border" style="max-width: 280px">
+            <p v-else-if="qrError" class="text-danger-emphasis mb-2">{{ qrError }}</p>
+            <p v-else class="text-body-secondary mb-2">Загрузка QR…</p>
+          </template>
+          <ReceiptUpload :payment-id="payments.payment.id" :receipt-sent="payments.receipt_sent" @uploaded="loadPayments" />
+        </section>
       </template>
     </template>
     <p v-else-if="childError === null" class="text-body-secondary">Загрузка…</p>

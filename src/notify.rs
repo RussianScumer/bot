@@ -55,6 +55,33 @@ pub async fn send_with(
     }
 }
 
+/// Как `send_with`, но фото с диска (`uploads_dir`) с подписью; кнопки необязательны.
+/// Ошибки только логирует; `false`, если не дошло. Отрицательный id — пропуск (`true`).
+pub async fn send_photo_with(
+    bot: &Bot,
+    uploads_dir: &Path,
+    user_id: i64,
+    name: &str,
+    caption: String,
+    keyboard: Option<InlineKeyboardMarkup>,
+) -> bool {
+    // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
+    if user_id < 0 { return true; }
+    let mut request = bot
+        .send_photo(ChatId(user_id), InputFile::file(storage::path(uploads_dir, name)))
+        .caption(caption);
+    if let Some(keyboard) = keyboard {
+        request = request.reply_markup(keyboard);
+    }
+    match request.await {
+        Ok(_) => true,
+        Err(err) => {
+            log::warn!("Не удалось отправить фото {user_id}: {err}");
+            false
+        }
+    }
+}
+
 /// Присылает материалы урока по одному сообщению на материал: файлы из Telegram —
 /// по `file_id` без скачивания, файлы с диска — загрузкой из `uploads_dir`.
 /// Как и `send`, ошибки только логирует; `false`, если не дошёл хотя бы один материал.
@@ -173,6 +200,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_photo_with_uploads_file_and_caption() {
+        use teloxide::types::InlineKeyboardButton;
+        let dir =
+            std::env::temp_dir().join(format!("bot-test-notify-photo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stored = storage::save(&dir, b"qr-bytes").await.unwrap();
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::telegram_stub().await);
+        let keyboard =
+            InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback("Кнопка", "x")]]);
+
+        // Фото с диска, подпись и кнопки доходят до поддельного Bot API.
+        assert!(
+            send_photo_with(&bot, &dir, 42, &stored.name, "подпись".to_string(), Some(keyboard))
+                .await
+        );
+        // Без кнопок — тоже доставляется.
+        assert!(
+            send_photo_with(&bot, &dir, 42, &stored.name, "подпись".to_string(), None).await
+        );
+        // Файла на диске нет: отправка не удаётся — путь действительно загружается.
+        storage::remove(&dir, &stored.name).await.unwrap();
+        assert!(
+            !send_photo_with(&bot, &dir, 42, &stored.name, "подпись".to_string(), None).await
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn web_only_recipients_skip_silently() {
         use teloxide::types::InlineKeyboardButton;
 
@@ -198,6 +254,10 @@ mod tests {
         assert!(send_with(&bot, -2, "текст", keyboard).await);
         assert!(
             send_materials(&bot, Path::new("/nonexistent-notify-dir"), -3, &[material]).await
+        );
+        assert!(
+            send_photo_with(&bot, Path::new("/nonexistent-notify-dir"), -4,
+                "нет-такого-файла.png", "подпись".to_string(), None).await
         );
         assert!(send_all(&bot, &[-1, -2], "текст").await);
 

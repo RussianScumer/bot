@@ -187,14 +187,15 @@ function selectAll(e: FocusEvent): void {
     </ul>
 
     <h2 class="h6 text-uppercase mt-4 mb-2">Родитель без Telegram</h2>
-    <form class="vstack gap-2" @submit.prevent="addWeb">
+    <form class="island vstack gap-2" @submit.prevent="addWeb">
       <input class="form-control" v-model="webName" placeholder="Имя родителя">
       <input class="form-control" v-model="webPhone" placeholder="Телефон, например +7 999 123-45-67" autocomplete="off" inputmode="tel">
       <button type="submit" class="btn btn-primary" :disabled="busy || !webName.trim() || !webPhone.trim()">Добавить</button>
     </form>
     <p class="text-body-secondary mt-2 mb-2">Родитель войдёт в браузере по телефону и паролю, без Telegram. Родителя с Telegram можно пригласить командой /inviteparent в боте.</p>
     <p v-if="webNote" class="mb-0" :class="webNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ webNote.text }}</p>
-    <div v-if="creds" class="mt-3">
+    <!-- Выданные логин/пароль — остров (секция с input-group по таблице экранов). -->
+    <div v-if="creds" class="island mt-3">
       <p class="mb-2">Вход для родителя «{{ creds.name }}»: передайте ему логин и пароль. Пароль показывается один раз.</p>
       <div class="input-group mb-2">
         <span class="input-group-text">Логин</span>

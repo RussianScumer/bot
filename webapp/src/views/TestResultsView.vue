@@ -82,9 +82,22 @@ function isCorrect(el: SurveyElement, value: string): boolean {
   return Array.isArray(key) ? key.includes(value) : key === value
 }
 
+/** Ответ ученика на вопрос-комментарий или точный вопрос: строка или прочерк. */
 function commentAnswer(name: string): string {
   const answer = given(name)
   return typeof answer === 'string' && answer.trim() ? answer : '—'
+}
+
+/** Ожидаемый ответ точного вопроса из ключа (репетитор видит answers). */
+function typedExpected(el: SurveyElement): string {
+  const key = detail.value?.answers?.[el.name]
+  return typeof key === 'string' ? key : ''
+}
+
+/** Строгое посимвольное равенство — как на сервере. */
+function typedCorrect(el: SurveyElement): boolean {
+  const answer = given(el.name)
+  return typeof answer === 'string' && answer === typedExpected(el)
 }
 
 function uploadsFor(question: string) {
@@ -155,7 +168,7 @@ async function unassign(row: Assignment): Promise<void> {
           <span class="fw-semibold">{{ row.student_name }}</span>
           <span class="badge" :class="statusBadge(row.status)">{{ statusLabel(row.status) }}</span>
           <span v-if="scoreText(row.auto_score, row.auto_total)" class="text-body-secondary small">
-            выбор: {{ scoreText(row.auto_score, row.auto_total) }}
+            авто: {{ scoreText(row.auto_score, row.auto_total) }}
           </span>
           <span v-if="row.grade" class="text-body-secondary small">оценка: {{ row.grade }}</span>
         </div>
@@ -200,6 +213,21 @@ async function unassign(row: Assignment): Promise<void> {
                   <p v-for="u in uploadsFor(el.name + '_file')" :key="u.id" class="mb-0 small">
                     <i class="bi bi-paperclip" aria-hidden="true"></i> <a href="#" @click.prevent="download(u.id)">{{ u.filename }}</a>
                     <span class="text-body-secondary"> ({{ Math.ceil(u.size / 1024) }} КБ)</span>
+                  </p>
+                </template>
+                <template v-else-if="el.type === 'text'">
+                  <p
+                    class="mb-1 small"
+                    :class="typedCorrect(el) ? 'text-success-emphasis' : 'text-danger-emphasis'"
+                    style="white-space: pre-wrap"
+                  >
+                    <i v-if="typedCorrect(el)" class="bi bi-check-circle text-success" aria-hidden="true"></i>
+                    <i v-else class="bi bi-x-circle text-danger" aria-hidden="true"></i>
+                    <span class="visually-hidden">{{ typedCorrect(el) ? 'верно' : 'неверно' }}</span>
+                    «{{ commentAnswer(el.name) }}»
+                  </p>
+                  <p class="mb-0 small text-body-secondary" style="white-space: pre-wrap">
+                    Правильный ответ: «{{ typedExpected(el) }}»
                   </p>
                 </template>
               </div>

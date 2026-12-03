@@ -22,8 +22,10 @@ function pickTime(s: DateTimeStr): void {
 </script>
 
 <template>
-  <div v-if="slots.days.length" class="slots">
-    <div class="d-flex flex-wrap gap-2 my-2">
+  <!-- Выбор слота — остров целиком (§4.11): ряды чипов разделены mt-2,
+       сами чипы и семантика выбора не меняются. -->
+  <div v-if="slots.days.length" class="slots island">
+    <div class="d-flex flex-wrap gap-2">
       <button
         v-for="d in slots.days"
         :key="d.day"
@@ -36,7 +38,7 @@ function pickTime(s: DateTimeStr): void {
         {{ dayButton(d.day) }}
       </button>
     </div>
-    <div v-if="starts.length" class="d-flex flex-wrap gap-2 my-2">
+    <div v-if="starts.length" class="d-flex flex-wrap gap-2 mt-2">
       <button
         v-for="s in starts"
         :key="s"

@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { api, errorText } from '../api'
+import { onUnmounted, ref } from 'vue'
 import { useAction, type Note } from '../action'
+import { api, downloadQr, errorText } from '../api'
 import FilesBlock from '../components/FilesBlock.vue'
+import ReceiptUpload from '../components/ReceiptUpload.vue'
 import { count, date, moment } from '../format'
 import { useSessionStore } from '../stores/session'
 import { confirm, haptic, inTelegram, openLink, openTelegramLink } from '../telegram'
-import type { Lesson, Message, Payment } from '../types'
+import type { Lesson, Message, Payment, PaymentDetails } from '../types'
 
 // Файлы загружаются прямо здесь; в Telegram их можно также получить в чате бота.
 const telegram = inTelegram()
@@ -14,23 +15,68 @@ const telegram = inTelegram()
 const lessons = ref<Lesson[] | null>(null)
 // Последний неоплаченный счёт для баннера; null — долгов нет
 const payment = ref<Payment | null>(null)
+// Реквизиты репетитора и «чек отправлен» из того же ответа баннера.
+const details = ref<PaymentDetails>({ phone: null, qr_url: null })
+const receiptSent = ref(false)
 const error = ref<string | null>(null)
 // id урока, чей запрос выполняется
 const pending = ref<number | null>(null)
 // Последний ответ по каждому уроку
 const notes = ref<Record<number, { text: string; ok: boolean }>>({})
 
+// QR-превью: blob с подписью → object URL; plain src="/api/..." в TMA не откроется.
+const qrSrc = ref<string | null>(null)
+const qrError = ref<string | null>(null)
+// Номер запроса превью: ответ про прежний QR не перекрывает новый.
+let qrSeq = 0
+// Экран размонтирован: запоздавшие ответы не создают blob-ссылки.
+let disposed = false
+
+function setQrSrc(url: string | null): void {
+  if (qrSrc.value !== null) URL.revokeObjectURL(qrSrc.value)
+  qrSrc.value = url
+}
+
+async function loadQr(): Promise<void> {
+  const my = ++qrSeq
+  qrError.value = null
+  if (details.value.qr_url === null) {
+    setQrSrc(null)
+    return
+  }
+  try {
+    const blob = await downloadQr()
+    if (disposed || my !== qrSeq) return
+    setQrSrc(URL.createObjectURL(blob))
+  } catch (err) {
+    if (disposed || my !== qrSeq) return
+    setQrSrc(null)
+    qrError.value = errorText(err)
+  }
+}
+
 async function load(): Promise<void> {
   error.value = null
   try {
     const [my, payments] = await Promise.all([api.my(), api.myPayments()])
+    if (disposed) return
     lessons.value = my.lessons
     payment.value = payments.payment
+    details.value = payments.details
+    receiptSent.value = payments.receipt_sent
+    await loadQr()
   } catch (err) {
+    if (disposed) return
     error.value = errorText(err)
   }
 }
 load()
+
+onUnmounted(() => {
+  disposed = true
+  qrSeq++
+  setQrSrc(null)
+})
 
 // Так же, как в боте: у группового урока после времени идёт название
 function line(l: Lesson): string {
@@ -120,10 +166,24 @@ async function refreshMe(): Promise<void> {
 <template>
   <main class="my container py-3">
     <h1 class="h4 mb-3">Мои уроки</h1>
-    <nav class="mb-3">
-      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary btn-sm"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</RouterLink>
+    <!-- Панель-остров под заголовком вместо нижней кнопки: «Мои уроки» — текущий
+         раздел (подчёркивание, не заливка), «Мои тесты» — переход. Кнопки уроков
+         остались внутри строк списка. -->
+    <nav class="island-nav mb-3" aria-label="Разделы">
+      <RouterLink :to="{ name: 'my' }" class="btn btn-outline-secondary active" aria-current="page">Мои уроки</RouterLink>
+      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</RouterLink>
     </nav>
-    <p v-if="payment !== null" class="alert alert-warning">Пора оплатить: {{ count(payment.lessons, ['занятие', 'занятия', 'занятий']) }}, {{ payment.amount }} ₽, до {{ date(payment.due) }}</p>
+    <section v-if="payment !== null" class="alert alert-warning">
+      <p class="mb-2">Пора оплатить: {{ count(payment.lessons, ['занятие', 'занятия', 'занятий']) }}, {{ payment.amount }} ₽, до {{ date(payment.due) }}</p>
+      <p class="mb-2 small">Оплатите не позднее чем за 24 часа до занятия</p>
+      <p v-if="details.phone !== null" class="mb-2">Телефон для перевода: {{ details.phone }}</p>
+      <template v-if="details.qr_url !== null">
+        <img v-if="qrSrc" :src="qrSrc" alt="QR-код для оплаты" class="img-fluid rounded border" style="max-width: 280px">
+        <p v-else-if="qrError" class="text-danger-emphasis mb-2">{{ qrError }}</p>
+        <p v-else class="text-body-secondary mb-2">Загрузка QR…</p>
+      </template>
+      <ReceiptUpload :payment-id="payment.id" :receipt-sent="receiptSent" @uploaded="load" />
+    </section>
     <p v-if="lessons === null && error === null" class="text-body-secondary">Загрузка…</p>
     <template v-if="error !== null">
       <p class="alert alert-danger mb-2">{{ error }}</p>

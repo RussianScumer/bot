@@ -225,32 +225,38 @@ function saveDuration(): Promise<void> {
     <nav class="mb-3"><BackLink :to="backTo" :label="backLabel" /></nav>
     <template v-if="lesson && card">
       <h1 class="h4 mb-3">{{ lesson.title }}</h1>
-      <p class="mb-2">{{ moment(lesson.start) }}–{{ time(lesson.end) }}</p>
-      <p class="mb-2">{{ lesson.series_id !== null ? 'Повторяется каждую неделю' : 'Разовый урок' }}</p>
-      <p class="mb-2"><span class="badge" :class="paymentBadge(lesson.payment_status)">{{ paymentLabel(lesson.payment_status) }}</span></p>
-      <p v-if="lesson.group_id !== null" class="mb-2">
-        {{ card.members.length ? `Участники: ${card.members.join(', ')}` : 'Участников пока нет' }}
-      </p>
-      <p v-if="lesson.stream_url" class="mb-2 text-break">
-        <i class="bi bi-link-45deg" aria-hidden="true"></i> <a :href="lesson.stream_url" @click.prevent="openLink(lesson.stream_url)">{{ lesson.stream_url }}</a>
-      </p>
-      <p v-if="lesson.materials > 0" class="mb-2"><i class="bi bi-paperclip" aria-hidden="true"></i> Материалов: {{ lesson.materials }}</p>
-      <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задание: {{ lesson.homework }}</p>
-      <p v-if="lesson.homework_due !== null" class="mb-2"><i class="bi bi-clock" aria-hidden="true"></i> Срок ДЗ: {{ moment(lesson.homework_due) }}</p>
-      <!-- Родителю флаг общий: ДЗ сдано, когда сдали все его дети в уроке. -->
-      <p v-if="session.isParent && lesson.homework > 0" class="mb-2">
-        <template v-if="lesson.homework_submitted"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> ДЗ сдано</template>
-        <template v-else><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> ДЗ не сдано</template>
-      </p>
-      <!-- Работы сохраняются и у отменённого урока -->
-      <p v-if="lesson.works > 0" class="mb-2"><i class="bi bi-inbox" aria-hidden="true"></i> Работы: {{ lesson.works }}</p>
-      <p v-if="lesson.tests > 0" class="mb-2"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты: {{ lesson.tests }}</p>
-      <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
+      <!-- Сводка урока — остров: у строк с датой, повтором, ссылкой и счётчиками
+           нет своего контейнера, оборачиваем их; заголовок h1 остаётся снаружи. -->
+      <div class="island">
+        <p class="mb-2">{{ moment(lesson.start) }}–{{ time(lesson.end) }}</p>
+        <p class="mb-2">{{ lesson.series_id !== null ? 'Повторяется каждую неделю' : 'Разовый урок' }}</p>
+        <p class="mb-2"><span class="badge" :class="paymentBadge(lesson.payment_status)">{{ paymentLabel(lesson.payment_status) }}</span></p>
+        <p v-if="lesson.group_id !== null" class="mb-2">
+          {{ card.members.length ? `Участники: ${card.members.join(', ')}` : 'Участников пока нет' }}
+        </p>
+        <p v-if="lesson.stream_url" class="mb-2 text-break">
+          <i class="bi bi-link-45deg" aria-hidden="true"></i> <a :href="lesson.stream_url" @click.prevent="openLink(lesson.stream_url)">{{ lesson.stream_url }}</a>
+        </p>
+        <p v-if="lesson.materials > 0" class="mb-2"><i class="bi bi-paperclip" aria-hidden="true"></i> Материалов: {{ lesson.materials }}</p>
+        <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задание: {{ lesson.homework }}</p>
+        <p v-if="lesson.homework_due !== null" class="mb-2"><i class="bi bi-clock" aria-hidden="true"></i> Срок ДЗ: {{ moment(lesson.homework_due) }}</p>
+        <!-- Родителю флаг общий: ДЗ сдано, когда сдали все его дети в уроке. -->
+        <p v-if="session.isParent && lesson.homework > 0" class="mb-2">
+          <template v-if="lesson.homework_submitted"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> ДЗ сдано</template>
+          <template v-else><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> ДЗ не сдано</template>
+        </p>
+        <!-- Работы сохраняются и у отменённого урока -->
+        <p v-if="lesson.works > 0" class="mb-2"><i class="bi bi-inbox" aria-hidden="true"></i> Работы: {{ lesson.works }}</p>
+        <p v-if="lesson.tests > 0" class="mb-2"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты: {{ lesson.tests }}</p>
+        <p v-if="lesson.locked" class="mb-2 text-body-secondary">{{ lesson.locked }}</p>
+      </div>
       <section class="d-flex flex-wrap gap-2 mt-3">
         <RouterLink v-if="session.isTutor && lesson.locked === null" :to="{ name: 'move', params: { id: lesson.id } }" class="btn btn-primary">Перенести</RouterLink>
       </section>
       <!-- Длительность: только репетитору и незапертому уроку; меняется лишь конец. -->
-      <section v-if="session.isTutor && lesson.locked === null" class="mt-3">
+      <!-- Секции урока — острова по таблице экранов: mb-3 назван строкой,
+           mt-3 сохранён — иначе ряды кнопок между секциями прилипли бы к островам. -->
+      <section v-if="session.isTutor && lesson.locked === null" class="island mt-3 mb-3">
         <h2 class="h6 text-uppercase mb-2">Длительность</h2>
         <div class="d-flex flex-wrap align-items-center gap-2">
           <input v-model="minutesText" class="form-control" style="max-width: 11rem" type="number" min="1" step="1" inputmode="numeric" aria-label="Длительность урока, мин" :disabled="pending">
@@ -263,7 +269,7 @@ function saveDuration(): Promise<void> {
         <p v-if="wholeSeries && lesson.series_id !== null" class="text-body-secondary mt-2 mb-0">Следующие уроки серии станут такой же длительности.</p>
       </section>
       <!-- Срок ДЗ: только репетитору и неотменённому уроку; время местное репетитора. -->
-      <section v-if="session.isTutor && lesson.status !== 'cancelled'" class="mt-3">
+      <section v-if="session.isTutor && lesson.status !== 'cancelled'" class="island mt-3 mb-3">
         <h2 class="h6 text-uppercase mb-2">Срок ДЗ</h2>
         <div class="d-flex flex-wrap align-items-center gap-2">
           <input v-model="dueText" class="form-control" style="max-width: 16rem" type="datetime-local" aria-label="Срок сдачи ДЗ" :disabled="pending">
@@ -272,7 +278,7 @@ function saveDuration(): Promise<void> {
         </div>
       </section>
       <!-- Отметка посещаемости: текст репетитору и родителю, кнопки только репетитору, у прошедшего активного урока -->
-      <section v-if="(session.isTutor || session.isParent) && lesson.status === 'active' && past" class="mt-3">
+      <section v-if="(session.isTutor || session.isParent) && lesson.status === 'active' && past" class="island mt-3 mb-3">
         <p class="mb-2">
           Посещение:
           <template v-if="lesson.attendance === 'attended'"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> был</template>
@@ -323,7 +329,7 @@ function saveDuration(): Promise<void> {
         @changed="load"
       />
       <!-- Кто сдал ДЗ: только репетитору; «поздно» — сдал после срока. -->
-      <section v-if="session.isTutor && hwStatus !== null && (lesson.homework > 0 || lesson.homework_due !== null)" class="mt-3">
+      <section v-if="session.isTutor && hwStatus !== null && (lesson.homework > 0 || lesson.homework_due !== null)" class="island mt-3 mb-3">
         <h2 class="h6 text-uppercase mb-2">Сдача ДЗ</h2>
         <p class="mb-2">Сдали: {{ hwStatus.submitted }} из {{ hwStatus.total }}</p>
         <ul v-if="hwStatus.students.length > 0" class="list-group">

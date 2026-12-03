@@ -74,7 +74,7 @@ const tests = computed(() => data.value?.tests ?? null)
             <span class="fw-semibold">{{ t.title }}</span>
             <span class="badge" :class="statusBadge(t.status)">{{ statusLabel(t.status) }}</span>
             <span v-if="scoreText(t.auto_score, t.auto_total)" class="text-body-secondary small">
-              выбор: {{ scoreText(t.auto_score, t.auto_total) }}
+              авто: {{ scoreText(t.auto_score, t.auto_total) }}
             </span>
             <span v-if="t.grade" class="text-body-secondary small">оценка: {{ t.grade }}</span>
           </div>

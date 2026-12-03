@@ -30,21 +30,23 @@ function flip(): void {
 </template>
 
 <style scoped>
-/* Геометрия по дизайн-артефакту: бокс 32px, глиф 20px, тач-цель 44px,
-   отступ 12px + safe-area. Резерв первой строки 56px (32 + 12 + 12) —
+/* Геометрия по дизайн-артефакту: бокс 32px, глиф 20px, тач-цель 44px.
+   Отступы refine(sticky): top safe-area + 14px, right safe-area + 28px
+   (20px поле контейнера + 8px поле панели) — бокс сидит в 44px-строке
+   липкой панели (§4.15 main.scss). Резерв первой строки 56px не меняется —
    в main.scss §4.10; при изменении геометрии сверять оба места. */
 .theme-toggle {
-  --tt-bg: transparent;
+  --tt-bg: var(--island-surface);
   position: fixed;
-  top: calc(env(safe-area-inset-top, 0px) + 12px);
-  right: calc(env(safe-area-inset-right, 0px) + 12px);
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  right: calc(env(safe-area-inset-right, 0px) + 28px);
   z-index: 30; /* выше контента, ниже диалогов Bootstrap (>= 1000) */
   display: grid;
   place-items: center;
   width: 32px;
   height: 32px;
   padding: 0;
-  border: 1px solid var(--island-line);
+  border: 1px solid var(--island-edge);
   border-radius: var(--island-radius-md);
   background: var(--tt-bg);
   color: var(--island-ink);
@@ -82,14 +84,15 @@ function flip(): void {
 
 /* Оттенки чернил как у контурных кнопок и строк (main.scss §4.2/§4.3):
    hover 4%, нажатие 8% — не заливка, чтобы залипший на тач-экране hover
-   не выглядел выбранным состоянием. */
+   не выглядел выбранным состоянием. База смеси — поверхность: бокс не
+   становится полупрозрачным над снегом, контур остаётся --island-edge
+   во всех состояниях (§4.2). */
 .theme-toggle:hover {
-  --tt-bg: color-mix(in srgb, var(--island-ink) 4%, transparent);
-  border-color: var(--island-line);
+  --tt-bg: color-mix(in srgb, var(--island-ink) 4%, var(--island-surface));
 }
 
 .theme-toggle:active {
-  --tt-bg: color-mix(in srgb, var(--island-ink) 8%, transparent);
+  --tt-bg: color-mix(in srgb, var(--island-ink) 8%, var(--island-surface));
   transform: none; /* глиф не двигается: без scale и теней */
 }
 
@@ -97,6 +100,14 @@ function flip(): void {
 .theme-toggle:focus-visible {
   outline: 2px solid var(--island-ink);
   outline-offset: 2px;
+}
+
+/* Тач-экраны (§4.13 main.scss): залипший hover не должен отличаться от
+   базового вида — оттенок возвращаем к поверхности. */
+@media (hover: none) {
+  .theme-toggle:hover {
+    --tt-bg: var(--island-surface);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

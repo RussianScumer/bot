@@ -52,7 +52,7 @@ pub async fn week_screen(config: &Config, db: &Db, monday: NaiveDate) -> Result<
                 ""
             };
             lines.push(format!("{} {}{series}", text::time(start), lesson.title));
-            let paid = service::payments::lesson_status(db, lesson).await?;
+            let paid = service::payments::lesson_status(config, db, lesson).await?;
             rows.push(vec![button(
                 format!(
                     "{} {} {} · {}",
@@ -122,7 +122,7 @@ pub async fn today_screen(config: &Config, db: &Db) -> Result<Screen> {
     for lesson in &lessons {
         let start = config.local(lesson.starts_at);
         lines.push(format!("{} {}", text::time(start), lesson.title));
-        let paid = service::payments::lesson_status(db, lesson).await?;
+        let paid = service::payments::lesson_status(config, db, lesson).await?;
         rows.push(vec![button(
             format!("{} {} · {}", text::time(start), lesson.title, paid.label()),
             Action::OpenLesson {
@@ -155,8 +155,8 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
         },
     ];
 
-    // Оплата: текущий счёт ученика, у группы — счета активных участников.
-    let paid = service::payments::lesson_status(db, &lesson).await?;
+    // Оплата: покрытие будущего урока или журнал прошлого, у группы — по активным участникам.
+    let paid = service::payments::lesson_status(config, db, &lesson).await?;
     lines.push(paid.label().to_string());
 
     if let Some(group_id) = lesson.group_id {
@@ -607,6 +607,7 @@ mod tests {
         let p = db
             .add_payment(
                 student_id,
+                None,
                 None,
                 4,
                 6000,
@@ -1212,10 +1213,10 @@ mod tests {
         );
         assert_eq!(line3(&screen), "Оплачено занятие");
 
-        // Прошедший урок: статус оплаты не зависит от возраста урока.
+        // Прошедший урок без строки журнала — не списано, код `unpaid`.
         let past = past_lesson(&db, &ivan).await;
         let screen = lesson_screen(&config, &db, past).await.unwrap();
-        assert_eq!(line3(&screen), "Оплачено занятие");
+        assert_eq!(line3(&screen), "Не оплачено");
 
         // Отменённый урок: подпись на месте, причина блокировки — в конце.
         service::lessons::cancel(&bot(), &config, &db, id, false)
