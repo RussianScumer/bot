@@ -13,6 +13,7 @@ use tokio;
 mod bot;
 mod callback;
 mod config;
+mod consumption;
 mod db;
 mod digest;
 mod homework_reminders;
@@ -57,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::spawn(reminders::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(payment_reminders::run(bot.clone(), config.clone(), db.clone()));
+    tokio::spawn(consumption::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(homework_reminders::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(digest::run(bot.clone(), config.clone(), db.clone()));
     tokio::spawn(releases::announce(bot.clone(), config.clone(), db.clone()));
