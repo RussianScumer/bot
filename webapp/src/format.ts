@@ -133,6 +133,8 @@ export function paymentLabel(status: LessonPaymentStatus): string {
     case 'paid': return 'Оплачено занятие'
     case 'unpaid': return 'Не оплачено'
     case 'no_invoices': return 'Не выставлены счета'
+    case 'consumed': return 'Списано занятие'
+    case 'pending': return 'Пропуск, ждёт решения'
   }
 }
 
@@ -142,6 +144,8 @@ export function paymentBadge(status: LessonPaymentStatus): string {
     case 'paid': return 'text-bg-success'
     case 'unpaid': return 'text-bg-secondary'
     case 'no_invoices': return 'text-bg-secondary'
+    case 'consumed': return 'text-bg-success'
+    case 'pending': return 'text-bg-warning'
   }
 }
 

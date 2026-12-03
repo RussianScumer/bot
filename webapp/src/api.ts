@@ -1,15 +1,17 @@
 // Единственное место, где приложение ходит на сервер.
 import { initData } from './telegram'
 import type {
-  AddedStudent, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked, BookingCheck,
-  BookingChecked, BookingRequest, Cancelled, DateStr, DurationChanged, DurationRequest, FileAdded,
-  FileItem, FileSource, Group, HomeworkOverview, HomeworkStatus, Invite, LessonCard, LessonTests,
-  Me, Membership, Message, MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests,
-  NewInvite, NewPayment, NewStudent, NewWebParent, NewWebStudent, ParentChildren, ParentHomework,
-  ParentLessons, ParentTests, Parents, PasswordReset, Payment, PaymentPatch, PaymentStats,
-  ReviewBody, SeriesOption, Slots, Student, StudentComment, StudentComments, StreamUrl, Submission,
-  TargetLessons, TestBody, TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent,
-  Week, Who, WidgetUser, WorkItem,
+  AddedStudent, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked,
+  BookingCheck, BookingChecked, BookingRequest, Cancelled, Consumption, DateStr,
+  DurationChanged, DurationRequest, FileAdded, FileItem, FileSource, Group, HomeworkOverview,
+  HomeworkStatus, Invite, LessonCard, LessonTests, ManualBody, Me, Membership, Message,
+  MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewPayment,
+  NewStudent, NewWebParent, NewWebStudent, ParentChildren, ParentHomework, ParentLessons,
+  ParentTests, Parents, PasswordReset, Payment, PaymentDetails, PaymentPatch, PaymentsBanner,
+  PaymentStats, PhoneBody, QrAdded, Receipt, ReceiptAdded, ResolveBody, ReviewBody, Slots,
+  Student, StudentComment, StudentComments, StudentPaymentSettings, StudentPaymentSettingsPatch,
+  StudentPayments, StreamUrl, Submission, TargetLessons, TestBody, TestFull, TestListItem,
+  TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser, WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -94,8 +96,8 @@ export const api = {
 
   // ученик
   my: () => request<MyLessons>('GET', '/my'),
-  /** Последний неоплаченный счёт для баннера; null — долгов нет. */
-  myPayments: () => request<{ payment: Payment | null }>('GET', '/my/payments'),
+  /** Баннер оплат ученика: последний неоплаченный счёт, реквизиты и «чек отправлен». */
+  myPayments: () => request<PaymentsBanner>('GET', '/my/payments'),
   cantCome: (lessonId: number) => request<Message>('POST', `/lessons/${lessonId}/cant-come`),
   /** Ученику и репетитору: бот пришлёт материалы в чат. */
   sendMaterials: (lessonId: number) =>
@@ -223,10 +225,9 @@ export const api = {
   /** Цена ученика; null стирает цену. Поле price всегда присутствует в теле. */
   setStudentPrice: (studentId: number, price: number | null) =>
     request<{ price: number | null }>('PUT', `/students/${studentId}/price`, { price }),
-  /** История счетов (по убыванию id), цена и серии для формы создания. */
+  /** Счета (по убыванию id), цена, серии, настройки оплаты, журнал списаний и очередь. */
   studentPayments: (studentId: number) =>
-    request<{ price: number | null; payments: Payment[]; series: SeriesOption[] }>(
-      'GET', `/students/${studentId}/payments`),
+    request<StudentPayments>('GET', `/students/${studentId}/payments`),
   addPayment: (studentId: number, body: NewPayment) =>
     request<Payment>('POST', `/students/${studentId}/payments`, body),
   /** Правка счёта: передавать только меняемые поля. */
@@ -236,6 +237,25 @@ export const api = {
   /** month — "YYYY-MM"; сервер нормализует его в ответе. */
   paymentStats: (month: string) =>
     request<PaymentStats>('GET', '/payments/stats', undefined, { month }),
+  /** Настройки оплаты ученика: передавать только меняемые поля; ответ — все настройки. */
+  setStudentPaymentSettings: (studentId: number, body: StudentPaymentSettingsPatch) =>
+    request<StudentPaymentSettings>('PUT', `/students/${studentId}/payment-settings`, body),
+  /** Ручная правка остатка ±1 (delta: 1 | -1); в пути id ученика, в теле payment_id. Ответ — строка журнала. */
+  adjustConsumption: (studentId: number, body: ManualBody) =>
+    request<Consumption>('POST', `/students/${studentId}/consumptions`, body),
+  /** Решение по pending-строке («списать»/«простить»); ответ — та же строка журнала после решения. */
+  resolveConsumption: (consumptionId: number, body: ResolveBody) =>
+    request<Consumption>('POST', `/consumptions/${consumptionId}/resolve`, body),
+  /** Чеки счёта, новые сверху; только репетитору. */
+  paymentReceipts: (paymentId: number) =>
+    request<{ receipts: Receipt[] }>('GET', `/payments/${paymentId}/receipts`),
+
+  // реквизиты оплаты: чтение любому авторизованному, запись репетитору
+  paymentDetails: () => request<PaymentDetails>('GET', '/payment-settings'),
+  /** Телефон; null стирает. Поле phone всегда присутствует в теле. */
+  setPaymentPhone: (body: PhoneBody) => request<PaymentDetails>('PUT', '/payment-settings', body),
+  /** Убирает QR из настроек и с диска; идемпотентно, 204. */
+  removeQr: () => request<void>('DELETE', '/payment-settings/qr'),
 
   // репетитор: тесты
   tests: () => request<TestListItem[]>('GET', '/tests'),
@@ -272,6 +292,9 @@ export const api = {
     request<ParentTests>('GET', `/parent/children/${childId}/tests`),
   parentComments: (childId: number) =>
     request<StudentComments>('GET', `/parent/children/${childId}/comments`),
+  /** Баннер оплат ребёнка: та же форма, что у ученика (myPayments). */
+  parentPayments: (childId: number) =>
+    request<PaymentsBanner>('GET', `/parent/children/${childId}/payments`),
 }
 
 /** Заголовок подписи для запросов с телом не-JSON (загрузка файлов). */
@@ -321,8 +344,8 @@ export async function uploadTestFile(
   return (await res.json()) as Uploaded
 }
 
-/** Загрузка файла урока (multipart): поле file и необязательная подпись text. */
-async function uploadLessonFile(path: string, file: File, text?: string): Promise<FileAdded> {
+/** Загрузка файла (multipart): поле file и необязательная подпись text; форма ответа — T. */
+async function uploadLessonFile<T = FileAdded>(path: string, file: File, text?: string): Promise<T> {
   const form = new FormData()
   form.append('file', file)
   const caption = text?.trim()
@@ -338,7 +361,7 @@ async function uploadLessonFile(path: string, file: File, text?: string): Promis
     throw new ApiError(0, NETWORK_ERROR)
   }
   if (!res.ok) throw await responseError(res)
-  return (await res.json()) as FileAdded
+  return (await res.json()) as T
 }
 
 /** Репетитор: файл материала к уроку. */
@@ -354,6 +377,16 @@ export function uploadHomework(lessonId: number, file: File, text?: string): Pro
 /** Ученик: файл работы к уроку. */
 export function uploadWork(lessonId: number, file: File, text?: string): Promise<FileAdded> {
   return uploadLessonFile(`/lessons/${lessonId}/homework/works/upload`, file, text)
+}
+
+/** Ученик или родитель: чек об оплате счёта (multipart, поле file). Репетитору — 403. */
+export function uploadReceipt(paymentId: number, file: File): Promise<ReceiptAdded> {
+  return uploadLessonFile<ReceiptAdded>(`/payments/${paymentId}/receipts`, file)
+}
+
+/** Репетитор: QR-файл реквизитов (multipart, поле file, только картинка). */
+export function uploadQr(file: File): Promise<QrAdded> {
+  return uploadLessonFile<QrAdded>('/payment-settings/qr', file)
 }
 
 /** Скачивание файла с подписью: ссылка без заголовка не откроется. */
@@ -408,5 +441,54 @@ export async function saveFile(
   a.href = url
   a.download = filename || 'файл'
   a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Скачивание файла по пути /api с подписью (образец downloadFile). */
+async function downloadPath(path: string): Promise<Blob> {
+  let res: Response
+  try {
+    res = await fetch(`/api${path}`, { headers: authHeaders() })
+  } catch {
+    throw new ApiError(0, NETWORK_ERROR)
+  }
+  if (!res.ok) throw await responseError(res)
+  return await res.blob()
+}
+
+/** Скачивание чека с подписью: ссылка без заголовка не откроется. */
+export function downloadReceipt(id: number): Promise<Blob> {
+  return downloadPath(`/receipts/${id}/file`)
+}
+
+/** Открывает чек в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
+export async function openReceipt(id: number): Promise<void> {
+  const blob = await downloadReceipt(id)
+  const url = URL.createObjectURL(blob)
+  window.open(url, '_blank', 'noopener')
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Сохраняет чек: blob-ссылка и временная ссылка с атрибутом download. */
+export async function saveReceipt(id: number, filename?: string | null): Promise<void> {
+  const blob = await downloadReceipt(id)
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename || 'файл'
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+/** Скачивание QR-файла с подписью; 404 «Файл не найден», когда QR не сохранён. */
+export function downloadQr(): Promise<Blob> {
+  return downloadPath('/payment-settings/qr')
+}
+
+/** Открывает QR в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
+export async function openQr(): Promise<void> {
+  const blob = await downloadQr()
+  const url = URL.createObjectURL(blob)
+  window.open(url, '_blank', 'noopener')
   setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
