@@ -123,8 +123,12 @@ function join(l: Lesson): void {
 <template>
   <main class="my container py-3">
     <h1 class="h4 mb-3">Мои уроки</h1>
-    <nav class="mb-3">
-      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary btn-sm"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</RouterLink>
+    <!-- Панель-остров под заголовком вместо нижней кнопки: «Мои уроки» — текущий
+         раздел (подчёркивание, не заливка), «Мои тесты» — переход. Кнопки уроков
+         остались внутри строк списка. -->
+    <nav class="island-nav mb-3" aria-label="Разделы">
+      <RouterLink :to="{ name: 'my' }" class="btn btn-outline-secondary active" aria-current="page">Мои уроки</RouterLink>
+      <RouterLink :to="{ name: 'my-tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Мои тесты</RouterLink>
     </nav>
     <section v-if="payment !== null" class="alert alert-warning">
       <p class="mb-2">Пора оплатить: {{ count(payment.lessons, ['занятие', 'занятия', 'занятий']) }}, {{ payment.amount }} ₽, до {{ date(payment.due) }}</p>
