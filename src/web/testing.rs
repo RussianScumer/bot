@@ -387,20 +387,71 @@ pub async fn telegram_stub() -> url::Url {
     url::Url::parse(&format!("http://{addr}/")).unwrap()
 }
 
-/// Поддельный Bot API: принимает sendMessage и записывает тела запросов в журнал;
-/// остальное — ошибка. Образцы: telegram_stub выше и callback_stub в bot/flow.rs.
+/// Поддельный Bot API: принимает sendMessage и sendPhoto, записывает тела запросов
+/// в журнал; остальное — ошибка. Образцы: telegram_stub выше и callback_stub в bot/flow.rs.
+/// sendPhoto с файлом приходит multipart-ом (teloxide `InputFile::file`): поле `photo`
+/// несёт текст `attach://<id>`, а сам файл — отдельная часть с именем `<id>` и
+/// `filename` = имя файла на диске. Поля нормализуются в JSON-запись
+/// `{chat_id, text: caption, reply_markup?, photo: имя файла}`, чтобы `sent` работал
+/// единообразно для текста и фото.
 pub async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
-    let app = Router::new().fallback(move |uri: axum::http::Uri, body: axum::body::Bytes| {
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
         let log = log.clone();
         async move {
-            let path = uri.path().to_ascii_lowercase();
+            let path = request.uri().path().to_ascii_lowercase();
             if path.ends_with("/sendmessage") {
-                let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let bytes =
+                    axum::body::to_bytes(request.into_body(), usize::MAX).await.unwrap();
+                let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 log.lock().unwrap().push(value);
-                axum::Json(json!({"ok": true, "result": {
-                    "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
-                }}))
-                .into_response()
+                stub_message()
+            } else if path.ends_with("/sendphoto") {
+                use axum::extract::FromRequest;
+                let mut multipart =
+                    axum::extract::Multipart::from_request(request, &()).await.unwrap();
+                let mut entry = serde_json::Map::new();
+                let mut caption = String::new();
+                // teloxide шлёт файл отдельной частью с именем-идентификатором,
+                // а поле photo несёт ссылку attach://<id> на неё.
+                let mut attach_id = String::new();
+                while let Some(field) = multipart.next_field().await.unwrap() {
+                    // Имя поля копируем: field.text() потребляет field, а borrow
+                    // scrutinee match жил бы до конца ветки.
+                    let name = field.name().unwrap_or("").to_string();
+                    match name.as_str() {
+                        "chat_id" => {
+                            let id: i64 = field.text().await.unwrap().parse().unwrap();
+                            entry.insert("chat_id".to_string(), json!(id));
+                        }
+                        "caption" => caption = field.text().await.unwrap(),
+                        "reply_markup" => {
+                            let value: Value =
+                                serde_json::from_str(&field.text().await.unwrap()).unwrap();
+                            entry.insert("reply_markup".to_string(), value);
+                        }
+                        "photo" => {
+                            let value = field.text().await.unwrap();
+                            if let Some(id) = value.strip_prefix("attach://") {
+                                attach_id = id.to_string();
+                            } else {
+                                entry.insert("photo".to_string(), json!(value));
+                            }
+                        }
+                        _ => {
+                            // Файловая часть: её имя — идентификатор из attach://,
+                            // а filename — имя файла на диске.
+                            if !attach_id.is_empty() && name == attach_id {
+                                entry.insert(
+                                    "photo".to_string(),
+                                    json!(field.file_name().unwrap_or("")),
+                                );
+                            }
+                        }
+                    }
+                }
+                entry.insert("text".to_string(), json!(caption));
+                log.lock().unwrap().push(Value::Object(entry));
+                stub_message()
             } else {
                 axum::Json(
                     json!({"ok": false, "error_code": 400, "description": "Bad Request: stub"}),
@@ -413,6 +464,14 @@ pub async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     url::Url::parse(&format!("http://{addr}/")).unwrap()
+}
+
+/// Минимальный ответ Message для sendMessage/sendPhoto заглушки.
+fn stub_message() -> Response {
+    axum::Json(json!({"ok": true, "result": {
+        "message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}, "text": "",
+    }}))
+    .into_response()
 }
 
 /// Отправленные сообщения как пары (chat_id, text), в порядке отправки.
