@@ -4,7 +4,7 @@ import { useRoute } from 'vue-router'
 import { whole } from '../action'
 import { api, errorText } from '../api'
 import { haptic } from '../telegram'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { Group, Student } from '../types'
 
 const route = useRoute()
@@ -112,7 +112,7 @@ async function saveMinutes(): Promise<void> {
 
 <template>
   <main class="group container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'groups' }" /></nav>
+    <RoleNav />
     <p v-if="!group && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
       <p class="alert alert-danger mb-2">{{ error }}</p>

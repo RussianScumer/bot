@@ -6,7 +6,7 @@ import type { Note } from '../action'
 import { api, errorText, openReceipt, saveReceipt } from '../api'
 import { count, date, dayOf, moment, shortMoment, sizeText } from '../format'
 import { confirm } from '../telegram'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type {
   Consumption, ConsumptionReason, Lesson, Payment, PaymentPatch, PendingItem, Receipt,
   SeriesOption, StudentPaymentSettings, StudentPaymentSettingsPatch,
@@ -338,7 +338,7 @@ async function add(): Promise<void> {
 
 <template>
   <main class="student-payments container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'students' }" /></nav>
+    <RoleNav />
     <h1 class="h4 mb-3">Оплаты: {{ studentName }}</h1>
     <p v-if="!payments && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">

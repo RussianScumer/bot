@@ -4,7 +4,7 @@ import { useAction } from '../action'
 import type { Note } from '../action'
 import { api, downloadQr, errorText, uploadQr } from '../api'
 import { confirm } from '../telegram'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { PaymentDetails } from '../types'
 
 const details = ref<PaymentDetails | null>(null)
@@ -124,7 +124,7 @@ async function deleteQr(): Promise<void> {
 
 <template>
   <main class="payment-settings container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
+    <RoleNav />
     <h1 class="h4 mb-3">Реквизиты оплаты</h1>
     <p v-if="!details && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">

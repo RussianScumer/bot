@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import type { Ref } from 'vue'
 import { api, errorText } from '../api'
 import { confirm, haptic } from '../telegram'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { Child, Parent, Student } from '../types'
 
 type Note = { text: string; ok: boolean }
@@ -143,7 +143,7 @@ function selectAll(e: FocusEvent): void {
 
 <template>
   <main class="parents container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
+    <RoleNav />
     <h1 class="h4 mb-3">Родители</h1>
     <p v-if="!parents && !error" class="text-body-secondary">Загрузка…</p>
     <template v-if="error">
