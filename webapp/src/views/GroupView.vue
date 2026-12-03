@@ -120,14 +120,18 @@ async function saveMinutes(): Promise<void> {
     </template>
     <template v-if="group">
       <h1 class="h4 mb-3"><i class="bi bi-people" aria-hidden="true"></i> {{ group.name }}: состав группы</h1>
-      <input class="form-control form-control-sm mb-3" style="max-width: 11rem" v-model="minutesText" type="number" min="1" step="1" inputmode="numeric" placeholder="Длительность, мин" aria-label="Длительность занятия группы, мин" :disabled="pending !== null" @change="saveMinutes">
+      <!-- Длительность — остров-обёртка вокруг поля; mb-3 переезжает на неё,
+           чтобы отступ разделял блоки, а не лежал внутри полей острова. -->
+      <div class="island mb-3">
+        <input class="form-control form-control-sm" style="max-width: 11rem" v-model="minutesText" type="number" min="1" step="1" inputmode="numeric" placeholder="Длительность, мин" aria-label="Длительность занятия группы, мин" :disabled="pending !== null" @change="saveMinutes">
+      </div>
       <template v-if="students.length === 0">
         <p class="text-body-secondary">Учеников пока нет</p>
         <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i> Ученики</RouterLink>
       </template>
       <p v-else class="text-body-secondary">Нажмите на ученика, чтобы добавить или убрать</p>
       <p v-if="note" :class="note.ok ? 'text-body-secondary' : 'text-danger-emphasis'" class="note">{{ note.text }}</p>
-      <ul class="list-unstyled d-flex flex-wrap gap-2 my-2">
+      <ul class="island list-unstyled d-flex flex-wrap gap-2 my-2">
         <li v-for="s in students" :key="s.id">
           <button
             type="button"

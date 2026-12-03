@@ -349,7 +349,7 @@ async function add(): Promise<void> {
       <p v-if="listNote" class="mb-2" :class="listNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ listNote.text }}</p>
 
       <h2 class="h6 text-uppercase mb-2">Настройки оплаты</h2>
-      <div class="vstack gap-2 mb-2">
+      <div class="island vstack gap-2 mb-2">
         <div>
           <div class="text-body-secondary small">Индивидуальные занятия</div>
           <select class="form-select" v-model="settings.individual" aria-label="Оплата индивидуальных занятий" :disabled="busy" @change="saveSettings({ individual: settings.individual })">
@@ -378,7 +378,7 @@ async function add(): Promise<void> {
 
       <h2 class="h6 text-uppercase mt-4 mb-2">Добавить счёт</h2>
       <p class="text-body-secondary mb-2">Цена занятия: {{ price === null ? 'не задана (задаётся в списке учеников)' : `${price} ₽` }}</p>
-      <form class="vstack gap-2" @submit.prevent="add">
+      <form class="island vstack gap-2" @submit.prevent="add">
         <div class="btn-group" role="group" aria-label="Тип счёта">
           <input id="add-kind-package" v-model="addKind" type="radio" class="btn-check" value="package" />
           <label class="btn btn-outline-primary" for="add-kind-package">Пакет занятий</label>
@@ -502,7 +502,9 @@ async function add(): Promise<void> {
       <h2 class="h6 text-uppercase mt-4 mb-2">Ручная правка остатка</h2>
       <p class="text-body-secondary mb-2">Списать или вернуть занятие вне автоматики — только по оплаченному счёту.</p>
       <template v-if="paidPayments.length > 0">
-        <div class="d-flex gap-2 flex-wrap">
+        <!-- Ручная правка: остров — ряд управления (select и кнопки ±1);
+             заголовок, подсказка и заметка остаются снаружи, как у прочих форм. -->
+        <div class="island d-flex gap-2 flex-wrap">
           <select class="form-select" v-model="manualId" aria-label="Счёт для ручной правки">
             <option :value="''">Выберите счёт</option>
             <option v-for="p in paidPayments" :key="p.id" :value="p.id">{{ count(p.lessons, LESSONS) }} · {{ p.amount }} ₽ · остаток {{ p.remaining }}</option>

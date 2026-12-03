@@ -73,7 +73,7 @@ async function create(): Promise<void> {
     </div>
 
     <h2 class="h6 text-uppercase mt-4 mb-2">Новая группа</h2>
-    <form class="input-group" @submit.prevent="create">
+    <form class="island input-group" @submit.prevent="create">
       <input class="form-control" v-model="newName" placeholder="Название">
       <button type="submit" class="btn btn-primary" :disabled="busy || !newName.trim()">Создать</button>
     </form>

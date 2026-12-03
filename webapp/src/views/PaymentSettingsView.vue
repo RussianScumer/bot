@@ -133,7 +133,7 @@ async function deleteQr(): Promise<void> {
     </template>
     <template v-if="details">
       <h2 class="h6 text-uppercase mt-4 mb-2">Телефон</h2>
-      <form class="vstack gap-2" @submit.prevent="savePhone">
+      <form class="island vstack gap-2" @submit.prevent="savePhone">
         <input class="form-control" v-model="phoneDraft" placeholder="Телефон, например +7 999 123-45-67" autocomplete="off" inputmode="tel" aria-label="Телефон для оплаты">
         <button type="submit" class="btn btn-primary" :disabled="busy || !phoneChanged">Сохранить</button>
       </form>
@@ -141,19 +141,23 @@ async function deleteQr(): Promise<void> {
       <p v-if="phoneNote" class="mb-0" :class="phoneNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ phoneNote.text }}</p>
 
       <h2 class="h6 text-uppercase mt-4 mb-2">QR-код для оплаты</h2>
-      <template v-if="details.qr_url !== null">
-        <img v-if="qrSrc" :src="qrSrc" alt="QR-код для оплаты" class="img-fluid rounded border" style="max-width: 280px">
-        <p v-else-if="qrError" class="text-danger-emphasis mb-2">{{ qrError }}</p>
-        <p v-else class="text-body-secondary mb-2">Загрузка…</p>
-      </template>
-      <p v-else class="text-body-secondary mb-2">QR не загружен</p>
-      <input ref="fileInput" type="file" class="form-control form-control-sm" accept="image/*" aria-label="Файл QR-кода" @change="pickFile">
-      <div class="d-flex flex-wrap gap-2 mt-2">
-        <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !file" @click="upload">{{ details.qr_url !== null ? 'Заменить QR' : 'Загрузить QR' }}</button>
-        <button v-if="details.qr_url !== null" type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="deleteQr">Удалить QR</button>
+      <!-- QR-секция — остров: своего контейнера в разметке нет, оборачиваем
+           превью, поле файла, кнопки и подсказку; заголовок снаружи. -->
+      <div class="island">
+        <template v-if="details.qr_url !== null">
+          <img v-if="qrSrc" :src="qrSrc" alt="QR-код для оплаты" class="img-fluid rounded border" style="max-width: 280px">
+          <p v-else-if="qrError" class="text-danger-emphasis mb-2">{{ qrError }}</p>
+          <p v-else class="text-body-secondary mb-2">Загрузка…</p>
+        </template>
+        <p v-else class="text-body-secondary mb-2">QR не загружен</p>
+        <input ref="fileInput" type="file" class="form-control form-control-sm" accept="image/*" aria-label="Файл QR-кода" @change="pickFile">
+        <div class="d-flex flex-wrap gap-2 mt-2">
+          <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy || !file" @click="upload">{{ details.qr_url !== null ? 'Заменить QR' : 'Загрузить QR' }}</button>
+          <button v-if="details.qr_url !== null" type="button" class="btn btn-outline-danger btn-sm" :disabled="busy" @click="deleteQr">Удалить QR</button>
+        </div>
+        <p class="text-body-secondary mt-2 mb-0">Только картинка, до 20 МБ. Новая загрузка заменяет прежний QR.</p>
+        <p v-if="qrNote" class="mt-2 mb-0" :class="qrNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ qrNote.text }}</p>
       </div>
-      <p class="text-body-secondary mt-2 mb-0">Только картинка, до 20 МБ. Новая загрузка заменяет прежний QR.</p>
-      <p v-if="qrNote" class="mt-2 mb-0" :class="qrNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ qrNote.text }}</p>
     </template>
   </main>
 </template>
