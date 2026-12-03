@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api'
 import { addDays, date, dayButton, dayOf, mondayOf, paymentBadge, paymentLabel, time } from '../format'
+import RoleNav from '../components/RoleNav.vue'
 import type { DateStr, Lesson, Week } from '../types'
 
 const route = useRoute()
@@ -53,21 +54,11 @@ function go(monday?: DateStr): void {
 
 <template>
   <main class="week container py-3">
+    <!-- Панель разделов — общий компонент; первый ряд main, поэтому видна
+         и при загрузке, и при ошибке. Текущий раздел компонент берёт из маршрута. -->
+    <RoleNav />
     <template v-if="week">
       <h1 class="h4 mb-3">Неделя {{ date(week.monday) }} – {{ date(addDays(week.monday, 6)) }}</h1>
-
-      <!-- Было: два нижних <nav> после списка дней («Записать» и разделы).
-           Стало: одна панель-остров под заголовком; пагинация недели осталась у контента. -->
-      <nav class="island-nav mb-3" aria-label="Разделы">
-        <RouterLink :to="{ name: 'book' }" class="btn btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i> Записать</RouterLink>
-        <span class="island-nav-divider" aria-hidden="true"></span>
-        <RouterLink :to="{ name: 'students' }" class="btn btn-outline-secondary"><i class="bi bi-person-wheelchair" aria-hidden="true"></i> Ученики</RouterLink>
-        <RouterLink :to="{ name: 'groups' }" class="btn btn-outline-secondary"><i class="bi bi-people" aria-hidden="true"></i> Группы</RouterLink>
-        <RouterLink :to="{ name: 'parents' }" class="btn btn-outline-secondary"><i class="bi bi-person-heart" aria-hidden="true"></i> Родители</RouterLink>
-        <RouterLink :to="{ name: 'payment-settings' }" class="btn btn-outline-secondary"><i class="bi bi-qr-code" aria-hidden="true"></i> Реквизиты</RouterLink>
-        <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</RouterLink>
-        <RouterLink :to="{ name: 'homework' }" class="btn btn-outline-secondary"><i class="bi bi-pencil-square" aria-hidden="true"></i> ДЗ</RouterLink>
-      </nav>
 
       <p v-if="week.lessons.length === 0" class="text-body-secondary">Уроков нет</p>
       <!-- Группа дня — остров; её .list-group — тело острова (§4.3/§4.11 main.scss),
