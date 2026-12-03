@@ -7,14 +7,16 @@ payment, and conducted lessons are consumed from paid packages. Covers
 `future_plans.md` items 7 (cancellation policy / prepaid packages) and 8
 (parent as payer), in the agreed manual-accounting scope.
 
-Status: partially implemented (2026-12-03). Slices 1–7 of the implementation
-outline are committed and reviewed (543 tests passing); slices 8–11 pending.
-See «Implementation progress» below.
+Status: implemented (2026-12-03). All slices 1–11 of the implementation
+outline are committed and reviewed (554 tests passing). See «Implementation
+progress» below.
 
 ## Implementation progress (2026-12-03)
 
 Run records (outline, per-task plans/reports/reviews):
-`~/.config/opencode/runs/bot/2026-12-02-payments/`.
+`~/.claude/runs/bot/2026-12-03-payments/`. The previously cited
+`~/.config/opencode/runs/bot/2026-12-02-payments/` never existed on this
+machine; nothing was reused from it.
 
 Done — Db → service → web:
 
@@ -32,15 +34,23 @@ Done — Db → service → web:
 - Slice 7 — per_lesson writes, receipts API, parent payments banner (the
   first parent write operation) (`67af2a1`, `2373733`, `2180473`).
 
-Remaining:
+Done — bot → webapp → docs:
 
-- Slice 8 — bot: QR/recipient payment reminders (plan written: `s8t1-plan.md`)
-  + the 15-minute consumption/soft-burn background job (not designed yet).
-- Slice 9 — webapp: types/API client, payment-details settings screen, tutor
-  payments screen (modes, per_lesson form, receipts, history, queue, manual ±1).
-- Slice 10 — webapp: student banner (MyView) + parent «Оплаты» tab with the
-  shared receipt-upload component.
-- Slice 11 — docs: PROGRESS.md section, RELEASES.md entry, final plan status.
+- Slice 8 — bot: payment reminders with QR photo, phone, webapp button and
+  per-student recipient (parent-with-no-link falls back to the student)
+  (`869830a`); the 15-minute consumption/soft-burn job `src/consumption.rs`
+  (attended −1 FIFO, unexcused absence → pending queue + one tutor
+  notification, warned absence untouched) (`b13b7d7`, `ce39d06`).
+- Slice 9 — webapp tutor: client mirror of all payment endpoints, badges
+  `consumed`/`pending` (`d239353`); payment-details settings screen
+  (`3990773`, `6a3cbf4`); StudentPaymentsView — modes/recipient, per_lesson
+  form, receipts list/download/confirm, consumption history, pending queue,
+  manual ±1 (`732fd47`, `fc6a1b7`).
+- Slice 10 — webapp student/parent: shared `ReceiptUpload.vue` (`bdf6e56`);
+  full MyView banner — details, QR, receipt upload, 24h hint (`f1400ba`);
+  parent «Оплаты» tab with the same banner and upload (`3f4302f`).
+- Slice 11 — docs: PROGRESS.md payments section and test count, RELEASES.md
+  entry `## 2026-12-03`, this status update (this commit).
 
 Note: the implemented balance formula is `payments.lessons + SUM(delta)`
 (delta is signed: consumption −1, restore +1, decisions 0); the «Schema
