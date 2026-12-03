@@ -464,7 +464,7 @@ fieldset:disabled .btn.active {
 }
 
 // ----------------------------------------------------------------------------
-// 4.5 Поля форм (§4): поверхность, прозрачная рамка (ширина 1px сохраняется —
+// 4.5 Поля форм (§4): поверхность, волосяной контур (ширина 1px сохраняется —
 // иначе поля разъедутся по высоте с input-group-text и кнопками), placeholder
 // soft. Focus-тени Bootstrap литеральные — гасим объявлением; кольцо — outline.
 // ----------------------------------------------------------------------------
@@ -473,7 +473,12 @@ fieldset:disabled .btn.active {
 .form-select {
   color: var(--island-ink);
   background-color: var(--island-surface);
-  border-color: transparent;
+  // refine(остров): было прозрачно. После переворота §4.3 строки списков и
+  // острова — поверхность, поэтому поле-поверхность внутри них теряло
+  // разделение; волосяной контур var(--island-edge) (тот же токен, что у
+  // блоков) возвращает видимость в любом контексте — плоскость, поверхность,
+  // утопленный остров. Ширина 1px сохранена.
+  border-color: var(--island-edge);
 }
 
 .form-control::placeholder {
@@ -484,7 +489,7 @@ fieldset:disabled .btn.active {
 .form-select:focus {
   color: var(--island-ink);
   background-color: var(--island-surface);
-  border-color: transparent;
+  border-color: var(--island-edge);
   box-shadow: none;
 }
 
@@ -506,7 +511,7 @@ fieldset:disabled .btn.active {
 .input-group-text {
   color: var(--island-soft);
   background-color: var(--island-surface);
-  border-color: transparent;
+  border-color: var(--island-edge);
 }
 
 // refine(остров): поле и аддон внутри утопленного острова (§4.11 inset,
