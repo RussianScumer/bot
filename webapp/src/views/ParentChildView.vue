@@ -236,7 +236,9 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
     <nav class="mb-3"><BackLink :to="{ name: 'parent-children' }" label="Мои дети" /></nav>
     <template v-if="child">
       <h1 class="h4 mb-3">{{ child.name }}</h1>
-      <ul class="nav nav-tabs mb-3">
+      <!-- Вкладки карточки ребёнка — островная панель (.island-nav, вариант вкладок
+           §4.12 main.scss): семантика вкладок и query-переключение сохранены. -->
+      <ul class="nav nav-tabs island-nav mb-3">
         <li v-for="t in TABS" :key="t.id" class="nav-item">
           <button type="button" class="nav-link" :class="{ active: tab === t.id }" @click="openTab(t.id)">{{ t.title }}</button>
         </li>
@@ -278,7 +280,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
             <template v-if="item.homework.length > 0">
               <h3 class="h6 mt-2 mb-1"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задано</h3>
               <ul class="list-group">
-                <li v-for="f in item.homework" :key="f.id" class="list-group-item px-2 py-1">
+                <li v-for="f in item.homework" :key="f.id" class="list-group-item">
                   <p v-if="f.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ f.text }}</p>
                   <template v-else>
                     <p class="mb-0 text-break">
@@ -297,7 +299,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
             <template v-if="item.works.length > 0">
               <h3 class="h6 mt-2 mb-1"><i class="bi bi-inbox" aria-hidden="true"></i> Сдано</h3>
               <ul class="list-group">
-                <li v-for="w in item.works" :key="w.id" class="list-group-item px-2 py-1">
+                <li v-for="w in item.works" :key="w.id" class="list-group-item">
                   <p v-if="w.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ w.text }}</p>
                   <template v-else>
                     <p class="mb-0 text-break">
