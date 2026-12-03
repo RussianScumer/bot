@@ -30,14 +30,16 @@ function flip(): void {
 </template>
 
 <style scoped>
-/* Геометрия по дизайн-артефакту: бокс 32px, глиф 20px, тач-цель 44px,
-   отступ 12px + safe-area. Резерв первой строки 56px (32 + 12 + 12) —
+/* Геометрия по дизайн-артефакту: бокс 32px, глиф 20px, тач-цель 44px.
+   Отступы refine(sticky): top safe-area + 14px, right safe-area + 28px
+   (20px поле контейнера + 8px поле панели) — бокс сидит в 44px-строке
+   липкой панели (§4.15 main.scss). Резерв первой строки 56px не меняется —
    в main.scss §4.10; при изменении геометрии сверять оба места. */
 .theme-toggle {
   --tt-bg: var(--island-surface);
   position: fixed;
-  top: calc(env(safe-area-inset-top, 0px) + 12px);
-  right: calc(env(safe-area-inset-right, 0px) + 12px);
+  top: calc(env(safe-area-inset-top, 0px) + 14px);
+  right: calc(env(safe-area-inset-right, 0px) + 28px);
   z-index: 30; /* выше контента, ниже диалогов Bootstrap (>= 1000) */
   display: grid;
   place-items: center;
