@@ -1,12 +1,30 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useAction, whole } from '../action'
 import type { Note } from '../action'
 import { api, errorText } from '../api'
 import { addMonths, count, date, moment, monthName } from '../format'
 import { confirm, haptic, openTelegramLink } from '../telegram'
-import BackLink from '../components/BackLink.vue'
+import RoleNav from '../components/RoleNav.vue'
 import type { Invite, PaymentStats, Student, StudentComment } from '../types'
+
+const route = useRoute()
+const router = useRouter()
+
+type Tab = 'students' | 'invite'
+const TABS: { id: Tab; title: string }[] = [
+  { id: 'students', title: 'Ученики' },
+  { id: 'invite', title: 'Приглашение' },
+]
+// Активная вкладка — в query: переключение сохраняет остальные параметры адреса.
+const tab = computed<Tab>(() => {
+  const q = route.query.tab
+  return q === 'invite' ? q : 'students'
+})
+function openTab(t: Tab): void {
+  void router.replace({ query: { ...route.query, tab: t } })
+}
 
 // Данные входа, которые показываются один раз (создание или сброс пароля).
 type Creds = { name: string; login: string; password: string }
@@ -338,8 +356,14 @@ function share(): void {
 
 <template>
   <main class="students container py-3">
-    <nav class="mb-3"><BackLink :to="{ name: 'week' }" /></nav>
+    <RoleNav />
     <h1 class="h4 mb-3">Ученики</h1>
+    <ul class="nav nav-tabs island-nav mb-3">
+      <li v-for="t in TABS" :key="t.id" class="nav-item">
+        <button type="button" class="nav-link" :class="{ active: tab === t.id }" :aria-current="tab === t.id ? 'page' : undefined" @click="openTab(t.id)">{{ t.title }}</button>
+      </li>
+    </ul>
+    <div v-show="tab === 'students'">
     <section class="island mb-3">
       <div class="d-flex align-items-center gap-2 mb-1">
         <button type="button" class="btn btn-outline-secondary btn-sm" aria-label="Предыдущий месяц" @click="shift(-1)">‹</button>
@@ -429,7 +453,9 @@ function share(): void {
     </form>
     <p class="text-body-secondary mt-2 mb-2">Ученик должен сначала написать боту /start. Если не писал — отправьте приглашение.</p>
     <p v-if="addNote" class="mb-0" :class="addNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ addNote.text }}</p>
+    </div>
 
+    <div v-show="tab === 'invite'">
     <h2 class="h6 text-uppercase mt-4 mb-2">Приглашение</h2>
     <form class="island vstack gap-2" @submit.prevent="createInvite">
       <input class="form-control" v-model="inviteName" placeholder="Имя ученика">
@@ -456,6 +482,7 @@ function share(): void {
     </form>
     <p class="text-body-secondary mt-2 mb-2">Ученик войдёт в браузере по телефону и паролю, без Telegram.</p>
     <p v-if="webNote" class="mb-0" :class="webNote.ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ webNote.text }}</p>
+    </div>
     <!-- Выданные логин/пароль — остров, симметрично ParentsView: каждый блок
          контента — отдельный остров (решение диспетчера сверх строки артефакта). -->
     <div v-if="creds" class="island mt-3">
