@@ -13,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{NaiveDateTime, SubsecRound};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -58,6 +59,7 @@ pub fn config() -> Config {
         http_addr: "0.0.0.0:8080".parse().unwrap(),
         webapp_dir: std::env::temp_dir().join("bot-test-web-nodir"),
         uploads_dir: std::env::temp_dir().join("bot-test-uploads"),
+        fcm_service_account: None,
     }
 }
 
@@ -486,4 +488,108 @@ pub fn sent(log: &Arc<Mutex<Vec<Value>>>) -> Vec<(i64, String)> {
             )
         })
         .collect()
+}
+
+/// Тестовая RSA-пара, не секрет, только для заглушек FCM/OAuth.
+pub const TEST_RSA_PRIVATE_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC7g9lhkyT2HjTN\nuxqbXPizlFrYpfCerShBQOiViQBtcJte4SLo0AG8uxDMqU5qtrTmOSsoDdLUDqbq\n6MPpHINdeivaKH/zi+Zhd/bGfiD4PfpJgeXnDw2uXNCRjl701IVFJJqXHV4EciQs\nXzgdU69roZqJAoAROiYuft7IgIuIv0xYhKPw9m0E6jSNMKaJyeDBZL6aus6gaHOA\nnlwq5C9AUvYxMEh4mO2Oz48MlefBQoi2KmuGvOufAZO0syuh3Zvp+mdkNHLu6XJ7\nLNSPn3rd6F+BTHctExXRA9OT7RLxuFzJ8yGIxhI72gyK7lxYHOQ6hcdljHYPLbYj\nqfifANyhAgMBAAECggEACgUbopkoSnaGv8+VtmObbo0o5ZbIatI56nK7evIdMbvo\nsYM6SFKFJT6hwS3y4MTumbbIVZWXhHlb9gWGInjBlEco/LlZTPxWzTKJ30VyIZG+\nRBtK27P0OTMAeiavcEnC7VTtZdHN6lLnF+/mobqNDyVNirC1gzYmQCnLYc9spVvr\n5XgnuuyVl+R747msZf3FQIx1yg6r3EOQYIZZroTpR9X2UCV5tKE4hpGT+mx1T9Co\nEmxogP5u0YrMMV8+uNlQ7i3zrmGUbakauiYTObM9Vkw8NIGCtMgX08eht/TsIVNh\nTD/uAiSk1LvP43GJ4pLG5XI1eNgvWds6lCThz0u+AQKBgQD79Ijf7UFzdyOYk01V\n5zwlOjlbookMt9pg90mgH1zwUk4pLmXNvRaQANpBeGbzviU0jcclqcsU/fvnWgoE\n/UIyd7P8klIm0lhJwk0PMFUscB0VJIQ3sJD7xvFKv0Fw1pvwO73l0FD0k8eRnTrr\nOjwv1a6OLTnJsU7H9InYOFTDEQKBgQC+hnvAR9BsSaPUP6iIXM2IMA3UPQWcRB6e\nl3WdbNsIx8TmS8LjQmLY9ux9reIR9rCQBY57H9Y4SzrDln+fZi0Lnxg6QaLuvnJt\no1LgunyGKm0ZegsetzkaMeECNWjP/siayE6B5GqqDl3gAjYMquoZshnTGAmO1LDY\nTLKf4FhgkQKBgQCIOpjDUrof31wcxBB9kRCBJHEc7c3iVYo7AZoKfMq4mhfuxkp/\nKm0HoZ5g5ePsiHP/bWUvJRZMHGPWnGVsey8OsJBd0ROgL/1SrD8UJlL3OwtOgjcH\nEW3i5JdUjgKpKzCXfQXZO4B6LWkrf3L6+rrONmAyOZvURQ1OqhbaFOMnsQKBgQCz\nzcUSNHPtDh4vm5gYgMRzRy514tTdoafn8XZNCEM56RXYZR1aTfdtXLLY9PXKEC6W\n7LeHWQdY/x5JIUn2C35tXkqGCBWVDGR/NchsT3JfR8DIb1X5Od8I6pO3+uGckY2O\nDYWRrhg/vuk3E78ge1gMwfj/L8stYWo350IYAahGEQKBgQCSpPwwoRkOICBS2Tkt\nHzkwsr6tzU4DczPnpKTQl00t0dtyMCQOGKsYUBeqZfguLzgM7qPXbSJSk4V6NJYQ\nFTr/g71T77D8Vq1PDZdcQUaE1DM1VnpM30o7+Fpwiq6aH/xceVteS7FtcPKNzbZr\ndC+JF8qrgMJDX0tK/prIQcawdA==\n-----END PRIVATE KEY-----\n";
+
+/// Тестовая RSA-пара, не секрет, только для заглушек FCM/OAuth.
+pub const TEST_RSA_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu4PZYZMk9h40zbsam1z4\ns5Ra2KXwnq0oQUDolYkAbXCbXuEi6NABvLsQzKlOara05jkrKA3S1A6m6ujD6RyD\nXXor2ih/84vmYXf2xn4g+D36SYHl5w8NrlzQkY5e9NSFRSSalx1eBHIkLF84HVOv\na6GaiQKAETomLn7eyICLiL9MWISj8PZtBOo0jTCmicngwWS+mrrOoGhzgJ5cKuQv\nQFL2MTBIeJjtjs+PDJXnwUKItiprhrzrnwGTtLMrod2b6fpnZDRy7ulyeyzUj596\n3ehfgUx3LRMV0QPTk+0S8bhcyfMhiMYSO9oMiu5cWBzkOoXHZYx2Dy22I6n4nwDc\noQIDAQAB\n-----END PUBLIC KEY-----\n";
+
+/// JSON сервисного аккаунта для заглушки FCM: тестовый ключ, не секрет.
+pub fn service_account_json() -> String {
+    json!({
+        "project_id": "test-project",
+        "client_email": "stub@test-project.iam.gserviceaccount.com",
+        "private_key": TEST_RSA_PRIVATE_KEY,
+    })
+    .to_string()
+}
+
+/// Поддельные OAuth2 и FCM HTTP v1 на одном локальном сервере (образец —
+/// telegram_stub выше). Выдача токена проверяет RS256-подпись JWT переданным
+/// открытым ключом и пишет claims в журнал; приём сообщений пишет тело,
+/// заголовок Authorization, статус и путь. Маркеры токенов устройств:
+/// stub-unregistered → 404 UNREGISTERED, stub-invalid → 400 INVALID_ARGUMENT,
+/// stub-error → 500 INTERNAL, остальные → 200. Неверный Bearer → 401.
+pub async fn fcm_stub(log: Arc<Mutex<Vec<Value>>>, public_key_pem: &str) -> url::Url {
+    let key = DecodingKey::from_rsa_pem(public_key_pem.as_bytes()).unwrap();
+    let app = Router::new().fallback(move |request: axum::extract::Request| {
+        let log = log.clone();
+        let key = key.clone();
+        async move {
+            let path = request.uri().path().to_string();
+            let headers = request.headers().clone();
+            let bytes = axum::body::to_bytes(request.into_body(), usize::MAX).await.unwrap();
+            if path == "/token" {
+                let form: std::collections::HashMap<String, String> =
+                    url::form_urlencoded::parse(&bytes).into_owned().collect();
+                let mut validation = Validation::new(Algorithm::RS256);
+                validation.validate_aud = false; // aud проверяет тест по журналу
+                let assertion = form.get("assertion").cloned().unwrap_or_default();
+                match jsonwebtoken::decode::<Value>(&assertion, &key, &validation) {
+                    Ok(data)
+                        if form.get("grant_type").map(String::as_str)
+                            == Some("urn:ietf:params:oauth:grant-type:jwt-bearer") =>
+                    {
+                        log.lock().unwrap().push(json!({"token_claims": data.claims}));
+                        axum::Json(json!({"access_token": "stub-access-token",
+                            "token_type": "Bearer", "expires_in": 3600}))
+                        .into_response()
+                    }
+                    _ => (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({"error": "invalid_grant"})),
+                    )
+                        .into_response(),
+                }
+            } else if path.starts_with("/v1/projects/") && path.ends_with("/messages:send") {
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let authorization = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let token = body["message"]["token"].as_str().unwrap_or("");
+                let (status, response) = if authorization != "Bearer stub-access-token" {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        json!({"error": {"code": 401, "status": "UNAUTHENTICATED"}}),
+                    )
+                } else {
+                    match token {
+                        "stub-unregistered" => (
+                            StatusCode::NOT_FOUND,
+                            json!({"error": {"code": 404, "message": "Requested entity was not found.", "status": "UNREGISTERED"}}),
+                        ),
+                        "stub-invalid" => (
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": {"code": 400, "message": "Invalid value at 'message.token'.", "status": "INVALID_ARGUMENT"}}),
+                        ),
+                        "stub-error" => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": {"code": 500, "status": "INTERNAL"}}),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            json!({"name": "projects/test-project/messages/stub"}),
+                        ),
+                    }
+                };
+                log.lock().unwrap().push(json!({"send": body, "authorization": authorization,
+                    "status": status.as_u16(), "path": path}));
+                (status, axum::Json(response)).into_response()
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({"error": {"code": 404, "status": "NOT_FOUND"}})),
+                )
+                    .into_response()
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url::Url::parse(&format!("http://{addr}/")).unwrap()
 }

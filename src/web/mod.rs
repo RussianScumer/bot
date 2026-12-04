@@ -103,6 +103,7 @@ mod tests {
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: dir.clone(),
             uploads_dir: dir.join("uploads"),
+            fcm_service_account: None,
         };
         let bot = Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
         let state = AppState {

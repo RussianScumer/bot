@@ -22,6 +22,7 @@ mod login_throttle;
 mod models;
 mod notify;
 mod payment_reminders;
+mod push;
 mod releases;
 mod reminders;
 mod schedule;
@@ -41,6 +42,8 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Arc::new(Config::from_env()?);
     let db = Db::connect(&config.database_url).await?;
+    // Push не критичен для работы: любая ошибка только логируется, бот продолжает без него.
+    push::init(config.fcm_service_account.as_deref(), db.clone());
     // Свой адрес Bot API (TELOXIDE_API_URL): локальная разработка без Telegram
     // (webapp/scripts/dev-bot-api.mjs) или свой сервер Bot API.
     let bot = match std::env::var("TELOXIDE_API_URL") {

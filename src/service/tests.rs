@@ -1127,6 +1127,7 @@ mod tests {
                 "bot-test-service-tests-uploads-{}",
                 std::process::id()
             )),
+            fcm_service_account: None,
         }
     }
 

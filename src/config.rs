@@ -30,6 +30,8 @@ pub struct Config {
     pub webapp_dir: PathBuf,
     /// Папка для загруженных файлов (ответы на тесты, материалы).
     pub uploads_dir: PathBuf,
+    /// Путь к JSON сервисного аккаунта Firebase для push; `None` — push выключен.
+    pub fcm_service_account: Option<PathBuf>,
 }
 
 impl Config {
@@ -126,6 +128,7 @@ impl Config {
             uploads_dir: read_optional("UPLOADS_DIR")?
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("uploads")),
+            fcm_service_account: read_optional("FCM_SERVICE_ACCOUNT")?.map(PathBuf::from),
         })
     }
 
