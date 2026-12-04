@@ -26,6 +26,7 @@ RUN pnpm install --frozen-lockfile
 
 COPY webapp/index.html webapp/tsconfig.json webapp/vite.config.ts ./
 COPY webapp/src ./src
+COPY webapp/public ./public
 RUN pnpm build && chmod -R a+rX dist
 
 # Запуск

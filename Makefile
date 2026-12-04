@@ -28,7 +28,7 @@ PARENT_NAME ?= Ольга
 # Секунды ожидания готовности бэкенда перед seed (сборка уже сделана целью build).
 BACKEND_TIMEOUT ?= 120
 
-.PHONY: dev backend stub seed tutor student parent build test
+.PHONY: dev backend stub seed tutor student parent build test android-dev android-build
 
 build:
 	cargo build
@@ -60,6 +60,15 @@ parent:
 
 test:
 	cargo test
+
+# Android: Tauri-приложение из webapp/src-tauri (нужны ANDROID_HOME/NDK_HOME/JAVA_HOME).
+#   make android-dev   — debug-сборка на подключённом устройстве или эмуляторе.
+#   make android-build — debug APK (все ABI), google-services.json не требуется.
+android-dev:
+	cd webapp && pnpm tauri android dev
+
+android-build:
+	cd webapp && pnpm tauri android build --debug --apk
 
 # Полный стек офлайн. Один shell: set -e прерывает рецепт при ошибке,
 # trap 'kill 0' EXIT гасит всю группу процессов (Ctrl-C, ошибка, таймаут),

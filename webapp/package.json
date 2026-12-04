@@ -11,9 +11,12 @@
     "dev": "vite",
     "dev:auth": "node scripts/dev-init-data.mjs",
     "build": "vue-tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "tauri": "tauri"
   },
   "dependencies": {
+    "@tauri-apps/api": "2.13.0",
+    "@tauri-apps/plugin-deep-link": "2.6.3",
     "bootstrap": "^5.3.8",
     "bootstrap-icons": "^1.13.1",
     "pinia": "^3.0.4",
@@ -23,6 +26,7 @@
     "vue-router": "^4.6.4"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.13.0",
     "@types/telegram-web-app": "^10.1.0",
     "@vitejs/plugin-vue": "^6.0.10",
     "@vue/tsconfig": "^0.9.1",

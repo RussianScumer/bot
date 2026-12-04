@@ -6,3 +6,16 @@ uploads/
 /webapp/node_modules/
 /webapp/dist/
 /webapp/.env*.local
+
+# Tauri / Android: gen/android коммитится, игнорируются только выходные файлы и секреты
+/webapp/src-tauri/target/
+/webapp/src-tauri/gen/schemas/
+/webapp/src-tauri/gen/android/.gradle/
+/webapp/src-tauri/gen/android/.kotlin/
+/webapp/src-tauri/gen/android/**/build/
+/webapp/src-tauri/gen/android/local.properties
+/webapp/src-tauri/gen/android/**/key.properties
+/webapp/src-tauri/gen/android/**/keystore.properties
+/webapp/src-tauri/gen/android/app/google-services.json
+*.jks
+*.keystore
