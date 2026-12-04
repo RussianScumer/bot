@@ -204,6 +204,17 @@ pub(crate) fn cookie_session(headers: &axum::http::HeaderMap) -> Option<String> 
     None
 }
 
+/// Токен сессии из заголовка `Authorization: Bearer …`; пустой токен игнорируется,
+/// как пустая cookie `session=`.
+pub(crate) fn bearer_session(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+}
+
 /// IP клиента для ограничения частоты входа; без ConnectInfo (тесты oneshot) — по заголовкам.
 pub struct ClientIp(pub String);
 
@@ -235,7 +246,9 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<InitUser, ApiEr
         return validate(data, state.bot.token(), chrono::Utc::now().timestamp())
             .map_err(ApiError::Unauthorized);
     }
-    let Some(token) = cookie_session(&parts.headers) else {
+    // Непустой Bearer важнее cookie, но уступает tma; к cookie не откатывается.
+    let Some(token) = bearer_session(&parts.headers).or_else(|| cookie_session(&parts.headers))
+    else {
         // Без cookie — как раньше; cookie есть, но сессии в нём нет — «нужен вход».
         let text = if parts.headers.contains_key(axum::http::header::COOKIE) {
             NO_SESSION
@@ -899,5 +912,236 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["role"], "student");
+    }
+
+    /// GET с произвольным Authorization и/или cookie; тело — JSON или Null.
+    async fn call_auth(
+        router: &Router,
+        uri: &str,
+        auth: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().uri(uri);
+        if let Some(auth) = auth {
+            request = request.header("authorization", auth);
+        }
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        let response = router.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn bearer_login_roles() {
+        let app = testing::app("auth-bearer-roles").await;
+        let state = &app.state;
+        // Внешние ключи включены: строка пользователя нужна и репетитору.
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: TUTOR_ID,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        testing::student(&state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&state.config);
+        let tutor_token = issue_session(&state.db, TUTOR_ID, now).await.unwrap();
+        let student_token = issue_session(&state.db, 42, now).await.unwrap();
+        let bearer = |token: &str| format!("Bearer {token}");
+
+        let (status, body) =
+            call_auth(&app.router, "/api/me", Some(&bearer(&tutor_token)), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "tutor");
+        assert_eq!(body["name"], "Анна Петрова");
+        let (status, body) =
+            call_auth(&app.router, "/api/me", Some(&bearer(&student_token)), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "student");
+        assert_eq!(body["name"], "Маша");
+
+        let (status, body) =
+            call_auth(&app.router, "/api/students", Some(&bearer(&student_token)), None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::FORBIDDEN, json!({ "error": TUTOR_ONLY }))
+        );
+        let (status, _) =
+            call_auth(&app.router, "/api/students", Some(&bearer(&tutor_token)), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) =
+            call_auth(&app.router, "/api/my", Some(&bearer(&tutor_token)), None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::FORBIDDEN, json!({ "error": STUDENT_ONLY }))
+        );
+        let (status, _) =
+            call_auth(&app.router, "/api/my", Some(&bearer(&student_token)), None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Посторонний с сессией: роль проверяется так же, как с tma.
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: 777,
+                username: None,
+                name: "Гость".into(),
+            })
+            .await
+            .unwrap();
+        let stranger_token = issue_session(&state.db, 777, now).await.unwrap();
+        let (status, body) =
+            call_auth(&app.router, "/api/me", Some(&bearer(&stranger_token)), None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+        );
+
+        // Деактивированный ученик: сессия отозвана — нужен вход.
+        testing::student(&state.db, 43, "Петя").await;
+        let gone_token = issue_session(&state.db, 43, now).await.unwrap();
+        state.db.deactivate_student(43).await.unwrap();
+        let (status, body) =
+            call_auth(&app.router, "/api/me", Some(&bearer(&gone_token)), None).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::UNAUTHORIZED, json!({ "error": NO_SESSION }))
+        );
+    }
+
+    #[tokio::test]
+    async fn bearer_rejections() {
+        let app = testing::app("auth-bearer-bad").await;
+        let state = &app.state;
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: TUTOR_ID,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        let err = |text: &str| json!({ "error": text });
+
+        // Неизвестный токен — нужен вход.
+        let (status, body) =
+            call_auth(&app.router, "/api/me", Some("Bearer unknown-token"), None).await;
+        assert_eq!((status, body), (StatusCode::UNAUTHORIZED, err(NO_SESSION)));
+        // Истёкшая сессия: expires_at == now, граница строгая.
+        let now = crate::service::now_utc(&state.config);
+        let token = new_session_token();
+        state
+            .db
+            .create_session(TUTOR_ID, &session_hash(&token), now, now)
+            .await
+            .unwrap();
+        let (status, body) =
+            call_auth(&app.router, "/api/me", Some(&format!("Bearer {token}")), None).await;
+        assert_eq!((status, body), (StatusCode::UNAUTHORIZED, err(NO_SESSION)));
+        // Неизвестная схема и пустой Bearer игнорируются — как без cookie: NO_AUTH.
+        let (status, body) = call_auth(&app.router, "/api/me", Some("Basic abc"), None).await;
+        assert_eq!((status, body), (StatusCode::UNAUTHORIZED, err(NO_AUTH)));
+        let (status, body) = call_auth(&app.router, "/api/me", Some("Bearer "), None).await;
+        assert_eq!((status, body), (StatusCode::UNAUTHORIZED, err(NO_AUTH)));
+        // Валидная cookie работает, когда схема не tma и не Bearer.
+        let good = issue_session(&state.db, TUTOR_ID, now).await.unwrap();
+        let (status, _) = call_auth(
+            &app.router,
+            "/api/me",
+            Some("Basic abc"),
+            Some(&format!("session={good}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bearer_precedence() {
+        let app = testing::app("auth-bearer-precedence").await;
+        let state = &app.state;
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: TUTOR_ID,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        testing::student(&state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&state.config);
+        let tutor_token = issue_session(&state.db, TUTOR_ID, now).await.unwrap();
+        let student_token = issue_session(&state.db, 42, now).await.unwrap();
+        let bearer = format!("Bearer {student_token}");
+        let cookie = format!("session={student_token}");
+
+        // Bearer важнее cookie: роль берётся из студенческого токена.
+        let (status, body) = call_auth(
+            &app.router,
+            "/api/me",
+            Some(&bearer),
+            Some(&format!("session={tutor_token}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "student");
+
+        // Неверный Bearer — своя ошибка, без отката к валидной cookie.
+        let (status, body) = call_auth(
+            &app.router,
+            "/api/me",
+            Some("Bearer unknown-token"),
+            Some(&format!("session={tutor_token}")),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::UNAUTHORIZED, json!({ "error": NO_SESSION }))
+        );
+
+        // tma важнее Bearer и cookie: роль берётся из initData.
+        let request = Request::builder()
+            .uri("/api/me")
+            .header("authorization", format!("tma {}", testing::init_data(TUTOR_ID)))
+            .header("authorization", bearer.as_str())
+            .header("cookie", cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["role"], "tutor");
+
+        // Неверная подпись tma — своя ошибка, без отката к валидному Bearer.
+        let user = json!({"id": TUTOR_ID, "first_name": "Анна"}).to_string();
+        let date = chrono::Utc::now().timestamp().to_string();
+        let bad = testing::sign(&[("user", &user), ("auth_date", &date)], "0:other");
+        let request = Request::builder()
+            .uri("/api/me")
+            .header("authorization", format!("tma {bad}"))
+            .header("authorization", bearer.as_str())
+            .header("cookie", cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let response = app.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (status, body),
+            (StatusCode::UNAUTHORIZED, json!({ "error": BAD_AUTH }))
+        );
     }
 }

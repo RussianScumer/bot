@@ -8,9 +8,10 @@ pub mod routes;
 pub mod testing;
 
 use crate::{config::Config, db::Db};
-use axum::Router;
+use axum::{Router, http::{HeaderValue, Method, header}};
 use std::sync::Arc;
 use teloxide::Bot;
+use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Clone)]
@@ -24,8 +25,18 @@ pub fn router(state: AppState) -> Router {
     let dir = &state.config.webapp_dir;
     // Пути приложения (#/week и т. п.) и любые неизвестные файлы отдают index.html.
     let app = ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html")));
+    // CORS только для /api: WebView приложения (tauri.localhost) ходит с Bearer-токеном,
+    // cookie cross-origin не используются (allow_credentials не включаем).
+    let cors = CorsLayer::new()
+        .allow_origin([
+            HeaderValue::from_static("https://tauri.localhost"),
+            HeaderValue::from_static("http://tauri.localhost"),
+        ])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .max_age(std::time::Duration::from_secs(86400));
     Router::new()
-        .nest("/api", routes::api())
+        .nest("/api", routes::api().layer(cors))
         .fallback_service(app)
         .with_state(state)
 }
@@ -136,6 +147,86 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{uri}");
             assert_eq!(body, INDEX, "{uri}");
         }
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cors_preflight() {
+        let (app, db_path, dir) = app("cors-preflight").await;
+        for origin in ["https://tauri.localhost", "http://tauri.localhost"] {
+            let request = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/api/me")
+                .header("origin", origin)
+                .header("access-control-request-method", "GET")
+                .header("access-control-request-headers", "authorization")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            assert_eq!(parts.status, StatusCode::OK, "{origin}");
+            assert!(bytes.is_empty(), "{origin}");
+            let headers = &parts.headers;
+            assert_eq!(
+                headers["access-control-allow-origin"].to_str().unwrap(),
+                origin
+            );
+            let methods = headers["access-control-allow-methods"].to_str().unwrap();
+            for m in ["GET", "POST", "PUT", "DELETE", "OPTIONS"] {
+                assert!(methods.contains(m), "{methods}");
+            }
+            let allow_headers =
+                headers["access-control-allow-headers"].to_str().unwrap().to_lowercase();
+            assert!(allow_headers.contains("authorization"), "{allow_headers}");
+            assert!(allow_headers.contains("content-type"), "{allow_headers}");
+            assert_eq!(headers["access-control-max-age"].to_str().unwrap(), "86400");
+            assert!(headers.get("access-control-allow-credentials").is_none());
+        }
+        let _ = std::fs::remove_file(db_path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cors_actual_and_other_origins() {
+        let (app, db_path, dir) = app("cors-origins").await;
+        async fn get_with_origin(
+            app: &Router,
+            uri: &str,
+            origin: &str,
+        ) -> (StatusCode, HeaderMap, Bytes) {
+            let request = Request::builder()
+                .uri(uri)
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            let (parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            (parts.status, parts.headers, bytes)
+        }
+
+        let (status, headers, _) =
+            get_with_origin(&app, "/api/auth/info", "https://tauri.localhost").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers["access-control-allow-origin"].to_str().unwrap(),
+            "https://tauri.localhost"
+        );
+
+        let (status, headers, _) =
+            get_with_origin(&app, "/api/auth/info", "https://evil.example").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("access-control-allow-origin").is_none());
+
+        // Статика вне /api: CORS-заголовков нет.
+        let (status, headers, body) =
+            get_with_origin(&app, "/assets/app.js", "https://tauri.localhost").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "console.log(1)");
+        assert!(headers.get("access-control-allow-origin").is_none());
+
         let _ = std::fs::remove_file(db_path);
         let _ = std::fs::remove_dir_all(dir);
     }

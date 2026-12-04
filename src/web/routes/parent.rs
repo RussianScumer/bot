@@ -237,7 +237,7 @@ mod tests {
             login.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(status, StatusCode::OK);
         let cookie =
             headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
 
