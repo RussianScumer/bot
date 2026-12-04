@@ -1,0 +1,1 @@
+-keep class ru.vasiavoron.tutor.push.** { *; }
