@@ -1,9 +1,10 @@
 use crate::models::{Material, MaterialKind};
+use crate::push;
 use crate::storage;
 use std::path::Path;
 use teloxide::{
     prelude::*,
-    types::{InlineKeyboardMarkup, InputFile},
+    types::{InlineKeyboardButtonKind, InlineKeyboardMarkup, InputFile},
 };
 
 /// Пишет пользователю в личный чат: там id чата совпадает с id пользователя.
@@ -12,6 +13,9 @@ use teloxide::{
 /// урок или ученик уже сохранены. Поэтому ошибка только логируется, а `false`
 /// позволяет сказать репетитору, что сообщение не доставлено.
 pub async fn send(bot: &Bot, user_id: i64, text: impl Into<String>) -> bool {
+    let text = text.into();
+    // Push всем устройствам ученика, включая web (отрицательный id): до раннего возврата.
+    push::fanout(user_id, &text, "/");
     // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
     if user_id < 0 { return true; }
     match bot.send_message(ChatId(user_id), text).await {
@@ -40,6 +44,9 @@ pub async fn send_with(
     text: impl Into<String>,
     keyboard: InlineKeyboardMarkup,
 ) -> bool {
+    let text = text.into();
+    // Push до раннего возврата; маршрут — из первой кнопки ls:.
+    push::fanout(user_id, &text, &push_route(Some(&keyboard)));
     // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
     if user_id < 0 { return true; }
     match bot
@@ -65,6 +72,8 @@ pub async fn send_photo_with(
     caption: String,
     keyboard: Option<InlineKeyboardMarkup>,
 ) -> bool {
+    // Push до раннего возврата; текст уведомления — подпись, маршрут — из кнопок.
+    push::fanout(user_id, &caption, &push_route(keyboard.as_ref()));
     // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
     if user_id < 0 { return true; }
     let mut request = bot
@@ -80,6 +89,21 @@ pub async fn send_photo_with(
             false
         }
     }
+}
+
+/// Маршрут push-уведомления: первая кнопка с callback_data `ls:<id>` → `/lesson/<id>`,
+/// иначе `/`. Кнопки создаёт наш же код (`Action::OpenLesson`, src/callback.rs).
+fn push_route(keyboard: Option<&InlineKeyboardMarkup>) -> String {
+    keyboard
+        .into_iter()
+        .flat_map(|k| k.inline_keyboard.iter().flatten())
+        .find_map(|button| match &button.kind {
+            InlineKeyboardButtonKind::CallbackData(data) => {
+                data.strip_prefix("ls:").map(|id| format!("/lesson/{id}"))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "/".to_string())
 }
 
 /// Присылает материалы урока по одному сообщению на материал: файлы из Telegram —
@@ -147,6 +171,8 @@ async fn send_material(
 mod tests {
     use super::*;
     use crate::web::testing;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
 
     #[tokio::test]
     async fn sends_local_file_and_text() {
@@ -264,5 +290,116 @@ mod tests {
         // Контроль: положительный id действительно пытается отправить и получает false.
         assert!(!send(&bot, 42, "текст").await);
         assert!(!send_all(&bot, &[42, -1], "текст").await);
+    }
+
+    /// Ждёт n-ю запись отправки FCM (1-based) в журнале заглушки; fanout — fire-and-forget.
+    async fn wait_send(log: &Arc<Mutex<Vec<Value>>>, n: usize) -> Value {
+        for _ in 0..500 {
+            let entry = log
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v.get("send").is_some())
+                .nth(n - 1)
+                .cloned();
+            if let Some(entry) = entry {
+                return entry;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("запись FCM #{n} не появилась за 5 секунд");
+    }
+
+    #[test]
+    fn push_route_from_keyboard() {
+        use teloxide::types::InlineKeyboardButton;
+        assert_eq!(push_route(None), "/");
+        assert_eq!(push_route(Some(&InlineKeyboardMarkup::new([vec![]]))), "/");
+        // Не-callback и не-ls кнопки маршрута не дают.
+        let other = InlineKeyboardMarkup::new([vec![
+            InlineKeyboardButton::url("Сайт", "https://example.ru".parse().unwrap()),
+            InlineKeyboardButton::callback("Кнопка", "x"),
+        ]]);
+        assert_eq!(push_route(Some(&other)), "/");
+        // Первая ls:-кнопка выигрывает: порядок строк, затем слева направо.
+        let lesson = InlineKeyboardMarkup::new([
+            vec![
+                InlineKeyboardButton::callback("Другое", "x"),
+                InlineKeyboardButton::callback("Урок", "ls:7"),
+            ],
+            vec![InlineKeyboardButton::callback("Ещё урок", "ls:9")],
+        ]);
+        assert_eq!(push_route(Some(&lesson)), "/lesson/7");
+    }
+
+    #[tokio::test]
+    async fn push_fanout_for_web_only_recipients() {
+        use crate::models::User;
+        use chrono::SubsecRound;
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+        use teloxide::types::InlineKeyboardButton;
+
+        let app = testing::app("notify-push").await;
+        let db = &app.state.db;
+        let bot = &app.state.bot;
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let base = testing::fcm_stub(log.clone(), testing::TEST_RSA_PUBLIC_KEY).await;
+
+        // 1. Ручка не инициализирована: fanout — no-op, журнал FCM полностью пуст.
+        assert!(send(bot, -777, "до инициализации").await);
+        assert!(log.lock().unwrap().is_empty());
+
+        // 2. Web-ученик -777 (строка users обязательна: FK) и его устройство.
+        db.upsert_user(&User { id: -777, username: None, name: "Веб".into() })
+            .await
+            .unwrap();
+        db.upsert_device("device-777", -777, chrono::Utc::now().trunc_subsecs(0))
+            .await
+            .unwrap();
+        // Единственный тест процесса, ставящий ручку: OnceLock устанавливается один раз.
+        crate::push::init_for_tests(
+            &testing::service_account_json(),
+            &format!("{base}token"),
+            base.as_str(),
+            db.clone(),
+        );
+
+        // 3. send: Telegram пропущен (true), push ушёл на устройство с маршрутом "/".
+        assert!(send(bot, -777, "текст push").await);
+        let entry = wait_send(&log, 1).await;
+        assert_eq!(entry["status"], json!(200));
+        assert_eq!(entry["send"]["message"]["token"], json!("device-777"));
+        assert_eq!(entry["send"]["message"]["data"]["title"], json!("Приложение"));
+        assert_eq!(entry["send"]["message"]["data"]["body"], json!("текст push"));
+        assert_eq!(entry["send"]["message"]["data"]["route"], json!("/"));
+
+        // send_with: маршрут из первой ls:-кнопки, текст — тело сообщения.
+        let keyboard = InlineKeyboardMarkup::new([vec![
+            InlineKeyboardButton::callback("Другое", "x"),
+            InlineKeyboardButton::callback("Урок", "ls:42"),
+        ]]);
+        assert!(send_with(bot, -777, "с кнопкой", keyboard).await);
+        let entry = wait_send(&log, 2).await;
+        assert_eq!(entry["send"]["message"]["data"]["body"], json!("с кнопкой"));
+        assert_eq!(entry["send"]["message"]["data"]["route"], json!("/lesson/42"));
+
+        // send_photo_with: подпись и маршрут; файла нет — до загрузки дела нет (ранний возврат).
+        let keyboard = InlineKeyboardMarkup::new([vec![
+            InlineKeyboardButton::callback("Урок", "ls:7"),
+        ]]);
+        assert!(
+            send_photo_with(bot, Path::new("/nonexistent-notify-push"), -777,
+                "нет-такого-файла.png", "фото push".to_string(), Some(keyboard)).await
+        );
+        let entry = wait_send(&log, 3).await;
+        assert_eq!(entry["send"]["message"]["data"]["body"], json!("фото push"));
+        assert_eq!(entry["send"]["message"]["data"]["route"], json!("/lesson/7"));
+
+        // Ровно три отправки: ни одна функция не фанитит дважды, send_all не задваивает.
+        assert_eq!(
+            log.lock().unwrap().iter().filter(|v| v.get("send").is_some()).count(),
+            3
+        );
     }
 }

@@ -50,7 +50,6 @@ pub fn fanout(user_id: i64, text: &str, route: &str) {
 
 /// Тестовый вход: Task 2 инициализирует ручку заглушкой ровно в одном тесте.
 #[cfg(test)]
-#[allow(dead_code)] // используется тестами notify (задача 2), здесь только объявлен
 pub(crate) fn init_for_tests(json: &str, oauth_url: &str, fcm_base: &str, db: Db) {
     let client = FcmClient::from_json(json, oauth_url, fcm_base).unwrap();
     let _ = PUSH.set(Push { client, db });
