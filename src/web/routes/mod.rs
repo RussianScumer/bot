@@ -9,6 +9,7 @@ use axum::{
 
 pub mod auth;
 pub mod bookings;
+pub mod devices;
 pub mod files;
 pub mod lessons;
 pub mod me;
@@ -33,6 +34,8 @@ pub fn api() -> Router<AppState> {
         .route("/auth/password", post(auth::password))
         .route("/auth/password/change", post(auth::change_password))
         .route("/auth/info", get(auth::info))
+        .route("/devices", post(devices::register))
+        .route("/devices/{token}", delete(devices::unregister))
         .route("/me", get(me::me))
         .route("/my", get(my::lessons))
         .route("/my/payments", get(my::payments))

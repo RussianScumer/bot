@@ -404,6 +404,41 @@ impl Db {
         Ok(())
     }
 
+    /// Сохраняет FCM-токен устройства: повторная регистрация обновляет владельца
+    /// и updated_at; created_at остаётся от первой регистрации.
+    pub async fn upsert_device(&self, token: &str, user_id: i64, now: DateTime<Utc>) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO devices (token, user_id, created_at, updated_at) VALUES (?, ?, ?, ?)
+             ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, updated_at = excluded.updated_at",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// FCM-токены устройств пользователя, в стабильном порядке.
+    pub async fn devices_of_user(&self, user_id: i64) -> Result<Vec<String>> {
+        let tokens = sqlx::query_scalar("SELECT token FROM devices WHERE user_id = ? ORDER BY token")
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(tokens)
+    }
+
+    /// Удаляет устройство владельца; чужой или отсутствующий токен — не ошибка.
+    pub async fn delete_device(&self, token: &str, user_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM devices WHERE token = ? AND user_id = ?")
+            .bind(token)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Сохраняет одноразовую ссылку входа с готовым токеном (как create_invite).
     pub async fn create_web_login(
         &self,
@@ -5354,6 +5389,53 @@ mod tests {
         drop(conn);
         assert_eq!(db.session_user("hash3", now).await.unwrap(), Some(1));
         assert!(db.user_by_id(1).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn devices_upsert_move_and_delete() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-devices-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+
+        // Внешний ключ включён: строки пользователей обязательны.
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(2, None, "Пётр")).await.unwrap();
+        let t1 = Utc::now().trunc_subsecs(0);
+        let t2 = t1 + TimeDelta::seconds(10);
+
+        db.upsert_device("tok", 1, t1).await.unwrap();
+        assert_eq!(db.devices_of_user(1).await.unwrap(), ["tok"]);
+        assert!(db.devices_of_user(2).await.unwrap().is_empty());
+
+        // Токен переезжает: владелец меняется, created_at остаётся от первой регистрации.
+        db.upsert_device("tok", 2, t2).await.unwrap();
+        assert!(db.devices_of_user(1).await.unwrap().is_empty());
+        assert_eq!(db.devices_of_user(2).await.unwrap(), ["tok"]);
+        let (owner, created, updated) = sqlx::query_as::<_, (i64, DateTime<Utc>, DateTime<Utc>)>(
+            "SELECT user_id, created_at, updated_at FROM devices WHERE token = ?",
+        )
+        .bind("tok")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!((owner, created, updated), (2, t1, t2));
+
+        // Внешний ключ: устройства несуществующего пользователя не бывает.
+        assert!(db.upsert_device("x", 999, t1).await.is_err());
+
+        // Удаление только владельцем; чужой или отсутствующий токен — не ошибка.
+        db.delete_device("tok", 1).await.unwrap();
+        assert_eq!(db.devices_of_user(2).await.unwrap(), ["tok"]);
+        db.delete_device("tok", 2).await.unwrap();
+        assert!(db.devices_of_user(2).await.unwrap().is_empty());
+        db.delete_device("tok", 1).await.unwrap();
+        db.delete_device("tok", 2).await.unwrap();
 
         drop(db);
         let _ = std::fs::remove_file(&path);
