@@ -11,6 +11,7 @@ import ParentChildrenView from './views/ParentChildrenView.vue'
 import ParentChildView from './views/ParentChildView.vue'
 import StudentPaymentsView from './views/StudentPaymentsView.vue'
 import PaymentSettingsView from './views/PaymentSettingsView.vue'
+import SettingsView from './views/SettingsView.vue'
 import GroupsView from './views/GroupsView.vue'
 import GroupView from './views/GroupView.vue'
 import TestsView from './views/TestsView.vue'
@@ -52,6 +53,7 @@ export const router = createRouter({
     { name: 'parent-child', path: '/children/:id(\\d+)', component: ParentChildView },
     { name: 'student-payments', path: '/students/:id(\\d+)/payments', component: StudentPaymentsView },
     { name: 'payment-settings', path: '/payment-settings', component: PaymentSettingsView },
+    { name: 'settings', path: '/settings', component: SettingsView },
     { name: 'groups', path: '/groups', component: GroupsView },
     { name: 'group', path: '/groups/:id(\\d+)', component: GroupView },
     { name: 'tests', path: '/tests', component: TestsView, meta: { root: true } },
@@ -74,7 +76,7 @@ const STUDENT_ROUTES = ['my', 'my-tests', 'test-take', 'lesson-tests']
 // Экраны только ученика: репетитору там делать нечего.
 const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
 // Экраны только репетитора: ученику и родителю туда нельзя.
-const TUTOR_ONLY = ['parents', 'homework', 'payment-settings']
+const TUTOR_ONLY = ['parents', 'homework', 'payment-settings', 'settings']
 // Куда пускать родителя: «Мои дети», карточка ребёнка, read-only урок и результаты тестов.
 const PARENT_ROUTES = ['parent-children', 'parent-child', 'lesson', 'lesson-tests', 'test-take']
 

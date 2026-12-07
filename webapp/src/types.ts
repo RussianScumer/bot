@@ -24,6 +24,19 @@ export interface Me {
   today: DateStr
 }
 
+/** Настройки расписания репетитора (GET/PUT /api/settings, snake_case). */
+export interface AppSettings {
+  digest_time: string | null
+  timezone: string
+  work_start: string
+  work_end: string
+  step_minutes: number
+  lesson_minutes: number
+  reminder_minutes: number[]
+  payment_reminder_days: number[]
+  homework_reminder_hours: number[]
+}
+
 export interface Who {
   kind: 'student' | 'group'
   id: number

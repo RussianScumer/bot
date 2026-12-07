@@ -19,6 +19,7 @@ const SECTION_BY_ROUTE: Record<string, string> = {
   group: 'groups',
   parents: 'parents',
   'payment-settings': 'payment-settings',
+  settings: 'settings',
   tests: 'tests',
   'test-new': 'tests',
   'test-edit': 'tests',
@@ -74,6 +75,11 @@ function onFocusIn(e: FocusEvent): void {
       :class="{ active: current === 'payment-settings' }"
       :aria-current="current === 'payment-settings' ? 'page' : undefined">
       <i class="bi bi-qr-code" aria-hidden="true"></i> Реквизиты
+    </RouterLink>
+    <RouterLink :to="{ name: 'settings' }" class="btn btn-outline-secondary"
+      :class="{ active: current === 'settings' }"
+      :aria-current="current === 'settings' ? 'page' : undefined">
+      <i class="bi bi-gear" aria-hidden="true"></i> Настройки
     </RouterLink>
     <RouterLink :to="{ name: 'tests' }" class="btn btn-outline-secondary"
       :class="{ active: current === 'tests' }"

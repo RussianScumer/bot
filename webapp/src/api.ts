@@ -1,7 +1,7 @@
 // Единственное место, где приложение ходит на сервер.
 import { initData } from './telegram'
 import type {
-  AddedStudent, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked,
+  AddedStudent, AppSettings, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked,
   BookingCheck, BookingChecked, BookingRequest, Cancelled, Consumption, DateStr,
   DurationChanged, DurationRequest, FileAdded, FileItem, FileSource, Group, HomeworkOverview,
   HomeworkStatus, Invite, LessonCard, LessonTests, ManualBody, Me, Membership, Message,
@@ -261,6 +261,11 @@ export const api = {
   setPaymentPhone: (body: PhoneBody) => request<PaymentDetails>('PUT', '/payment-settings', body),
   /** Убирает QR из настроек и с диска; идемпотентно, 204. */
   removeQr: () => request<void>('DELETE', '/payment-settings/qr'),
+
+  // настройки расписания: только репетитору
+  settings: () => request<AppSettings>('GET', '/settings'),
+  /** Полная замена девяти настроек; ответ — сохранённый снимок. */
+  saveSettings: (body: AppSettings) => request<AppSettings>('PUT', '/settings', body),
 
   // репетитор: тесты
   tests: () => request<TestListItem[]>('GET', '/tests'),
