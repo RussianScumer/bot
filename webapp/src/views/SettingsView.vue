@@ -76,6 +76,17 @@ function list(text: string): number[] | null {
   return values.length === 0 ? null : values
 }
 
+// Время из поля: 24 часа, часы можно набрать одной цифрой. Возвращает
+// нормализованное «ЧЧ:ММ» для сервера или null, если формат или значение не те.
+function clock(text: string): string | null {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(text.trim())
+  if (match === null) return null
+  const hours = Number(match[1])
+  const minutes = Number(match[2])
+  if (hours > 23 || minutes > 59) return null
+  return `${String(hours).padStart(2, '0')}:${match[2]}`
+}
+
 // Отказ до запроса — та же заметка, что у ошибки сервера.
 function invalid(text: string): void {
   note.value = { text, ok: false }
@@ -90,8 +101,14 @@ async function save(): Promise<void> {
     invalid('Укажите часовой пояс, например Europe/Moscow')
     return
   }
-  if (d.workStart === '' || d.workEnd === '') {
-    invalid('Укажите начало и конец рабочего дня')
+  const workStart = clock(d.workStart)
+  if (workStart === null) {
+    invalid('Начало рабочего дня — время в формате ЧЧ:ММ, например 09:00')
+    return
+  }
+  const workEnd = clock(d.workEnd)
+  if (workEnd === null) {
+    invalid('Конец рабочего дня — время в формате ЧЧ:ММ, например 21:00')
     return
   }
   const step = whole(d.step)
@@ -119,15 +136,19 @@ async function save(): Promise<void> {
     invalid('Напоминания о ДЗ — числа больше нуля через запятую')
     return
   }
-  if (d.digest && d.digestAt === '') {
-    invalid('Укажите время сводки или снимите галочку')
-    return
+  let digestAt: string | null = null
+  if (d.digest) {
+    digestAt = clock(d.digestAt)
+    if (digestAt === null) {
+      invalid('Время сводки — время в формате ЧЧ:ММ, например 07:30')
+      return
+    }
   }
   const body: AppSettings = {
-    digest_time: d.digest ? d.digestAt : null,
+    digest_time: digestAt,
     timezone,
-    work_start: d.workStart,
-    work_end: d.workEnd,
+    work_start: workStart,
+    work_end: workEnd,
     step_minutes: step,
     lesson_minutes: lesson,
     reminder_minutes: reminders,
@@ -163,11 +184,12 @@ async function save(): Promise<void> {
           </div>
           <div>
             <label class="form-label" for="settings-work-start">Начало рабочего дня</label>
-            <input id="settings-work-start" v-model="draft.workStart" class="form-control" type="time">
+            <input id="settings-work-start" v-model="draft.workStart" class="form-control" type="text" placeholder="09:00" autocomplete="off" aria-describedby="settings-clock-hint">
           </div>
           <div>
             <label class="form-label" for="settings-work-end">Конец рабочего дня</label>
-            <input id="settings-work-end" v-model="draft.workEnd" class="form-control" type="time">
+            <input id="settings-work-end" v-model="draft.workEnd" class="form-control" type="text" placeholder="21:00" autocomplete="off" aria-describedby="settings-clock-hint">
+            <p id="settings-clock-hint" class="text-body-secondary small mb-0">Время в 24-часовом формате ЧЧ:ММ, например 09:00.</p>
           </div>
           <div>
             <label class="form-label" for="settings-step">Шаг сетки, мин</label>
@@ -205,7 +227,7 @@ async function save(): Promise<void> {
         </div>
         <div v-if="draft.digest" class="mt-2">
           <label class="form-label" for="settings-digest-at">Время сводки</label>
-          <input id="settings-digest-at" v-model="draft.digestAt" class="form-control" type="time">
+          <input id="settings-digest-at" v-model="draft.digestAt" class="form-control" type="text" placeholder="07:30" autocomplete="off" aria-describedby="settings-clock-hint">
         </div>
       </section>
       <div>
