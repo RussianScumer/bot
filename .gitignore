@@ -6,3 +6,19 @@ uploads/
 /webapp/node_modules/
 /webapp/dist/
 /webapp/.env*.local
+
+# Tauri build artifacts (mirrors nested .gitignores on mobile-app-tauri)
+/webapp/src-tauri/target/
+/webapp/src-tauri/gen/schemas/
+webapp/src-tauri/**/.gradle/
+webapp/src-tauri/**/.kotlin/
+webapp/src-tauri/**/.tauri/
+webapp/src-tauri/**/build/
+webapp/src-tauri/**/jniLibs/
+webapp/src-tauri/**/local.properties
+webapp/src-tauri/gen/android/tauri.settings.gradle
+webapp/src-tauri/gen/android/app/tauri.build.gradle.kts
+webapp/src-tauri/gen/android/app/tauri.properties
+webapp/src-tauri/gen/android/app/proguard-tauri.pro
+webapp/src-tauri/gen/android/app/src/main/**/generated/
+webapp/src-tauri/gen/android/app/src/main/assets/tauri.conf.json
