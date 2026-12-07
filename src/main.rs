@@ -25,6 +25,7 @@ mod payment_reminders;
 mod push;
 mod releases;
 mod reminders;
+mod rich;
 mod schedule;
 mod service;
 mod storage;

@@ -418,6 +418,12 @@ pub async fn send_stub(log: Arc<Mutex<Vec<Value>>>) -> url::Url {
                             entry.insert("chat_id".to_string(), json!(id));
                         }
                         "caption" => caption = field.text().await.unwrap(),
+                        "parse_mode" => {
+                            entry.insert(
+                                "parse_mode".to_string(),
+                                json!(field.text().await.unwrap()),
+                            );
+                        }
                         "reply_markup" => {
                             let value: Value =
                                 serde_json::from_str(&field.text().await.unwrap()).unwrap();

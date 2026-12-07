@@ -1,10 +1,11 @@
 use crate::models::{Material, MaterialKind};
 use crate::push;
+use crate::rich::Notice;
 use crate::storage;
 use std::path::Path;
 use teloxide::{
     prelude::*,
-    types::{InlineKeyboardButtonKind, InlineKeyboardMarkup, InputFile},
+    types::{InlineKeyboardButtonKind, InlineKeyboardMarkup, InputFile, ParseMode},
 };
 
 /// Пишет пользователю в личный чат: там id чата совпадает с id пользователя.
@@ -12,13 +13,19 @@ use teloxide::{
 /// Недошедшее сообщение (пользователь заблокировал бота) не ошибка для вызывающего:
 /// урок или ученик уже сохранены. Поэтому ошибка только логируется, а `false`
 /// позволяет сказать репетитору, что сообщение не доставлено.
-pub async fn send(bot: &Bot, user_id: i64, text: impl Into<String>) -> bool {
-    let text = text.into();
+pub async fn send(bot: &Bot, user_id: i64, text: impl Into<Notice>) -> bool {
+    let notice = text.into();
     // Push всем устройствам ученика, включая web (отрицательный id): до раннего возврата.
-    push::fanout(user_id, &text, "/");
+    push::fanout(user_id, &notice.plain, "/");
     // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
     if user_id < 0 { return true; }
-    match bot.send_message(ChatId(user_id), text).await {
+    let rich = notice.html.is_some();
+    let mut request =
+        bot.send_message(ChatId(user_id), notice.html.as_deref().unwrap_or(&notice.plain));
+    if rich {
+        request = request.parse_mode(ParseMode::Html);
+    }
+    match request.await {
         Ok(_) => true,
         Err(err) => {
             log::warn!("Не удалось отправить сообщение {user_id}: {err}");
@@ -29,10 +36,11 @@ pub async fn send(bot: &Bot, user_id: i64, text: impl Into<String>) -> bool {
 
 /// Как `send`, но одно сообщение нескольким пользователям по очереди. `true`, если
 /// дошло всем; пустой список — тоже `true`.
-pub async fn send_all(bot: &Bot, user_ids: &[i64], text: &str) -> bool {
+pub async fn send_all(bot: &Bot, user_ids: &[i64], text: impl Into<Notice>) -> bool {
+    let notice = text.into();
     let mut delivered = true;
     for &user_id in user_ids {
-        delivered &= send(bot, user_id, text).await;
+        delivered &= send(bot, user_id, &notice).await;
     }
     delivered
 }
@@ -41,19 +49,22 @@ pub async fn send_all(bot: &Bot, user_ids: &[i64], text: &str) -> bool {
 pub async fn send_with(
     bot: &Bot,
     user_id: i64,
-    text: impl Into<String>,
+    text: impl Into<Notice>,
     keyboard: InlineKeyboardMarkup,
 ) -> bool {
-    let text = text.into();
+    let notice = text.into();
     // Push до раннего возврата; маршрут — из первой кнопки ls:.
-    push::fanout(user_id, &text, &push_route(Some(&keyboard)));
+    push::fanout(user_id, &notice.plain, &push_route(Some(&keyboard)));
     // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
     if user_id < 0 { return true; }
-    match bot
-        .send_message(ChatId(user_id), text)
-        .reply_markup(keyboard)
-        .await
-    {
+    let rich = notice.html.is_some();
+    let mut request = bot
+        .send_message(ChatId(user_id), notice.html.as_deref().unwrap_or(&notice.plain))
+        .reply_markup(keyboard);
+    if rich {
+        request = request.parse_mode(ParseMode::Html);
+    }
+    match request.await {
         Ok(_) => true,
         Err(err) => {
             log::warn!("Не удалось отправить сообщение {user_id}: {err}");
@@ -69,18 +80,23 @@ pub async fn send_photo_with(
     uploads_dir: &Path,
     user_id: i64,
     name: &str,
-    caption: String,
+    caption: impl Into<Notice>,
     keyboard: Option<InlineKeyboardMarkup>,
 ) -> bool {
+    let notice = caption.into();
     // Push до раннего возврата; текст уведомления — подпись, маршрут — из кнопок.
-    push::fanout(user_id, &caption, &push_route(keyboard.as_ref()));
+    push::fanout(user_id, &notice.plain, &push_route(keyboard.as_ref()));
     // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
     if user_id < 0 { return true; }
+    let rich = notice.html.is_some();
     let mut request = bot
         .send_photo(ChatId(user_id), InputFile::file(storage::path(uploads_dir, name)))
-        .caption(caption);
+        .caption(notice.html.as_deref().unwrap_or(&notice.plain));
     if let Some(keyboard) = keyboard {
         request = request.reply_markup(keyboard);
+    }
+    if rich {
+        request = request.parse_mode(ParseMode::Html);
     }
     match request.await {
         Ok(_) => true,
@@ -171,7 +187,7 @@ async fn send_material(
 mod tests {
     use super::*;
     use crate::web::testing;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
@@ -250,6 +266,84 @@ mod tests {
         assert!(
             !send_photo_with(&bot, &dir, 42, &stored.name, "подпись".to_string(), None).await
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rich_notices_use_html() {
+        use teloxide::types::InlineKeyboardButton;
+
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let url = testing::send_stub(log.clone()).await;
+        let bot = Bot::new(testing::TOKEN).set_api_url(url);
+
+        // Rich: уходит html с parse_mode, plain остаётся для push/старых клиентов.
+        assert!(
+            send(
+                &bot,
+                42,
+                Notice::rich(
+                    "17:00",
+                    "<tg-time unix=\"1793725200\" format=\"t\">17:00</tg-time>",
+                ),
+            )
+            .await
+        );
+        let entry = log.lock().unwrap()[0].clone();
+        assert_eq!(
+            entry["text"],
+            json!("<tg-time unix=\"1793725200\" format=\"t\">17:00</tg-time>")
+        );
+        assert_eq!(entry["parse_mode"], json!("HTML"));
+
+        // Plain: текст как есть, поля parse_mode нет.
+        assert!(send(&bot, 42, "просто").await);
+        let entry = log.lock().unwrap()[1].clone();
+        assert_eq!(entry["text"], json!("просто"));
+        assert!(entry.get("parse_mode").is_none());
+
+        // send_with идёт тем же путём и сохраняет кнопки.
+        let keyboard =
+            InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback("Кнопка", "x")]]);
+        assert!(send_with(&bot, 42, Notice::rich("plain", "<b>html</b>"), keyboard).await);
+        let entry = log.lock().unwrap()[2].clone();
+        assert_eq!(entry["text"], json!("<b>html</b>"));
+        assert_eq!(entry["parse_mode"], json!("HTML"));
+        assert!(entry.get("reply_markup").is_some());
+    }
+
+    #[tokio::test]
+    async fn rich_photo_caption_sets_parse_mode() {
+        let dir = std::env::temp_dir()
+            .join(format!("bot-test-notify-rich-photo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stored = storage::save(&dir, b"photo-bytes").await.unwrap();
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let url = testing::send_stub(log.clone()).await;
+        let bot = Bot::new(testing::TOKEN).set_api_url(url);
+
+        assert!(
+            send_photo_with(
+                &bot,
+                &dir,
+                42,
+                &stored.name,
+                Notice::rich("подпись", "<i>подпись</i>"),
+                None,
+            )
+            .await
+        );
+        let entry = log.lock().unwrap()[0].clone();
+        assert_eq!(entry["text"], json!("<i>подпись</i>"));
+        assert_eq!(entry["parse_mode"], json!("HTML"));
+
+        assert!(
+            send_photo_with(&bot, &dir, 42, &stored.name, "подпись".to_string(), None).await
+        );
+        let entry = log.lock().unwrap()[1].clone();
+        assert_eq!(entry["text"], json!("подпись"));
+        assert!(entry.get("parse_mode").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -396,10 +490,15 @@ mod tests {
         assert_eq!(entry["send"]["message"]["data"]["body"], json!("фото push"));
         assert_eq!(entry["send"]["message"]["data"]["route"], json!("/lesson/7"));
 
-        // Ровно три отправки: ни одна функция не фанитит дважды, send_all не задваивает.
+        // Rich-уведомление: в push уходит plain, HTML-теги до FCM не доходят.
+        assert!(send(bot, -777, Notice::rich("простой push", "<b>простой push</b>")).await);
+        let entry = wait_send(&log, 4).await;
+        assert_eq!(entry["send"]["message"]["data"]["body"], json!("простой push"));
+
+        // Ровно четыре отправки: ни одна функция не фанитит дважды, send_all не задваивает.
         assert_eq!(
             log.lock().unwrap().iter().filter(|v| v.get("send").is_some()).count(),
-            3
+            4
         );
     }
 }
