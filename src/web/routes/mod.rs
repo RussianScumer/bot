@@ -19,6 +19,7 @@ pub mod payment_settings;
 pub mod payments;
 pub mod people;
 pub mod receipts;
+pub mod settings;
 pub mod slots;
 pub mod tests;
 
@@ -142,6 +143,7 @@ pub fn api() -> Router<AppState> {
                 .get(payment_settings::download_qr)
                 .delete(payment_settings::remove_qr),
         )
+        .route("/settings", get(settings::get).put(settings::save))
         .route("/web-students", post(people::add_web_student))
         .route("/parents", get(people::parents).post(people::add_web_parent))
         .route("/parents/{id}", delete(people::remove_parent))
