@@ -22,12 +22,18 @@ pub struct Notice {
 impl Notice {
     /// Обычное уведомление: HTML нет, отправляется как раньше.
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { plain: text.into(), html: None }
+        Self {
+            plain: text.into(),
+            html: None,
+        }
     }
 
     /// Уведомление с HTML-версией: Telegram получает `html`, push — `plain`.
     pub fn rich(plain: impl Into<String>, html: impl Into<String>) -> Self {
-        Self { plain: plain.into(), html: Some(html.into()) }
+        Self {
+            plain: plain.into(),
+            html: Some(html.into()),
+        }
     }
 
     /// Добавляет `prefix` в начало. Аргумент должен быть статичным и HTML-безопасным.
@@ -49,7 +55,9 @@ impl Notice {
 
 /// Экранирует `&`, `<`, `>` — сначала `&`, чтобы не экранировать свои же сущности.
 pub fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Собирает `<tg-time>`: сервер Telegram отрисует момент в часовом поясе читателя,
