@@ -191,6 +191,30 @@ impl Db {
         Ok(())
     }
 
+    /// Часовой пояс пользователя (IANA-имя) или `None`, если он не задан:
+    /// ни строки пользователя, ни значения в колонке.
+    pub async fn user_timezone(&self, user_id: i64) -> Result<Option<String>> {
+        let timezone = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT timezone FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(timezone)
+    }
+
+    /// Записывает часовой пояс пользователя. Если строки с таким id нет, ничего
+    /// не меняется и ошибки нет.
+    pub async fn set_user_timezone(&self, user_id: i64, tz: &str) -> Result<()> {
+        sqlx::query("UPDATE users SET timezone = ? WHERE id = ?")
+            .bind(tz)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn users(&self) -> Result<Vec<User>> {
         let users = sqlx::query_as::<_, User>("SELECT id, username, name FROM users ORDER BY name")
             .fetch_all(&self.pool)
@@ -484,6 +508,8 @@ impl Db {
     ///
     /// Порядок важен из-за внешних ключей: сначала upsert `users(tg)`, потом перенос
     /// ссылающихся строк, и только в конце удаление синтетической строки `users(web_id)`.
+    ///
+    /// Часовой пояс web-строки переносится на Telegram id, если у него он не задан.
     /// Любая строка ученика/родителя у Telegram id (даже неактивная) — отказ: их
     /// `user_id` уникален, и объединять два аккаунта нельзя.
     ///
@@ -526,6 +552,15 @@ impl Db {
             return Ok(Err(TelegramLinkError::NotFound));
         }
 
+        // Часовой пояс web-аккаунта: переносим его на Telegram id ниже, пока
+        // строка users(web_id) ещё существует.
+        let web_tz = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT timezone FROM users WHERE id = ?",
+        )
+        .bind(link.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
         let marked =
             sqlx::query("UPDATE telegram_links SET used_at = ? WHERE token = ? AND used_at IS NULL")
                 .bind(now)
@@ -563,6 +598,16 @@ impl Db {
         .bind(&tg.name)
         .execute(&mut *tx)
         .await?;
+
+        // Пустой пояс Telegram-строки заполняем зоной web-аккаунта; уже заданную
+        // зону не перезаписываем. Строка users(web_id) удаляется ниже.
+        if let Some(tz) = web_tz {
+            sqlx::query("UPDATE users SET timezone = ? WHERE id = ? AND timezone IS NULL")
+                .bind(tz)
+                .bind(tg.id)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         sqlx::query("UPDATE students SET user_id = ? WHERE user_id = ?")
             .bind(tg.id)
@@ -3682,6 +3727,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_timezone_defaults_to_none_and_roundtrips() {
+        let (db, path) = open_web("user-timezone").await;
+        db.upsert_user(&user(1, Some("ivan"), "Иван"))
+            .await
+            .unwrap();
+
+        // Нет значения в колонке и нет строки — оба случая дают None без ошибки.
+        assert_eq!(db.user_timezone(1).await.unwrap(), None);
+        assert_eq!(db.user_timezone(999).await.unwrap(), None);
+
+        // Запись, чтение и обновление (не вторая строка).
+        db.set_user_timezone(1, "Asia/Vladivostok").await.unwrap();
+        assert_eq!(
+            db.user_timezone(1).await.unwrap().as_deref(),
+            Some("Asia/Vladivostok")
+        );
+        db.set_user_timezone(1, "Europe/Moscow").await.unwrap();
+        assert_eq!(
+            db.user_timezone(1).await.unwrap().as_deref(),
+            Some("Europe/Moscow")
+        );
+
+        // Явный список колонок в FROM users по-прежнему отображается в User.
+        let saved = db.user_by_id(1).await.unwrap().unwrap();
+        assert_eq!(saved.name, "Иван");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn students_soft_delete_and_reactivate() {
         let path =
             std::env::temp_dir().join(format!("bot-test-students-{}.db", std::process::id()));
@@ -5759,6 +5835,7 @@ mod tests {
         db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
             .await
             .unwrap();
+        db.set_user_timezone(-1, "Asia/Vladivostok").await.unwrap();
         // Чек, загруженный web-аккаунтом, должен пережить привязку.
         let payment = db
             .add_payment(student_id, None, None, 1, 1000, now.date_naive(), now)
@@ -5801,6 +5878,17 @@ mod tests {
         let receipt = db.receipt_by_id(receipt.id).await.unwrap().unwrap();
         assert_eq!(receipt.uploader_id, 42);
         assert_eq!(receipt.path, "web-check.png");
+
+        // Часовой пояс web-аккаунта пережил привязку и обновляется у нового id.
+        assert_eq!(
+            db.user_timezone(42).await.unwrap().as_deref(),
+            Some("Asia/Vladivostok")
+        );
+        db.set_user_timezone(42, "Asia/Yekaterinburg").await.unwrap();
+        assert_eq!(
+            db.user_timezone(42).await.unwrap().as_deref(),
+            Some("Asia/Yekaterinburg")
+        );
         assert_eq!(
             db.take_web_login("web-token", now).await.unwrap(),
             Err(WebLoginError::NotFound)
@@ -5818,6 +5906,37 @@ mod tests {
                 .await
                 .unwrap(),
             Err(TelegramLinkError::Used)
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn merge_keeps_tg_timezone_when_set() {
+        let (db, path) = open_web("telegram-merge-tz").await;
+        db.create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_user_timezone(-1, "Asia/Vladivostok").await.unwrap();
+
+        // У Telegram id уже своя зона: привязка её не перезаписывает.
+        let tg = user(42, Some("masha"), "Маша TG");
+        db.upsert_user(&tg).await.unwrap();
+        db.set_user_timezone(42, "Europe/Moscow").await.unwrap();
+
+        let now = Utc::now().trunc_subsecs(0);
+        db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("link-token", &tg, now).await.unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.user_timezone(42).await.unwrap().as_deref(),
+            Some("Europe/Moscow")
         );
 
         drop(db);
