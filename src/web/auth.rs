@@ -243,7 +243,16 @@ struct Authenticated {
     role: Role,
 }
 
-async fn authenticate(parts: &Parts, state: &AppState) -> Result<Authenticated, ApiError> {
+/// Чем вызывающий доказал личность: проверенной подписью Telegram или
+/// браузерной сессией. Роль сюда не входит: `Tutor` её не читает.
+enum Credential {
+    Telegram(InitUser),
+    Session(String),
+}
+
+/// Проверка подписи и приоритет заголовков (`tma` важнее Bearer, Bearer —
+/// cookie), общие для всех экстракторов. Роль не читается.
+async fn credential(parts: &Parts, state: &AppState) -> Result<Credential, ApiError> {
     if let Some(data) = parts
         .headers
         .get(axum::http::header::AUTHORIZATION)
@@ -252,8 +261,7 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Authenticated, 
     {
         let user = validate(data, state.bot.token(), chrono::Utc::now().timestamp())
             .map_err(ApiError::Unauthorized)?;
-        let role = Role::of(&state.config, &state.db, user.id).await?;
-        return Ok(Authenticated { user, role });
+        return Ok(Credential::Telegram(user));
     }
     // Непустой Bearer важнее cookie, но уступает tma; к cookie не откатывается.
     let Some(token) = bearer_session(&parts.headers).or_else(|| cookie_session(&parts.headers))
@@ -266,23 +274,56 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<Authenticated, 
         };
         return Err(ApiError::Unauthorized(text));
     };
-    let now = chrono::Utc::now().trunc_subsecs(0);
-    let Some(viewer) = state
-        .db
-        .session_viewer(&session_hash(&token), now)
-        .await?
-    else {
-        return Err(ApiError::Unauthorized(NO_SESSION));
-    };
-    let role = Role::from_records(&state.config, viewer.user.id, viewer.student, viewer.parent);
-    Ok(Authenticated {
-        user: InitUser {
-            id: viewer.user.id,
-            first_name: viewer.user.name,
-            last_name: None,
-        },
-        role,
-    })
+    Ok(Credential::Session(token))
+}
+
+/// Личность без чтения роли: проверенная подпись Telegram или владелец сессии
+/// одной строкой запроса. `Tutor` роль не использует, поэтому запрос ролей не
+/// может превратить его отказ в 500.
+async fn authenticate_user(parts: &Parts, state: &AppState) -> Result<InitUser, ApiError> {
+    match credential(parts, state).await? {
+        Credential::Telegram(user) => Ok(user),
+        Credential::Session(token) => {
+            let now = chrono::Utc::now().trunc_subsecs(0);
+            let Some(user) = state.db.session_owner(&session_hash(&token), now).await? else {
+                return Err(ApiError::Unauthorized(NO_SESSION));
+            };
+            Ok(InitUser {
+                id: user.id,
+                first_name: user.name,
+                last_name: None,
+            })
+        }
+    }
+}
+
+async fn authenticate(parts: &Parts, state: &AppState) -> Result<Authenticated, ApiError> {
+    match credential(parts, state).await? {
+        Credential::Telegram(user) => {
+            let role = Role::of(&state.config, &state.db, user.id).await?;
+            Ok(Authenticated { user, role })
+        }
+        Credential::Session(token) => {
+            let now = chrono::Utc::now().trunc_subsecs(0);
+            let Some(viewer) = state
+                .db
+                .session_viewer(&session_hash(&token), now)
+                .await?
+            else {
+                return Err(ApiError::Unauthorized(NO_SESSION));
+            };
+            let role =
+                Role::from_records(&state.config, viewer.user.id, viewer.student, viewer.parent);
+            Ok(Authenticated {
+                user: InitUser {
+                    id: viewer.user.id,
+                    first_name: viewer.user.name,
+                    last_name: None,
+                },
+                role,
+            })
+        }
+    }
 }
 
 /// Любой допустимый вызывающий: репетитор, активный ученик или активный родитель.
@@ -319,7 +360,7 @@ impl FromRequestParts<AppState> for Tutor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Authenticated { user, .. } = authenticate(parts, state).await?;
+        let user = authenticate_user(parts, state).await?;
         if !state.config.is_admin(user.id) {
             return Err(ApiError::Forbidden(TUTOR_ONLY));
         }
@@ -941,6 +982,10 @@ mod tests {
             "authenticated as the account that reused the id"
         );
         assert_ne!(student.id, other_id);
+        assert_eq!(
+            student.user_id, caller.user.id,
+            "role record belongs to a different account than the authenticated user"
+        );
         match caller.user.id {
             -1 => assert_eq!(caller.user.first_name, "Маша"),
             42 => assert_eq!(caller.user.first_name, "Маша TG"),

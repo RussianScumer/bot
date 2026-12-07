@@ -180,6 +180,12 @@ pub struct Db {
     pool: SqlitePool,
 }
 
+/// Владелец сессии одной строкой запроса: `sessions` и `users` читаются
+/// согласованно даже без транзакции.
+const SESSION_USER_SQL: &str =
+    "SELECT u.id, u.username, u.name FROM sessions s JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ?";
+
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -509,6 +515,22 @@ impl Db {
         Ok(user_id)
     }
 
+    /// Владелец сессии, пока она не истекла, без записей роли: вызывающему,
+    /// которому роль не нужна, незачем читать её строки. `None` — сессия
+    /// неизвестна, истекла или её пользователь уже удалён.
+    pub async fn session_owner(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<User>> {
+        let user = sqlx::query_as::<_, User>(SESSION_USER_SQL)
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(user)
+    }
+
     /// Владелец сессии и его записи роли из одного снимка чтения. `BEGIN DEFERRED`
     /// фиксирует снимок на первом чтении: параллельная привязка Telegram не может
     /// подменить `users.id` или записи роли между запросами. `None` — сессия
@@ -519,14 +541,11 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<Option<SessionViewer>> {
         let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
-        let user = sqlx::query_as::<_, User>(
-            "SELECT u.id, u.username, u.name FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = ? AND s.expires_at > ?",
-        )
-        .bind(token_hash)
-        .bind(now)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let user = sqlx::query_as::<_, User>(SESSION_USER_SQL)
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(user) = user else {
             return Ok(None);
         };
