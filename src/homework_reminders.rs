@@ -12,10 +12,12 @@ use crate::bot::keyboards::button;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
+use crate::rich::{self, Notice};
 use crate::service::homework;
 use crate::{notify, text};
 use anyhow::Result;
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use std::{sync::Arc, time::Duration};
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 use tokio::time::MissedTickBehavior;
@@ -53,9 +55,10 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
             // к нулю, и первые 59 минут просрочки дали бы left_hours == 0.
             let overdue = reminder.due <= now;
             let message = reminder_text(
-                behavior.local(reminder.starts_at),
-                behavior.local(reminder.due),
+                reminder.starts_at,
+                reminder.due,
                 overdue,
+                behavior.timezone,
             );
             // Только ученику; без Telegram (user_id < 0) notify::send молча пропускает.
             notify::send(bot, reminder.user_id, message.clone()).await;
@@ -109,13 +112,31 @@ fn due_reminder(hours: &[u64], left_hours: i64, sent_hours: Option<i64>) -> Opti
 }
 
 /// Текст напоминания ученику: до срока — «сдать до …», после — «срок истёк».
-fn reminder_text(lesson: NaiveDateTime, due: NaiveDateTime, overdue: bool) -> String {
-    let lesson_moment = text::moment(lesson);
-    let due_moment = text::moment(due);
+/// В `plain` время в поясе `tz`; в `html` оба момента в `<tg-time>`, чтобы клиент
+/// показал их в поясе читателя, а клиент без поддержки — `plain`.
+fn reminder_text(lesson: DateTime<Utc>, due: DateTime<Utc>, overdue: bool, tz: Tz) -> Notice {
+    let lesson_moment = text::moment(lesson.with_timezone(&tz).naive_local());
+    let due_moment = text::moment(due.with_timezone(&tz).naive_local());
     if overdue {
-        format!("📝 Срок ДЗ к уроку {lesson_moment} истёк ({due_moment}). Работа ещё не сдана.")
+        Notice::rich(
+            format!(
+                "📝 Срок ДЗ к уроку {lesson_moment} истёк ({due_moment}). Работа ещё не сдана."
+            ),
+            format!(
+                "📝 Срок ДЗ к уроку {} истёк ({}). Работа ещё не сдана.",
+                rich::tag(lesson, rich::FORMAT_WEEKDAY_TIME, &lesson_moment),
+                rich::tag(due, rich::FORMAT_WEEKDAY_TIME, &due_moment),
+            ),
+        )
     } else {
-        format!("📝 ДЗ к уроку {lesson_moment}: сдать до {due_moment}")
+        Notice::rich(
+            format!("📝 ДЗ к уроку {lesson_moment}: сдать до {due_moment}"),
+            format!(
+                "📝 ДЗ к уроку {}: сдать до {}",
+                rich::tag(lesson, rich::FORMAT_WEEKDAY_TIME, &lesson_moment),
+                rich::tag(due, rich::FORMAT_WEEKDAY_TIME, &due_moment),
+            ),
+        )
     }
 }
 
@@ -138,6 +159,10 @@ mod tests {
 
     fn due(left_hours: i64, sent_hours: Option<i64>) -> Option<u64> {
         due_reminder(&HOURS, left_hours, sent_hours)
+    }
+
+    fn dt(s: &str) -> DateTime<Utc> {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
     }
 
     #[test]
@@ -168,21 +193,64 @@ mod tests {
 
     #[test]
     fn text_templates() {
-        let lesson =
-            NaiveDateTime::parse_from_str("2026-11-03 17:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
-        let due =
-            NaiveDateTime::parse_from_str("2026-11-04 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let lesson = dt("2026-11-03 17:00:00");
+        let due = dt("2026-11-04 12:00:00");
         assert_eq!(
-            reminder_text(lesson, due, false),
+            reminder_text(lesson, due, false, chrono_tz::UTC).plain,
             "📝 ДЗ к уроку вторник, 3.11 в 17:00: сдать до среда, 4.11 в 12:00"
         );
         assert_eq!(
-            reminder_text(lesson, due, true),
+            reminder_text(lesson, due, true, chrono_tz::UTC).plain,
             "📝 Срок ДЗ к уроку вторник, 3.11 в 17:00 истёк (среда, 4.11 в 12:00). Работа ещё не сдана."
         );
         assert_eq!(
-            overdue_text(lesson, "Иван, Мария"),
+            overdue_text(lesson.naive_utc(), "Иван, Мария"),
             "Срок ДЗ к уроку вторник, 3.11 в 17:00 истёк. Не сдали: Иван, Мария"
+        );
+    }
+
+    #[test]
+    fn html_templates() {
+        let lesson = dt("2026-11-03 17:00:00");
+        let due = dt("2026-11-04 12:00:00");
+
+        // До срока: оба момента — теги, эмодзи и двоеточие вне тегов.
+        let ahead = reminder_text(lesson, due, false, chrono_tz::UTC);
+        assert_eq!(
+            ahead.plain,
+            "📝 ДЗ к уроку вторник, 3.11 в 17:00: сдать до среда, 4.11 в 12:00"
+        );
+        assert_eq!(
+            ahead.html.as_deref(),
+            Some(
+                "📝 ДЗ к уроку <tg-time unix=\"1793725200\" format=\"wt\">вторник, 3.11 в 17:00</tg-time>: сдать до <tg-time unix=\"1793793600\" format=\"wt\">среда, 4.11 в 12:00</tg-time>"
+            )
+        );
+
+        // Срок истёк: те же теги, скобки и хвост вне их.
+        let late = reminder_text(lesson, due, true, chrono_tz::UTC);
+        assert_eq!(
+            late.plain,
+            "📝 Срок ДЗ к уроку вторник, 3.11 в 17:00 истёк (среда, 4.11 в 12:00). Работа ещё не сдана."
+        );
+        assert_eq!(
+            late.html.as_deref(),
+            Some(
+                "📝 Срок ДЗ к уроку <tg-time unix=\"1793725200\" format=\"wt\">вторник, 3.11 в 17:00</tg-time> истёк (<tg-time unix=\"1793793600\" format=\"wt\">среда, 4.11 в 12:00</tg-time>). Работа ещё не сдана."
+            )
+        );
+
+        // Пояс получателя: в Москве (UTC+3) 20:00 и 15:00, unix тот же.
+        let moscow = reminder_text(lesson, due, false, chrono_tz::Europe::Moscow);
+        assert_eq!(
+            moscow.plain,
+            "📝 ДЗ к уроку вторник, 3.11 в 20:00: сдать до среда, 4.11 в 15:00"
+        );
+        assert_eq!(
+            moscow.html.as_deref(),
+            Some(
+                "📝 ДЗ к уроку <tg-time unix=\"1793725200\" format=\"wt\">вторник, 3.11 в 20:00</tg-time>: сдать до <tg-time unix=\"1793793600\" format=\"wt\">среда, 4.11 в 15:00</tg-time>"
+            )
         );
     }
 
@@ -309,15 +377,25 @@ mod tests {
         // Ученикам ушли свои напоминания: Марии про A, Ивану про C.
         let a_start = now + TimeDelta::hours(2);
         let c_start = now + TimeDelta::hours(6);
+        let tz = config.behavior().timezone;
+        let maria_text = reminder_text(a_start, past, true, tz)
+            .html
+            .expect("напоминание ученику о ДЗ — HTML");
+        let ivan_text = reminder_text(c_start, now + TimeDelta::hours(1), false, tz)
+            .html
+            .expect("напоминание ученику о ДЗ — HTML");
         assert_eq!(
             testing::sent(&log),
             vec![
-                (20, reminder_text(config.local(a_start), config.local(past), true)),
-                (10, reminder_text(config.local(c_start), config.local(now + TimeDelta::hours(1)), false)),
+                (20, maria_text),
+                (10, ivan_text),
                 (testing::TUTOR_ID, overdue_text(config.local(a_start), "Мария")),
             ]
         );
         let entries = log.lock().unwrap().clone();
+        // Ученику уходит HTML: parse_mode в теле sendMessage.
+        let maria = entries.iter().find(|v| v["chat_id"].as_i64() == Some(20)).unwrap();
+        assert_eq!(maria["parse_mode"].as_str(), Some("HTML"));
         let tutor = entries
             .iter()
             .find(|v| v["chat_id"].as_i64() == Some(testing::TUTOR_ID))
@@ -326,6 +404,8 @@ mod tests {
             tutor["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str().unwrap(),
             format!("ls:{a}")
         );
+        // Репетитору — обычный текст без parse_mode.
+        assert!(tutor.get("parse_mode").is_none());
 
         // Повторный проход (перезапуск): новых сообщений нет, в том числе про B и C.
         let before = testing::sent(&log);
@@ -364,8 +444,13 @@ mod tests {
         send_due(&bot, &config, &db).await.unwrap();
         let over_start = now + TimeDelta::hours(2);
         let up_start = now + TimeDelta::hours(4);
-        let over_text = reminder_text(config.local(over_start), config.local(over_due), true);
-        let up_text = reminder_text(config.local(up_start), config.local(up_due), false);
+        let tz = config.behavior().timezone;
+        let over_text = reminder_text(over_start, over_due, true, tz)
+            .html
+            .expect("напоминание ученику о ДЗ — HTML");
+        let up_text = reminder_text(up_start, up_due, false, tz)
+            .html
+            .expect("напоминание ученику о ДЗ — HTML");
         // Сначала просроченный урок (раньше срок), затем будущий; родителям — тот же
         // текст; в конце репетитору уведомление о просрочке. Веб-ученик (−1) пропускается.
         assert_eq!(
@@ -382,7 +467,14 @@ mod tests {
         let entries = log.lock().unwrap().clone();
         for parent in entries.iter().filter(|v| v["chat_id"].as_i64() == Some(55)) {
             assert!(parent.get("reply_markup").is_none());
+            assert_eq!(parent["parse_mode"].as_str(), Some("HTML"));
         }
+        // У репетитора — обычный текст, без parse_mode.
+        let tutor = entries
+            .iter()
+            .find(|v| v["chat_id"].as_i64() == Some(testing::TUTOR_ID))
+            .unwrap();
+        assert!(tutor.get("parse_mode").is_none());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
