@@ -217,9 +217,9 @@ pub async fn stats(
         return Ok(Err(Refusal::Invalid(BAD_MONTH.to_string())));
     };
     // Полночь местного начала месяца в UTC; earliest — как в service::to_utc.
+    let timezone = config.behavior().timezone;
     let bound = |d: NaiveDate| {
-        config
-            .timezone
+        timezone
             .from_local_datetime(&d.and_time(NaiveTime::MIN))
             .earliest()
             .map(|t| t.with_timezone(&Utc))
@@ -675,14 +675,15 @@ fn aggregate(states: &[LessonPaid]) -> LessonPaid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::{Booking, UtcInterval};
     use crate::models::{
         Attendance, ConsumptionReason, LessonStatus, PaymentSettings, ReceiptRole, Student, User,
         Who,
     };
     use crate::web::testing;
-    use chrono::{NaiveTime, TimeDelta, TimeZone};
-    use std::sync::{Arc, Mutex};
+    use chrono::{TimeDelta, TimeZone};
+    use std::sync::{Arc, Mutex, RwLock};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir()
@@ -696,16 +697,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: None,
@@ -718,7 +711,7 @@ mod tests {
 
     /// Пояс репетитора UTC+3 без перевода часов: границы месяца сдвинуты относительно UTC.
     fn moscow() -> Config {
-        Config { timezone: chrono_tz::Europe::Moscow, ..config() }
+        config().with_behavior(|b| b.timezone = chrono_tz::Europe::Moscow)
     }
 
     /// Конфиг с временной папкой загрузок для проверок QR-файла.

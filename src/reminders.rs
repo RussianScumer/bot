@@ -32,10 +32,11 @@ pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
-    let Some(&longest) = config.reminders.last() else {
+    let behavior = config.behavior();
+    let Some(&longest) = behavior.reminders.last() else {
         return Ok(());
     };
-    let now = config.now();
+    let now = behavior.now();
     let now_utc = now.with_timezone(&Utc);
     let lessons = db
         .upcoming_lessons(now_utc, now_utc + TimeDelta::minutes(longest as i64))
@@ -43,7 +44,7 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
 
     for lesson in lessons {
         let left = lesson.starts_at - now_utc;
-        let Some(due) = due_reminder(&config.reminders, left, lesson.sent_min) else {
+        let Some(due) = due_reminder(&behavior.reminders, left, lesson.sent_min) else {
             continue;
         };
         // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
@@ -51,7 +52,7 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
         db.mark_reminded(lesson.lesson_id, due).await?;
         let start = lesson
             .starts_at
-            .with_timezone(&config.timezone)
+            .with_timezone(&behavior.timezone)
             .naive_local();
         let when = when_text(now.naive_local(), start);
         // Материалы уходят с первым напоминанием, а добавленные позже — со следующим.

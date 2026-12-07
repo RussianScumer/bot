@@ -314,10 +314,12 @@ pub async fn days(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::Booking;
     use crate::models::{User, Who};
     use crate::service::booking;
     use chrono::{DateTime, Utc};
+    use std::sync::RwLock;
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path =
@@ -331,16 +333,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: None,
@@ -758,12 +752,12 @@ mod tests {
     #[tokio::test]
     async fn days_free_half_matches_moving_free_days() {
         let (db, path) = open("parity").await;
-        let mut config = config();
+        let config = config();
         // Шаг 30, как в `moving::free_days_ignores_own_time`: выбранный урок
         // 10:00–11:00, чужой 12:00–13:00. Кандидат 11:30 пересекает Петра, но
         // начинается раньше него — выпадает из обеих половин; 10:30 пересекает
         // сам выбранный урок и обязан остаться свободным.
-        config.step_minutes = 30;
+        config.update_behavior(|b| b.step_minutes = 30);
         let masha = student(&db, 1, "Маша").await;
         let petr = student(&db, 2, "Пётр").await;
         let a = book(&db, Who::Student(masha.id), tomorrow(10)).await;

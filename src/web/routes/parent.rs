@@ -2,7 +2,7 @@
 //! Единственная запись родителя — загрузка чека (`routes::receipts`).
 use crate::{
     models::Student,
-    service::{self, Refusal, now_utc},
+    service::{self, Refusal},
     web::{
         AppState,
         auth::ParentCaller,
@@ -74,13 +74,13 @@ async fn child(state: &AppState, parent_id: i64, id: i64) -> Result<Student, Api
 /// Окно уроков: `from` — начало дня в местном поясе репетитора; по умолчанию
 /// 30 дней назад, как у `target_lessons`. Далёкие даты отсекает `near_date`.
 fn window(state: &AppState, from: Option<NaiveDate>) -> Result<DateTime<Utc>, ApiError> {
-    let today = state.config.now().date_naive();
+    let behavior = state.config.behavior();
+    let today = behavior.now().date_naive();
     match from {
-        None => Ok(now_utc(&state.config) - TimeDelta::days(30)),
+        None => Ok(behavior.now().with_timezone(&Utc) - TimeDelta::days(30)),
         Some(date) => {
             let date = near_date(today, date)?;
-            state
-                .config
+            behavior
                 .timezone
                 .from_local_datetime(&date.and_time(NaiveTime::MIN))
                 .earliest()

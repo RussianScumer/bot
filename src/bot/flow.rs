@@ -673,10 +673,9 @@ mod tests {
     async fn screens_use_owner_minutes() {
         let (db, path) = open("owner-screens").await;
         // Окно 20:00–21:00: 60 минут помещаются, 90 — нет.
-        let config = Config {
-            day_start: NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
-            ..testing::config()
-        };
+        let config = testing::config().with_behavior(|b| {
+            b.day_start = NaiveTime::from_hms_opt(20, 0, 0).unwrap();
+        });
         let ivan = student(&db, 1, "Иван").await;
         db.set_student_lesson_minutes(ivan.id, Some(90)).await.unwrap();
         let petr = student(&db, 2, "Пётр").await;

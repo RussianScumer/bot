@@ -337,8 +337,10 @@ pub(crate) fn free_starts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::models::{User, Who};
     use crate::service::booking;
+    use std::sync::RwLock;
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path =
@@ -352,16 +354,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: None,
@@ -526,8 +520,8 @@ mod tests {
     #[tokio::test]
     async fn free_days_ignores_own_time() {
         let (db, path) = open("days").await;
-        let mut config = config();
-        config.step_minutes = 30;
+        let config = config();
+        config.update_behavior(|b| b.step_minutes = 30);
         let id = group_lessons(&db, "Python", tomorrow(10), 1).await[0];
         group_lessons(&db, "Java", tomorrow(12), 1).await;
         let date = tomorrow(10).date();

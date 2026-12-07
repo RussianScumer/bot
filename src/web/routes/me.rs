@@ -33,18 +33,18 @@ pub async fn me(
         Role::Parent(parent) => ("parent", parent.name),
         Role::Stranger => unreachable!("Caller не пропускает посторонних"),
     };
-    let config = &state.config;
+    let behavior = state.config.behavior();
     Ok(Json(Me {
         role,
         name,
         id: caller.user.id,
         login: state.db.login_by_user_id(caller.user.id).await?,
-        tz: config.timezone.name(),
-        work_start: config.day_start.format("%H:%M").to_string(),
-        work_end: config.day_end.format("%H:%M").to_string(),
-        step_minutes: config.step_minutes,
-        lesson_minutes: config.lesson_minutes,
-        today: config.now().date_naive(),
+        tz: behavior.timezone.name(),
+        work_start: behavior.day_start.format("%H:%M").to_string(),
+        work_end: behavior.day_end.format("%H:%M").to_string(),
+        step_minutes: behavior.step_minutes,
+        lesson_minutes: behavior.lesson_minutes,
+        today: behavior.now().date_naive(),
     }))
 }
 

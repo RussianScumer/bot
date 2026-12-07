@@ -12,10 +12,10 @@ use crate::bot::keyboards::button;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
-use crate::service::{homework, now_utc};
+use crate::service::homework;
 use crate::{notify, text};
 use anyhow::Result;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Utc};
 use std::{sync::Arc, time::Duration};
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 use tokio::time::MissedTickBehavior;
@@ -35,13 +35,14 @@ pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
-    let now = now_utc(config);
+    let behavior = config.behavior();
+    let now = behavior.now().with_timezone(&Utc);
     // Напоминания ученикам (и родителям) о несданном ДЗ.
-    if let Some(&longest) = config.homework_reminders.last() {
+    if let Some(&longest) = behavior.homework_reminders.last() {
         for reminder in db.homework_reminders_due(now, longest).await? {
             let left_hours = (reminder.due - now).num_hours();
             let Some(hours) =
-                due_reminder(&config.homework_reminders, left_hours, reminder.sent_hours)
+                due_reminder(&behavior.homework_reminders, left_hours, reminder.sent_hours)
             else {
                 continue;
             };
@@ -52,8 +53,8 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
             // к нулю, и первые 59 минут просрочки дали бы left_hours == 0.
             let overdue = reminder.due <= now;
             let message = reminder_text(
-                config.local(reminder.starts_at),
-                config.local(reminder.due),
+                behavior.local(reminder.starts_at),
+                behavior.local(reminder.due),
                 overdue,
             );
             // Только ученику; без Telegram (user_id < 0) notify::send молча пропускает.
@@ -85,7 +86,7 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
                     .join(", ")
             })
             .unwrap_or_default();
-        let message = overdue_text(config.local(overdue.starts_at), &names);
+        let message = overdue_text(behavior.local(overdue.starts_at), &names);
         let keyboard = InlineKeyboardMarkup::new([vec![button(
             "Открыть урок",
             Action::OpenLesson { lesson_id: overdue.lesson_id },
@@ -220,7 +221,7 @@ mod tests {
         // поэтому повторный проход ничего не отмечает заново.
         let bot = Bot::new(testing::TOKEN)
             .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
-        let config = Config { homework_reminders: vec![3, 24], ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.homework_reminders = vec![3, 24]);
         let (db, path) = open("marks-once").await;
         let ivan = pupil(&db, 10, "Иван").await;
         let web = pupil(&db, -1, "Веб").await;
@@ -277,7 +278,7 @@ mod tests {
     async fn overdue_notice_once_and_silent_mark() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
-        let config = Config { homework_reminders: vec![3, 24], ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.homework_reminders = vec![3, 24]);
         let (db, path) = open("overdue-once").await;
         let ivan = pupil(&db, 10, "Иван").await;
         let maria = pupil(&db, 20, "Мария").await;
@@ -340,7 +341,7 @@ mod tests {
     async fn reminders_duplicate_to_parents() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
-        let config = Config { homework_reminders: vec![3, 24], ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.homework_reminders = vec![3, 24]);
         let (db, path) = open("parents-dup").await;
         let ivan = pupil(&db, 42, "Иван").await;
         let olga = testing::parent(&db, 55, "Ольга").await;

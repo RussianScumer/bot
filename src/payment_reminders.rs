@@ -37,16 +37,17 @@ pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
-    let Some(&longest) = config.payment_reminders.last() else {
+    let behavior = config.behavior();
+    let Some(&longest) = behavior.payment_reminders.last() else {
         return Ok(());
     };
     // Реквизиты одни на всех: читаем раз за проход.
     let settings = db.payment_settings().await?;
     // Срок оплаты — локальная дата репетитора, поэтому и «сегодня» местное.
-    let today = config.now().date_naive();
+    let today = behavior.now().date_naive();
     for payment in db.unpaid_payments_due(today, longest).await? {
         let left_days = (payment.due - today).num_days();
-        let Some(due) = due_reminder(&config.payment_reminders, left_days, payment.sent_days)
+        let Some(due) = due_reminder(&behavior.payment_reminders, left_days, payment.sent_days)
         else {
             continue;
         };
@@ -255,7 +256,7 @@ mod tests {
         let bot = Bot::new(testing::TOKEN)
             .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
         // Пояс testing::config() — UTC, поэтому «сегодня» совпадает с UTC-датой.
-        let config = Config { payment_reminders: vec![1, 3], ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.payment_reminders = vec![1, 3]);
         let path = std::env::temp_dir()
             .join(format!("bot-test-payremind-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -324,9 +325,8 @@ mod tests {
         let uploads = std::env::temp_dir()
             .join(format!("bot-test-payremind-qr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&uploads);
-        let config = Config {
-            payment_reminders: vec![1, 3], uploads_dir: uploads.clone(), ..testing::config()
-        };
+        let config = Config { uploads_dir: uploads.clone(), ..testing::config() }
+            .with_behavior(|b| b.payment_reminders = vec![1, 3]);
         let (db, path) = open("recipients").await;
         // Реквизиты: QR на диске + телефон.
         let stored = storage::save(&config.uploads_dir, b"qr-image-bytes").await.unwrap();
@@ -420,7 +420,7 @@ mod tests {
     async fn no_qr_sends_text() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
-        let config = Config { payment_reminders: vec![1, 3], ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.payment_reminders = vec![1, 3]);
         let (db, path) = open("no-qr").await;
         const PHONE: &str = "+7 900 123-45-67";
         db.set_payment_phone(Some(PHONE)).await.unwrap(); // QR НЕ сохраняем
@@ -448,9 +448,8 @@ mod tests {
 
         // Стираем телефон и выключаем webapp: второй счёт уходит plain-текстом без кнопки.
         db.set_payment_phone(None).await.unwrap();
-        let config2 = Config {
-            payment_reminders: vec![1, 3], webapp_url: None, ..testing::config()
-        };
+        let config2 = Config { webapp_url: None, ..testing::config() }
+            .with_behavior(|b| b.payment_reminders = vec![1, 3]);
         db.add_payment(maria.id, None, None, 1, 1500, due_day, now).await.unwrap();
         send_due(&bot, &config2, &db).await.unwrap();
         assert_eq!(
@@ -475,10 +474,8 @@ mod tests {
         let uploads = std::env::temp_dir()
             .join(format!("bot-test-payremind-qr-nowebapp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&uploads);
-        let config = Config {
-            payment_reminders: vec![1, 3], webapp_url: None,
-            uploads_dir: uploads.clone(), ..testing::config()
-        };
+        let config = Config { webapp_url: None, uploads_dir: uploads.clone(), ..testing::config() }
+            .with_behavior(|b| b.payment_reminders = vec![1, 3]);
         let (db, path) = open("no-webapp").await;
         let stored = storage::save(&config.uploads_dir, b"qr-image-bytes").await.unwrap();
         db.set_payment_qr(&stored.name, "qr.png", "image/png", stored.size as i64).await.unwrap();

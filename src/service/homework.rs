@@ -245,14 +245,15 @@ pub async fn set_due(
     if let Some(reason) = homework_locked(config, &lesson) {
         return Ok(Err(Refusal::Locked(reason)));
     }
+    let behavior = config.behavior();
     let utc = match due {
         None => None,
         Some(due) => {
-            if due <= config.now().naive_local() {
+            if due <= behavior.now().naive_local() {
                 return Ok(Err(Refusal::Invalid("Срок уже прошёл".to_string())));
             }
             // Местное время в UTC; earliest — как в service::to_utc и parent::window.
-            let Some(at) = config.timezone.from_local_datetime(&due).earliest() else {
+            let Some(at) = behavior.timezone.from_local_datetime(&due).earliest() else {
                 return Ok(Err(Refusal::Invalid(
                     "Такого времени нет из-за перевода часов".to_string(),
                 )));
@@ -673,6 +674,7 @@ pub async fn overview(config: &Config, db: &Db) -> Result<Vec<HomeworkOverviewIt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::{Booking, UtcInterval};
     use crate::models::{MaterialKind, User, Who};
     use crate::schedule::Interval;
@@ -680,9 +682,9 @@ mod tests {
     use crate::service::{booking, now_utc};
     use crate::web::testing;
     use axum::http::{Method, StatusCode};
-    use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
+    use chrono::{NaiveDateTime, TimeDelta};
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
@@ -698,16 +700,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: None,
@@ -1381,10 +1375,7 @@ mod tests {
     #[tokio::test]
     async fn set_due_moscow_local() {
         let (db, path) = open("set-due-moscow").await;
-        let config = Config {
-            timezone: chrono_tz::Europe::Moscow,
-            ..config()
-        };
+        let config = config().with_behavior(|b| b.timezone = chrono_tz::Europe::Moscow);
         // Урок создаётся обычным UTC-хелпером; пояс важен только для set_due.
         let ivan = student(&db, 1, "Иван").await;
         let id = lesson_of(&db, &ivan, tomorrow(11)).await;

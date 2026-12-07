@@ -64,12 +64,14 @@ pub async fn serve(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use axum::{
         body::{Body, Bytes},
         http::{HeaderMap, Request, StatusCode},
     };
     use serde_json::{Value, json};
     use std::path::PathBuf;
+    use std::sync::RwLock;
     use tower::ServiceExt;
 
     const INDEX: &str = "<!doctype html><title>app</title>";
@@ -87,16 +89,8 @@ mod tests {
         std::fs::write(dir.join("index.html"), INDEX).unwrap();
         std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
         let config = Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: chrono::NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: Some(url::Url::parse("https://app.example.ru").unwrap()),
             site_url: Some(url::Url::parse("https://site.example.ru").unwrap()),

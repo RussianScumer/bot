@@ -1,11 +1,18 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::prelude::*;
 use chrono_tz::Tz;
-use std::{env, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    str::FromStr,
+    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+};
 use url::Url;
 
-pub struct Config {
-    pub id: i64,
+/// Поведенческие настройки расписания; меняются на лету, без перезапуска.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BehaviorSettings {
     /// Когда присылать репетитору ежедневную сводку; `None` — не присылать.
     pub digest_time: Option<NaiveTime>,
     pub timezone: Tz,
@@ -19,6 +26,13 @@ pub struct Config {
     pub day_end: NaiveTime,
     pub step_minutes: u64,
     pub lesson_minutes: u64,
+}
+
+pub struct Config {
+    /// Снимок поведенческих настроек. Поле публично только ради тестовых литералов:
+    /// в обычном коде читать через `behavior()`, писать через `set_behavior`/`update_behavior`.
+    pub behavior: RwLock<BehaviorSettings>,
+    pub id: i64,
     pub database_url: String,
     /// Адрес веб-приложения (https); `None` — веб-сервер и кнопки выключены.
     pub webapp_url: Option<Url>,
@@ -34,54 +48,47 @@ pub struct Config {
     pub fcm_service_account: Option<PathBuf>,
 }
 
+impl BehaviorSettings {
+    /// Текущее время в часовом поясе репетитора, без долей секунды.
+    ///
+    /// База хранит время текстом и сравнивает строки посимвольно. Доли секунды
+    /// дали бы другой формат строки, и такое сравнение начало бы врать.
+    pub fn now(&self) -> DateTime<Tz> {
+        Utc::now().trunc_subsecs(0).with_timezone(&self.timezone)
+    }
+
+    /// Время из базы (UTC) по местному времени репетитора.
+    pub fn local(&self, at: DateTime<Utc>) -> NaiveDateTime {
+        at.with_timezone(&self.timezone).naive_local()
+    }
+
+    #[cfg(test)]
+    pub fn test_default() -> BehaviorSettings {
+        BehaviorSettings {
+            digest_time: None,
+            timezone: chrono_tz::UTC,
+            reminders: Vec::new(),
+            payment_reminders: Vec::new(),
+            homework_reminders: Vec::new(),
+            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+        }
+    }
+}
+
 impl Config {
     pub fn from_env() -> Result<Config> {
-        let day_start = parse_or(
-            "WORK_START",
-            NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            "временем в формате ЧЧ:ММ",
-        )?;
-        let day_end = parse_or(
-            "WORK_END",
-            NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            "временем в формате ЧЧ:ММ",
-        )?;
-        let step_minutes = parse_or("STEP_MINUTES", 60, "целым неотрицательным числом минут")?;
-        let lesson_minutes = parse_or("LESSON_MINUTES", 60, "целым неотрицательным числом минут")?;
-
-        if day_start >= day_end {
-            bail!(
-                "WORK_START ({}) должен быть раньше WORK_END ({})",
-                day_start.format("%H:%M"),
-                day_end.format("%H:%M")
-            );
-        }
-        if step_minutes == 0 {
-            bail!("STEP_MINUTES должен быть больше нуля");
-        }
-        if lesson_minutes == 0 {
-            bail!("LESSON_MINUTES должен быть больше нуля");
-        }
-
-        Ok(Config {
-            day_start,
-            day_end,
-            step_minutes,
-            lesson_minutes,
-            id: parse_required("ADMIN_ID", "числом")?,
+        let behavior = BehaviorSettings {
             digest_time: match read_optional("DIGEST_TIME")? {
-                Some(value) => Some(parse_value(
-                    "DIGEST_TIME",
-                    &value,
-                    "временем в формате ЧЧ:ММ",
-                )?),
+                Some(value) => Some(parse_clock("DIGEST_TIME", &value)?),
                 None => None,
             },
-            timezone: parse_or(
-                "TIMEZONE",
-                chrono_tz::Europe::Moscow,
-                "названием часового пояса, например Europe/Moscow",
-            )?,
+            timezone: match read_optional("TIMEZONE")? {
+                Some(value) => parse_zone("TIMEZONE", &value)?,
+                None => chrono_tz::Europe::Moscow,
+            },
             reminders: match read_optional("REMINDER_MINUTES")? {
                 Some(value) => parse_minutes_list(&value).with_context(|| {
                     format!(
@@ -109,6 +116,22 @@ impl Config {
                 })?,
                 None => vec![3, 24],
             },
+            day_start: match read_optional("WORK_START")? {
+                Some(value) => parse_clock("WORK_START", &value)?,
+                None => NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            },
+            day_end: match read_optional("WORK_END")? {
+                Some(value) => parse_clock("WORK_END", &value)?,
+                None => NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            },
+            step_minutes: parse_or("STEP_MINUTES", 60, "целым неотрицательным числом минут")?,
+            lesson_minutes: parse_or("LESSON_MINUTES", 60, "целым неотрицательным числом минут")?,
+        };
+        validate_behavior(&behavior)?;
+
+        Ok(Config {
+            behavior: RwLock::new(behavior),
+            id: parse_required("ADMIN_ID", "числом")?,
             database_url: read_optional("DATABASE_URL")?
                 .unwrap_or_else(|| "sqlite://bot.db".to_string()),
             webapp_url: read_optional("WEBAPP_URL")?
@@ -136,22 +159,83 @@ impl Config {
         self.id == id
     }
 
-    /// Текущее время в часовом поясе репетитора, без долей секунды.
-    ///
-    /// База хранит время текстом и сравнивает строки посимвольно. Доли секунды
-    /// дали бы другой формат строки, и такое сравнение начало бы врать.
+    /// Снимок поведенческих настроек: клон под read-lock.
+    pub fn behavior(&self) -> BehaviorSettings {
+        self.read_behavior().clone()
+    }
+
+    /// Заменяет снимок целиком.
+    pub fn set_behavior(&self, settings: BehaviorSettings) {
+        *self.write_behavior() = settings;
+    }
+
+    /// Правит снимок на месте.
+    pub fn update_behavior(&self, f: impl FnOnce(&mut BehaviorSettings)) {
+        f(&mut self.write_behavior());
+    }
+
+    /// Конфиг с правкой снимка — для тестов.
+    pub fn with_behavior(self, f: impl FnOnce(&mut BehaviorSettings)) -> Config {
+        self.update_behavior(f);
+        self
+    }
+
+    fn read_behavior(&self) -> RwLockReadGuard<'_, BehaviorSettings> {
+        self.behavior.read().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_behavior(&self) -> RwLockWriteGuard<'_, BehaviorSettings> {
+        self.behavior.write().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Снимок: как `BehaviorSettings::now`.
     pub fn now(&self) -> DateTime<Tz> {
-        Utc::now().trunc_subsecs(0).with_timezone(&self.timezone)
+        self.behavior().now()
     }
 
     /// Время из базы (UTC) по местному времени репетитора.
     pub fn local(&self, at: DateTime<Utc>) -> NaiveDateTime {
-        at.with_timezone(&self.timezone).naive_local()
+        self.behavior().local(at)
     }
 }
 
+/// Время из настроек: формат ЧЧ:ММ.
+pub(crate) fn parse_clock(field: &str, value: &str) -> Result<NaiveTime> {
+    NaiveTime::parse_from_str(value, "%H:%M").map_err(|_| {
+        anyhow!("{field} должен быть временем в формате ЧЧ:ММ, а получено «{value}»")
+    })
+}
+
+/// Часовой пояс из настроек: имя из базы `chrono-tz`, например `Europe/Moscow`.
+pub(crate) fn parse_zone(field: &str, value: &str) -> Result<Tz> {
+    value.parse().map_err(|_| {
+        anyhow!(
+            "{field} должен быть названием часового пояса, например Europe/Moscow, \
+             а получено «{value}»"
+        )
+    })
+}
+
+/// Правила расписания, общие для env, строки БД и API.
+pub(crate) fn validate_behavior(s: &BehaviorSettings) -> Result<()> {
+    if s.day_start >= s.day_end {
+        bail!(
+            "WORK_START ({}) должен быть раньше WORK_END ({})",
+            s.day_start.format("%H:%M"),
+            s.day_end.format("%H:%M")
+        );
+    }
+    if s.step_minutes == 0 {
+        bail!("STEP_MINUTES должен быть больше нуля");
+    }
+    if s.lesson_minutes == 0 {
+        bail!("LESSON_MINUTES должен быть больше нуля");
+    }
+    Ok(())
+}
+
 /// «1440, 30,5» → [5, 30, 1440]. None, если список пуст или есть не число либо ноль.
-fn parse_minutes_list(value: &str) -> Option<Vec<u64>> {
+pub(crate) fn parse_minutes_list(value: &str) -> Option<Vec<u64>> {
     let mut list = value
         .split(',')
         .map(|item| item.trim().parse().ok().filter(|&m: &u64| m > 0))
@@ -261,5 +345,66 @@ mod tests {
         assert_eq!(url.as_str(), "https://site.vasiavoron.ru/");
         assert!(parse_site_url("http://site.vasiavoron.ru").is_err());
         assert!(parse_site_url("site.vasiavoron.ru").is_err());
+    }
+
+    #[test]
+    fn clock_zone_and_behavior_errors() {
+        assert_eq!(
+            parse_clock("WORK_START", "09:30").unwrap(),
+            NaiveTime::from_hms_opt(9, 30, 0).unwrap()
+        );
+        assert_eq!(
+            parse_clock("WORK_START", "25:00").unwrap_err().to_string(),
+            "WORK_START должен быть временем в формате ЧЧ:ММ, а получено «25:00»"
+        );
+        assert_eq!(
+            parse_zone("TIMEZONE", "Europe/Moscow").unwrap(),
+            chrono_tz::Europe::Moscow
+        );
+        assert_eq!(
+            parse_zone("TIMEZONE", "Марс").unwrap_err().to_string(),
+            "TIMEZONE должен быть названием часового пояса, например Europe/Moscow, а получено «Марс»"
+        );
+        let mut s = BehaviorSettings::test_default();
+        s.day_start = s.day_end;
+        assert_eq!(
+            validate_behavior(&s).unwrap_err().to_string(),
+            "WORK_START (21:00) должен быть раньше WORK_END (21:00)"
+        );
+        let mut s = BehaviorSettings::test_default();
+        s.step_minutes = 0;
+        assert_eq!(
+            validate_behavior(&s).unwrap_err().to_string(),
+            "STEP_MINUTES должен быть больше нуля"
+        );
+        let mut s = BehaviorSettings::test_default();
+        s.lesson_minutes = 0;
+        assert_eq!(
+            validate_behavior(&s).unwrap_err().to_string(),
+            "LESSON_MINUTES должен быть больше нуля"
+        );
+    }
+
+    #[test]
+    fn behavior_snapshot_replaces_and_updates() {
+        let config = Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
+            id: 1,
+            database_url: String::new(),
+            webapp_url: None,
+            site_url: None,
+            http_addr: "0.0.0.0:8080".parse().unwrap(),
+            webapp_dir: PathBuf::new(),
+            uploads_dir: PathBuf::new(),
+            fcm_service_account: None,
+        };
+        assert_eq!(config.behavior().step_minutes, 60);
+        config.update_behavior(|b| b.step_minutes = 30);
+        assert_eq!(config.behavior().step_minutes, 30);
+        config.set_behavior(BehaviorSettings::test_default());
+        assert_eq!(config.behavior().step_minutes, 60);
+        config.update_behavior(|b| b.timezone = chrono_tz::Europe::Moscow);
+        assert_eq!(config.behavior().timezone, chrono_tz::Europe::Moscow);
+        assert_eq!(config.now().timezone(), chrono_tz::Europe::Moscow);
     }
 }

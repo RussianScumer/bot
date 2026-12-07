@@ -1049,6 +1049,7 @@ fn users_text(users: &[User]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::web::testing;
     use teloxide::types::InlineKeyboardButtonKind;
     use crate::db::{Booking, UtcInterval};
@@ -1056,7 +1057,7 @@ mod tests {
     use crate::service::now_utc;
     use crate::text;
     use chrono::TimeDelta;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, RwLock};
 
     fn buttons(screen: &flow::Screen) -> Vec<(String, String)> {
         screen
@@ -1431,16 +1432,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: chrono::NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: Some(Url::parse("https://site.example.ru").unwrap()),

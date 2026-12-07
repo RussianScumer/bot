@@ -134,12 +134,14 @@ pub async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::Booking;
     use crate::models::{Student, User, Who};
     use crate::schedule::Interval;
     use crate::service::{booking, now_utc};
-    use chrono::{NaiveDateTime, NaiveTime, TimeDelta};
+    use chrono::{NaiveDateTime, TimeDelta};
     use teloxide::types::InlineKeyboardButtonKind;
+    use std::sync::RwLock;
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
@@ -155,16 +157,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: None,

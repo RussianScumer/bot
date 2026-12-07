@@ -414,15 +414,15 @@ pub async fn clear_materials(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::Booking;
     use crate::models::{MaterialKind, User, Who};
     use crate::schedule::Interval;
     use crate::service::booking;
     use crate::web::testing;
     use axum::http::{Method, StatusCode};
-    use chrono::NaiveTime;
     use serde_json::json;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path =
@@ -436,16 +436,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: None,

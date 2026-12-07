@@ -169,13 +169,14 @@ pub async fn free_days(
     from: NaiveDate,
     days: u32,
 ) -> Result<Vec<(NaiveDate, Vec<NaiveDateTime>)>> {
+    let behavior = config.behavior();
     let minutes = match who {
-        None => config.lesson_minutes,
+        None => behavior.lesson_minutes,
         Some(who) => super::target(db, who)
             .await?
-            .map_or(config.lesson_minutes, |target| target.lesson_minutes(config)),
+            .map_or(behavior.lesson_minutes, |target| target.lesson_minutes(config)),
     };
-    let now = config.now().naive_local();
+    let now = behavior.now().naive_local();
     let start = from.and_time(NaiveTime::MIN);
     let busy = super::local_busy(config, db, start, start + TimeDelta::days(days as i64)).await?;
     Ok(from
@@ -209,7 +210,9 @@ fn to_utc_lessons(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::models::User;
+    use std::sync::RwLock;
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path =
@@ -223,16 +226,8 @@ mod tests {
 
     fn config() -> Config {
         Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
             id: 1,
-            digest_time: None,
-            timezone: chrono_tz::UTC,
-            reminders: Vec::new(),
-            payment_reminders: Vec::new(),
-            homework_reminders: Vec::new(),
-            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
-            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
-            step_minutes: 60,
-            lesson_minutes: 60,
             database_url: String::new(),
             webapp_url: None,
             site_url: None,

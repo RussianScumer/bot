@@ -102,12 +102,13 @@ pub(crate) fn day_slots_split(
         return (Vec::new(), Vec::new());
     }
     let now = (day == now.date()).then(|| now.time());
+    let behavior = config.behavior();
     schedule::slots_split(
-        config.day_start,
-        config.day_end,
-        config.step_minutes,
+        behavior.day_start,
+        behavior.day_end,
+        behavior.step_minutes,
         lesson_minutes,
-        &busy_on(day, config.day_end, busy),
+        &busy_on(day, behavior.day_end, busy),
         now,
     )
 }
@@ -160,8 +161,9 @@ pub async fn local_busy_lessons(
 
 /// Местный интервал в UTC; `None`, если такого местного времени не бывает.
 pub fn to_utc(config: &Config, local: Interval<NaiveDateTime>) -> Option<UtcInterval> {
+    let timezone = config.behavior().timezone;
     let utc = |at: NaiveDateTime| {
-        let at = config.timezone.from_local_datetime(&at).earliest()?;
+        let at = timezone.from_local_datetime(&at).earliest()?;
         Some(at.with_timezone(&Utc))
     };
     Some(Interval::new(utc(local.start)?, utc(local.end)?))
@@ -228,7 +230,7 @@ impl Target {
             Target::Group(group) => group.lesson_minutes,
         };
         // CHECK в базе гарантирует > 0 у заданного поля.
-        own.unwrap_or(config.lesson_minutes as i64) as u64
+        own.unwrap_or(config.behavior().lesson_minutes as i64) as u64
     }
 }
 

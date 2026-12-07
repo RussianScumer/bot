@@ -22,15 +22,18 @@ use tokio::time::MissedTickBehavior;
 
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 
-/// Фоновая задача. Без `DIGEST_TIME` сводка выключена и задача сразу завершается.
+/// Фоновая задача. Без `DIGEST_TIME` сводка выключена, но цикл продолжает работать
+/// и ждёт, пока её включат в настройках.
 pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
-    let Some(at) = config.digest_time else {
-        return;
-    };
     let mut tick = tokio::time::interval(CHECK_EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        // Время сводки читаем на каждом тике: включение из настроек работает без перезапуска.
+        let at = config.behavior().digest_time;
+        let Some(at) = at else {
+            continue;
+        };
         if let Err(err) = send_due(&bot, &config, &db, at).await {
             log::error!("Не удалось отправить сводку: {err:#}");
         }
@@ -38,8 +41,9 @@ pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<()> {
-    let now_utc = config.now().with_timezone(&Utc);
-    let now = now_utc.with_timezone(&config.timezone).naive_local();
+    let behavior = config.behavior();
+    let now_utc = behavior.now().with_timezone(&Utc);
+    let now = now_utc.with_timezone(&behavior.timezone).naive_local();
     if now.time() < at {
         return Ok(());
     }
@@ -48,9 +52,9 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<
     if !db.mark_digest(now.date()).await? {
         return Ok(());
     }
-    let day = digest_day(now.date(), at, config.day_end);
+    let day = digest_day(now.date(), at, behavior.day_end);
     // Бот лежал весь рабочий день: сводка про уже прошедший день не нужна.
-    if day == now.date() && now.time() >= config.day_end {
+    if day == now.date() && now.time() >= behavior.day_end {
         return Ok(());
     }
 
@@ -64,13 +68,13 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<
         )
         .await?
         .into_iter()
-        .filter(|l| config.local(l.starts_at).date() == day)
+        .filter(|l| behavior.local(l.starts_at).date() == day)
         .collect();
 
     let mut items = Vec::new();
     let mut rows = Vec::new();
     for lesson in &lessons {
-        let start = config.local(lesson.starts_at);
+        let start = behavior.local(lesson.starts_at);
         let materials = db.material_count(lesson.id).await?;
         items.push(DigestItem {
             start,
@@ -98,7 +102,7 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<
         let Some(due) = hw.due else { continue };
         let overdue = due < now_utc;
         // Запас в день мог захватить соседние даты: оставляем только срок дня или просрочку.
-        if !overdue && config.local(due).date() != day {
+        if !overdue && behavior.local(due).date() != day {
             continue;
         }
         let Some(status) = homework::status(config, db, hw.lesson_id).await? else {
@@ -109,7 +113,7 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<
         }
         homework_items.push(DigestHomework {
             title: hw.title,
-            due: config.local(due),
+            due: behavior.local(due),
             names: status
                 .students
                 .iter()
@@ -363,7 +367,7 @@ mod tests {
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
         let now = Utc::now().trunc_subsecs(0);
         // day_end == at == 00:00: сводка всегда «про завтра» при любом часе запуска.
-        let config = Config { day_end: t("00:00"), ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.day_end = t("00:00"));
         let at = t("00:00");
         let day = now.date_naive() + TimeDelta::days(1);
 
@@ -409,7 +413,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
         let now = Utc::now().trunc_subsecs(0);
-        let config = Config { day_end: t("00:00"), ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.day_end = t("00:00"));
         let at = t("00:00");
         let day = now.date_naive() + TimeDelta::days(1);
 
@@ -459,7 +463,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
         let now = Utc::now().trunc_subsecs(0);
-        let config = Config { day_end: t("00:00"), ..testing::config() };
+        let config = testing::config().with_behavior(|b| b.day_end = t("00:00"));
         let at = t("00:00");
         let day = now.date_naive() + TimeDelta::days(1);
 
