@@ -10,9 +10,11 @@ use crate::bot::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
+use crate::rich::{self, Notice};
 use crate::{notify, text};
 use anyhow::Result;
-use chrono::{NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
+use chrono_tz::Tz;
 use std::{sync::Arc, time::Duration};
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 use tokio::time::MissedTickBehavior;
@@ -50,11 +52,7 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
         // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
         // чем слать одно и то же напоминание каждую минуту.
         db.mark_reminded(lesson.lesson_id, due).await?;
-        let start = lesson
-            .starts_at
-            .with_timezone(&behavior.timezone)
-            .naive_local();
-        let when = when_text(now.naive_local(), start);
+        let when = when_notice(now_utc, lesson.starts_at, behavior.timezone);
         // Материалы уходят с первым напоминанием, а добавленные позже — со следующим.
         // Как и напоминание, сначала отметка, потом отправка.
         let materials = db.unsent_materials(lesson.lesson_id).await?;
@@ -66,14 +64,14 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
             None => "",
         };
         // Каждому своё сообщение: недошедшее одному не мешает другому.
-        let student = format!("Напоминание: урок {when}{attached}");
+        let student = when.clone().prefix("Напоминание: урок ").suffix(attached);
         for user_id in db.lesson_recipients(lesson.lesson_id).await? {
             let keyboard = student_keyboard(lesson.lesson_id, lesson.stream_url.as_deref());
             if notify::send_with(bot, user_id, student.clone(), keyboard).await {
                 notify::send_materials(bot, &config.uploads_dir, user_id, &materials).await;
             }
         }
-        let tutor = format!("Напоминание: {}, урок {when}{attached}", lesson.title);
+        let tutor = tutor_notice(&lesson.title, &when, attached);
         let keyboard = tutor_keyboard(lesson.lesson_id, lesson.stream_url.as_deref());
         if notify::send_with(bot, config.id, tutor, keyboard).await {
             notify::send_materials(bot, &config.uploads_dir, config.id, &materials).await;
@@ -123,24 +121,48 @@ fn due_reminder(reminders: &[u64], left: TimeDelta, sent_min: Option<i64>) -> Op
 }
 
 /// Когда урок: «через 5 минут, в 17:00», «завтра в 17:00», «вторник, 3.11 в 17:00».
-fn when_text(now: NaiveDateTime, start: NaiveDateTime) -> String {
+/// В `plain` время в поясе `tz`; в `html` тот же момент в `<tg-time>`, чтобы клиент
+/// показал его в поясе читателя, а клиент без поддержки — `plain`.
+fn when_notice(now: DateTime<Utc>, start: DateTime<Utc>, tz: Tz) -> Notice {
+    let now_local = now.with_timezone(&tz).naive_local();
+    let start_local = start.with_timezone(&tz).naive_local();
     // Проверка раз в минуту, поэтому округляем вверх: за 4 мин 30 с — «через 5 минут».
     let minutes = ((start - now).num_seconds() + 59) / 60;
     if minutes < 60 {
         let left = text::count(minutes as usize, ["минуту", "минуты", "минут"]);
-        return format!("через {left}, в {}", text::time(start));
+        let clock = text::time(start_local);
+        return Notice::rich(
+            format!("через {left}, в {clock}"),
+            format!(
+                "через {left}, в {}",
+                rich::tag(start, rich::FORMAT_TIME, &clock)
+            ),
+        );
     }
-    let days = (start.date() - now.date()).num_days();
-    match days {
-        0 => format!("сегодня в {}", text::time(start)),
-        1 => format!("завтра в {}", text::time(start)),
-        _ => text::moment(start),
-    }
+    let days = (start_local.date() - now_local.date()).num_days();
+    let plain = match days {
+        0 => format!("сегодня в {}", text::time(start_local)),
+        1 => format!("завтра в {}", text::time(start_local)),
+        _ => text::moment(start_local),
+    };
+    Notice::rich(
+        plain.clone(),
+        rich::tag(start, rich::FORMAT_WEEKDAY_TIME, &plain),
+    )
+}
+
+/// Текст репетитору: обычный, без HTML, время в поясе репетитора — как раньше.
+fn tutor_notice(title: &str, when: &Notice, attached: &str) -> Notice {
+    Notice::plain(format!(
+        "Напоминание: {}, урок {}{attached}",
+        title, when.plain
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::NaiveDateTime;
     use teloxide::types::InlineKeyboardButtonKind;
 
     const REMINDERS: [u64; 3] = [5, 30, 1440];
@@ -172,36 +194,107 @@ mod tests {
         assert_eq!(due(3, Some(1440)), Some(5));
     }
 
-    fn dt(s: &str) -> NaiveDateTime {
-        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").unwrap()
+    fn dt(s: &str) -> DateTime<Utc> {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
     }
 
     #[test]
     fn texts() {
         let start = dt("2026-11-03 17:00:00");
         assert_eq!(
-            when_text(dt("2026-11-03 16:55:00"), start),
+            when_notice(dt("2026-11-03 16:55:00"), start, chrono_tz::UTC).plain,
             "через 5 минут, в 17:00"
         );
         assert_eq!(
-            when_text(dt("2026-11-03 16:55:30"), start),
+            when_notice(dt("2026-11-03 16:55:30"), start, chrono_tz::UTC).plain,
             "через 5 минут, в 17:00"
         );
         assert_eq!(
-            when_text(dt("2026-11-03 16:30:00"), start),
+            when_notice(dt("2026-11-03 16:30:00"), start, chrono_tz::UTC).plain,
             "через 30 минут, в 17:00"
         );
         assert_eq!(
-            when_text(dt("2026-11-03 09:00:00"), start),
+            when_notice(dt("2026-11-03 09:00:00"), start, chrono_tz::UTC).plain,
             "сегодня в 17:00"
         );
         assert_eq!(
-            when_text(dt("2026-11-02 17:00:00"), start),
+            when_notice(dt("2026-11-02 17:00:00"), start, chrono_tz::UTC).plain,
             "завтра в 17:00"
         );
         assert_eq!(
-            when_text(dt("2026-10-31 17:00:00"), start),
+            when_notice(dt("2026-10-31 17:00:00"), start, chrono_tz::UTC).plain,
             "вторник, 3.11 в 17:00"
+        );
+    }
+
+    #[test]
+    fn html_texts() {
+        let start = dt("2026-11-03 17:00:00");
+
+        // Ближайший час: «через N минут» — разница, её считает сервер; время — тег.
+        let soon = when_notice(dt("2026-11-03 16:55:00"), start, chrono_tz::UTC);
+        assert_eq!(soon.plain, "через 5 минут, в 17:00");
+        assert_eq!(
+            soon.html.as_deref(),
+            Some("через 5 минут, в <tg-time unix=\"1793725200\" format=\"t\">17:00</tg-time>")
+        );
+
+        // Сегодня и завтра: весь момент — тег с днём недели и временем, fallback прежний.
+        let today = when_notice(dt("2026-11-03 09:00:00"), start, chrono_tz::UTC);
+        assert_eq!(today.plain, "сегодня в 17:00");
+        assert_eq!(
+            today.html.as_deref(),
+            Some("<tg-time unix=\"1793725200\" format=\"wt\">сегодня в 17:00</tg-time>")
+        );
+
+        let tomorrow = when_notice(dt("2026-11-02 17:00:00"), start, chrono_tz::UTC);
+        assert_eq!(tomorrow.plain, "завтра в 17:00");
+        assert_eq!(
+            tomorrow.html.as_deref(),
+            Some("<tg-time unix=\"1793725200\" format=\"wt\">завтра в 17:00</tg-time>")
+        );
+
+        let far = when_notice(dt("2026-10-31 17:00:00"), start, chrono_tz::UTC);
+        assert_eq!(far.plain, "вторник, 3.11 в 17:00");
+        assert_eq!(
+            far.html.as_deref(),
+            Some("<tg-time unix=\"1793725200\" format=\"wt\">вторник, 3.11 в 17:00</tg-time>")
+        );
+
+        // Пояс получателя: в Москве (UTC+3) урок в 20:00, момент тот же — unix не меняется.
+        let moscow = when_notice(dt("2026-11-03 16:55:00"), start, chrono_tz::Europe::Moscow);
+        assert_eq!(moscow.plain, "через 5 минут, в 20:00");
+        assert_eq!(
+            moscow.html.as_deref(),
+            Some("через 5 минут, в <tg-time unix=\"1793725200\" format=\"t\">20:00</tg-time>")
+        );
+
+        // Сообщение ученику целиком: префикс и материалы в обоих представлениях.
+        let student = soon
+            .clone()
+            .prefix("Напоминание: урок ")
+            .suffix("\nМатериалы к уроку ниже");
+        assert_eq!(
+            student.plain,
+            "Напоминание: урок через 5 минут, в 17:00\nМатериалы к уроку ниже"
+        );
+        assert_eq!(
+            student.html.as_deref(),
+            Some(
+                "Напоминание: урок через 5 минут, в \
+                 <tg-time unix=\"1793725200\" format=\"t\">17:00</tg-time>\n\
+                 Материалы к уроку ниже"
+            )
+        );
+
+        // Репетитору — тот же текст, что и раньше, и без HTML.
+        let tutor = tutor_notice("Математика", &soon, "");
+        assert_eq!(tutor.html, None);
+        assert_eq!(
+            tutor.plain,
+            "Напоминание: Математика, урок через 5 минут, в 17:00"
         );
     }
 
