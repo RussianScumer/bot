@@ -1,7 +1,7 @@
 //! JSON-представления уроков и «кого записываем» для API.
 use crate::{
     config::Config,
-    db::Db,
+    db::{Db, ViewerId},
     models::{
         Attendance, ConsumptionHistory, ConsumptionReason, Group, LessonDetails, LessonStatus,
         Payment, PendingConsumption, Student, Who,
@@ -21,10 +21,13 @@ pub struct ViewerTz {
 }
 
 impl ViewerTz {
-    /// Reads the per-user zone. Call only for student/parent; the tutor uses
-    /// `BehaviorSettings.timezone` directly and never reads the column.
-    pub async fn load(db: &Db, fallback: Tz, user_id: i64) -> anyhow::Result<Self> {
-        let stored = match db.user_timezone(user_id).await? {
+    /// Reads the per-user zone through the role record. Pass `students.id` or
+    /// `parents.id`, never `users.id`: a recycled synthetic id belongs to a
+    /// different account after Telegram linking. Call only for student/parent;
+    /// the tutor uses `BehaviorSettings.timezone` directly and never reads the
+    /// column.
+    pub async fn load(db: &Db, fallback: Tz, viewer: ViewerId) -> anyhow::Result<Self> {
+        let stored = match db.viewer_timezone(viewer).await? {
             Some(value) => value.parse::<Tz>().ok(),
             None => None,
         };
@@ -433,10 +436,11 @@ mod tests {
     #[tokio::test]
     async fn viewer_zone_loads_stored_or_falls_back() {
         let app = testing::app("dto-viewer-tz").await;
-        testing::student(&app.state.db, 42, "Маша").await;
+        let student = testing::student(&app.state.db, 42, "Маша").await;
+        let viewer_id = ViewerId::Student(student.id);
 
-        // A missing users row falls back to the passed zone.
-        let viewer = ViewerTz::load(&app.state.db, chrono_tz::UTC, 999)
+        // A missing role record falls back to the passed zone.
+        let viewer = ViewerTz::load(&app.state.db, chrono_tz::UTC, ViewerId::Student(999))
             .await
             .unwrap();
         assert_eq!(
@@ -453,7 +457,7 @@ mod tests {
             .set_user_timezone(42, "Asia/Vladivostok")
             .await
             .unwrap();
-        let viewer = ViewerTz::load(&app.state.db, chrono_tz::UTC, 42)
+        let viewer = ViewerTz::load(&app.state.db, chrono_tz::UTC, viewer_id)
             .await
             .unwrap();
         assert_eq!(
@@ -470,7 +474,7 @@ mod tests {
             .set_user_timezone(42, "Марс")
             .await
             .unwrap();
-        let viewer = ViewerTz::load(&app.state.db, chrono_tz::Europe::Moscow, 42)
+        let viewer = ViewerTz::load(&app.state.db, chrono_tz::Europe::Moscow, viewer_id)
             .await
             .unwrap();
         assert_eq!(

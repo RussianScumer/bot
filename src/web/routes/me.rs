@@ -1,6 +1,7 @@
 //! `GET /api/me`: кто вызывает и настройки расписания.
 use crate::{
     bot::role::Role,
+    db::ViewerId,
     web::{
         AppState,
         auth::Caller,
@@ -41,11 +42,13 @@ pub async fn me(
     let (role, name, tz, tz_set) = match role {
         Role::Tutor => ("tutor", user.full_name(), behavior.timezone, false),
         Role::Student(student) => {
-            let viewer = ViewerTz::load(&state.db, behavior.timezone, user.id).await?;
+            let viewer =
+                ViewerTz::load(&state.db, behavior.timezone, ViewerId::Student(student.id)).await?;
             ("student", student.name, viewer.tz, viewer.stored)
         }
         Role::Parent(parent) => {
-            let viewer = ViewerTz::load(&state.db, behavior.timezone, user.id).await?;
+            let viewer =
+                ViewerTz::load(&state.db, behavior.timezone, ViewerId::Parent(parent.id)).await?;
             ("parent", parent.name, viewer.tz, viewer.stored)
         }
         Role::Stranger => unreachable!("Caller не пропускает посторонних"),
@@ -65,9 +68,14 @@ pub async fn me(
     }))
 }
 
+/// Date in `tz` for a UTC instant: the one pure part of the route's `today`.
+fn date_in(tz: Tz, at: chrono::DateTime<Utc>) -> NaiveDate {
+    local(tz, at).date()
+}
+
 /// Today's date in `tz` at the same instant as the config clock.
 fn today(state: &AppState, tz: Tz) -> NaiveDate {
-    local(tz, state.config.now().with_timezone(&Utc)).date()
+    date_in(tz, state.config.now().with_timezone(&Utc))
 }
 
 /// Body of `PUT /api/me/timezone`.
@@ -91,12 +99,17 @@ pub async fn set_timezone(
     let requested = crate::config::parse_zone("TIMEZONE", &body.tz)
         .map_err(|_| ApiError::BadRequest("Неверный часовой пояс".into()))?;
     let behavior = state.config.behavior();
-    let Caller { user, role } = caller;
+    let Caller { role, .. } = caller;
     let tz = match role {
         Role::Tutor => behavior.timezone,
-        Role::Student(_) | Role::Parent(_) => state
+        Role::Student(student) => state
             .db
-            .init_user_timezone(user.id, requested)
+            .init_viewer_timezone(ViewerId::Student(student.id), requested)
+            .await?
+            .unwrap_or(behavior.timezone),
+        Role::Parent(parent) => state
+            .db
+            .init_viewer_timezone(ViewerId::Parent(parent.id), requested)
             .await?
             .unwrap_or(behavior.timezone),
         Role::Stranger => unreachable!("Caller не пропускает посторонних"),
@@ -109,17 +122,40 @@ pub async fn set_timezone(
 
 #[cfg(test)]
 mod tests {
-    use crate::web::{
-        auth::{BAD_AUTH, NO_AUTH, STRANGER},
-        extract::BAD_REQUEST,
-        testing::{self, TUTOR_ID},
+    use super::{TzBody, date_in, me, set_timezone};
+    use crate::{
+        bot::role::Role,
+        models::User,
+        web::{
+            auth::{BAD_AUTH, Caller, InitUser, NO_AUTH, STRANGER},
+            extract::{ApiJson, BAD_REQUEST},
+            testing::{self, TUTOR_ID},
+        },
     };
     use axum::{
         body::Body,
+        extract::State,
         http::{Method, Request, StatusCode},
     };
+    use chrono::{DateTime, SubsecRound, Utc};
     use serde_json::{Value, json};
     use tower::ServiceExt;
+
+    /// The same instant the config clock would read, captured for bounded date checks.
+    fn now(app: &testing::TestApp) -> DateTime<Utc> {
+        app.state.config.now().with_timezone(&Utc)
+    }
+
+    /// A route's `today` is computed from the real clock, so allow both dates that
+    /// bound the request instead of racing midnight in the assertion.
+    fn assert_today(today: &Value, tz: chrono_tz::Tz, before: DateTime<Utc>, after: DateTime<Utc>) {
+        let text = today.as_str().expect("today is a date string");
+        let allowed = [date_in(tz, before), date_in(tz, after)];
+        assert!(
+            allowed.iter().any(|date| date.to_string() == text),
+            "today {text} is not one of {allowed:?}"
+        );
+    }
 
     async fn get_me(app: &testing::TestApp, user: Option<i64>) -> (StatusCode, Value) {
         testing::call(&app.router, Method::GET, "/api/me", user, None).await
@@ -131,13 +167,14 @@ mod tests {
         testing::call(&app.router, Method::PUT, "/api/me/timezone", user, Some(body)).await
     }
 
-    fn day(app: &testing::TestApp, tz: chrono_tz::Tz) -> String {
-        app.state
-            .config
-            .now()
-            .with_timezone(&tz)
-            .date_naive()
-            .to_string()
+    #[test]
+    fn fixed_instant_has_different_viewer_and_global_dates() {
+        let at = "2026-11-03T17:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(date_in(chrono_tz::UTC, at).to_string(), "2026-11-03");
+        assert_eq!(
+            date_in(chrono_tz::Asia::Vladivostok, at).to_string(),
+            "2026-11-04"
+        );
     }
 
     #[tokio::test]
@@ -155,19 +192,21 @@ mod tests {
             (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
         );
 
-        let today = app.state.config.now().date_naive().to_string();
-        assert_eq!(
-            get(Some(TUTOR_ID)).await,
-            (
-                StatusCode::OK,
-                json!({
-                    "role": "tutor", "name": "Анна Петрова", "id": TUTOR_ID, "login": null, "tz": "UTC",
-                    "tz_set": false,
-                    "work_start": "09:00", "work_end": "21:00",
-                    "step_minutes": 60, "lesson_minutes": 60, "today": today,
-                })
-            )
-        );
+        let before = now(&app);
+        let (status, body) = get(Some(TUTOR_ID)).await;
+        let after = now(&app);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "tutor");
+        assert_eq!(body["name"], "Анна Петрова");
+        assert_eq!(body["id"], TUTOR_ID);
+        assert_eq!(body["login"], Value::Null);
+        assert_eq!(body["tz"], "UTC");
+        assert_eq!(body["tz_set"], false);
+        assert_eq!(body["work_start"], "09:00");
+        assert_eq!(body["work_end"], "21:00");
+        assert_eq!(body["step_minutes"], 60);
+        assert_eq!(body["lesson_minutes"], 60);
+        assert_today(&body["today"], chrono_tz::UTC, before, after);
 
         app.state
             .db
@@ -230,55 +269,60 @@ mod tests {
             .set_user_timezone(42, "Asia/Vladivostok")
             .await
             .unwrap();
+        let before = now(&app);
         let (status, body) = get_me(&app, Some(42)).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["tz"], "Asia/Vladivostok");
         assert_eq!(body["tz_set"], true);
-        assert_eq!(body["today"], day(&app, chrono_tz::Asia::Vladivostok));
+        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
 
         // An unparseable stored value falls back to the global zone, not a 500.
         app.state.db.set_user_timezone(42, "Марс").await.unwrap();
+        let before = now(&app);
         let (status, body) = get_me(&app, Some(42)).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["tz"], "UTC");
         assert_eq!(body["tz_set"], false);
-        assert_eq!(body["today"], day(&app, chrono_tz::UTC));
+        assert_today(&body["today"], chrono_tz::UTC, before, after);
     }
 
     #[tokio::test]
     async fn put_timezone_first_valid_wins() {
         let app = testing::app("me-tz-first").await;
         testing::student(&app.state.db, 42, "Маша").await;
-        let vladivostok = day(&app, chrono_tz::Asia::Vladivostok);
 
+        let before = now(&app);
         let (status, body) = put_tz(&app, Some(42), json!({"tz": "Asia/Vladivostok"})).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({"tz": "Asia/Vladivostok", "today": vladivostok})
-        );
+        assert_eq!(body["tz"], "Asia/Vladivostok");
+        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
         assert_eq!(
             app.state.db.user_timezone(42).await.unwrap().as_deref(),
             Some("Asia/Vladivostok")
         );
 
         // A second valid request returns the stored winner without overwriting it.
+        let before = now(&app);
         let (status, body) = put_tz(&app, Some(42), json!({"tz": "Europe/Moscow"})).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({"tz": "Asia/Vladivostok", "today": vladivostok})
-        );
+        assert_eq!(body["tz"], "Asia/Vladivostok");
+        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
         assert_eq!(
             app.state.db.user_timezone(42).await.unwrap().as_deref(),
             Some("Asia/Vladivostok")
         );
 
+        let before = now(&app);
         let (status, body) = get_me(&app, Some(42)).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["tz"], "Asia/Vladivostok");
         assert_eq!(body["tz_set"], true);
-        assert_eq!(body["today"], vladivostok);
+        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
     }
 
     #[tokio::test]
@@ -287,12 +331,12 @@ mod tests {
         testing::student(&app.state.db, 42, "Маша").await;
         app.state.db.set_user_timezone(42, "Марс").await.unwrap();
 
+        let before = now(&app);
         let (status, body) = put_tz(&app, Some(42), json!({"tz": "Europe/Moscow"})).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({"tz": "Europe/Moscow", "today": day(&app, chrono_tz::Europe::Moscow)})
-        );
+        assert_eq!(body["tz"], "Europe/Moscow");
+        assert_today(&body["today"], chrono_tz::Europe::Moscow, before, after);
         assert_eq!(
             app.state.db.user_timezone(42).await.unwrap().as_deref(),
             Some("Europe/Moscow")
@@ -325,27 +369,52 @@ mod tests {
             (StatusCode::BAD_REQUEST, json!({"error": BAD_REQUEST}))
         );
 
-        // The tutor is accepted but nothing is written.
+        // The tutor row exists with no zone: initialization writes nothing.
+        app.state
+            .db
+            .upsert_user(&User {
+                id: TUTOR_ID,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(app.state.db.user_timezone(TUTOR_ID).await.unwrap(), None);
+        let before = now(&app);
         let (status, body) =
             put_tz(&app, Some(TUTOR_ID), json!({"tz": "Europe/Moscow"})).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, json!({"tz": "UTC", "today": day(&app, chrono_tz::UTC)}));
+        assert_eq!(body["tz"], "UTC");
+        assert_today(&body["today"], chrono_tz::UTC, before, after);
         assert_eq!(app.state.db.user_timezone(TUTOR_ID).await.unwrap(), None);
+
+        // A distinct stored tutor zone is ignored: the view stays global.
+        app.state
+            .db
+            .set_user_timezone(TUTOR_ID, "Asia/Vladivostok")
+            .await
+            .unwrap();
+        let before = now(&app);
         let (status, body) = get_me(&app, Some(TUTOR_ID)).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["tz"], "UTC");
         assert_eq!(body["tz_set"], false);
+        assert_today(&body["today"], chrono_tz::UTC, before, after);
 
         // A parent stores its zone just like a student.
+        let before = now(&app);
         let (status, body) =
             put_tz(&app, Some(55), json!({"tz": "Asia/Yekaterinburg"})).await;
+        let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            json!({
-                "tz": "Asia/Yekaterinburg",
-                "today": day(&app, chrono_tz::Asia::Yekaterinburg),
-            })
+        assert_eq!(body["tz"], "Asia/Yekaterinburg");
+        assert_today(
+            &body["today"],
+            chrono_tz::Asia::Yekaterinburg,
+            before,
+            after,
         );
         assert_eq!(
             app.state.db.user_timezone(55).await.unwrap().as_deref(),
@@ -354,6 +423,120 @@ mod tests {
         let (status, body) = get_me(&app, Some(55)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["tz_set"], true);
+    }
+
+    #[tokio::test]
+    async fn viewer_timezone_follows_role_record_not_recycled_id() {
+        let app = testing::app("me-tz-recycled").await;
+
+        // The role authenticates before linking: role record 1 belongs to users.id -1.
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        app.state
+            .db
+            .set_user_timezone(-1, "Asia/Vladivostok")
+            .await
+            .unwrap();
+        let role = Role::of(&app.state.config, &app.state.db, -1)
+            .await
+            .unwrap();
+        let Role::Student(student) = role else {
+            panic!("the web account must be a student");
+        };
+        assert_eq!(student.id, web.student.id);
+        let caller_user = InitUser {
+            id: -1,
+            first_name: "Маша".into(),
+            last_name: None,
+        };
+
+        // Linking moves that same students row to Telegram id 42 and deletes users(-1).
+        let at = Utc::now().trunc_subsecs(0);
+        app.state
+            .db
+            .create_telegram_link("old-link", -1, at, crate::web_login::expires_at(at))
+            .await
+            .unwrap();
+        let tg = User {
+            id: 42,
+            username: None,
+            name: "Маша TG".into(),
+        };
+        assert_eq!(
+            app.state
+                .db
+                .accept_telegram_link("old-link", &tg, at)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // A new web account reuses the freed id -1 and stores another zone.
+        let other = app
+            .state
+            .db
+            .create_web_student("Петя", None, "89991234568")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.student.user_id, -1);
+        assert_ne!(other.student.id, student.id);
+        app.state
+            .db
+            .set_user_timezone(-1, "Europe/Moscow")
+            .await
+            .unwrap();
+
+        // The earlier caller still carries users.id -1, but timezone reads and writes
+        // follow its role record to the linked owner.
+        let before = now(&app);
+        let response = me(
+            State(app.state.clone()),
+            Caller {
+                user: caller_user.clone(),
+                role: Role::Student(student.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let after = now(&app);
+        let body = serde_json::to_value(response.0).unwrap();
+        assert_eq!(body["tz"], "Asia/Vladivostok");
+        assert_eq!(body["tz_set"], true);
+        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
+
+        let before = now(&app);
+        let response = set_timezone(
+            State(app.state.clone()),
+            Caller {
+                user: caller_user,
+                role: Role::Student(student),
+            },
+            ApiJson(TzBody {
+                tz: "Europe/Moscow".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let after = now(&app);
+        let body = serde_json::to_value(response.0).unwrap();
+        assert_eq!(body["tz"], "Asia/Vladivostok");
+        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
+
+        // The unrelated account and the linked owner keep their own zones.
+        assert_eq!(
+            app.state.db.user_timezone(-1).await.unwrap().as_deref(),
+            Some("Europe/Moscow")
+        );
+        assert_eq!(
+            app.state.db.user_timezone(42).await.unwrap().as_deref(),
+            Some("Asia/Vladivostok")
+        );
     }
 
     #[tokio::test]

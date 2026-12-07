@@ -52,6 +52,17 @@ pub struct WebParent {
     pub password: String,
 }
 
+/// A viewer identified by its role record (`students.id` / `parents.id`), not by
+/// `users.id`. Role rows survive Telegram linking and are not deleted by the app,
+/// while a synthetic negative `users.id` can be freed and reused by an unrelated
+/// account. Timezone reads and writes must follow the role record to its current
+/// owner instead of trusting a possibly recycled `users.id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerId {
+    Student(i64),
+    Parent(i64),
+}
+
 /// Занятое уроком время вместе с id урока: переносимые уроки по id отличаются от чужих.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusyLesson {
@@ -216,20 +227,56 @@ impl Db {
         Ok(())
     }
 
-    /// Initializes the user's zone: writes `tz` only when the stored value is
-    /// absent or no longer parses, and returns the zone that won. `None` means
-    /// the `users` row is missing. `BEGIN IMMEDIATE` serializes concurrent
-    /// first logins, so the first valid write wins.
-    pub async fn init_user_timezone(&self, user_id: i64, tz: Tz) -> Result<Option<Tz>> {
+    /// Reads the viewer's zone through its role record: `students`/`parents`
+    /// survive Telegram linking, so their id is never handed to another account.
+    /// A single join keeps a recycled `users.id` from answering for a stranger.
+    pub async fn viewer_timezone(&self, viewer: ViewerId) -> Result<Option<String>> {
+        let stored = match viewer {
+            ViewerId::Student(id) => sqlx::query_scalar::<_, Option<String>>(
+                "SELECT u.timezone FROM students s JOIN users u ON u.id = s.user_id
+                 WHERE s.id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?,
+            ViewerId::Parent(id) => sqlx::query_scalar::<_, Option<String>>(
+                "SELECT u.timezone FROM parents p JOIN users u ON u.id = p.user_id
+                 WHERE p.id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?,
+        };
+        Ok(stored.flatten())
+    }
+
+    /// Initializes the viewer's zone through its role record: resolves the owner
+    /// inside `BEGIN IMMEDIATE`, writes `tz` only when that owner's stored value
+    /// is absent or no longer parses, and returns the zone that won. `None` means
+    /// the role record or its user row is missing. Resolving the owner in the same
+    /// transaction as the write keeps a concurrent Telegram link from redirecting
+    /// the write to a recycled synthetic id, and the write lock makes the first
+    /// valid login win over a concurrent device.
+    pub async fn init_viewer_timezone(&self, viewer: ViewerId, tz: Tz) -> Result<Option<Tz>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let stored = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT timezone FROM users WHERE id = ?",
-        )
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(stored) = stored else {
+        let owner = match viewer {
+            ViewerId::Student(id) => sqlx::query_as::<_, (i64, Option<String>)>(
+                "SELECT u.id, u.timezone FROM students s JOIN users u ON u.id = s.user_id
+                 WHERE s.id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?,
+            ViewerId::Parent(id) => sqlx::query_as::<_, (i64, Option<String>)>(
+                "SELECT u.id, u.timezone FROM parents p JOIN users u ON u.id = p.user_id
+                 WHERE p.id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?,
+        };
+        let Some((user_id, stored)) = owner else {
             return Ok(None);
         };
 
@@ -3790,15 +3837,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_user_timezone_first_valid_wins() {
+    async fn init_viewer_timezone_first_valid_wins() {
         let (db, path) = open_web("init-user-tz").await;
         db.upsert_user(&user(1, Some("ivan"), "Иван"))
             .await
             .unwrap();
+        let student = db.add_student(1, "Иван", None).await.unwrap();
+        let viewer = ViewerId::Student(student.id);
 
         // The first valid zone is stored and returned.
         assert_eq!(
-            db.init_user_timezone(1, chrono_tz::Asia::Vladivostok)
+            db.init_viewer_timezone(viewer, chrono_tz::Asia::Vladivostok)
                 .await
                 .unwrap(),
             Some(chrono_tz::Asia::Vladivostok)
@@ -3810,7 +3859,7 @@ mod tests {
 
         // A later request receives the stored winner instead of overwriting it.
         assert_eq!(
-            db.init_user_timezone(1, chrono_tz::Europe::Moscow)
+            db.init_viewer_timezone(viewer, chrono_tz::Europe::Moscow)
                 .await
                 .unwrap(),
             Some(chrono_tz::Asia::Vladivostok)
@@ -3823,7 +3872,7 @@ mod tests {
         // An unparseable stored value is replaced.
         db.set_user_timezone(1, "Марс").await.unwrap();
         assert_eq!(
-            db.init_user_timezone(1, chrono_tz::Europe::Moscow)
+            db.init_viewer_timezone(viewer, chrono_tz::Europe::Moscow)
                 .await
                 .unwrap(),
             Some(chrono_tz::Europe::Moscow)
@@ -3833,9 +3882,11 @@ mod tests {
             Some("Europe/Moscow")
         );
 
-        // A missing users row means nothing was stored.
+        // A missing role record means nothing was stored.
         assert_eq!(
-            db.init_user_timezone(999, chrono_tz::UTC).await.unwrap(),
+            db.init_viewer_timezone(ViewerId::Student(999), chrono_tz::UTC)
+                .await
+                .unwrap(),
             None
         );
 
@@ -3844,15 +3895,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_user_timezone_concurrent_same_winner() {
+    async fn init_viewer_timezone_concurrent_same_winner() {
         let (db, path) = open_web("init-user-tz-race").await;
         db.upsert_user(&user(1, Some("ivan"), "Иван"))
             .await
             .unwrap();
+        let student = db.add_student(1, "Иван", None).await.unwrap();
+        let viewer = ViewerId::Student(student.id);
 
         let (first, second) = tokio::join!(
-            db.init_user_timezone(1, chrono_tz::Asia::Vladivostok),
-            db.init_user_timezone(1, chrono_tz::Europe::Moscow),
+            db.init_viewer_timezone(viewer, chrono_tz::Asia::Vladivostok),
+            db.init_viewer_timezone(viewer, chrono_tz::Europe::Moscow),
         );
         let first = first.unwrap().unwrap();
         let second = second.unwrap().unwrap();
