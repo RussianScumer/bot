@@ -13,6 +13,7 @@ use crate::web_account::{self, WebAccountError};
 use crate::web_login::{self, WebLoginError};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, SubsecRound, TimeDelta, Utc};
+use chrono_tz::Tz;
 use sqlx::{
     Executor, FromRow, Row, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -213,6 +214,37 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Initializes the user's zone: writes `tz` only when the stored value is
+    /// absent or no longer parses, and returns the zone that won. `None` means
+    /// the `users` row is missing. `BEGIN IMMEDIATE` serializes concurrent
+    /// first logins, so the first valid write wins.
+    pub async fn init_user_timezone(&self, user_id: i64, tz: Tz) -> Result<Option<Tz>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let stored = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT timezone FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+
+        if let Some(winner) = stored.as_deref().and_then(|value| value.parse::<Tz>().ok()) {
+            tx.commit().await?;
+            return Ok(Some(winner));
+        }
+
+        sqlx::query("UPDATE users SET timezone = ? WHERE id = ?")
+            .bind(tz.name())
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(tz))
     }
 
     pub async fn users(&self) -> Result<Vec<User>> {
@@ -3752,6 +3784,83 @@ mod tests {
         // Явный список колонок в FROM users по-прежнему отображается в User.
         let saved = db.user_by_id(1).await.unwrap().unwrap();
         assert_eq!(saved.name, "Иван");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn init_user_timezone_first_valid_wins() {
+        let (db, path) = open_web("init-user-tz").await;
+        db.upsert_user(&user(1, Some("ivan"), "Иван"))
+            .await
+            .unwrap();
+
+        // The first valid zone is stored and returned.
+        assert_eq!(
+            db.init_user_timezone(1, chrono_tz::Asia::Vladivostok)
+                .await
+                .unwrap(),
+            Some(chrono_tz::Asia::Vladivostok)
+        );
+        assert_eq!(
+            db.user_timezone(1).await.unwrap().as_deref(),
+            Some("Asia/Vladivostok")
+        );
+
+        // A later request receives the stored winner instead of overwriting it.
+        assert_eq!(
+            db.init_user_timezone(1, chrono_tz::Europe::Moscow)
+                .await
+                .unwrap(),
+            Some(chrono_tz::Asia::Vladivostok)
+        );
+        assert_eq!(
+            db.user_timezone(1).await.unwrap().as_deref(),
+            Some("Asia/Vladivostok")
+        );
+
+        // An unparseable stored value is replaced.
+        db.set_user_timezone(1, "Марс").await.unwrap();
+        assert_eq!(
+            db.init_user_timezone(1, chrono_tz::Europe::Moscow)
+                .await
+                .unwrap(),
+            Some(chrono_tz::Europe::Moscow)
+        );
+        assert_eq!(
+            db.user_timezone(1).await.unwrap().as_deref(),
+            Some("Europe/Moscow")
+        );
+
+        // A missing users row means nothing was stored.
+        assert_eq!(
+            db.init_user_timezone(999, chrono_tz::UTC).await.unwrap(),
+            None
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn init_user_timezone_concurrent_same_winner() {
+        let (db, path) = open_web("init-user-tz-race").await;
+        db.upsert_user(&user(1, Some("ivan"), "Иван"))
+            .await
+            .unwrap();
+
+        let (first, second) = tokio::join!(
+            db.init_user_timezone(1, chrono_tz::Asia::Vladivostok),
+            db.init_user_timezone(1, chrono_tz::Europe::Moscow),
+        );
+        let first = first.unwrap().unwrap();
+        let second = second.unwrap().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            db.user_timezone(1).await.unwrap().as_deref(),
+            Some(first.name())
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

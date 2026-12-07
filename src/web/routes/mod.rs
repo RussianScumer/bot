@@ -38,6 +38,7 @@ pub fn api() -> Router<AppState> {
         .route("/devices", post(devices::register))
         .route("/devices/{token}", delete(devices::unregister))
         .route("/me", get(me::me))
+        .route("/me/timezone", put(me::set_timezone))
         .route("/my", get(my::lessons))
         .route("/my/payments", get(my::payments))
         .route("/lessons/{id}/cant-come", post(my::cant_come))

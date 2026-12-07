@@ -8,8 +8,37 @@ use crate::{
     },
     service::{locked, payments::{LessonPaid, PaymentDetails}},
 };
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
+
+/// Effective zone of a student or parent caller: the stored `users.timezone`
+/// when it parses, otherwise the global tutor zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewerTz {
+    pub tz: Tz,
+    pub stored: bool,
+}
+
+impl ViewerTz {
+    /// Reads the per-user zone. Call only for student/parent; the tutor uses
+    /// `BehaviorSettings.timezone` directly and never reads the column.
+    pub async fn load(db: &Db, fallback: Tz, user_id: i64) -> anyhow::Result<Self> {
+        let stored = match db.user_timezone(user_id).await? {
+            Some(value) => value.parse::<Tz>().ok(),
+            None => None,
+        };
+        Ok(match stored {
+            Some(tz) => Self { tz, stored: true },
+            None => Self { tz: fallback, stored: false },
+        })
+    }
+}
+
+/// Converts a UTC instant to the viewer-local naive time.
+pub fn local(tz: Tz, at: DateTime<Utc>) -> NaiveDateTime {
+    at.with_timezone(&tz).naive_local()
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LessonDto {
@@ -399,6 +428,72 @@ mod tests {
 
     fn fmt(config: &Config, at: chrono::DateTime<chrono::Utc>) -> String {
         config.local(at).format("%Y-%m-%dT%H:%M:%S").to_string()
+    }
+
+    #[tokio::test]
+    async fn viewer_zone_loads_stored_or_falls_back() {
+        let app = testing::app("dto-viewer-tz").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+
+        // A missing users row falls back to the passed zone.
+        let viewer = ViewerTz::load(&app.state.db, chrono_tz::UTC, 999)
+            .await
+            .unwrap();
+        assert_eq!(
+            viewer,
+            ViewerTz {
+                tz: chrono_tz::UTC,
+                stored: false,
+            }
+        );
+
+        // A stored valid zone wins.
+        app.state
+            .db
+            .set_user_timezone(42, "Asia/Vladivostok")
+            .await
+            .unwrap();
+        let viewer = ViewerTz::load(&app.state.db, chrono_tz::UTC, 42)
+            .await
+            .unwrap();
+        assert_eq!(
+            viewer,
+            ViewerTz {
+                tz: chrono_tz::Asia::Vladivostok,
+                stored: true,
+            }
+        );
+
+        // An unparseable stored value falls back instead of failing.
+        app.state
+            .db
+            .set_user_timezone(42, "Марс")
+            .await
+            .unwrap();
+        let viewer = ViewerTz::load(&app.state.db, chrono_tz::Europe::Moscow, 42)
+            .await
+            .unwrap();
+        assert_eq!(
+            viewer,
+            ViewerTz {
+                tz: chrono_tz::Europe::Moscow,
+                stored: false,
+            }
+        );
+
+        let at = "2026-11-03T17:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(
+            local(chrono_tz::Asia::Vladivostok, at)
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+            "2026-11-04T03:00:00"
+        );
+        assert_eq!(
+            local(chrono_tz::UTC, at)
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+            "2026-11-03T17:00:00"
+        );
     }
 
     #[test]
