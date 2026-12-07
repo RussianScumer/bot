@@ -236,15 +236,24 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
-async fn authenticate(parts: &Parts, state: &AppState) -> Result<InitUser, ApiError> {
+/// Прошедший проверку вызывающий: личность и роль прочитаны из одного снимка
+/// базы, чтобы параллельная привязка Telegram не подменила аккаунт.
+struct Authenticated {
+    user: InitUser,
+    role: Role,
+}
+
+async fn authenticate(parts: &Parts, state: &AppState) -> Result<Authenticated, ApiError> {
     if let Some(data) = parts
         .headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("tma "))
     {
-        return validate(data, state.bot.token(), chrono::Utc::now().timestamp())
-            .map_err(ApiError::Unauthorized);
+        let user = validate(data, state.bot.token(), chrono::Utc::now().timestamp())
+            .map_err(ApiError::Unauthorized)?;
+        let role = Role::of(&state.config, &state.db, user.id).await?;
+        return Ok(Authenticated { user, role });
     }
     // Непустой Bearer важнее cookie, но уступает tma; к cookie не откатывается.
     let Some(token) = bearer_session(&parts.headers).or_else(|| cookie_session(&parts.headers))
@@ -258,17 +267,22 @@ async fn authenticate(parts: &Parts, state: &AppState) -> Result<InitUser, ApiEr
         return Err(ApiError::Unauthorized(text));
     };
     let now = chrono::Utc::now().trunc_subsecs(0);
-    let user_id = state
+    let Some(viewer) = state
         .db
-        .session_user(&session_hash(&token), now)
+        .session_viewer(&session_hash(&token), now)
         .await?
-        .ok_or(ApiError::Unauthorized(NO_SESSION))?;
-    let user = state
-        .db
-        .user_by_id(user_id)
-        .await?
-        .ok_or(ApiError::Unauthorized(NO_SESSION))?;
-    Ok(InitUser { id: user.id, first_name: user.name, last_name: None })
+    else {
+        return Err(ApiError::Unauthorized(NO_SESSION));
+    };
+    let role = Role::from_records(&state.config, viewer.user.id, viewer.student, viewer.parent);
+    Ok(Authenticated {
+        user: InitUser {
+            id: viewer.user.id,
+            first_name: viewer.user.name,
+            last_name: None,
+        },
+        role,
+    })
 }
 
 /// Любой допустимый вызывающий: репетитор, активный ученик или активный родитель.
@@ -285,8 +299,7 @@ impl FromRequestParts<AppState> for Caller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state).await?;
-        let role = Role::of(&state.config, &state.db, user.id).await?;
+        let Authenticated { user, role } = authenticate(parts, state).await?;
         if matches!(role, Role::Stranger) {
             return Err(ApiError::Forbidden(STRANGER));
         }
@@ -306,7 +319,7 @@ impl FromRequestParts<AppState> for Tutor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state).await?;
+        let Authenticated { user, .. } = authenticate(parts, state).await?;
         if !state.config.is_admin(user.id) {
             return Err(ApiError::Forbidden(TUTOR_ONLY));
         }
@@ -324,8 +337,8 @@ impl FromRequestParts<AppState> for StudentCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state).await?;
-        match Role::of(&state.config, &state.db, user.id).await? {
+        let Authenticated { role, .. } = authenticate(parts, state).await?;
+        match role {
             Role::Student(student) => Ok(StudentCaller(student)),
             Role::Tutor => Err(ApiError::Forbidden(STUDENT_ONLY)),
             Role::Parent(_) => Err(ApiError::Forbidden(STUDENT_ONLY)),
@@ -344,8 +357,8 @@ impl FromRequestParts<AppState> for ParentCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state).await?;
-        match Role::of(&state.config, &state.db, user.id).await? {
+        let Authenticated { role, .. } = authenticate(parts, state).await?;
+        match role {
             Role::Parent(parent) => Ok(ParentCaller(parent)),
             Role::Tutor | Role::Student(_) => Err(ApiError::Forbidden(PARENT_ONLY)),
             Role::Stranger => Err(ApiError::Forbidden(STRANGER)),
@@ -365,8 +378,7 @@ impl FromRequestParts<AppState> for ReceiptCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate(parts, state).await?;
-        let role = Role::of(&state.config, &state.db, user.id).await?;
+        let Authenticated { role, .. } = authenticate(parts, state).await?;
         if matches!(role, Role::Student(_) | Role::Parent(_)) {
             Ok(ReceiptCaller(role))
         } else {
@@ -851,6 +863,110 @@ mod tests {
         let good = issue_session(&state.db, TUTOR_ID, now).await.unwrap();
         let (status, _, _) = get(&app.router, Some(&format!("a=1; session={good}; b=2"))).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    fn cookie_parts(token: &str) -> Parts {
+        Request::builder()
+            .uri("/api/me")
+            .header("cookie", format!("session={token}"))
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    /// Регрессия границы аутентификации: личность и роль сессии читаются одним
+    /// снимком базы. Пока web-аккаунт привязывается к Telegram, токен получает либо
+    /// исходную личность (снимок до привязки), либо объединённую (после неё), но
+    /// никогда — аккаунт, занявший освободившийся отрицательный id.
+    #[tokio::test]
+    async fn session_identity_is_never_a_recycled_account() {
+        let app = testing::app("auth-link-recycled").await;
+        let state = &app.state;
+        let now = crate::service::now_utc(&state.config);
+
+        let web = state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(web.student.user_id, -1);
+        let token = issue_session(&state.db, -1, now).await.unwrap();
+
+        // До привязки настоящий экстрактор возвращает исходную личность.
+        let mut parts = cookie_parts(&token);
+        let caller = Caller::from_request_parts(&mut parts, state).await.unwrap();
+        assert_eq!(caller.user.id, -1);
+        assert_eq!(caller.user.first_name, "Маша");
+        let Role::Student(student) = caller.role else {
+            panic!("the web account must be a student");
+        };
+        assert_eq!(student.id, web.student.id);
+
+        // Аутентификация идёт одновременно с привязкой к Telegram id 42 и сразу
+        // следующим занятием освободившегося id -1 другим аккаунтом.
+        state
+            .db
+            .create_telegram_link("link", -1, now, crate::web_login::expires_at(now))
+            .await
+            .unwrap();
+        let tg = crate::models::User {
+            id: 42,
+            username: None,
+            name: "Маша TG".into(),
+        };
+        let link_and_reuse = async {
+            state.db.accept_telegram_link("link", &tg, now).await.unwrap().unwrap();
+            let other = state
+                .db
+                .create_web_student("Петя", None, "89991234568")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(other.student.user_id, -1);
+            other.student.id
+        };
+        let mut parts = cookie_parts(&token);
+        let (caller, other_id) = tokio::join!(
+            Caller::from_request_parts(&mut parts, state),
+            link_and_reuse,
+        );
+        let caller = caller.expect("the moved session stays valid");
+        let Role::Student(student) = caller.role else {
+            panic!("the linked role must stay a student");
+        };
+        assert_eq!(
+            student.id, web.student.id,
+            "authenticated as the account that reused the id"
+        );
+        assert_ne!(student.id, other_id);
+        match caller.user.id {
+            -1 => assert_eq!(caller.user.first_name, "Маша"),
+            42 => assert_eq!(caller.user.first_name, "Маша TG"),
+            id => panic!("authenticated as users.id {id}"),
+        }
+
+        // После привязки тот же токен даёт объединённую личность, а не новый аккаунт.
+        let mut parts = cookie_parts(&token);
+        let caller = Caller::from_request_parts(&mut parts, state).await.unwrap();
+        assert_eq!(caller.user.id, 42);
+        assert_eq!(caller.user.first_name, "Маша TG");
+        let Role::Student(student) = caller.role else {
+            panic!("the linked account must stay a student");
+        };
+        assert_eq!(student.id, web.student.id);
+
+        // Новый аккаунт после привязки имеет свою согласованную личность.
+        let fresh = issue_session(&state.db, -1, now).await.unwrap();
+        let mut parts = cookie_parts(&fresh);
+        let caller = Caller::from_request_parts(&mut parts, state).await.unwrap();
+        let Role::Student(student) = caller.role else {
+            panic!("the new account must be a student");
+        };
+        assert_eq!(caller.user.id, -1);
+        assert_eq!(caller.user.first_name, "Петя");
+        assert_eq!(student.id, other_id);
     }
 
     #[tokio::test]

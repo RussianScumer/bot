@@ -63,6 +63,17 @@ pub enum ViewerId {
     Parent(i64),
 }
 
+/// A web session's user and its role records, all read from one SQLite snapshot.
+/// Authentication uses this instead of separate reads so a concurrent Telegram
+/// link (which moves `students`/`parents`/`sessions` and deletes the synthetic
+/// `users` row) cannot pair one account's id with another account's role.
+#[derive(Debug, Clone)]
+pub struct SessionViewer {
+    pub user: User,
+    pub student: Option<Student>,
+    pub parent: Option<Parent>,
+}
+
 /// Занятое уроком время вместе с id урока: переносимые уроки по id отличаются от чужих.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BusyLesson {
@@ -496,6 +507,33 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(user_id)
+    }
+
+    /// Владелец сессии и его записи роли из одного снимка чтения. `BEGIN DEFERRED`
+    /// фиксирует снимок на первом чтении: параллельная привязка Telegram не может
+    /// подменить `users.id` или записи роли между запросами. `None` — сессия
+    /// неизвестна, истекла или её пользователь уже удалён.
+    pub async fn session_viewer(
+        &self,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<SessionViewer>> {
+        let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
+        let user = sqlx::query_as::<_, User>(
+            "SELECT u.id, u.username, u.name FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ? AND s.expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(user) = user else {
+            return Ok(None);
+        };
+        let student = student_by_user_id(&mut *tx, user.id).await?;
+        let parent = parent_by_user_id(&mut *tx, user.id).await?;
+        tx.commit().await?;
+        Ok(Some(SessionViewer { user, student, parent }))
     }
 
     /// Удаляет сессию при выходе; отсутствие строки — не ошибка.
@@ -1162,26 +1200,12 @@ impl Db {
 
     /// Ученик по Telegram id пользователя, активный или нет.
     pub async fn student_by_user_id(&self, user_id: i64) -> Result<Option<Student>> {
-        let student = sqlx::query_as::<_, Student>(
-            "SELECT id, user_id, name, note, active, price, lesson_minutes,
-                    payment_mode_individual, payment_mode_group, payment_reminder_recipient
-             FROM students WHERE user_id = ?",
-        )
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(student)
+        student_by_user_id(&self.pool, user_id).await
     }
 
     /// Родитель по Telegram id пользователя, активный или нет.
     pub async fn parent_by_user_id(&self, user_id: i64) -> Result<Option<Parent>> {
-        let parent = sqlx::query_as::<_, Parent>(
-            "SELECT id, user_id, name, active FROM parents WHERE user_id = ?",
-        )
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(parent)
+        parent_by_user_id(&self.pool, user_id).await
     }
 
     pub async fn parent_by_id(&self, id: i64) -> Result<Option<Parent>> {
@@ -3693,6 +3717,36 @@ where
     .bind(name)
     .bind(now.trunc_subsecs(0))
     .fetch_one(executor)
+    .await?;
+    Ok(parent)
+}
+
+/// Ученик по id пользователя, активный или нет, для любого executor.
+async fn student_by_user_id<'e, E>(executor: E, user_id: i64) -> Result<Option<Student>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let student = sqlx::query_as::<_, Student>(
+        "SELECT id, user_id, name, note, active, price, lesson_minutes,
+                payment_mode_individual, payment_mode_group, payment_reminder_recipient
+         FROM students WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(executor)
+    .await?;
+    Ok(student)
+}
+
+/// Родитель по id пользователя, активный или нет, для любого executor.
+async fn parent_by_user_id<'e, E>(executor: E, user_id: i64) -> Result<Option<Parent>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let parent = sqlx::query_as::<_, Parent>(
+        "SELECT id, user_id, name, active FROM parents WHERE user_id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(executor)
     .await?;
     Ok(parent)
 }

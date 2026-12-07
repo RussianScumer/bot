@@ -24,16 +24,36 @@ impl Role {
         if config.is_admin(user_id) {
             return Ok(Role::Tutor);
         }
+        let student = db.student_by_user_id(user_id).await?;
         // Один человек — одна роль: ученик приоритетнее родителя.
-        if let Some(student) = db.student_by_user_id(user_id).await?
-            && student.active
-        {
-            return Ok(Role::Student(student));
+        let parent = if student.as_ref().is_some_and(|student| student.active) {
+            None
+        } else {
+            db.parent_by_user_id(user_id).await?
+        };
+        Ok(Role::from_records(config, user_id, student, parent))
+    }
+
+    /// Роль из уже загруженных записей. Веб-аутентификация читает id, ученика и
+    /// родителя одним снимком базы, поэтому привязка Telegram не может подменить
+    /// пользователя между запросами; решение о роли принимается по тем же правилам,
+    /// что в `of`: репетитор, затем активный ученик, затем активный родитель.
+    pub fn from_records(
+        config: &Config,
+        user_id: i64,
+        student: Option<Student>,
+        parent: Option<Parent>,
+    ) -> Role {
+        if config.is_admin(user_id) {
+            return Role::Tutor;
         }
-        Ok(match db.parent_by_user_id(user_id).await? {
+        if let Some(student) = student.filter(|student| student.active) {
+            return Role::Student(student);
+        }
+        match parent {
             Some(parent) if parent.active => Role::Parent(parent),
             _ => Role::Stranger,
-        })
+        }
     }
 }
 

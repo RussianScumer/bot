@@ -157,6 +157,27 @@ mod tests {
         );
     }
 
+    /// Exact body shape: every field must match `expected`, only `today` may be
+    /// either date bounding the request (the route reads the real clock).
+    fn assert_shape(
+        body: &Value,
+        expected: &Value,
+        tz: chrono_tz::Tz,
+        before: DateTime<Utc>,
+        after: DateTime<Utc>,
+    ) {
+        let allowed = [date_in(tz, before), date_in(tz, after)];
+        let matches = allowed.iter().any(|date| {
+            let mut candidate = expected.clone();
+            candidate["today"] = json!(date.to_string());
+            body == &candidate
+        });
+        assert!(
+            matches,
+            "body {body} does not match {expected} with today {allowed:?}"
+        );
+    }
+
     async fn get_me(app: &testing::TestApp, user: Option<i64>) -> (StatusCode, Value) {
         testing::call(&app.router, Method::GET, "/api/me", user, None).await
     }
@@ -196,17 +217,18 @@ mod tests {
         let (status, body) = get(Some(TUTOR_ID)).await;
         let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["role"], "tutor");
-        assert_eq!(body["name"], "Анна Петрова");
-        assert_eq!(body["id"], TUTOR_ID);
-        assert_eq!(body["login"], Value::Null);
-        assert_eq!(body["tz"], "UTC");
-        assert_eq!(body["tz_set"], false);
-        assert_eq!(body["work_start"], "09:00");
-        assert_eq!(body["work_end"], "21:00");
-        assert_eq!(body["step_minutes"], 60);
-        assert_eq!(body["lesson_minutes"], 60);
-        assert_today(&body["today"], chrono_tz::UTC, before, after);
+        assert_shape(
+            &body,
+            &json!({
+                "role": "tutor", "name": "Анна Петрова", "id": TUTOR_ID, "login": null, "tz": "UTC",
+                "tz_set": false,
+                "work_start": "09:00", "work_end": "21:00",
+                "step_minutes": 60, "lesson_minutes": 60,
+            }),
+            chrono_tz::UTC,
+            before,
+            after,
+        );
 
         app.state
             .db
@@ -297,8 +319,13 @@ mod tests {
         let (status, body) = put_tz(&app, Some(42), json!({"tz": "Asia/Vladivostok"})).await;
         let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["tz"], "Asia/Vladivostok");
-        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
+        assert_shape(
+            &body,
+            &json!({"tz": "Asia/Vladivostok"}),
+            chrono_tz::Asia::Vladivostok,
+            before,
+            after,
+        );
         assert_eq!(
             app.state.db.user_timezone(42).await.unwrap().as_deref(),
             Some("Asia/Vladivostok")
@@ -309,8 +336,13 @@ mod tests {
         let (status, body) = put_tz(&app, Some(42), json!({"tz": "Europe/Moscow"})).await;
         let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["tz"], "Asia/Vladivostok");
-        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
+        assert_shape(
+            &body,
+            &json!({"tz": "Asia/Vladivostok"}),
+            chrono_tz::Asia::Vladivostok,
+            before,
+            after,
+        );
         assert_eq!(
             app.state.db.user_timezone(42).await.unwrap().as_deref(),
             Some("Asia/Vladivostok")
@@ -335,8 +367,13 @@ mod tests {
         let (status, body) = put_tz(&app, Some(42), json!({"tz": "Europe/Moscow"})).await;
         let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["tz"], "Europe/Moscow");
-        assert_today(&body["today"], chrono_tz::Europe::Moscow, before, after);
+        assert_shape(
+            &body,
+            &json!({"tz": "Europe/Moscow"}),
+            chrono_tz::Europe::Moscow,
+            before,
+            after,
+        );
         assert_eq!(
             app.state.db.user_timezone(42).await.unwrap().as_deref(),
             Some("Europe/Moscow")
@@ -385,8 +422,7 @@ mod tests {
             put_tz(&app, Some(TUTOR_ID), json!({"tz": "Europe/Moscow"})).await;
         let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["tz"], "UTC");
-        assert_today(&body["today"], chrono_tz::UTC, before, after);
+        assert_shape(&body, &json!({"tz": "UTC"}), chrono_tz::UTC, before, after);
         assert_eq!(app.state.db.user_timezone(TUTOR_ID).await.unwrap(), None);
 
         // A distinct stored tutor zone is ignored: the view stays global.
@@ -409,9 +445,9 @@ mod tests {
             put_tz(&app, Some(55), json!({"tz": "Asia/Yekaterinburg"})).await;
         let after = now(&app);
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["tz"], "Asia/Yekaterinburg");
-        assert_today(
-            &body["today"],
+        assert_shape(
+            &body,
+            &json!({"tz": "Asia/Yekaterinburg"}),
             chrono_tz::Asia::Yekaterinburg,
             before,
             after,
