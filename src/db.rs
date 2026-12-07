@@ -1,6 +1,6 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    AssignmentInfo, Attendance, Consumption, ConsumptionCandidate, ConsumptionHistory,
+    AppSettings, AssignmentInfo, Attendance, Consumption, ConsumptionCandidate, ConsumptionHistory,
     ConsumptionReason, DraftKind, Group, HomeworkLesson, HomeworkOverdue, HomeworkReminder,
     HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails, LessonWarning, Material,
     MaterialKind, Parent, Payment, PaymentMode, PaymentReceipt, PaymentReminder, PaymentSettings,
@@ -3053,6 +3053,86 @@ impl Db {
         Ok(())
     }
 
+    /// Настройки расписания: единственная строка `id = 1`. Пустая база — `None`,
+    /// чтение строку не создаёт.
+    pub async fn app_settings(&self) -> Result<Option<AppSettings>> {
+        let settings = sqlx::query_as::<_, AppSettings>(
+            "SELECT digest_time, timezone, work_start, work_end, step_minutes,
+                    lesson_minutes, reminder_minutes, payment_reminder_days,
+                    homework_reminder_hours
+             FROM app_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(settings)
+    }
+
+    /// Засевает строку настроек, если её ещё нет, и возвращает актуальную.
+    /// Существующую строку не трогает: env — только seed первого старта.
+    pub async fn ensure_app_settings(&self, seed: &AppSettings) -> Result<AppSettings> {
+        sqlx::query(
+            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(&seed.digest_time)
+        .bind(&seed.timezone)
+        .bind(&seed.work_start)
+        .bind(&seed.work_end)
+        .bind(seed.step_minutes)
+        .bind(seed.lesson_minutes)
+        .bind(&seed.reminder_minutes)
+        .bind(&seed.payment_reminder_days)
+        .bind(&seed.homework_reminder_hours)
+        .execute(&self.pool)
+        .await?;
+        // После INSERT строка обязана быть; fetch_one вернёт ошибку, если её нет.
+        let stored = sqlx::query_as::<_, AppSettings>(
+            "SELECT digest_time, timezone, work_start, work_end, step_minutes,
+                    lesson_minutes, reminder_minutes, payment_reminder_days,
+                    homework_reminder_hours
+             FROM app_settings WHERE id = 1",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(stored)
+    }
+
+    /// Полностью заменяет строку настроек (все девять колонок); строка
+    /// создаётся, если её нет.
+    pub async fn save_app_settings(&self, settings: &AppSettings) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                 digest_time = excluded.digest_time,
+                 timezone = excluded.timezone,
+                 work_start = excluded.work_start,
+                 work_end = excluded.work_end,
+                 step_minutes = excluded.step_minutes,
+                 lesson_minutes = excluded.lesson_minutes,
+                 reminder_minutes = excluded.reminder_minutes,
+                 payment_reminder_days = excluded.payment_reminder_days,
+                 homework_reminder_hours = excluded.homework_reminder_hours",
+        )
+        .bind(&settings.digest_time)
+        .bind(&settings.timezone)
+        .bind(&settings.work_start)
+        .bind(&settings.work_end)
+        .bind(settings.step_minutes)
+        .bind(settings.lesson_minutes)
+        .bind(&settings.reminder_minutes)
+        .bind(&settings.payment_reminder_days)
+        .bind(&settings.homework_reminder_hours)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Предупреждение «не смогу» об уроке, идемпотентно на пару (урок, ученик):
     /// `true` — строка создана этим вызовом, `false` — уже была, исходное время
     /// сохраняется. Статус урока и права проверяет сервис, не база.
@@ -4399,6 +4479,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn app_settings_seed_once_save_all_and_check() {
+        let (db, path) = test_db("app-settings").await;
+
+        // Пустая база: строки нет, чтение её не создаёт.
+        assert_eq!(db.app_settings().await.unwrap(), None);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // Первый ensure засевает ровно одну строку значениями seed.
+        let seed = AppSettings {
+            digest_time: Some("21:00".to_string()),
+            timezone: "Europe/Moscow".to_string(),
+            work_start: "09:00".to_string(),
+            work_end: "21:00".to_string(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            reminder_minutes: "5,30,1440".to_string(),
+            payment_reminder_days: "1,3".to_string(),
+            homework_reminder_hours: "3,24".to_string(),
+        };
+        assert_eq!(db.ensure_app_settings(&seed).await.unwrap(), seed);
+        assert_eq!(db.app_settings().await.unwrap().as_ref(), Some(&seed));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Повторный ensure с другим seed не перезаписывает существующую строку.
+        let other = AppSettings {
+            digest_time: None,
+            timezone: "UTC".to_string(),
+            work_start: "10:00".to_string(),
+            work_end: "18:00".to_string(),
+            step_minutes: 30,
+            lesson_minutes: 45,
+            reminder_minutes: "10,60".to_string(),
+            payment_reminder_days: "2,7".to_string(),
+            homework_reminder_hours: "12".to_string(),
+        };
+        assert_eq!(db.ensure_app_settings(&other).await.unwrap(), seed);
+        assert_eq!(db.app_settings().await.unwrap().as_ref(), Some(&seed));
+
+        // save заменяет все девять колонок, включая digest_time = NULL.
+        db.save_app_settings(&other).await.unwrap();
+        assert_eq!(db.app_settings().await.unwrap().as_ref(), Some(&other));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM app_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // CHECK id: вторая строка запрещена (остальные поля валидны, чтобы
+        // сработал именно CHECK (id = 1), а не NOT NULL).
+        let second = sqlx::query(
+            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (2, NULL, 'UTC', '09:00', '21:00', 60, 60, '5', '1', '3')",
+        )
+        .execute(&db.pool)
+        .await;
+        assert!(second.is_err());
+        assert_eq!(db.app_settings().await.unwrap().as_ref(), Some(&other));
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

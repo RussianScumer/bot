@@ -449,6 +449,22 @@ pub struct PaymentSettings {
     pub qr_size: Option<i64>,
 }
 
+/// Настройки расписания репетитора: значения в форматах env. Единственная
+/// строка `id = 1`; время — ЧЧ:ММ, списки — через запятую, уже отсортированы
+/// и без повторов. Конверсию в `BehaviorSettings` делает `config.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct AppSettings {
+    pub digest_time: Option<String>,       // "ЧЧ:ММ" или NULL
+    pub timezone: String,                  // "Europe/Moscow"
+    pub work_start: String,                // "ЧЧ:ММ"
+    pub work_end: String,                  // "ЧЧ:ММ"
+    pub step_minutes: i64,
+    pub lesson_minutes: i64,
+    pub reminder_minutes: String,          // "5,30,1440" — уже отсортировано
+    pub payment_reminder_days: String,     // "1,3"
+    pub homework_reminder_hours: String,   // "3,24"
+}
+
 /// Предупреждение ученика «не смогу» об уроке; одно на пару (урок, ученик).
 #[derive(Debug, Clone, PartialEq, Eq, FromRow)]
 pub struct LessonWarning {
