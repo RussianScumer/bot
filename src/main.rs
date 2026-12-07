@@ -42,6 +42,10 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Arc::new(Config::from_env()?);
     let db = Db::connect(&config.database_url).await?;
+    // Настройки расписания живут в базе: env — только seed первого старта.
+    let seed = config.behavior();
+    let stored = db.ensure_app_settings(&seed.to_row()).await?;
+    config.set_behavior(crate::config::BehaviorSettings::from_row(stored)?);
     // Push не критичен для работы: любая ошибка только логируется, бот продолжает без него.
     push::init(config.fcm_service_account.as_deref(), db.clone());
     // Свой адрес Bot API (TELOXIDE_API_URL): локальная разработка без Telegram

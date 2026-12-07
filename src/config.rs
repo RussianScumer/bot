@@ -9,6 +9,7 @@ use std::{
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use url::Url;
+use crate::models::AppSettings;
 
 /// Поведенческие настройки расписания; меняются на лету, без перезапуска.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +61,64 @@ impl BehaviorSettings {
     /// Время из базы (UTC) по местному времени репетитора.
     pub fn local(&self, at: DateTime<Utc>) -> NaiveDateTime {
         at.with_timezone(&self.timezone).naive_local()
+    }
+
+    /// Строка настроек для базы: те же форматы, что у env (время ЧЧ:ММ, списки
+    /// через запятую). Списки уже отсортированы и без повторов их источниками.
+    pub fn to_row(&self) -> AppSettings {
+        AppSettings {
+            digest_time: self.digest_time.map(|at| at.format("%H:%M").to_string()),
+            timezone: self.timezone.name().to_string(),
+            work_start: self.day_start.format("%H:%M").to_string(),
+            work_end: self.day_end.format("%H:%M").to_string(),
+            step_minutes: minutes_to_i64("STEP_MINUTES", self.step_minutes),
+            lesson_minutes: minutes_to_i64("LESSON_MINUTES", self.lesson_minutes),
+            reminder_minutes: self
+                .reminders
+                .iter()
+                .map(|minutes| minutes.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            payment_reminder_days: self
+                .payment_reminders
+                .iter()
+                .map(|days| days.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+            homework_reminder_hours: self
+                .homework_reminders
+                .iter()
+                .map(|hours| hours.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+
+    /// Снимок из строки базы: разбор всех колонок теми же парсерами, что у env,
+    /// затем общая валидация. Битая строка — ошибка, а не тихий откат на env.
+    pub fn from_row(row: AppSettings) -> Result<BehaviorSettings> {
+        let settings = BehaviorSettings {
+            digest_time: match row.digest_time.as_deref() {
+                Some(value) => Some(parse_clock("DIGEST_TIME", value)?),
+                None => None,
+            },
+            timezone: parse_zone("TIMEZONE", &row.timezone)?,
+            reminders: parse_list_column("REMINDER_MINUTES", &row.reminder_minutes)?,
+            payment_reminders: parse_list_column(
+                "PAYMENT_REMINDER_DAYS",
+                &row.payment_reminder_days,
+            )?,
+            homework_reminders: parse_list_column(
+                "HOMEWORK_REMINDER_HOURS",
+                &row.homework_reminder_hours,
+            )?,
+            day_start: parse_clock("WORK_START", &row.work_start)?,
+            day_end: parse_clock("WORK_END", &row.work_end)?,
+            step_minutes: minutes_from_i64("STEP_MINUTES", row.step_minutes)?,
+            lesson_minutes: minutes_from_i64("LESSON_MINUTES", row.lesson_minutes)?,
+        };
+        validate_behavior(&settings)?;
+        Ok(settings)
     }
 
     #[cfg(test)]
@@ -245,6 +304,28 @@ pub(crate) fn parse_minutes_list(value: &str) -> Option<Vec<u64>> {
     Some(list)
 }
 
+/// Длительность в колонку БД: переполнение i64 — ошибка, а не тихое обрезание.
+fn minutes_to_i64(field: &str, value: u64) -> i64 {
+    i64::try_from(value).unwrap_or_else(|_| panic!("{field} не помещается в настройки: {value}"))
+}
+
+/// Колонка БД в длительность: отрицательное значение — ошибка (ноль ловит
+/// `validate_behavior` с прежним текстом).
+fn minutes_from_i64(field: &str, value: i64) -> Result<u64> {
+    u64::try_from(value)
+        .map_err(|_| anyhow!("{field} должен быть больше нуля, а в настройках {value}"))
+}
+
+/// Колонка-список в числа: пустая строка, ноль и мусор — ошибка.
+fn parse_list_column(field: &str, value: &str) -> Result<Vec<u64>> {
+    parse_minutes_list(value).ok_or_else(|| {
+        anyhow!(
+            "{field} должен быть списком чисел больше нуля через запятую, \
+             а в настройках «{value}»"
+        )
+    })
+}
+
 /// Значение переменной или None, если она не задана или пустая.
 fn read_optional(name: &str) -> Result<Option<String>> {
     match env::var(name) {
@@ -406,5 +487,109 @@ mod tests {
         config.update_behavior(|b| b.timezone = chrono_tz::Europe::Moscow);
         assert_eq!(config.behavior().timezone, chrono_tz::Europe::Moscow);
         assert_eq!(config.now().timezone(), chrono_tz::Europe::Moscow);
+    }
+
+    fn sample_row() -> AppSettings {
+        AppSettings {
+            digest_time: None,
+            timezone: "Europe/Moscow".to_string(),
+            work_start: "09:00".to_string(),
+            work_end: "21:00".to_string(),
+            step_minutes: 60,
+            lesson_minutes: 45,
+            reminder_minutes: "5,30,1440".to_string(),
+            payment_reminder_days: "1,3".to_string(),
+            homework_reminder_hours: "3,24".to_string(),
+        }
+    }
+
+    #[test]
+    fn app_settings_round_trip() {
+        let mut settings = BehaviorSettings {
+            digest_time: None,
+            timezone: chrono_tz::Europe::Moscow,
+            reminders: vec![5, 30, 1440],
+            payment_reminders: vec![1, 3],
+            homework_reminders: vec![3, 24],
+            day_start: NaiveTime::from_hms_opt(9, 0, 0).unwrap(),
+            day_end: NaiveTime::from_hms_opt(21, 0, 0).unwrap(),
+            step_minutes: 60,
+            lesson_minutes: 45,
+        };
+        let row = settings.to_row();
+        assert_eq!(row, sample_row());
+        assert_eq!(BehaviorSettings::from_row(row).unwrap(), settings);
+
+        // digest_time = Some тоже переживает круг и попадает в колонку как ЧЧ:ММ.
+        settings.digest_time = Some(NaiveTime::from_hms_opt(21, 0, 0).unwrap());
+        let row = settings.to_row();
+        assert_eq!(row.digest_time.as_deref(), Some("21:00"));
+        assert_eq!(BehaviorSettings::from_row(row).unwrap(), settings);
+    }
+
+    #[test]
+    fn from_row_rejects_invalid_values() {
+        let mut row = sample_row();
+        row.work_start = "25:00".to_string();
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            "WORK_START должен быть временем в формате ЧЧ:ММ, а получено «25:00»"
+        );
+
+        let mut row = sample_row();
+        row.work_start = "21:00".to_string();
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            "WORK_START (21:00) должен быть раньше WORK_END (21:00)"
+        );
+
+        let mut row = sample_row();
+        row.step_minutes = 0;
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            "STEP_MINUTES должен быть больше нуля"
+        );
+
+        let mut row = sample_row();
+        row.step_minutes = -5;
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            "STEP_MINUTES должен быть больше нуля, а в настройках -5"
+        );
+
+        let mut row = sample_row();
+        row.reminder_minutes = String::new();
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            "REMINDER_MINUTES должен быть списком чисел больше нуля через запятую, \
+             а в настройках «»"
+        );
+
+        let mut row = sample_row();
+        row.timezone = "Марс".to_string();
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            "TIMEZONE должен быть названием часового пояса, например Europe/Moscow, а получено «Марс»"
+        );
+    }
+
+    #[test]
+    fn from_row_sorts_and_dedupes_lists() {
+        let mut row = sample_row();
+        row.reminder_minutes = "1440,30,5,30".to_string();
+        row.payment_reminder_days = "3,1".to_string();
+        row.homework_reminder_hours = "24, 3, 24".to_string();
+        let settings = BehaviorSettings::from_row(row).unwrap();
+        assert_eq!(settings.reminders, vec![5, 30, 1440]);
+        assert_eq!(settings.payment_reminders, vec![1, 3]);
+        assert_eq!(settings.homework_reminders, vec![3, 24]);
+    }
+
+    #[test]
+    #[should_panic(expected = "STEP_MINUTES не помещается в настройки")]
+    fn to_row_rejects_overflow() {
+        let mut settings = BehaviorSettings::test_default();
+        settings.step_minutes = u64::MAX;
+        let _ = settings.to_row();
     }
 }
