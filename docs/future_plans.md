@@ -21,9 +21,9 @@ packaging/sales.
 ### P0 — sale blockers (nothing to sell without these)
 
 1. **Multi-tenancy and onboarding.** Today the tutor is "configured" via
-   environment variables. For the market: sign-up through the bot or the site,
-   a workspace, settings in the UI (`TIMEZONE`, `WORK_START/END`,
-   `STEP_MINUTES`, `LESSON_MINUTES` move to the database, per-tutor). One
+   environment variables plus a single row of schedule settings in the database,
+   edited on the «Настройки» screen. For the market: sign-up through the bot or the
+   site, a workspace, those settings per tutor. One
    shared platform bot with deep links like `?start=t_<tutor>_<invite>` keeps
    the existing viral invite mechanics; a custom bot token and branding become
    a premium feature. Pragmatic technical path given the current code:

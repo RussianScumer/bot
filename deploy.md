@@ -11,18 +11,14 @@ The bot runs on a VPS as a Docker container. Every push to `master` triggers Git
 
 ## Configuration
 
-Settings come from environment variables (see `src/config.rs`):
+Remaining settings come from environment variables (see `src/config.rs`); the nine
+schedule settings live in the database and are edited in the web app, see below.
 
 | Variable | Required | Default |
 |---|---|---|
 | `TELOXIDE_TOKEN` | yes | — |
 | `ADMIN_ID` | yes | — |
 | `DATABASE_URL` | no | `sqlite://bot.db` (the image sets `sqlite:///data/bot.db`) |
-| `TIMEZONE` | no | `Europe/Moscow` |
-| `DIGEST_TIME` | no | no digest |
-| `REMINDER_MINUTES` | no | `5,30,1440` |
-| `WORK_START` / `WORK_END` | no | `09:00` / `21:00` |
-| `STEP_MINUTES` / `LESSON_MINUTES` | no | `60` / `60` |
 | `RUST_LOG` | no | `info` in the image |
 | `WEBAPP_URL` | no | — (web app off; must start with `https://`) |
 | `SITE_URL` | no | — (browser link login off; must start with `https://`) |
@@ -30,8 +26,25 @@ Settings come from environment variables (see `src/config.rs`):
 | `WEBAPP_DIR` | no | `/app/webapp` |
 | `UPLOADS_DIR` | no | `uploads` (the image sets `/data/uploads`) |
 
-`LESSON_MINUTES` is the default lesson length: it applies when the student or group has
-no lesson duration of its own (set in the web app); a per-lesson duration edit overrides
+The nine schedule settings — `TIMEZONE`, `WORK_START`, `WORK_END`, `STEP_MINUTES`,
+`LESSON_MINUTES`, `REMINDER_MINUTES`, `PAYMENT_REMINDER_DAYS`,
+`HOMEWORK_REMINDER_HOURS` and `DIGEST_TIME` — are stored in the `app_settings` table
+(one row) and are edited by the tutor on the «Настройки» screen (`/settings`) in the
+web app. Environment values for these nine variables are only a seed for the first
+start on an empty database; after that the row is the source of truth and editing
+`.env` changes nothing. The migration is applied automatically on startup, and saved
+edits apply without a restart: `/api/me` and the week view see the new hours and
+timezone at once, background jobs on their next tick. Changing the timezone
+re-interprets already stored lesson times for display; no data is migrated. If the row
+is edited by hand and fails validation, the bot stops at startup with the validation
+error — restore the database from the backup.
+
+Defaults used for the seed when a variable is unset: `Europe/Moscow`, 09:00–21:00,
+60/60 minutes, lesson reminders `5,30,1440`, payment offsets `1,3`, homework offsets
+`3,24`, no digest.
+
+The default lesson length (set on the «Настройки» screen) applies when the student or group
+has no lesson duration of its own (set in the web app); a per-lesson duration edit overrides
 it for the edited lessons.
 
 ## Web app

@@ -28,22 +28,18 @@ Automatic import from Excel is **not** a requirement: the tutor moves the schedu
 | Errors | `anyhow` |
 | Tokens | `rand` 0.10 (invite links, login links, passwords, file names) |
 
-Size: about 29,300 lines of Rust in 53 files, 315 tests (`cargo test`, all passing),
-plus the Vue webapp in `webapp/` (`pnpm build` = vue-tsc + vite).
+Size: about 29,300 lines of Rust in 53 files; the test suite passes (`cargo test --locked`)
+and the Vue webapp builds (`webapp/`, `pnpm build` = vue-tsc + vite).
 
-## Configuration (`.env`)
+## Configuration (`.env` and database)
+
+Remaining settings come from environment variables; the nine schedule settings live in
+the `app_settings` table and are edited in the web app.
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `TELOXIDE_TOKEN` | yes | — | bot token |
 | `ADMIN_ID` | yes | — | the tutor's Telegram id |
-| `TIMEZONE` | no | `Europe/Moscow` | tutor's timezone |
-| `WORK_START` / `WORK_END` | no | `09:00` / `21:00` | working day |
-| `STEP_MINUTES` | no | `60` | slot step |
-| `LESSON_MINUTES` | no | `60` | default lesson length; used when the student or group has no duration of its own; a per-lesson duration edit overrides it |
-| `REMINDER_MINUTES` | no | `1440,30,5` | lesson reminder offsets |
-| `PAYMENT_REMINDER_DAYS` | no | `3,1` | payment reminder offsets in days |
-| `DIGEST_TIME` | no | — | daily digest time `HH:MM`; unset disables it |
 | `DATABASE_URL` | no | `sqlite://bot.db` | database |
 | `WEBAPP_URL` | no | — | Mini App address (`https://app.vasiavoron.ru`); enables the web server |
 | `SITE_URL` | no | — | browser address (`https://site.vasiavoron.ru`); enables bot-link login |
@@ -51,6 +47,16 @@ plus the Vue webapp in `webapp/` (`pnpm build` = vue-tsc + vite).
 | `WEBAPP_DIR` | no | `/app/webapp` | built webapp files |
 | `UPLOADS_DIR` | no | `uploads` (`/data/uploads` in image) | uploaded files |
 | `TELOXIDE_API_URL` | no | — | custom Bot API (dev stub `webapp/scripts/dev-bot-api.mjs`) |
+
+The nine schedule settings — timezone, working hours, slot step, default lesson length,
+the three reminder lists and the daily digest time — are one row in `app_settings`, edited
+on the «Настройки» screen (`/settings`; API `GET/PUT /api/settings`, tutor only). Environment
+values are read only as a first-start seed on an empty database; after that the row is the
+source of truth and `.env` edits change nothing. The migration applies on startup, and saved
+edits take effect without a restart: `/api/me` and the week view see the new hours and
+timezone at once, background jobs on their next tick. Changing the timezone re-interprets
+stored lesson times for display; no data is migrated. Seed defaults: `Europe/Moscow`,
+09:00–21:00, 60/60 minutes, reminders `5,30,1440`, payment `1,3`, homework `3,24`, no digest.
 
 ## Features
 
@@ -76,7 +82,8 @@ plus the Vue webapp in `webapp/` (`pnpm build` = vue-tsc + vite).
 ### Reminders and digest
 - Lesson reminders every minute to student and tutor; sent marks in `reminders_sent`,
   no duplicates after restart, missed ones collapse into one.
-- Daily digest at `DIGEST_TIME` with material counts and a card button per lesson.
+- Daily digest at the time set on the «Настройки» screen, with material counts and a card
+  button per lesson.
 - **Payment reminders**: unpaid invoices of active students get "Пора оплатить: 4 занятия,
   6000 ₽, до 3.11" at the configured day offsets; marks in `payment_reminders_sent`;
   overdue invoices fire the smallest window once; paying stops reminders.
@@ -118,7 +125,7 @@ plus the Vue webapp in `webapp/` (`pnpm build` = vue-tsc + vite).
 ```
 src/
   main.rs          start-up: config, DB, menus, reminder jobs, web server, dispatcher
-  config.rs        env parsing and validation
+  config.rs        env parsing, validation and the live schedule-settings snapshot
   db.rs            all SQL; transactions for booking, moving, invites, web accounts
   models.rs        row types
   callback.rs      Action <-> callback_data (<= 64 bytes), strict parser
@@ -136,12 +143,12 @@ src/
   service/         business rules, Result<Result<T, Refusal>>: booking, moving, swapping,
                    lessons, people, homework, tests, payments
   web/             axum: auth (tma/cookie/widget/link/password), extractors, DTOs,
-                   routes/{auth,bookings,slots,lessons,people,my,me,files,tests,payments}
+                   routes/{auth,bookings,slots,lessons,people,my,me,files,tests,payments,settings}
   bot/             dispatcher, commands, flow, lessons, reschedule, materials,
                    homework, groups, stream, role, keyboards
 migrations/        18 migrations: users … web_accounts, students.price, payments
 webapp/            Vue 3 SPA: week, lesson, book, move, students, groups, tests,
-                   my, login; SurveyJS runner; FilesBlock uploads
+                   my, settings, login; SurveyJS runner; FilesBlock uploads
 ```
 
 ### Key design decisions
@@ -159,7 +166,7 @@ webapp/            Vue 3 SPA: week, lesson, book, move, students, groups, tests,
 
 ## Quality
 
-- 315 unit and integration tests: callback encoding, scheduling/series/DST, reminders,
+- Unit and integration tests: callback encoding, scheduling/series/DST, reminders,
   invites, booking/moving/swapping transactions, materials, homework, tests, web auth
   (widget/link/password), file permissions, payments (Db/service/routes/reminder job).
 - Pure logic (`schedule`, `callback`, `text`) isolated from Telegram and well tested.
@@ -200,7 +207,7 @@ Two OpenCode sessions are running on the project right now:
 ## Suggested next steps
 
 1. Finish the payments webapp screens, add the `RELEASES.md` entry, test payment reminders
-   end to end (`PAYMENT_REMINDER_DAYS=1`).
+   end to end with a one-day window (set the offset on the «Настройки» screen).
 2. Land the parent-accounts worktree slice by slice, then merge into `dev`.
 3. Add a confirmation step for "Clear materials".
 4. Extend infinite series automatically with a weekly background job.
