@@ -1,4 +1,5 @@
-// Типы API (зеркало src/web/*.rs). Времена — местное время репетитора без смещения.
+// Типы API (зеркало src/web/*.rs). Времена — местное время зрителя (ученика/родителя) без
+// смещения, для репетитора — его часовой пояс; Me.tz — действующий пояс вызывающего.
 
 /** "YYYY-MM-DD" */
 export type DateStr = string
@@ -15,12 +16,20 @@ export interface Me {
   /** Логин входа по паролю; null — вход только через Telegram. */
   login: string | null
   tz: string
+  /** Пояс устройства сохранён за пользователем; у репетитора всегда false. */
+  tz_set: boolean
   /** "HH:MM" */
   work_start: string
   /** "HH:MM" */
   work_end: string
   step_minutes: number
   lesson_minutes: number
+  today: DateStr
+}
+
+/** Ответ PUT /api/me/timezone: сервер всегда присылает tz и today. */
+export interface SavedTimezone {
+  tz: string
   today: DateStr
 }
 

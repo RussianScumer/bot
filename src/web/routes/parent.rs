@@ -1,12 +1,13 @@
 //! Родитель: чтение о своих детях — уроки, ДЗ, тесты, заметки и баннер оплат.
 //! Единственная запись родителя — загрузка чека (`routes::receipts`).
 use crate::{
+    db::ViewerId,
     models::Student,
     service::{self, Refusal},
     web::{
         AppState,
         auth::ParentCaller,
-        dto::{LessonDto, PaymentsBanner},
+        dto::{local, LessonDto, PaymentsBanner, ViewerTz},
         error::ApiError,
         extract::{ApiPath, ApiQuery, near_date},
     },
@@ -18,6 +19,7 @@ use super::{
 };
 use axum::{Json, extract::State};
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
@@ -71,23 +73,38 @@ async fn child(state: &AppState, parent_id: i64, id: i64) -> Result<Student, Api
         .ok_or_else(|| Refusal::NotFound("Ученик не найден").into())
 }
 
-/// Окно уроков: `from` — начало дня в местном поясе репетитора; по умолчанию
-/// 30 дней назад, как у `target_lessons`. Далёкие даты отсекает `near_date`.
-fn window(state: &AppState, from: Option<NaiveDate>) -> Result<DateTime<Utc>, ApiError> {
-    let behavior = state.config.behavior();
-    let today = behavior.now().date_naive();
-    match from {
-        None => Ok(behavior.now().with_timezone(&Utc) - TimeDelta::days(30)),
-        Some(date) => {
-            let date = near_date(today, date)?;
-            behavior
-                .timezone
-                .from_local_datetime(&date.and_time(NaiveTime::MIN))
-                .earliest()
-                .map(|at| at.with_timezone(&Utc))
-                .ok_or_else(|| ApiError::BadRequest("Неверный запрос".into()))
-        }
-    }
+/// Start of `date` in the viewer's zone as a UTC instant. A DST jump can erase
+/// midnight; take the first instant after the gap instead of failing the default.
+fn day_start(tz: Tz, date: NaiveDate) -> Result<DateTime<Utc>, ApiError> {
+    let naive = date.and_time(NaiveTime::MIN);
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| chrono_tz::GapInfo::new(&naive, &tz).and_then(|gap| gap.end))
+        .map(|at| at.with_timezone(&Utc))
+        .ok_or_else(|| ApiError::BadRequest("Неверный запрос".into()))
+}
+
+/// History window in the viewer's calendar dates: `from` is a date in the
+/// viewer's zone, default is 30 days before the viewer's today. The returned
+/// instant is the inclusive lower bound, so the date in `?from=` is the date
+/// printed in the cards.
+fn window_from(
+    tz: Tz,
+    now: DateTime<Utc>,
+    from: Option<NaiveDate>,
+) -> Result<DateTime<Utc>, ApiError> {
+    let today = local(tz, now).date();
+    let date = match from {
+        None => today - TimeDelta::days(30),
+        Some(date) => near_date(today, date)?,
+    };
+    day_start(tz, date)
+}
+
+/// Окно уроков: `from` — дата в поясе зрителя; по умолчанию 30 дней назад
+/// от сегодняшнего дня зрителя. Далёкие даты отсекает `near_date`.
+fn window(state: &AppState, tz: Tz, from: Option<NaiveDate>) -> Result<DateTime<Utc>, ApiError> {
+    window_from(tz, state.config.now().with_timezone(&Utc), from)
 }
 
 /// Привязанные активные дети родителя, по имени.
@@ -112,10 +129,17 @@ pub async fn lessons(
     ApiQuery(query): ApiQuery<FromQuery>,
 ) -> Result<Json<ParentLessons>, ApiError> {
     let student = child(&state, parent.id, id).await?;
-    let from = window(&state, query.from)?;
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Parent(parent.id),
+    )
+    .await?;
+    let from = window(&state, viewer.tz, query.from)?;
     let lessons = state.db.student_lessons_from(student.id, from).await?;
     let lessons =
-        LessonDto::load_all(&state.config, &state.db, &lessons, Some(&student)).await?;
+        LessonDto::load_all_in(viewer.tz, &state.config, &state.db, &lessons, Some(&student))
+            .await?;
     Ok(Json(ParentLessons { lessons }))
 }
 
@@ -127,7 +151,13 @@ pub async fn homework(
     ApiQuery(query): ApiQuery<FromQuery>,
 ) -> Result<Json<ParentHomework>, ApiError> {
     let student = child(&state, parent.id, id).await?;
-    let from = window(&state, query.from)?;
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Parent(parent.id),
+    )
+    .await?;
+    let from = window(&state, viewer.tz, query.from)?;
     let lessons = state.db.student_lessons_from(student.id, from).await?;
     let mut items = Vec::new();
     for lesson in &lessons {
@@ -137,7 +167,8 @@ pub async fn homework(
             continue;
         }
         items.push(HomeworkItem {
-            lesson: LessonDto::load(&state.config, &state.db, lesson, Some(&student)).await?,
+            lesson: LessonDto::load_in(viewer.tz, &state.config, &state.db, lesson, Some(&student))
+                .await?,
             homework: homework.iter().map(|m| FileItem::new("homework", m)).collect(),
             works: works.iter().map(WorkItem::from).collect(),
         });
@@ -152,11 +183,17 @@ pub async fn tests(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<ParentTests>, ApiError> {
     let student = child(&state, parent.id, id).await?;
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Parent(parent.id),
+    )
+    .await?;
     let infos = state.db.assignments_for_student(student.id).await?;
     Ok(Json(ParentTests {
         tests: infos
             .iter()
-            .map(|info| AssignmentDto::new(&state.config, info))
+            .map(|info| AssignmentDto::new_in(viewer.tz, info))
             .collect(),
     }))
 }
@@ -168,11 +205,17 @@ pub async fn comments(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<ChildComments>, ApiError> {
     let student = child(&state, parent.id, id).await?;
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Parent(parent.id),
+    )
+    .await?;
     let comments = state.db.student_comments(student.id).await?;
     Ok(Json(ChildComments {
         comments: comments
             .iter()
-            .map(|c| CommentDto::new(&state.config, c))
+            .map(|c| CommentDto::new_in(viewer.tz, c))
             .collect(),
     }))
 }
@@ -185,8 +228,14 @@ pub async fn payments(
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<PaymentsBanner>, ApiError> {
     let student = child(&state, parent.id, id).await?;
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Parent(parent.id),
+    )
+    .await?;
     let banner = service::payments::banner(&state.db, student.id).await?;
-    Ok(Json(PaymentsBanner::load(&state.config, &state.db, banner).await?))
+    Ok(Json(PaymentsBanner::load_in(viewer.tz, &state.db, banner).await?))
 }
 
 #[cfg(test)]
@@ -197,12 +246,13 @@ mod tests {
         service::now_utc,
         web::{
             auth::{NO_AUTH, PARENT_ONLY, PARENT_READ_ONLY, STRANGER},
+            dto::local,
             routes::auth::BAD_CREDENTIALS,
             testing::{self, TUTOR_ID, book, iso, parent, student, tomorrow, upload_body},
         },
     };
     use axum::http::{Method, StatusCode};
-    use chrono::{NaiveDateTime, TimeDelta};
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, TimeDelta, Utc};
     use serde_json::{Value, json};
 
     fn err(text: &str) -> Value {
@@ -843,5 +893,276 @@ mod tests {
             get(&app, &uri, Some(55)).await,
             (StatusCode::NOT_FOUND, err("Ученик не найден"))
         );
+    }
+
+    #[test]
+    fn window_bounds_use_viewer_zone() {
+        use super::window_from;
+        let now = "2026-11-03T17:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let vlad = chrono_tz::Asia::Vladivostok;
+        // 17:00Z on 3 Nov is already 4 Nov in Vladivostok.
+        let today = NaiveDate::from_ymd_opt(2026, 11, 4).unwrap();
+
+        // Default: local midnight of the viewer's today minus 30 days.
+        assert_eq!(
+            window_from(vlad, now, None).unwrap(),
+            "2026-10-04T14:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        // Explicit date: local midnight of the viewer's today.
+        assert_eq!(
+            window_from(vlad, now, Some(today)).unwrap(),
+            "2026-11-03T14:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+
+        // Validation runs against the viewer's date: 3660 days ahead of 4 Nov is
+        // within bounds there, but 3661 days from UTC's 3 Nov, so it is rejected.
+        let edge = today + TimeDelta::days(3660);
+        assert!(window_from(vlad, now, Some(edge)).is_ok());
+        assert!(window_from(chrono_tz::UTC, now, Some(edge)).is_err());
+        let far = today + TimeDelta::days(3661);
+        assert!(window_from(vlad, now, Some(far)).is_err());
+        assert!(window_from(chrono_tz::UTC, now, Some(far)).is_err());
+    }
+
+    #[test]
+    fn window_from_resolves_skipped_midnight() {
+        use super::window_from;
+        let tz = chrono_tz::America::Santiago;
+        let date = NaiveDate::from_ymd_opt(2026, 9, 6).unwrap();
+        let midnight = date.and_hms_opt(0, 0, 0).unwrap();
+        // Chile springs forward at local midnight: 00:00 does not exist. The offset
+        // before the gap is -04, so the first valid instant is 01:00 at -03 = 04:00Z.
+        assert!(tz.from_local_datetime(&midnight).earliest().is_none());
+        let now = "2026-09-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let start = window_from(tz, now, Some(date)).unwrap();
+        assert_eq!(start, "2026-09-06T04:00:00Z".parse::<DateTime<Utc>>().unwrap());
+        assert_eq!(iso(local(tz, start)), "2026-09-06T01:00:00");
+    }
+
+    #[tokio::test]
+    async fn parent_window_from_is_viewer_local_midnight() {
+        let app = testing::app("parent-midnight").await;
+        let state = &app.state;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        let ivan = student(&state.db, 42, "Иван").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.set_user_timezone(55, "Asia/Vladivostok").await.unwrap();
+        let tz = chrono_tz::Asia::Vladivostok;
+        let today = local(tz, chrono::Utc::now()).date();
+        let day = today - TimeDelta::days(5);
+        let local_midnight = day.and_hms_opt(0, 0, 0).unwrap();
+        let midnight = tz
+            .from_local_datetime(&local_midnight)
+            .unwrap()
+            .with_timezone(&Utc);
+        // One lesson starts a second before local midnight, one exactly at it.
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[
+                    UtcInterval::new(
+                        midnight - TimeDelta::minutes(30),
+                        midnight - TimeDelta::seconds(1),
+                    ),
+                    UtcInterval::new(midnight, midnight + TimeDelta::minutes(30)),
+                ],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let at_midnight = lessons[1].id;
+
+        // The inclusive viewer-local boundary includes the midnight lesson.
+        let uri = format!("/api/parent/children/{}/lessons", ivan.id);
+        let (status, body) = get(&app, &format!("{uri}?from={day}"), Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<i64> = body["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [at_midnight]);
+        assert_eq!(body["lessons"][0]["start"], iso(local_midnight));
+        assert_eq!(&body["lessons"][0]["start"].as_str().unwrap()[..10], &day.to_string());
+
+        let next = (day + TimeDelta::days(1)).to_string();
+        let (_, body) = get(&app, &format!("{uri}?from={next}"), Some(55)).await;
+        assert_eq!(body["lessons"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn parent_window_default_is_thirty_viewer_days() {
+        let app = testing::app("parent-default-window").await;
+        let state = &app.state;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        let ivan = student(&state.db, 42, "Иван").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.set_user_timezone(55, "Asia/Vladivostok").await.unwrap();
+        let tz = chrono_tz::Asia::Vladivostok;
+        let today = local(tz, chrono::Utc::now()).date();
+        let day = today - TimeDelta::days(30);
+        let midnight = tz
+            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        // Local today - 31 23:59, i.e. just before the default boundary.
+        let before = UtcInterval::new(
+            midnight - TimeDelta::seconds(60),
+            midnight - TimeDelta::seconds(30),
+        );
+        let at_boundary = UtcInterval::new(midnight, midnight + TimeDelta::minutes(30));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[before, at_boundary])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let at_midnight = lessons[1].id;
+
+        let uri = format!("/api/parent/children/{}/lessons", ivan.id);
+        let (status, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<i64> = body["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [at_midnight]);
+    }
+
+    #[tokio::test]
+    async fn parent_homework_and_payments_use_viewer_zone() {
+        let app = testing::app("parent-viewer-times").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let olga = parent(&state.db, 55, "Ольга").await;
+        let ivan = student(&state.db, 42, "Иван").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.set_user_timezone(55, "Asia/Yekaterinburg").await.unwrap();
+        let tz = chrono_tz::Asia::Yekaterinburg;
+        let start = tomorrow(config, 19);
+        let id = book(state, Who::Student(ivan.id), start).await;
+        let due = start.and_utc();
+        state
+            .db
+            .add_homework(id, MaterialKind::Text, None, Some("Задача"), now_utc(config))
+            .await
+            .unwrap();
+        state.db.set_homework_due(id, Some(due)).await.unwrap();
+
+        // 19:00Z is the next local day at +5.
+        let uri = format!("/api/parent/children/{}/homework", ivan.id);
+        let (status, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        let card = &items[0]["lesson"];
+        assert_eq!(card["start"], iso(local(tz, start.and_utc())));
+        assert_eq!(card["homework_due"], iso(local(tz, due)));
+        assert_ne!(card["start"], iso(config.local(start.and_utc())));
+        assert_ne!(card["homework_due"], iso(config.local(due)));
+
+        let fixed_at = "2026-11-03T17:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        state
+            .db
+            .add_payment(
+                ivan.id,
+                None,
+                None,
+                4,
+                6000,
+                NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+                fixed_at,
+            )
+            .await
+            .unwrap();
+        let uri = format!("/api/parent/children/{}/payments", ivan.id);
+        let (status, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        // 17:00Z + 5 is 22:00 the same local day.
+        assert_eq!(body["payment"]["created_at"], "2026-11-03T22:00:00");
+        assert_eq!(body["payment"]["due"], "2026-12-15");
+    }
+
+    #[tokio::test]
+    async fn parent_tests_and_comments_use_viewer_zone() {
+        let app = testing::app("parent-viewer-tests").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let olga = parent(&state.db, 55, "Ольга").await;
+        let ivan = student(&state.db, 42, "Иван").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.set_user_timezone(55, "Asia/Yekaterinburg").await.unwrap();
+        let tz = chrono_tz::Asia::Yekaterinburg;
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 19)).await;
+
+        let survey = json!({"pages":[{"name":"p","elements":[
+            {"type":"radiogroup","name":"q1","title":"Столица?","isRequired":true,
+             "choices":[{"value":"a","text":"Париж"},{"value":"b","text":"Лондон"}]}]}]});
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            "/api/tests",
+            Some(TUTOR_ID),
+            Some(json!({"title": "Контрольная", "json": survey, "answers": {"q1": "a"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let tid = body["id"].as_i64().unwrap();
+        let (_, body) = testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}, "lesson_id": lesson})),
+        )
+        .await;
+        let aid = body["assignment_ids"][0].as_i64().unwrap();
+        testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/assignments/{aid}/submit"),
+            Some(42),
+            Some(json!({"answers": {"q1": "a"}})),
+        )
+        .await;
+        testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/assignments/{aid}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "5"})),
+        )
+        .await;
+
+        // 19:00Z is the next local day at +5.
+        let info = state.db.assignments_for_student(ivan.id).await.unwrap().remove(0);
+        let uri = format!("/api/parent/children/{}/tests", ivan.id);
+        let (status, body) = get(&app, &uri, Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        let card = &body["tests"][0];
+        assert_eq!(card["lesson_start"], iso(local(tz, info.lesson_start.unwrap())));
+        assert_eq!(card["created_at"], iso(local(tz, info.created_at)));
+        assert_eq!(card["submitted_at"], iso(local(tz, info.submitted_at.unwrap())));
+        assert_eq!(card["status"], "reviewed");
+        assert_ne!(card["lesson_start"], iso(config.local(info.lesson_start.unwrap())));
+
+        // Fixed comment time: 17:00Z is 22:00 for the parent, 17:00 for the tutor.
+        let at = DateTime::parse_from_rfc3339("2026-11-03T17:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        state.db.add_student_comment(ivan.id, "Первая", at).await.unwrap();
+        let (status, body) =
+            get(&app, &format!("/api/parent/children/{}/comments", ivan.id), Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["comments"][0]["created_at"], "2026-11-03T22:00:00");
+        let (_, body) =
+            get(&app, &format!("/api/students/{}/comments", ivan.id), Some(TUTOR_ID)).await;
+        assert_eq!(body["comments"][0]["created_at"], "2026-11-03T17:00:00");
     }
 }

@@ -13,6 +13,35 @@ export const useSessionStore = defineStore('session', () => {
   const isParent = computed(() => me.value?.role === 'parent')
   let pending: Promise<Me | null> | null = null
 
+  /** Одна попытка сохранения пояса на загрузку страницы; см. withTimezone. */
+  let tzTried = false
+
+  /**
+   * Пояс устройства — один раз за загрузку страницы, только ученику или родителю без
+   * сохранённого пояса. Ответ (tz и today) сливается в Me только целиком: неполный
+   * ответ оставляет Me как есть. Любой сбой молча оставляет серверный запасной пояс.
+   */
+  async function withTimezone(value: Me): Promise<Me> {
+    if (value.tz_set || (value.role !== 'student' && value.role !== 'parent')) return value
+    if (tzTried) return value
+    tzTried = true // до первого await: параллельный вызов уже не отправит вторую запись
+    let zone = ''
+    try {
+      zone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? ''
+    } catch {
+      return value
+    }
+    if (!zone) return value
+    try {
+      const saved = await api.setMyTimezone(zone)
+      if (typeof saved.tz !== 'string' || saved.tz === '') return value
+      if (typeof saved.today !== 'string' || saved.today === '') return value
+      return { ...value, tz: saved.tz, today: saved.today, tz_set: true }
+    } catch {
+      return value
+    }
+  }
+
   function fail(err: unknown): void {
     // В обычном браузере 401 — повод показать экран входа, а не фатальную ошибку.
     // Запуск из Telegram (адрес или сохранённые SDK параметры, см. launchedFromTelegram):
@@ -26,22 +55,26 @@ export const useSessionStore = defineStore('session', () => {
     fatal.value = errorText(err)
   }
 
-  /** Один запрос на всё время жизни приложения; при фатальной ошибке или экране входа не повторяет. */
+  /** Первая загрузка (GET /api/me и, при первом входе, PUT пояса); при фатальной ошибке или экране входа не повторяет. */
   function load(): Promise<Me | null> {
     if (me.value) return Promise.resolve(me.value)
     if (fatal.value || needLogin.value) return Promise.resolve(null)
     // При запуске из Telegram ждём SDK (ограниченно, см. telegramReady), чтобы
     // первый /api/me ушёл с подписью: initData появляется только после загрузки
     // async-скрипта. Вне Telegram telegramReady разрешается сразу — без ожидания.
-    pending ??= telegramReady().then(() => api.me()).then(
-      (value) => (me.value = value),
-      (err: unknown) => {
-        fail(err)
-        return null
-      },
-    ).finally(() => {
-      pending = null
-    })
+    pending ??= telegramReady()
+      .then(() => api.me())
+      .then(withTimezone)
+      .then(
+        (value) => (me.value = value),
+        (err: unknown) => {
+          fail(err)
+          return null
+        },
+      )
+      .finally(() => {
+        pending = null
+      })
     return pending
   }
 
@@ -52,8 +85,13 @@ export const useSessionStore = defineStore('session', () => {
 
   /** Свежий /api/me после смены пароля или привязки Telegram (id мог измениться). */
   async function refresh(): Promise<void> {
+    // Пока идёт первая загрузка, её результат — самый свежий: не публикуем Me раньше времени.
+    if (pending) {
+      await pending
+      return
+    }
     try {
-      me.value = await api.me()
+      me.value = await withTimezone(await api.me())
     } catch (err) {
       fail(err)
     }

@@ -7,13 +7,14 @@ use crate::{
     web::{
         AppState,
         auth::Tutor,
-        dto::{GroupDto, StudentDto, WhoDto},
+        dto::{local, GroupDto, StudentDto, WhoDto},
         error::ApiError,
         extract::{ApiJson, ApiPath, BAD_REQUEST, double_option},
     },
 };
 use axum::{Json, extract::State, http::StatusCode};
 use chrono::NaiveDateTime;
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
 /// Пустое название группы.
@@ -168,10 +169,15 @@ pub struct CommentDto {
 
 impl CommentDto {
     pub fn new(config: &Config, comment: &StudentComment) -> Self {
+        Self::new_in(config.behavior().timezone, comment)
+    }
+
+    /// `created_at` in the viewer's zone.
+    pub fn new_in(tz: Tz, comment: &StudentComment) -> Self {
         CommentDto {
             id: comment.id,
             text: comment.text.clone(),
-            created_at: config.local(comment.created_at),
+            created_at: local(tz, comment.created_at),
         }
     }
 }

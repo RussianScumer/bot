@@ -8,10 +8,11 @@ import type {
   MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewPayment,
   NewStudent, NewWebParent, NewWebStudent, ParentChildren, ParentHomework, ParentLessons,
   ParentTests, Parents, PasswordReset, Payment, PaymentDetails, PaymentPatch, PaymentsBanner,
-  PaymentStats, PhoneBody, QrAdded, Receipt, ReceiptAdded, ResolveBody, ReviewBody, Slots,
-  Student, StudentComment, StudentComments, StudentPaymentSettings, StudentPaymentSettingsPatch,
-  StudentPayments, StreamUrl, Submission, TargetLessons, TelegramLink, TestBody, TestFull,
-  TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who, WidgetUser, WorkItem,
+  PaymentStats, PhoneBody, QrAdded, Receipt, ReceiptAdded, ResolveBody, ReviewBody, SavedTimezone,
+  Slots, Student, StudentComment, StudentComments, StudentPaymentSettings,
+  StudentPaymentSettingsPatch, StudentPayments, StreamUrl, Submission, TargetLessons, TelegramLink,
+  TestBody, TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who,
+  WidgetUser, WorkItem,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -40,7 +41,15 @@ export function setAuthFailureHandler(handler: (err: ApiError) => void): void {
 
 type Query = Record<string, string | number | boolean | undefined>
 
-async function request<T>(method: string, path: string, body?: unknown, query?: Query): Promise<T> {
+/** quiet — не звать onAuthFailure на 401/403: только для фонового сохранения пояса,
+ *  в остальных запросах это скроет истечение сессии. */
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  query?: Query,
+  quiet = false,
+): Promise<T> {
   const headers: Record<string, string> = {}
   const data = initData()
   // В браузере без initData работает cookie-сессия; заголовок нужен только в Telegram.
@@ -79,12 +88,15 @@ async function request<T>(method: string, path: string, body?: unknown, query?: 
     // не JSON (например, страница ошибки прокси) — остаётся общий текст
   }
   const err = new ApiError(res.status, message)
-  if (res.status === 401 || res.status === 403) onAuthFailure(err)
+  if (!quiet && (res.status === 401 || res.status === 403)) onAuthFailure(err)
   throw err
 }
 
 export const api = {
   me: () => request<Me>('GET', '/me'),
+  /** Пояс устройства один раз за загрузку страницы; ответ всегда содержит tz и today. */
+  setMyTimezone: (tz: string) =>
+    request<SavedTimezone>('PUT', '/me/timezone', { tz }, undefined, true),
 
   // браузерный вход
   authInfo: () => request<AuthInfo>('GET', '/auth/info'),

@@ -1,6 +1,7 @@
 //! Репетитор: неделя, карточка урока, перенос, отмена, материалы и ДЗ.
 use crate::{
     bot::role::Role,
+    db::ViewerId,
     models::{Attendance, Student},
     schedule::{Move, week_start},
     service::{self, Refusal},
@@ -8,7 +9,7 @@ use crate::{
     web::{
         AppState,
         auth::{self, Caller, Tutor},
-        dto::LessonDto,
+        dto::{LessonDto, ViewerTz},
         error::ApiError,
         extract::{ApiJson, ApiPath, ApiQuery, near_date},
     },
@@ -111,6 +112,12 @@ pub async fn lesson(
             if children.is_empty() {
                 return Err(Refusal::NotFound("Урок не найден").into());
             }
+            let viewer = ViewerTz::load(
+                &state.db,
+                state.config.behavior().timezone,
+                ViewerId::Parent(parent.id),
+            )
+            .await?;
             let materials = state.db.material_count(id).await?;
             let homework = state.db.homework_count(id).await?;
             let mut works = 0;
@@ -124,7 +131,8 @@ pub async fn lesson(
             }
             let payment_status =
                 service::payments::lesson_status(&state.config, &state.db, &lesson).await?;
-            LessonDto::new(
+            LessonDto::new_in(
+                viewer.tz,
                 &state.config,
                 &lesson,
                 materials,
@@ -494,6 +502,7 @@ mod tests {
         service::now_utc,
         web::{
             auth::{NO_AUTH, STRANGER, TUTOR_ONLY},
+            dto::local,
             testing::{self, CHANGED, TUTOR_ID, book, iso, lesson_ids, parent, student, tomorrow},
         },
     };
@@ -685,6 +694,36 @@ mod tests {
             get(format!("/api/lessons/{own}"), Some(42)).await,
             (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
         );
+    }
+
+    #[tokio::test]
+    async fn parent_lesson_card_uses_viewer_zone() {
+        let app = testing::app("lessons-parent-viewer-zone").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.set_user_timezone(55, "Asia/Yekaterinburg").await.unwrap();
+        let tz = chrono_tz::Asia::Yekaterinburg;
+        // 19:00Z is 00:00 the next day in Yekaterinburg.
+        let start = tomorrow(config, 19);
+        let id = book(state, Who::Student(ivan.id), start).await;
+        let lesson = state.db.lesson(id).await.unwrap().unwrap();
+        let router = &app.router;
+        let get = |user| async move {
+            testing::call(router, Method::GET, &format!("/api/lessons/{id}"), user, None).await
+        };
+
+        let (status, body) = get(Some(55)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["start"], iso(local(tz, lesson.starts_at)));
+        assert_eq!(body["lesson"]["end"], iso(local(tz, lesson.ends_at)));
+
+        // The tutor card keeps the tutor-zone strings.
+        let (_, tutor) = get(Some(TUTOR_ID)).await;
+        assert_eq!(tutor["lesson"]["start"], iso(config.local(lesson.starts_at)));
+        assert_eq!(tutor["lesson"]["end"], iso(config.local(lesson.ends_at)));
+        assert_ne!(body["lesson"]["start"], tutor["lesson"]["start"]);
     }
 
     #[tokio::test]

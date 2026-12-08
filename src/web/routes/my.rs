@@ -1,11 +1,12 @@
 //! Ученик: свои уроки, «не смогу прийти», материалы и ДЗ.
 use crate::{
     bot::role::Role,
+    db::ViewerId,
     service::{self, now_utc},
     web::{
         AppState,
         auth::{self, Caller, StudentCaller},
-        dto::{LessonDto, PaymentsBanner},
+        dto::{LessonDto, PaymentsBanner, ViewerTz},
         error::ApiError,
         extract::ApiPath,
     },
@@ -32,11 +33,19 @@ pub async fn lessons(
     State(state): State<AppState>,
     StudentCaller(student): StudentCaller,
 ) -> Result<Json<MyLessons>, ApiError> {
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Student(student.id),
+    )
+    .await?;
     let lessons = state
         .db
         .student_lessons_from(student.id, now_utc(&state.config))
         .await?;
-    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons, Some(&student)).await?;
+    let lessons =
+        LessonDto::load_all_in(viewer.tz, &state.config, &state.db, &lessons, Some(&student))
+            .await?;
     Ok(Json(MyLessons { lessons }))
 }
 
@@ -45,8 +54,14 @@ pub async fn payments(
     State(state): State<AppState>,
     StudentCaller(student): StudentCaller,
 ) -> Result<Json<PaymentsBanner>, ApiError> {
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Student(student.id),
+    )
+    .await?;
     let banner = service::payments::banner(&state.db, student.id).await?;
-    Ok(Json(PaymentsBanner::load(&state.config, &state.db, banner).await?))
+    Ok(Json(PaymentsBanner::load_in(viewer.tz, &state.db, banner).await?))
 }
 
 pub async fn cant_come(
@@ -189,6 +204,7 @@ mod tests {
         service::now_utc,
         web::{
             auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY},
+            dto::local,
             testing::{self, TUTOR_ID, book, iso, student, tomorrow},
         },
     };
@@ -255,6 +271,82 @@ mod tests {
         assert_eq!(lessons[1]["group_id"], group.id);
         assert_eq!(lessons[1]["student_id"], json!(null));
         assert_eq!(lessons[1]["materials"], 0);
+    }
+
+    #[tokio::test]
+    async fn my_lessons_and_payments_use_viewer_zone() {
+        let app = testing::app("my-viewer-zone").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 19)).await;
+        let lesson = state.db.lesson(id).await.unwrap().unwrap();
+        let fixed_at = "2026-11-03T17:00:00Z".parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let p = state
+            .db
+            .add_payment(
+                ivan.id,
+                None,
+                None,
+                4,
+                6000,
+                chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+                fixed_at,
+            )
+            .await
+            .unwrap();
+
+        // No stored zone: the tutor-zone fallback, as before.
+        let (_, body) = testing::call(&app.router, Method::GET, "/api/my", Some(42), None).await;
+        assert_eq!(body["lessons"][0]["start"], iso(config.local(lesson.starts_at)));
+        let (_, body) =
+            testing::call(&app.router, Method::GET, "/api/my/payments", Some(42), None).await;
+        assert_eq!(body["payment"]["created_at"], iso(config.local(p.created_at)));
+
+        state.db.set_user_timezone(42, "Asia/Vladivostok").await.unwrap();
+        let tz = chrono_tz::Asia::Vladivostok;
+        let (_, body) = testing::call(&app.router, Method::GET, "/api/my", Some(42), None).await;
+        let viewer_lesson = &body["lessons"][0];
+        assert_eq!(viewer_lesson["start"], iso(local(tz, lesson.starts_at)));
+        assert_eq!(viewer_lesson["end"], iso(local(tz, lesson.ends_at)));
+        assert_ne!(viewer_lesson["start"], iso(config.local(lesson.starts_at)));
+        let (_, body) =
+            testing::call(&app.router, Method::GET, "/api/my/payments", Some(42), None).await;
+        assert_eq!(body["payment"]["created_at"], "2026-11-04T03:00:00");
+        assert_eq!(body["payment"]["created_at"], iso(local(tz, p.created_at)));
+        assert_eq!(body["payment"]["due"], "2026-12-15");
+    }
+
+    #[tokio::test]
+    async fn my_upcoming_uses_instant_not_viewer_midnight() {
+        let app = testing::app("my-viewer-upcoming").await;
+        let state = &app.state;
+        let ivan = student(&state.db, 42, "Иван").await;
+        state.db.set_user_timezone(42, "Asia/Vladivostok").await.unwrap();
+        let now = chrono::Utc::now();
+        let past = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let future = UtcInterval::new(now + TimeDelta::hours(1), now + TimeDelta::hours(2));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[past, future])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let past_id = lessons[0].id;
+        let future_id = lessons[1].id;
+
+        let (status, body) =
+            testing::call(&app.router, Method::GET, "/api/my", Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids: Vec<i64> = body["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [future_id]);
+        assert!(!ids.contains(&past_id));
     }
 
     #[tokio::test]

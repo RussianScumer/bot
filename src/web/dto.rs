@@ -58,7 +58,7 @@ pub struct LessonDto {
     pub attendance: Option<Attendance>,
     pub materials: i64,
     pub homework: i64,
-    /// Срок сдачи ДЗ в поясе репетитора; `null` — срок не задан.
+    /// Срок сдачи ДЗ в поясе зрителя; `null` — срок не задан.
     pub homework_due: Option<NaiveDateTime>,
     /// Сдано ли ДЗ тем, для кого собран DTO: ученику — его сдача («Готово»),
     /// родителю — сдача всех его детей в уроке; репетитору — `false`.
@@ -75,7 +75,33 @@ pub struct LessonDto {
 }
 
 impl LessonDto {
+    #[cfg(test)]
     pub fn new(
+        config: &Config,
+        lesson: &LessonDetails,
+        materials: i64,
+        homework: i64,
+        works: i64,
+        tests: i64,
+        payment_status: LessonPaid,
+        homework_submitted: bool,
+    ) -> Self {
+        Self::new_in(
+            config.behavior().timezone,
+            config,
+            lesson,
+            materials,
+            homework,
+            works,
+            tests,
+            payment_status,
+            homework_submitted,
+        )
+    }
+
+    /// Builds the DTO with `start`/`end`/`homework_due` in `tz`.
+    pub fn new_in(
+        tz: Tz,
         config: &Config,
         lesson: &LessonDetails,
         materials: i64,
@@ -87,8 +113,8 @@ impl LessonDto {
     ) -> Self {
         LessonDto {
             id: lesson.id,
-            start: config.local(lesson.starts_at),
-            end: config.local(lesson.ends_at),
+            start: local(tz, lesson.starts_at),
+            end: local(tz, lesson.ends_at),
             title: lesson.title.clone(),
             series_id: lesson.series_id,
             status: match lesson.status {
@@ -101,7 +127,7 @@ impl LessonDto {
             attendance: lesson.attendance,
             materials,
             homework,
-            homework_due: lesson.homework_due.map(|due| config.local(due)),
+            homework_due: lesson.homework_due.map(|due| local(tz, due)),
             homework_submitted,
             works,
             tests,
@@ -111,6 +137,16 @@ impl LessonDto {
     }
 
     pub async fn load(
+        config: &Config,
+        db: &Db,
+        lesson: &LessonDetails,
+        student: Option<&Student>,
+    ) -> anyhow::Result<Self> {
+        Self::load_in(config.behavior().timezone, config, db, lesson, student).await
+    }
+
+    pub async fn load_in(
+        tz: Tz,
         config: &Config,
         db: &Db,
         lesson: &LessonDetails,
@@ -131,7 +167,8 @@ impl LessonDto {
             None => false,
         };
         let payment_status = crate::service::payments::lesson_status(config, db, lesson).await?;
-        Ok(Self::new(
+        Ok(Self::new_in(
+            tz,
             config,
             lesson,
             materials,
@@ -150,15 +187,26 @@ impl LessonDto {
         lessons: &[LessonDetails],
         student: Option<&Student>,
     ) -> anyhow::Result<Vec<Self>> {
+        Self::load_all_in(config.behavior().timezone, config, db, lessons, student).await
+    }
+
+    /// Lesson order is preserved.
+    pub async fn load_all_in(
+        tz: Tz,
+        config: &Config,
+        db: &Db,
+        lessons: &[LessonDetails],
+        student: Option<&Student>,
+    ) -> anyhow::Result<Vec<Self>> {
         let mut out = Vec::with_capacity(lessons.len());
         for lesson in lessons {
-            out.push(Self::load(config, db, lesson, student).await?);
+            out.push(Self::load_in(tz, config, db, lesson, student).await?);
         }
         Ok(out)
     }
 }
 
-/// Счёт за пакет занятий; время — в местном поясе репетитора.
+/// Счёт за пакет занятий; время — в поясе зрителя, `due` — календарная дата.
 /// `remaining` — остаток (lessons плюс сумма delta журнала), `receipt_count` — число чеков.
 #[derive(Debug, Clone, Serialize)]
 pub struct PaymentDto {
@@ -180,6 +228,11 @@ impl PaymentDto {
     /// Остаток и число чеков читаются из базы. Счёт только что создан или прочитан,
     /// поэтому остаток есть; `None` (параллельное удаление) — запасной lessons.
     pub async fn load(config: &Config, db: &Db, payment: &Payment) -> anyhow::Result<Self> {
+        Self::load_in(config.behavior().timezone, db, payment).await
+    }
+
+    /// `created_at`/`paid_at` in the viewer's zone; `due` stays a calendar date.
+    pub async fn load_in(tz: Tz, db: &Db, payment: &Payment) -> anyhow::Result<Self> {
         Ok(PaymentDto {
             id: payment.id,
             student_id: payment.student_id,
@@ -189,8 +242,8 @@ impl PaymentDto {
             amount: payment.amount,
             due: payment.due,
             paid: payment.paid,
-            paid_at: payment.paid_at.map(|at| config.local(at)),
-            created_at: config.local(payment.created_at),
+            paid_at: payment.paid_at.map(|at| local(tz, at)),
+            created_at: local(tz, payment.created_at),
             remaining: db.payment_balance(payment.id).await?.unwrap_or(payment.lessons),
             receipt_count: db.receipt_count(payment.id).await?,
         })
@@ -245,13 +298,14 @@ pub struct PaymentsBanner {
 }
 
 impl PaymentsBanner {
-    pub async fn load(
-        config: &Config,
+    /// Payment times in the viewer's zone.
+    pub async fn load_in(
+        tz: Tz,
         db: &Db,
         banner: crate::service::payments::PaymentsBanner,
     ) -> anyhow::Result<Self> {
         let payment = match &banner.payment {
-            Some(p) => Some(PaymentDto::load(config, db, p).await?),
+            Some(p) => Some(PaymentDto::load_in(tz, db, p).await?),
             None => None,
         };
         Ok(PaymentsBanner {
@@ -425,7 +479,8 @@ impl From<Who> for WhoDto {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::testing;
+    use crate::db::PaymentPatch;
+    use crate::web::testing::{self, iso};
     use chrono::TimeDelta;
     use serde_json::json;
 
@@ -635,6 +690,95 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(value["locked"], "Урок уже прошёл");
+    }
+
+    #[test]
+    fn viewer_zone_shifts_lesson_times() {
+        let config = testing::config();
+        let start = "2026-11-03T17:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let lesson = LessonDetails {
+            id: 7,
+            starts_at: start,
+            ends_at: start + TimeDelta::hours(1),
+            series_id: None,
+            status: LessonStatus::Active,
+            student_id: Some(3),
+            group_id: None,
+            title: "Иван".into(),
+            stream_url: None,
+            attendance: None,
+            // One day after the start: 17:00Z on 4 Nov is 03:00 on 5 Nov in Vladivostok.
+            homework_due: Some(start + TimeDelta::days(1)),
+        };
+        let tutor = LessonDto::new(&config, &lesson, 2, 0, 0, 0, LessonPaid::NoInvoices, false);
+        assert_eq!(iso(tutor.start), "2026-11-03T17:00:00");
+        assert_eq!(iso(tutor.end), "2026-11-03T18:00:00");
+
+        let viewer = LessonDto::new_in(
+            chrono_tz::Asia::Vladivostok,
+            &config,
+            &lesson,
+            2,
+            0,
+            0,
+            0,
+            LessonPaid::NoInvoices,
+            false,
+        );
+        assert_eq!(iso(viewer.start), "2026-11-04T03:00:00");
+        assert_eq!(iso(viewer.end), "2026-11-04T04:00:00");
+        assert_eq!(
+            viewer.homework_due.map(iso),
+            Some("2026-11-05T03:00:00".into())
+        );
+        // Only the instants move; every other field is the tutor-zone value.
+        assert_eq!(viewer.status, tutor.status);
+        assert_eq!(viewer.homework_submitted, tutor.homework_submitted);
+        assert_eq!(viewer.locked, tutor.locked);
+        assert_eq!(viewer.payment_status, tutor.payment_status);
+    }
+
+    #[tokio::test]
+    async fn viewer_zone_shifts_payment_times() {
+        let app = testing::app("dto-viewer-pay").await;
+        let db = &app.state.db;
+        let config = testing::config();
+        let student = testing::student(db, 42, "Маша").await;
+        let at = "2026-11-03T17:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let payment = db
+            .add_payment(student.id, None, None, 4, 6000, due, at)
+            .await
+            .unwrap();
+
+        let tutor = PaymentDto::load(&config, db, &payment).await.unwrap();
+        assert_eq!(iso(tutor.created_at), "2026-11-03T17:00:00");
+        assert_eq!(tutor.due, due);
+        let viewer = PaymentDto::load_in(chrono_tz::Asia::Vladivostok, db, &payment)
+            .await
+            .unwrap();
+        assert_eq!(iso(viewer.created_at), "2026-11-04T03:00:00");
+        assert_eq!(viewer.due, due);
+
+        let paid = db
+            .update_payment(
+                payment.id,
+                &PaymentPatch {
+                    paid: Some(true),
+                    ..Default::default()
+                },
+                at + TimeDelta::hours(1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let tutor = PaymentDto::load(&config, db, &paid).await.unwrap();
+        assert_eq!(tutor.paid_at.map(iso), Some("2026-11-03T18:00:00".into()));
+        let viewer = PaymentDto::load_in(chrono_tz::Asia::Vladivostok, db, &paid)
+            .await
+            .unwrap();
+        assert_eq!(viewer.paid_at.map(iso), Some("2026-11-04T04:00:00".into()));
+        assert_eq!(viewer.due, due);
     }
 
     #[tokio::test]

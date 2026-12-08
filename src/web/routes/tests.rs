@@ -1,13 +1,14 @@
 //! Тесты: библиотека и назначения репетитора, сдачи и файлы ученика.
 use crate::{
     bot::role::Role,
+    db::ViewerId,
     models::{AssignmentInfo, Student, SubmissionStatus, Test, TestSubmission, TestUpload, Who},
     service::{self, Refusal, now_utc},
     storage,
     web::{
         AppState,
         auth::{self, Caller, StudentCaller, Tutor},
-        dto::{LessonDto, WhoDto},
+        dto::{local, LessonDto, ViewerTz, WhoDto},
         error::ApiError,
         extract::{ApiJson, ApiPath, ApiQuery},
     },
@@ -20,6 +21,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::NaiveDateTime;
+use chrono_tz::Tz;
 use serde::Serialize;
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
@@ -83,6 +85,12 @@ pub struct AssignmentDto {
 
 impl AssignmentDto {
     pub fn new(config: &crate::config::Config, info: &AssignmentInfo) -> Self {
+        Self::new_in(config.behavior().timezone, info)
+    }
+
+    /// `lesson_start`, `created_at` and `submitted_at` in `tz`. A parent viewing a
+    /// child's assignment passes the parent's own zone.
+    pub fn new_in(tz: Tz, info: &AssignmentInfo) -> Self {
         AssignmentDto {
             id: info.id,
             test_id: info.test_id,
@@ -90,7 +98,7 @@ impl AssignmentDto {
             student_id: info.student_id,
             student_name: info.student_name.clone(),
             lesson_id: info.lesson_id,
-            lesson_start: info.lesson_start.map(|at| config.local(at)),
+            lesson_start: info.lesson_start.map(|at| local(tz, at)),
             allow_retakes: info.allow_retakes,
             status: match info.status {
                 None => "assigned",
@@ -101,8 +109,8 @@ impl AssignmentDto {
             auto_total: info.auto_total,
             grade: info.grade.clone(),
             comment: info.comment.clone(),
-            created_at: config.local(info.created_at),
-            submitted_at: info.submitted_at.map(|at| config.local(at)),
+            created_at: local(tz, info.created_at),
+            submitted_at: info.submitted_at.map(|at| local(tz, at)),
         }
     }
 }
@@ -123,6 +131,11 @@ pub struct SubmissionDto {
 
 impl SubmissionDto {
     fn new(config: &crate::config::Config, submission: &TestSubmission) -> Result<Self, ApiError> {
+        Self::new_in(config.behavior().timezone, submission)
+    }
+
+    /// `submitted_at`/`reviewed_at` in `tz`.
+    fn new_in(tz: Tz, submission: &TestSubmission) -> Result<Self, ApiError> {
         Ok(SubmissionDto {
             id: submission.id,
             answers: serde_json::from_str(&submission.answers)?,
@@ -134,8 +147,8 @@ impl SubmissionDto {
                 SubmissionStatus::Submitted => "submitted",
                 SubmissionStatus::Reviewed => "reviewed",
             },
-            submitted_at: config.local(submission.submitted_at),
-            reviewed_at: submission.reviewed_at.map(|at| config.local(at)),
+            submitted_at: local(tz, submission.submitted_at),
+            reviewed_at: submission.reviewed_at.map(|at| local(tz, at)),
         })
     }
 }
@@ -365,6 +378,23 @@ pub async fn results(
     }))
 }
 
+/// Effective zone of a caller: a student or parent uses the stored zone of their
+/// role record, the tutor keeps the configured one. The tutor never reads the
+/// zone column, so shared routes do a single conversion with the tutor fallback.
+async fn viewer_zone(state: &AppState, role: &Role) -> Result<Tz, ApiError> {
+    let fallback = state.config.behavior().timezone;
+    Ok(match role {
+        Role::Student(student) => {
+            ViewerTz::load(&state.db, fallback, ViewerId::Student(student.id)).await?.tz
+        }
+        Role::Parent(parent) => {
+            ViewerTz::load(&state.db, fallback, ViewerId::Parent(parent.id)).await?.tz
+        }
+        // A stranger gets 403 before reaching a route that needs the zone.
+        Role::Tutor | Role::Stranger => fallback,
+    })
+}
+
 /// Детали назначения: репетитору с правильными ответами; ученику и родителю
 /// только назначения своих детей, без ключа; пояснения скрыты до сдачи.
 pub async fn assignment(
@@ -391,6 +421,7 @@ pub async fn assignment(
     if !tutor && !allowed.contains(&assignment.student_id) {
         return Err(Refusal::NotFound("Тест не найден").into());
     }
+    let zone = viewer_zone(&state, &caller.role).await?;
     let infos = state.db.assignments_for_test(assignment.test_id).await?;
     let info = infos
         .iter()
@@ -413,13 +444,13 @@ pub async fn assignment(
         None
     };
     Ok(Json(AssignmentDetail {
-        assignment: AssignmentDto::new(&state.config, info),
+        assignment: AssignmentDto::new_in(zone, info),
         json,
         answers: if tutor { Some(serde_json::from_str(&assignment.answers)?) } else { None },
         typed_answers,
         submission: submission
             .as_ref()
-            .map(|s| SubmissionDto::new(&state.config, s))
+            .map(|s| SubmissionDto::new_in(zone, s))
             .transpose()?,
         uploads: uploads.iter().map(UploadDto::from).collect(),
     }))
@@ -456,11 +487,17 @@ pub async fn my_tests(
     State(state): State<AppState>,
     StudentCaller(student): StudentCaller,
 ) -> Result<Json<MyTests>, ApiError> {
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Student(student.id),
+    )
+    .await?;
     let infos = state.db.assignments_for_student(student.id).await?;
     Ok(Json(MyTests {
         tests: infos
             .iter()
-            .map(|info| AssignmentDto::new(&state.config, info))
+            .map(|info| AssignmentDto::new_in(viewer.tz, info))
             .collect(),
     }))
 }
@@ -471,10 +508,19 @@ pub async fn submit(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<SubmitBody>,
 ) -> Result<Json<SubmissionDto>, ApiError> {
+    // The zone is read before the mutation: the success path then gains no
+    // fallible read after it, a failed read never leaves a stored submission
+    // unrendered, and 409/422 keep their status.
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Student(student.id),
+    )
+    .await?;
     let submission =
         service::tests::submit(&state.bot, &state.config, &state.db, &student, id, body.answers)
             .await??;
-    Ok(Json(SubmissionDto::new(&state.config, &submission)?))
+    Ok(Json(SubmissionDto::new_in(viewer.tz, &submission)?))
 }
 
 /// Загрузка файла ответа: multipart с полями `question` и `file`.
@@ -601,12 +647,13 @@ pub async fn lesson_tests(
         }
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
+    let zone = viewer_zone(&state, &caller.role).await?;
     Ok(Json(LessonTests {
         title: lesson.title,
-        start: state.config.local(lesson.starts_at),
+        start: local(zone, lesson.starts_at),
         tests: infos
             .iter()
-            .map(|info| AssignmentDto::new(&state.config, info))
+            .map(|info| AssignmentDto::new_in(zone, info))
             .collect(),
     }))
 }
@@ -646,10 +693,12 @@ mod tests {
         storage,
         web::{
             auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, book, multipart_body, parent, student, tomorrow},
+            dto::local,
+            testing::{self, TUTOR_ID, book, iso, multipart_body, parent, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
+    use chrono_tz::Asia;
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
 
@@ -1610,6 +1659,192 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn my_tests_use_viewer_zone() {
+        let app = testing::app("tests-viewer-my").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let tid = create_test(&app).await;
+        testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}, "lesson_id": lesson})),
+        )
+        .await;
+        let info = state.db.assignments_for_student(ivan.id).await.unwrap().remove(0);
+
+        // No stored zone: the list keeps the tutor-zone strings.
+        let (status, body) =
+            testing::call(router, Method::GET, "/api/my/tests", Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tests"][0]["created_at"], iso(config.local(info.created_at)));
+        assert_eq!(
+            body["tests"][0]["lesson_start"],
+            iso(config.local(info.lesson_start.unwrap()))
+        );
+
+        // A stored zone shifts both instants and leaves the rest untouched.
+        state.db.set_user_timezone(42, "Asia/Vladivostok").await.unwrap();
+        let tz = Asia::Vladivostok;
+        let (status, body) =
+            testing::call(router, Method::GET, "/api/my/tests", Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let test = &body["tests"][0];
+        assert_eq!(test["created_at"], iso(local(tz, info.created_at)));
+        assert_eq!(test["lesson_start"], iso(local(tz, info.lesson_start.unwrap())));
+        assert_ne!(test["created_at"], iso(config.local(info.created_at)));
+        assert_ne!(test["lesson_start"], iso(config.local(info.lesson_start.unwrap())));
+        assert_eq!(test["status"], "assigned");
+        assert!(test["submitted_at"].is_null());
+    }
+
+    #[tokio::test]
+    async fn assignment_and_submission_follow_viewer_zone() {
+        let app = testing::app("tests-viewer-owner").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let tid = create_test(&app).await;
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}, "lesson_id": lesson})),
+        )
+        .await;
+        let aid = body["assignment_ids"][0].as_i64().unwrap();
+        let uri = format!("/api/assignments/{aid}");
+        state.db.set_user_timezone(42, "Asia/Vladivostok").await.unwrap();
+        state.db.set_user_timezone(55, "Asia/Yekaterinburg").await.unwrap();
+        let vlad = Asia::Vladivostok;
+        let yek = Asia::Yekaterinburg;
+
+        // The submit response already carries the student's zone. 10:00Z is 20:00 there.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/submit"),
+            Some(42),
+            Some(json!({"answers": data()})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let submitted = state.db.latest_submission(aid).await.unwrap().unwrap();
+        assert_eq!(body["submitted_at"], iso(local(vlad, submitted.submitted_at)));
+        assert_ne!(body["submitted_at"], iso(config.local(submitted.submitted_at)));
+        assert!(body["reviewed_at"].is_null());
+
+        // The review response stays tutor-zone.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("{uri}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "5", "comment": "Отлично"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let rev = state.db.latest_submission(aid).await.unwrap().unwrap();
+        let reviewed_at = rev.reviewed_at.expect("review stores the instant");
+        assert_eq!(body["status"], "reviewed");
+        assert_eq!(body["reviewed_at"], iso(config.local(reviewed_at)));
+        let info = state.db.assignments_for_student(ivan.id).await.unwrap().remove(0);
+        let lesson_start = info.lesson_start.unwrap();
+        let check = |body: &Value, tz: chrono_tz::Tz| {
+            assert_eq!(
+                body["assignment"]["created_at"],
+                iso(local(tz, info.created_at))
+            );
+            assert_eq!(body["assignment"]["lesson_start"], iso(local(tz, lesson_start)));
+            assert_eq!(
+                body["assignment"]["submitted_at"],
+                iso(local(tz, info.submitted_at.unwrap()))
+            );
+            assert_eq!(body["submission"]["submitted_at"], iso(local(tz, rev.submitted_at)));
+            assert_eq!(body["submission"]["reviewed_at"], iso(local(tz, reviewed_at)));
+        };
+
+        // The owner and the parent each read the same assignment in their own zone.
+        let (status, mine) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        check(&mine, vlad);
+        let (status, parent_view) = testing::call(router, Method::GET, &uri, Some(55), None).await;
+        assert_eq!(status, StatusCode::OK);
+        check(&parent_view, yek);
+        assert_ne!(
+            parent_view["assignment"]["lesson_start"],
+            mine["assignment"]["lesson_start"]
+        );
+        assert!(parent_view.get("answers").is_none());
+        assert!(parent_view.get("typed_answers").is_none());
+
+        // The tutor keeps the configured zone, the key, and no viewer answers.
+        let (status, tutor) = testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        check(&tutor, config.behavior().timezone);
+        assert_eq!(tutor["answers"], key());
+        for path in [
+            ("assignment", "created_at"),
+            ("assignment", "lesson_start"),
+            ("assignment", "submitted_at"),
+            ("submission", "submitted_at"),
+            ("submission", "reviewed_at"),
+        ] {
+            assert_ne!(mine[path.0][path.1], tutor[path.0][path.1], "{path:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lesson_tests_start_follows_viewer_zone() {
+        let app = testing::app("tests-viewer-lesson").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        state.db.set_user_timezone(42, "Asia/Vladivostok").await.unwrap();
+        state.db.set_user_timezone(55, "Asia/Yekaterinburg").await.unwrap();
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let tid = create_test(&app).await;
+        testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}, "lesson_id": lesson})),
+        )
+        .await;
+        let at = state.db.lesson(lesson).await.unwrap().unwrap().starts_at;
+        let uri = format!("/api/lessons/{lesson}/tests");
+
+        // Student: 10:00Z is 20:00 in Vladivostok, in the header and the card.
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["start"], iso(local(Asia::Vladivostok, at)));
+        assert_eq!(body["tests"][0]["lesson_start"], iso(local(Asia::Vladivostok, at)));
+
+        // Parent: 15:00 in Yekaterinburg.
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(55), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["start"], iso(local(Asia::Yekaterinburg, at)));
+        assert_eq!(body["tests"][0]["lesson_start"], iso(local(Asia::Yekaterinburg, at)));
+        assert_ne!(body["start"], iso(local(Asia::Vladivostok, at)));
+
+        // Tutor: the configured zone, as before.
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["start"], iso(config.local(at)));
+        assert_eq!(body["tests"].as_array().unwrap().len(), 1);
     }
 
     #[tokio::test]
