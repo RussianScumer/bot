@@ -4,7 +4,7 @@ import type {
   AddedStudent, AppSettings, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked,
   BookingCheck, BookingChecked, BookingRequest, Cancelled, Consumption, DateStr,
   DurationChanged, DurationRequest, FileAdded, FileItem, FileSource, Group, HomeworkOverview,
-  HomeworkStatus, Invite, LessonCard, LessonTests, ManualBody, Me, Membership, Message,
+  HomeworkStatus, Invite, Lesson, LessonCard, LessonTests, ManualBody, Me, Membership, Message,
   MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewPayment,
   NewStudent, NewWebParent, NewWebStudent, ParentChildren, ParentHomework, ParentLessons,
   ParentTests, Parents, PasswordReset, Payment, PaymentDetails, PaymentPatch, PaymentsBanner,
@@ -113,6 +113,8 @@ export const api = {
 
   // ученик
   my: () => request<MyLessons>('GET', '/my'),
+  /** Один свой урок в любом статусе: прошедший или идущий тоже открывается. */
+  myLesson: (lessonId: number) => request<Lesson>('GET', `/my/lessons/${lessonId}`),
   /** Баннер оплат ученика: последний неоплаченный счёт, реквизиты и «чек отправлен». */
   myPayments: () => request<PaymentsBanner>('GET', '/my/payments'),
   cantCome: (lessonId: number) => request<Message>('POST', `/lessons/${lessonId}/cant-come`),
@@ -401,6 +403,10 @@ export function uploadWork(lessonId: number, file: File, text?: string): Promise
   return uploadLessonFile(`/lessons/${lessonId}/homework/works/upload`, file, text)
 }
 
+export function replaceLessonFile(source: FileSource, id: number, file: File): Promise<FileAdded> {
+  return uploadLessonFile(`/files/${source}/${id}/replace`, file)
+}
+
 /** Ученик или родитель: чек об оплате счёта (multipart, поле file). Репетитору — 403. */
 export function uploadReceipt(paymentId: number, file: File): Promise<ReceiptAdded> {
   return uploadLessonFile<ReceiptAdded>(`/payments/${paymentId}/receipts`, file)
@@ -453,6 +459,23 @@ export async function openUpload(id: number): Promise<void> {
 /** Скачивание файла урока с подписью: ссылка без заголовка не откроется. */
 export function downloadFile(source: FileSource, id: number): Promise<Blob> {
   return downloadPath(`/files/${source}/${id}`)
+}
+
+export function canDownloadWithSession(): boolean {
+  return !initData()
+}
+
+export function useNativeLessonDownload(size: number | null): boolean {
+  return canDownloadWithSession() && (size ?? 0) > 20 * 1024 * 1024
+}
+
+export function lessonArchiveUrl(lessonId: number, source: FileSource): string {
+  return `/api/lessons/${lessonId}/files/${source}/zip`
+}
+
+export async function saveLessonArchive(lessonId: number, source: FileSource): Promise<void> {
+  const path = `/lessons/${lessonId}/files/${source}/zip`
+  saveBlob(await downloadPath(path), 'файлы урока.zip')
 }
 
 /** Открывает файл урока в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */

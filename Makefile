@@ -11,6 +11,14 @@
 #   make student  — только сторона ученика (бэкенд должен быть поднят).
 #   make parent   — только сторона родителя (бэкенд должен быть поднят).
 #   make test     — cargo test.
+#   make restore-dev-db DB_FILE=/путь/к/снимку.db — заменить dev-базу снимком прод-базы.
+#
+# restore-dev-db по умолчанию восстанавливает bot.db в корне репозитория.
+# Цель не читает DATABASE_URL из окружения или .env. Для отдельной dev-базы
+# укажите DEV_DB=/путь. Сначала остановите dev-стек. Восстановление прервётся,
+# если база открыта или рядом есть -wal/-shm/-journal. Источник открывается только на чтение и не
+# меняется; прежняя dev-база сохраняется рядом как bot.db.<ГГГГММДД-ЧЧММСС>.bak,
+# подмена — атомарная (os.replace).
 #
 # Переопределение: make dev STUDENT_PORT=5176 STUDENT_ID=900002 STUDENT_NAME=Пётр.
 # Порт API 8080 фиксирован (proxy в webapp/vite.config.ts).
@@ -28,7 +36,7 @@ PARENT_NAME ?= Ольга
 # Секунды ожидания готовности бэкенда перед seed (сборка уже сделана целью build).
 BACKEND_TIMEOUT ?= 120
 
-.PHONY: dev backend stub seed tutor student parent build test
+.PHONY: dev backend stub seed tutor student parent build test restore-dev-db
 
 build:
 	cargo build
@@ -60,6 +68,13 @@ parent:
 
 test:
 	cargo test
+
+# Восстановление dev-базы из снимка прод-базы: bot.db в корне репозитория
+# (или DEV_DB=/путь). Остановите dev-стек: бот держит базу, sidecar-файлы
+# -wal/-shm/-journal рядом с ней означают, что база ещё используется.
+restore-dev-db:
+	@: "$${DB_FILE:?usage: make restore-dev-db DB_FILE=/path/to/snapshot.db}"
+	python3 scripts/restore-dev-db.py "$$DB_FILE"
 
 # Полный стек офлайн. Один shell: set -e прерывает рецепт при ошибке,
 # trap 'kill 0' EXIT гасит всю группу процессов (Ctrl-C, ошибка, таймаут),

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
-  api, errorText, openFile, saveFile, uploadHomework, uploadMaterial, uploadWork,
+  api, ApiError, canDownloadWithSession, errorText, lessonArchiveUrl, openFile, replaceLessonFile,
+  saveFile, saveLessonArchive, uploadHomework, uploadMaterial, uploadWork, useNativeLessonDownload,
 } from '../api'
 import { sizeText } from '../format'
 import { confirm } from '../telegram'
@@ -28,6 +29,14 @@ const file = ref<File | null>(null)
 const caption = ref('')
 const text = ref('')
 const fileInput = ref<HTMLInputElement | null>(null)
+const replacementId = ref<number | null>(null)
+const replacementFile = ref<File | null>(null)
+const downloadable = computed(() => items.value?.filter(item => item.url && !item.needs_web_upload) ?? [])
+const pending = computed(() => items.value?.filter(item => item.needs_web_upload).length ?? 0)
+const nativeDownload = canDownloadWithSession()
+const canReplace = computed(() =>
+  props.source === 'works' ? session.me?.role === 'student' : session.isTutor,
+)
 
 // Комментарий к работе: раскрытая форма и черновик текста на каждую работу.
 const commentOpen = ref<Record<number, boolean>>({})
@@ -55,6 +64,7 @@ watch(
   () => {
     items.value = null
     note.value = null
+    closeReplacement()
     load()
   },
   { immediate: true },
@@ -88,6 +98,36 @@ function clearCall(): Promise<void> {
 function pickFile(event: Event): void {
   const input = event.target as HTMLInputElement
   file.value = input.files?.[0] ?? null
+}
+
+function pickReplacement(event: Event): void {
+  replacementFile.value = (event.target as HTMLInputElement).files?.[0] ?? null
+}
+
+function closeReplacement(): void {
+  replacementId.value = null
+  replacementFile.value = null
+}
+
+function startReplacement(id: number): void {
+  replacementFile.value = null
+  replacementId.value = id
+}
+
+async function replace(): Promise<void> {
+  if (busy.value || replacementId.value === null || !replacementFile.value) return
+  busy.value = true
+  try {
+    await replaceLessonFile(props.source, replacementId.value, replacementFile.value)
+    closeReplacement()
+    note.value = { text: 'Файл доступен для скачивания', ok: true }
+    await load()
+    emit('changed')
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
 }
 
 async function addFile(): Promise<void> {
@@ -175,6 +215,7 @@ async function open(item: FileItem | WorkItem): Promise<void> {
     await openFile(props.source, item.id)
   } catch (err) {
     note.value = { text: errorText(err), ok: false }
+    if (err instanceof ApiError && err.status === 422) await load()
   } finally {
     busy.value = false
   }
@@ -185,6 +226,19 @@ async function save(item: FileItem | WorkItem): Promise<void> {
   busy.value = true
   try {
     await saveFile(props.source, item.id, item.filename)
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+    if (err instanceof ApiError && err.status === 422) await load()
+  } finally {
+    busy.value = false
+  }
+}
+
+async function saveArchive(): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    await saveLessonArchive(props.lessonId, props.source)
   } catch (err) {
     note.value = { text: errorText(err), ok: false }
   } finally {
@@ -226,6 +280,11 @@ async function saveComment(item: WorkItem): Promise<void> {
   <section class="island island--inset mt-3">
     <h2 class="h6">{{ title }}</h2>
     <template v-if="items !== null">
+      <div v-if="downloadable.length > 0" class="mb-2">
+        <a v-if="nativeDownload" class="btn btn-outline-secondary btn-sm" :href="lessonArchiveUrl(lessonId, source)">Скачать всё ZIP</a>
+        <button v-else type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="saveArchive">Скачать всё ZIP</button>
+        <p v-if="pending > 0" class="small text-body-secondary mt-1 mb-0">Файлов, ожидающих загрузки через сайт: {{ pending }}. Они не входят в ZIP.</p>
+      </div>
       <p v-if="items.length === 0" class="text-body-secondary mb-0">Пока пусто</p>
       <ul v-else class="list-group">
         <li v-for="item in items" :key="item.id" class="list-group-item">
@@ -235,9 +294,23 @@ async function saveComment(item: WorkItem): Promise<void> {
               <span v-if="source === 'works' && mode === 'view' && 'student_name' in item" class="text-body-secondary">{{ item.student_name }}: </span>{{ item.filename ?? 'файл' }}
               <span v-if="item.size !== null" class="text-body-secondary"> · {{ sizeText(item.size) }}</span>
             </p>
-            <div v-if="item.url !== null" class="d-flex flex-wrap gap-2 mt-2">
-              <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open(item)">Открыть</button>
-              <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save(item)">Скачать</button>
+            <div v-if="item.needs_web_upload" class="mt-2">
+              <p class="small text-body-secondary mb-0">Файл пока недоступен. Отправителю нужно загрузить его через сайт.</p>
+              <template v-if="canReplace">
+                <button v-if="replacementId !== item.id" type="button" class="btn btn-outline-primary btn-sm mt-2" :disabled="busy" @click="startReplacement(item.id)">Загрузить оригинал</button>
+                <form v-else class="vstack gap-2 mt-2" @submit.prevent="replace">
+                  <input type="file" class="form-control form-control-sm" aria-label="Оригинал файла" :disabled="busy" @change="pickReplacement">
+                  <div class="d-flex flex-wrap gap-2">
+                    <button type="submit" class="btn btn-primary btn-sm" :disabled="busy || !replacementFile">Загрузить</button>
+                    <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="closeReplacement">Отмена</button>
+                  </div>
+                </form>
+              </template>
+            </div>
+            <div v-else-if="item.url !== null" class="d-flex flex-wrap gap-2 mt-2">
+              <button v-if="!useNativeLessonDownload(item.size)" type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open(item)">Открыть</button>
+              <a v-if="useNativeLessonDownload(item.size)" class="btn btn-outline-secondary btn-sm" :href="item.url">Скачать</a>
+              <button v-else type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save(item)">Скачать</button>
             </div>
           </template>
           <!-- Комментарий к работе: виден всем, кому видна работа; правит только репетитор -->
@@ -272,7 +345,7 @@ async function saveComment(item: WorkItem): Promise<void> {
           ref="fileInput"
           type="file"
           class="form-control form-control-sm"
-          accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.txt,.rtf"
+          accept="image/*,audio/*,video/*,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.txt,.rtf"
           @change="pickFile"
         />
       </div>

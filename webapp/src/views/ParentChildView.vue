@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { api, downloadQr, errorText, openFile, saveFile } from '../api'
+import { api, ApiError, downloadQr, errorText, openFile, saveFile, useNativeLessonDownload } from '../api'
 import { count, date, moment, scoreText, sizeText, statusBadge, statusLabel } from '../format'
 import BackLink from '../components/BackLink.vue'
 import ReceiptUpload from '../components/ReceiptUpload.vue'
@@ -212,6 +212,7 @@ async function open(source: FileSource, item: FileItem | WorkItem): Promise<void
     await openFile(source, item.id)
   } catch (err) {
     fileError.value = errorText(err)
+    if (err instanceof ApiError && err.status === 422) await loadHomework()
   } finally {
     busy.value = false
   }
@@ -225,6 +226,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
     await saveFile(source, item.id, item.filename)
   } catch (err) {
     fileError.value = errorText(err)
+    if (err instanceof ApiError && err.status === 422) await loadHomework()
   } finally {
     busy.value = false
   }
@@ -287,9 +289,11 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
                       {{ f.filename ?? 'файл' }}
                       <span v-if="f.size !== null" class="text-body-secondary"> · {{ sizeText(f.size) }}</span>
                     </p>
-                    <div v-if="f.url !== null" class="d-flex flex-wrap gap-2 mt-2">
-                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open('homework', f)">Открыть</button>
-                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save('homework', f)">Скачать</button>
+                    <p v-if="f.needs_web_upload" class="small text-body-secondary mt-2 mb-0">Файл пока недоступен. Отправителю нужно загрузить его через сайт.</p>
+                    <div v-else-if="f.url !== null" class="d-flex flex-wrap gap-2 mt-2">
+                      <button v-if="!useNativeLessonDownload(f.size)" type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open('homework', f)">Открыть</button>
+                      <a v-if="useNativeLessonDownload(f.size)" class="btn btn-outline-secondary btn-sm" :href="f.url">Скачать</a>
+                      <button v-else type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save('homework', f)">Скачать</button>
                     </div>
                   </template>
                 </li>
@@ -306,9 +310,11 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
                       {{ w.filename ?? 'файл' }}
                       <span v-if="w.size !== null" class="text-body-secondary"> · {{ sizeText(w.size) }}</span>
                     </p>
-                    <div v-if="w.url !== null" class="d-flex flex-wrap gap-2 mt-2">
-                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open('works', w)">Открыть</button>
-                      <button type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save('works', w)">Скачать</button>
+                    <p v-if="w.needs_web_upload" class="small text-body-secondary mt-2 mb-0">Файл пока недоступен. Отправителю нужно загрузить его через сайт.</p>
+                    <div v-else-if="w.url !== null" class="d-flex flex-wrap gap-2 mt-2">
+                      <button v-if="!useNativeLessonDownload(w.size)" type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="open('works', w)">Открыть</button>
+                      <a v-if="useNativeLessonDownload(w.size)" class="btn btn-outline-secondary btn-sm" :href="w.url">Скачать</a>
+                      <button v-else type="button" class="btn btn-outline-secondary btn-sm" :disabled="busy" @click="save('works', w)">Скачать</button>
                     </div>
                   </template>
                   <p v-if="w.comment !== null" class="mb-0 mt-2 text-break" style="white-space: pre-wrap"><i class="bi bi-chat-left-text" aria-hidden="true"></i> {{ w.comment }}</p>

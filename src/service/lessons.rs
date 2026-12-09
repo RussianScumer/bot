@@ -1,7 +1,7 @@
 //! Отмена урока, «не смогу прийти» и материалы: проверки, запись в базу и уведомления.
 //! Экранов здесь нет.
 
-use super::{Refusal, locked, now_utc, save_upload};
+use super::{Refusal, kind_from_mime, locked, now_utc, upload_filename};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -259,7 +259,7 @@ pub async fn send_materials(
         return Ok(Err(Refusal::NotFound("Материалов нет")));
     }
     Ok(Ok(
-        if notify::send_materials(bot, &config.uploads_dir, user_id, &materials).await {
+        if notify::send_materials(bot, config, user_id, lesson_id, &materials).await {
             Reply {
                 message: "Материалы отправлены",
                 delivered: true,
@@ -296,34 +296,25 @@ pub async fn start_materials(
 }
 
 /// Загрузка файла материала из браузера: живой черновик материалов этого урока,
-/// разрешённый тип и размер, запись на диск и в базу. Возвращает id строки.
+/// разрешённый тип и размер, запись в базу. Файл уже сохранён на диск; при отказе
+/// он удаляется, чтобы не оставлять сироту. Возвращает id строки.
 pub async fn add_material_file(
     config: &Config,
     db: &Db,
     lesson_id: i64,
     filename: &str,
     mime: &str,
-    bytes: &[u8],
+    stored: &mut storage::Stored,
     text: Option<&str>,
 ) -> Result<Result<i64, Refusal>> {
-    let Some(lesson) = db.lesson(lesson_id).await? else {
-        return Ok(Err(Refusal::NotFound("Урок не найден")));
-    };
-    if let Some(reason) = locked(config, &lesson) {
-        return Ok(Err(Refusal::Locked(reason)));
+    if let Err(refusal) = material_target(config, db, lesson_id).await? {
+        return Ok(Err(refusal));
     }
-    if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Materials)) {
-        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
-    }
-    let (filename, kind, stored) = match save_upload(config, filename, mime, bytes).await? {
-        Ok(saved) => saved,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
     let id = db
         .add_material_file(
             lesson_id,
-            kind,
-            filename,
+            kind_from_mime(mime),
+            upload_filename(filename),
             mime,
             stored.size as i64,
             &stored.name,
@@ -331,6 +322,7 @@ pub async fn add_material_file(
             now_utc(config),
         )
         .await?;
+    stored.keep();
     // Пока репетитор присылает материалы, черновик не истекает.
     db.start_draft(
         config.id,
@@ -340,6 +332,21 @@ pub async fn add_material_file(
     )
     .await?;
     Ok(Ok(id))
+}
+
+/// Проверки загрузки материала: урок существует, не заперт, у репетитора живой
+/// черновик материалов этого урока.
+async fn material_target(config: &Config, db: &Db, lesson_id: i64) -> Result<Result<(), Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Materials)) {
+        return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
+    }
+    Ok(Ok(()))
 }
 
 /// Текстовый материал из браузера: те же проверки черновика, что у файла.
@@ -359,8 +366,15 @@ pub async fn add_material_text(
     if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Materials)) {
         return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
     }
-    db.add_material(lesson_id, MaterialKind::Text, None, Some(text), now_utc(config))
-        .await?;
+    db.add_material(
+        lesson_id,
+        MaterialKind::Text,
+        None,
+        None,
+        Some(text),
+        now_utc(config),
+    )
+    .await?;
     // add_material возвращает счётчик, а ответу нужен id: берём последнюю строку
     // списка (ORDER BY id). Черновик один на репетитора, как и в боте, — между
     // вставкой и выборкой другой материал того же урока не добавляется.
@@ -444,6 +458,7 @@ mod tests {
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: std::path::PathBuf::new(),
             uploads_dir: std::path::PathBuf::new(),
+            lesson_file_max_mb: 50,
             fcm_service_account: None,
         }
     }
@@ -649,6 +664,7 @@ mod tests {
         db.add_material(
             id,
             MaterialKind::Text,
+            None,
             None,
             Some("Читать гл. 1"),
             now_utc(&config),

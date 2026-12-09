@@ -680,9 +680,9 @@ export interface WidgetUser {
 
 export type FileSource = 'materials' | 'homework' | 'works'
 
-export type MaterialKind = 'text' | 'photo' | 'document'
+export type MaterialKind = 'text' | 'photo' | 'document' | 'video' | 'audio' | 'voice'
 
-/** Файл или текст в списках: url есть у любой файловой строки, у текста — null. */
+/** Текст или вложение урока. У доступного файла есть ссылка на скачивание. */
 export interface FileItem {
   id: number
   kind: MaterialKind
@@ -691,6 +691,7 @@ export interface FileItem {
   mime: string | null
   size: number | null
   url: string | null
+  needs_web_upload: boolean
 }
 
 /** Работа ученика: файл, имя ученика и комментарий репетитора. */

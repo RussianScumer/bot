@@ -25,6 +25,11 @@ schedule settings live in the database and are edited in the web app, see below.
 | `HTTP_ADDR` | no | `0.0.0.0:8080` |
 | `WEBAPP_DIR` | no | `/app/webapp` |
 | `UPLOADS_DIR` | no | `uploads` (the image sets `/data/uploads`) |
+| `LESSON_FILE_MAX_MB` | no | `50` MiB per browser upload for lesson materials, homework, and student work |
+
+Attachments above Telegram’s 20 MB download limit need to be uploaded through the
+site. The sender can upload the original in place from the lesson page. Students
+can download available attachments individually or as a ZIP from each section.
 
 The nine schedule settings — `TIMEZONE`, `WORK_START`, `WORK_END`, `STEP_MINUTES`,
 `LESSON_MINUTES`, `REMINDER_MINUTES`, `PAYMENT_REMINDER_DAYS`,

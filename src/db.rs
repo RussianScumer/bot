@@ -24,6 +24,56 @@ use std::str::FromStr;
 /// Время урока в UTC, как оно лежит в базе.
 pub type UtcInterval = Interval<DateTime<Utc>>;
 
+#[derive(Clone, Copy)]
+pub enum AttachmentSource {
+    Materials,
+    Homework,
+    Works,
+}
+
+impl AttachmentSource {
+    pub fn from_route(source: &str) -> Option<Self> {
+        match source {
+            "materials" => Some(Self::Materials),
+            "homework" => Some(Self::Homework),
+            "works" => Some(Self::Works),
+            _ => None,
+        }
+    }
+
+    fn table(self) -> &'static str {
+        match self {
+            Self::Materials => "materials",
+            Self::Homework => "homework",
+            Self::Works => "homework_works",
+        }
+    }
+}
+
+pub enum AttachmentTarget {
+    Materials,
+    Homework,
+    Work(i64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct IncomingAttachment<'a> {
+    pub kind: MaterialKind,
+    pub file_id: Option<&'a str>,
+    pub text: Option<&'a str>,
+    pub filename: Option<&'a str>,
+    pub size: Option<i64>,
+}
+
+pub struct ReplacementFile<'a> {
+    pub kind: MaterialKind,
+    pub filename: &'a str,
+    pub mime: &'a str,
+    pub size: i64,
+    pub path: &'a str,
+    pub text: Option<&'a str>,
+}
+
 /// Итог `add_lessons`.
 #[derive(Debug)]
 pub enum Booking {
@@ -1705,27 +1755,96 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Прикрепляет материал к уроку. Возвращает, сколько материалов у урока теперь.
+    pub async fn add_incoming_attachment(
+        &self,
+        target: AttachmentTarget,
+        lesson_id: i64,
+        attachment: IncomingAttachment<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<i64> {
+        let query = match target {
+            AttachmentTarget::Materials => sqlx::query(
+                "INSERT INTO materials (lesson_id, kind, file_id, text, filename, size, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(lesson_id),
+            AttachmentTarget::Homework => sqlx::query(
+                "INSERT INTO homework (lesson_id, kind, file_id, text, filename, size, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(lesson_id),
+            AttachmentTarget::Work(student_id) => sqlx::query(
+                "INSERT INTO homework_works
+                 (lesson_id, student_id, kind, file_id, text, filename, size, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(lesson_id)
+            .bind(student_id),
+        };
+        query
+            .bind(attachment.kind)
+            .bind(attachment.file_id)
+            .bind(attachment.text)
+            .bind(attachment.filename)
+            .bind(attachment.size)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        match target {
+            AttachmentTarget::Materials => self.material_count(lesson_id).await,
+            AttachmentTarget::Homework => self.homework_count(lesson_id).await,
+            AttachmentTarget::Work(student_id) => {
+                self.student_work_count(lesson_id, student_id).await
+            }
+        }
+    }
+
+    pub async fn mark_oversized_attachment(
+        &self,
+        source: AttachmentSource,
+        id: i64,
+        file_id: &str,
+        size: i64,
+    ) -> Result<()> {
+        let query = format!(
+            "UPDATE {} SET size = ? WHERE id = ? AND file_id = ?",
+            source.table()
+        );
+        // Имя таблицы выбирается из закрытого списка AttachmentSource.
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(size)
+            .bind(id)
+            .bind(file_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Прикрепляет материал к уроку. `size` — размер файла из Telegram, если он
+    /// известен; у текста и старых строк он остаётся NULL. Возвращает, сколько
+    /// материалов у урока теперь.
     pub async fn add_material(
         &self,
         lesson_id: i64,
         kind: MaterialKind,
         file_id: Option<&str>,
+        size: Option<i64>,
         text: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<i64> {
-        sqlx::query(
-            "INSERT INTO materials (lesson_id, kind, file_id, text, created_at)
-             VALUES (?, ?, ?, ?, ?)",
+        self.add_incoming_attachment(
+            AttachmentTarget::Materials,
+            lesson_id,
+            IncomingAttachment {
+                kind,
+                file_id,
+                text,
+                filename: None,
+                size,
+            },
+            now,
         )
-        .bind(lesson_id)
-        .bind(kind)
-        .bind(file_id)
-        .bind(text)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        self.material_count(lesson_id).await
+        .await
     }
 
     /// Все материалы урока в порядке добавления.
@@ -1788,18 +1907,19 @@ impl Db {
         text: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<i64> {
-        sqlx::query(
-            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at)
-             VALUES (?, ?, ?, ?, ?)",
+        self.add_incoming_attachment(
+            AttachmentTarget::Homework,
+            lesson_id,
+            IncomingAttachment {
+                kind,
+                file_id,
+                text,
+                filename: None,
+                size: None,
+            },
+            now,
         )
-        .bind(lesson_id)
-        .bind(kind)
-        .bind(file_id)
-        .bind(text)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        self.homework_count(lesson_id).await
+        .await
     }
 
     /// Все задания урока в порядке добавления.
@@ -2071,19 +2191,19 @@ impl Db {
         text: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<i64> {
-        sqlx::query(
-            "INSERT INTO homework_works (lesson_id, student_id, kind, file_id, text, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+        self.add_incoming_attachment(
+            AttachmentTarget::Work(student_id),
+            lesson_id,
+            IncomingAttachment {
+                kind,
+                file_id,
+                text,
+                filename: None,
+                size: None,
+            },
+            now,
         )
-        .bind(lesson_id)
-        .bind(student_id)
-        .bind(kind)
-        .bind(file_id)
-        .bind(text)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        self.student_work_count(lesson_id, student_id).await
+        .await
     }
 
     /// Прикрепляет материал, загруженный из браузера: файл на диске, не в Telegram.
@@ -2114,6 +2234,38 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
+    }
+
+    /// Заменяет Telegram-файл материала файлом с диска, сохраняя id строки.
+    /// `text = None` оставляет прежнюю подпись. `false`, если строки нет или она
+    /// уже не Telegram-файл: замена не должна затирать чужую запись.
+    pub async fn replace_attachment(
+        &self,
+        source: AttachmentSource,
+        id: i64,
+        file_id: &str,
+        replacement: ReplacementFile<'_>,
+    ) -> Result<bool> {
+        let query = format!(
+            "UPDATE {}
+             SET kind = ?, file_id = NULL, path = ?, filename = ?, mime = ?, size = ?,
+                 text = COALESCE(?, text)
+             WHERE id = ? AND file_id = ? AND path IS NULL",
+            source.table(),
+        );
+        // Имя таблицы выбирается из закрытого списка AttachmentSource.
+        let result = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(replacement.kind)
+            .bind(replacement.path)
+            .bind(replacement.filename)
+            .bind(replacement.mime)
+            .bind(replacement.size)
+            .bind(replacement.text)
+            .bind(id)
+            .bind(file_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Прикрепляет задание, загруженное из браузера. Возвращает id новой строки.
@@ -7956,6 +8108,7 @@ mod tests {
                 first,
                 MaterialKind::Text,
                 None,
+                None,
                 Some("Повторить дроби"),
                 now,
             )
@@ -7963,13 +8116,20 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         let count = db
-            .add_material(first, MaterialKind::Document, Some("FILE"), Some("ДЗ"), now)
+            .add_material(
+                first,
+                MaterialKind::Document,
+                Some("FILE"),
+                None,
+                Some("ДЗ"),
+                now,
+            )
             .await
             .unwrap();
         assert_eq!(count, 2);
         // Текст без файла и файл без file_id не сохраняются.
         assert!(
-            db.add_material(first, MaterialKind::Photo, None, None, now)
+            db.add_material(first, MaterialKind::Photo, None, None, None, now)
                 .await
                 .is_err()
         );
@@ -7983,7 +8143,7 @@ mod tests {
         // Отправленные не уходят повторно, добавленные после — уходят.
         db.mark_materials_sent(first, unsent[1].id).await.unwrap();
         assert!(db.unsent_materials(first).await.unwrap().is_empty());
-        db.add_material(first, MaterialKind::Text, None, Some("Ещё"), now)
+        db.add_material(first, MaterialKind::Text, None, None, Some("Ещё"), now)
             .await
             .unwrap();
         assert_eq!(db.unsent_materials(first).await.unwrap().len(), 1);
@@ -8277,9 +8437,16 @@ mod tests {
         assert!(db.work_file(wid + 1000).await.unwrap().is_none());
 
         // Списки отдают новые поля; Telegram-строки прежних add_* без пути.
-        db.add_material(lesson_id, MaterialKind::Document, Some("FILE"), None, now)
-            .await
-            .unwrap();
+        db.add_material(
+            lesson_id,
+            MaterialKind::Document,
+            Some("FILE"),
+            None,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
         db.add_homework(lesson_id, MaterialKind::Text, None, Some("Читать"), now)
             .await
             .unwrap();

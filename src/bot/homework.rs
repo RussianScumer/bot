@@ -8,10 +8,10 @@
 use super::flow::{DAYS_AHEAD, Screen};
 use super::keyboards::{button, menu, none};
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
-use super::materials::material_of;
+use super::materials::{material_of, web_upload_notice};
 use crate::callback::Action;
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{AttachmentTarget, Db};
 use crate::models::{DraftKind, LessonDetails, LessonStatus, Student};
 use crate::service::{Refusal, homework, lessons, now_utc};
 use crate::text;
@@ -343,15 +343,21 @@ pub(super) async fn attach(
             lesson_id,
         )));
     }
-    let Some((kind, file_id, text)) = material_of(msg) else {
+    let Some(attachment) = material_of(msg) else {
         return Ok(Some(Screen::new(
             "Такое сообщение прикрепить нельзя. Подойдут текст, документ, фото, видео, \
              аудио или голосовое",
             keyboard(lesson_id, db.homework_count(lesson_id).await?),
         )));
     };
+    let notice = web_upload_notice(config, lesson_id, true, &attachment);
     let count = db
-        .add_homework(lesson_id, kind, file_id, text, now_utc(config))
+        .add_incoming_attachment(
+            AttachmentTarget::Homework,
+            lesson_id,
+            attachment,
+            now_utc(config),
+        )
         .await?;
     // Пока репетитор присылает задание, черновик не истекает.
     db.start_draft(
@@ -363,7 +369,7 @@ pub(super) async fn attach(
     .await?;
     Ok(Some(Screen::new(
         format!(
-            "📝 Добавлено к уроку {}, {}. Всего: {count}",
+            "📝 Добавлено к уроку {}, {}. Всего: {count}{notice}",
             lesson.title,
             text::moment(config.local(lesson.starts_at))
         ),
@@ -396,15 +402,21 @@ pub(super) async fn attach_submission(
             none(),
         )));
     }
-    let Some((kind, file_id, text)) = material_of(msg) else {
+    let Some(attachment) = material_of(msg) else {
         return Ok(Some(Screen::new(
             "Такое сообщение прикрепить нельзя. Подойдут текст, документ, фото, видео, \
              аудио или голосовое",
             submit_keyboard(lesson_id),
         )));
     };
+    let notice = web_upload_notice(config, lesson_id, false, &attachment);
     let count = db
-        .add_work(lesson_id, student.id, kind, file_id, text, now_utc(config))
+        .add_incoming_attachment(
+            AttachmentTarget::Work(student.id),
+            lesson_id,
+            attachment,
+            now_utc(config),
+        )
         .await?;
     // Пока ученик присылает работы, черновик не истекает.
     db.start_draft(
@@ -416,7 +428,7 @@ pub(super) async fn attach_submission(
     .await?;
     Ok(Some(Screen::new(
         format!(
-            "📥 Добавлено к уроку {}, {}. Всего: {count}",
+            "📥 Добавлено к уроку {}, {}. Всего: {count}{notice}",
             lesson.title,
             text::moment(config.local(lesson.starts_at))
         ),
@@ -497,6 +509,7 @@ mod tests {
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: std::path::PathBuf::new(),
             uploads_dir: std::path::PathBuf::new(),
+            lesson_file_max_mb: 50,
             fcm_service_account: None,
         }
     }

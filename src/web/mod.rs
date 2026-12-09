@@ -36,7 +36,10 @@ pub fn router(state: AppState) -> Router {
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
         .max_age(std::time::Duration::from_secs(86400));
     Router::new()
-        .nest("/api", routes::api().layer(cors))
+        .nest(
+            "/api",
+            routes::api(state.config.lesson_file_max()).layer(cors),
+        )
         .fallback_service(app)
         .with_state(state)
 }
@@ -97,6 +100,7 @@ mod tests {
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: dir.clone(),
             uploads_dir: dir.join("uploads"),
+            lesson_file_max_mb: 50,
             fcm_service_account: None,
         };
         let bot = Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());

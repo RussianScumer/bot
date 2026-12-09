@@ -45,6 +45,8 @@ pub struct Config {
     pub webapp_dir: PathBuf,
     /// Папка для загруженных файлов (ответы на тесты, материалы).
     pub uploads_dir: PathBuf,
+    /// Предел файла материала, задания или работы при загрузке из браузера, в МиБ.
+    pub lesson_file_max_mb: u64,
     /// Путь к JSON сервисного аккаунта Firebase для push; `None` — push выключен.
     pub fcm_service_account: Option<PathBuf>,
 }
@@ -187,6 +189,10 @@ impl Config {
             lesson_minutes: parse_or("LESSON_MINUTES", 60, "целым неотрицательным числом минут")?,
         };
         validate_behavior(&behavior)?;
+        let lesson_file_max_mb = parse_or("LESSON_FILE_MAX_MB", 50, "целым числом мегабайт")?;
+        if lesson_file_max_mb == 0 {
+            bail!("LESSON_FILE_MAX_MB должен быть больше нуля");
+        }
 
         Ok(Config {
             behavior: RwLock::new(behavior),
@@ -210,6 +216,7 @@ impl Config {
             uploads_dir: read_optional("UPLOADS_DIR")?
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("uploads")),
+            lesson_file_max_mb,
             fcm_service_account: read_optional("FCM_SERVICE_ACCOUNT")?.map(PathBuf::from),
         })
     }
@@ -255,6 +262,19 @@ impl Config {
     /// Время из базы (UTC) по местному времени репетитора.
     pub fn local(&self, at: DateTime<Utc>) -> NaiveDateTime {
         self.behavior().local(at)
+    }
+
+    /// Страница урока на сайте для репетитора или ученика.
+    pub fn lesson_browser_url(&self, lesson_id: i64, tutor: bool) -> Option<Url> {
+        let mut url = self.site_url.as_ref().or(self.webapp_url.as_ref())?.clone();
+        let route = if tutor { "lesson" } else { "my/lesson" };
+        url.set_fragment(Some(&format!("/{route}/{lesson_id}")));
+        Some(url)
+    }
+
+    /// Предел вложения из браузера в байтах.
+    pub fn lesson_file_max(&self) -> usize {
+        (self.lesson_file_max_mb as usize).saturating_mul(1024 * 1024)
     }
 }
 
@@ -477,9 +497,11 @@ mod tests {
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: PathBuf::new(),
             uploads_dir: PathBuf::new(),
+            lesson_file_max_mb: 50,
             fcm_service_account: None,
         };
         assert_eq!(config.behavior().step_minutes, 60);
+        assert_eq!(config.lesson_file_max(), 50 * 1024 * 1024);
         config.update_behavior(|b| b.step_minutes = 30);
         assert_eq!(config.behavior().step_minutes, 30);
         config.set_behavior(BehaviorSettings::test_default());

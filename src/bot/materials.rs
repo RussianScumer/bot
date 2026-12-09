@@ -13,7 +13,7 @@ use super::role::Role;
 use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{AttachmentTarget, Db, IncomingAttachment};
 use crate::models::{DraftKind, MaterialKind, Student};
 use crate::service::{Refusal, lessons, locked, now_utc};
 use crate::text;
@@ -188,15 +188,21 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
             lesson_id,
         )));
     }
-    let Some((kind, file_id, text)) = material_of(msg) else {
+    let Some(attachment) = material_of(msg) else {
         return Ok(Some(Screen::new(
             "Такое сообщение прикрепить нельзя. Подойдут текст, документ, фото, видео, \
              аудио или голосовое",
             keyboard(lesson_id, db.material_count(lesson_id).await?),
         )));
     };
+    let notice = web_upload_notice(config, lesson_id, true, &attachment);
     let count = db
-        .add_material(lesson_id, kind, file_id, text, now_utc(config))
+        .add_incoming_attachment(
+            AttachmentTarget::Materials,
+            lesson_id,
+            attachment,
+            now_utc(config),
+        )
         .await?;
     // Пока репетитор присылает материалы, черновик не истекает.
     db.start_draft(
@@ -208,7 +214,7 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
     .await?;
     Ok(Some(Screen::new(
         format!(
-            "📎 Добавлено к уроку {}, {}. Всего: {count}",
+            "📎 Добавлено к уроку {}, {}. Всего: {count}{notice}",
             lesson.title,
             text::moment(config.local(lesson.starts_at))
         ),
@@ -216,26 +222,67 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
     )))
 }
 
-/// Тип, `file_id` и текст материала из сообщения; `None`, если сообщение не текст
-/// и не файл подходящего типа. Из фото берётся самый большой размер.
-pub(super) fn material_of(msg: &Message) -> Option<(MaterialKind, Option<&str>, Option<&str>)> {
+/// Тип, `file_id`, текст и размер материала из сообщения; `None`, если сообщение
+/// не текст и не файл подходящего типа. Из фото берётся самый большой размер.
+/// `u32::MAX` у размера — заглушка teloxide «размер не пришёл»: считаем неизвестным.
+pub(super) fn material_of(msg: &Message) -> Option<IncomingAttachment<'_>> {
     if let Some(text) = msg.text() {
-        return Some((MaterialKind::Text, None, Some(text)));
+        return Some(IncomingAttachment {
+            kind: MaterialKind::Text,
+            file_id: None,
+            text: Some(text),
+            filename: None,
+            size: None,
+        });
     }
-    let (kind, file_id) = if let Some(document) = msg.document() {
-        (MaterialKind::Document, &document.file.id)
+    let (kind, file, filename) = if let Some(document) = msg.document() {
+        (
+            MaterialKind::Document,
+            &document.file,
+            document.file_name.as_deref(),
+        )
     } else if let Some(photo) = msg.photo().and_then(<[_]>::last) {
-        (MaterialKind::Photo, &photo.file.id)
+        (MaterialKind::Photo, &photo.file, None)
     } else if let Some(video) = msg.video() {
-        (MaterialKind::Video, &video.file.id)
+        (MaterialKind::Video, &video.file, video.file_name.as_deref())
     } else if let Some(audio) = msg.audio() {
-        (MaterialKind::Audio, &audio.file.id)
+        (MaterialKind::Audio, &audio.file, audio.file_name.as_deref())
     } else if let Some(voice) = msg.voice() {
-        (MaterialKind::Voice, &voice.file.id)
+        (MaterialKind::Voice, &voice.file, None)
     } else {
         return None;
     };
-    Some((kind, Some(file_id.as_str()), msg.caption()))
+    Some(IncomingAttachment {
+        kind,
+        file_id: Some(file.id.as_str()),
+        text: msg.caption(),
+        filename,
+        size: reported_size(file),
+    })
+}
+
+pub(super) fn web_upload_notice(
+    config: &Config,
+    lesson_id: i64,
+    tutor: bool,
+    attachment: &IncomingAttachment<'_>,
+) -> String {
+    if !attachment
+        .size
+        .is_some_and(crate::storage::exceeds_telegram_download_limit)
+    {
+        return String::new();
+    }
+    let notice = "\nФайл больше 20 МБ. Чтобы его можно было скачать в браузере, загрузите оригинал через сайт.";
+    match config.lesson_browser_url(lesson_id, tutor) {
+        Some(url) => format!("{notice}\n{url}"),
+        None => notice.to_owned(),
+    }
+}
+
+/// Размер файла из Telegram; заглушка teloxide при отсутствии размера — `None`.
+fn reported_size(file: &teloxide::types::FileMeta) -> Option<i64> {
+    (file.size != u32::MAX).then(|| file.size as i64)
 }
 
 fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
@@ -253,6 +300,78 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
 mod tests {
     use super::*;
     use crate::models::{Parent, PaymentMode, ReminderRecipient};
+
+    /// Сообщение с одним полем — для проверки `material_of`.
+    fn message(fields: serde_json::Value) -> Message {
+        let mut base = serde_json::json!({
+            "message_id": 1,
+            "from": {"id": 1, "is_bot": false, "first_name": "Репетитор"},
+            "chat": {"id": 1, "type": "private", "first_name": "Репетитор"},
+            "date": 0,
+        });
+        for (key, value) in fields.as_object().unwrap() {
+            base[key] = value.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn material_sizes_from_telegram() {
+        let document = message(serde_json::json!({
+            "document": {
+                "file_id": "D", "file_unique_id": "U", "file_name": "a.pdf",
+                "mime_type": "application/pdf", "file_size": 12_345_678,
+            },
+            "caption": "подпись",
+        }));
+        assert_eq!(
+            material_of(&document),
+            Some(IncomingAttachment {
+                kind: MaterialKind::Document,
+                file_id: Some("D"),
+                text: Some("подпись"),
+                filename: Some("a.pdf"),
+                size: Some(12_345_678),
+            })
+        );
+
+        // Из фото берётся самый большой (последний) размер.
+        let photo = message(serde_json::json!({
+            "photo": [
+                {"file_id": "P1", "file_unique_id": "U1", "width": 10, "height": 10, "file_size": 100},
+                {"file_id": "P2", "file_unique_id": "U2", "width": 20, "height": 20, "file_size": 200},
+            ],
+        }));
+        assert_eq!(
+            material_of(&photo),
+            Some(IncomingAttachment {
+                kind: MaterialKind::Photo,
+                file_id: Some("P2"),
+                text: None,
+                filename: None,
+                size: Some(200),
+            })
+        );
+
+        // Размер не пришёл: заглушка teloxide u32::MAX — считаем неизвестным.
+        let unknown = message(serde_json::json!({
+            "document": {"file_id": "D", "file_unique_id": "U"},
+        }));
+        assert_eq!(material_of(&unknown).unwrap().size, None);
+
+        // Текст файла и размера не имеет.
+        let text = message(serde_json::json!({"text": "привет"}));
+        assert_eq!(
+            material_of(&text),
+            Some(IncomingAttachment {
+                kind: MaterialKind::Text,
+                file_id: None,
+                text: Some("привет"),
+                filename: None,
+                size: None,
+            })
+        );
+    }
 
     #[test]
     fn hint_by_role() {

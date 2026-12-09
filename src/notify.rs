@@ -1,3 +1,4 @@
+use crate::config::Config;
 use crate::models::{Material, MaterialKind};
 use crate::push;
 use crate::rich::Notice;
@@ -127,15 +128,33 @@ fn push_route(keyboard: Option<&InlineKeyboardMarkup>) -> String {
 /// Как и `send`, ошибки только логирует; `false`, если не дошёл хотя бы один материал.
 pub async fn send_materials(
     bot: &Bot,
-    uploads_dir: &Path,
+    config: &Config,
     user_id: i64,
+    lesson_id: i64,
     materials: &[Material],
 ) -> bool {
     // Ученик без Telegram (отрицательный id): уведомлений нет, пропуск считаем доставкой.
     if user_id < 0 { return true; }
     let mut delivered = true;
     for material in materials {
-        if let Err(err) = send_material(bot, uploads_dir, ChatId(user_id), material).await {
+        let result = if let Some(url) = config.lesson_browser_url(lesson_id, user_id == config.id)
+            && material.path.is_some()
+            && material
+                .size
+                .is_some_and(|size| size > storage::MAX_SIZE as i64)
+        {
+            let name = material.filename.as_deref().unwrap_or("Файл");
+            let caption = material.text.as_deref().unwrap_or_default();
+            let message = if caption.is_empty() {
+                format!("{name}\nСкачать на сайте: {url}")
+            } else {
+                format!("{name}\n{caption}\nСкачать на сайте: {url}")
+            };
+            bot.send_message(ChatId(user_id), message).await.map(|_| ())
+        } else {
+            send_material(bot, &config.uploads_dir, ChatId(user_id), material).await
+        };
+        if let Err(err) = result {
             log::warn!(
                 "Не удалось отправить материал {} пользователю {user_id}: {err}",
                 material.id
@@ -196,6 +215,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let stored = storage::save(&dir, b"local-file-data").await.unwrap();
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::telegram_stub().await);
+        let mut config = testing::config();
+        config.uploads_dir = dir.clone();
 
         let disk = Material {
             id: 1,
@@ -218,7 +239,7 @@ mod tests {
             size: None,
         };
         // Файл с диска и текст доходят до поддельного Bot API.
-        assert!(send_materials(&bot, &dir, 42, &[disk.clone(), text]).await);
+        assert!(send_materials(&bot, &config, 42, 1, &[disk.clone(), text]).await);
 
         // Telegram-файл по-прежнему уходит по file_id.
         let telegram = Material {
@@ -231,12 +252,17 @@ mod tests {
             mime: None,
             size: None,
         };
-        assert!(send_materials(&bot, &dir, 42, &[telegram]).await);
+        assert!(send_materials(&bot, &config, 42, 1, &[telegram]).await);
 
         // Без файла на диске отправка не удаётся: значит, путь на диске
         // действительно загружается, а не подменяется чем-то другим.
         storage::remove(&dir, &stored.name).await.unwrap();
-        assert!(!send_materials(&bot, &dir, 42, &[disk]).await);
+        assert!(!send_materials(&bot, &config, 42, 1, &[disk.clone()]).await);
+        let large = Material {
+            size: Some(storage::MAX_SIZE as i64 + 1),
+            ..disk
+        };
+        assert!(send_materials(&bot, &config, 42, 1, &[large]).await);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -372,12 +398,17 @@ mod tests {
 
         assert!(send(&bot, -1, "текст").await);
         assert!(send_with(&bot, -2, "текст", keyboard).await);
+        assert!(send_materials(&bot, &testing::config(), -3, 1, &[material]).await);
         assert!(
-            send_materials(&bot, Path::new("/nonexistent-notify-dir"), -3, &[material]).await
-        );
-        assert!(
-            send_photo_with(&bot, Path::new("/nonexistent-notify-dir"), -4,
-                "нет-такого-файла.png", "подпись".to_string(), None).await
+            send_photo_with(
+                &bot,
+                Path::new("/nonexistent-notify-dir"),
+                -4,
+                "нет-такого-файла.png",
+                "подпись".to_string(),
+                None
+            )
+            .await
         );
         assert!(send_all(&bot, &[-1, -2], "текст").await);
 

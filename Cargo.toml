@@ -26,6 +26,8 @@ sha2 = "0.10.9"
 hex = "0.4.3"
 reqwest = { version = "0.11", features = ["json"] }
 jsonwebtoken = "9"
+async_zip = { version = "0.0.19", features = ["tokio", "deflate"] }
+futures-lite = "2"
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }

@@ -1,6 +1,7 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
 import PlaceholderView from './views/PlaceholderView.vue'
 import MyView from './views/MyView.vue'
+import StudentLessonView from './views/StudentLessonView.vue'
 import WeekView from './views/WeekView.vue'
 import LessonView from './views/LessonView.vue'
 import MoveView from './views/MoveView.vue'
@@ -63,6 +64,7 @@ export const router = createRouter({
     { name: 'test-results', path: '/tests/:id(\\d+)/results', component: TestResultsView },
     { name: 'homework', path: '/homework', component: HomeworkView },
     { name: 'my', path: '/my', component: MyView, meta: { root: true } },
+    { name: 'my-lesson', path: '/my/lesson/:id(\\d+)', component: StudentLessonView },
     { name: 'my-tests', path: '/my/tests', component: MyTestsView },
     { name: 'test-take', path: '/test/:assignmentId(\\d+)', component: TestTakeView },
     { name: 'login', path: '/login', component: LoginView, meta: { root: true } },
@@ -71,10 +73,10 @@ export const router = createRouter({
   ],
 })
 
-// Куда пускать ученика: «Мои уроки», его тесты и сдача теста, тесты урока.
-const STUDENT_ROUTES = ['my', 'my-tests', 'test-take', 'lesson-tests']
+// Куда пускать ученика: «Мои уроки», карточка его урока, его тесты и сдача теста, тесты урока.
+const STUDENT_ROUTES = ['my', 'my-lesson', 'my-tests', 'test-take', 'lesson-tests']
 // Экраны только ученика: репетитору там делать нечего.
-const STUDENT_ONLY = ['my', 'my-tests', 'test-take']
+const STUDENT_ONLY = ['my', 'my-lesson', 'my-tests', 'test-take']
 // Экраны только репетитора: ученику и родителю туда нельзя.
 const TUTOR_ONLY = ['parents', 'homework', 'payment-settings', 'settings']
 // Куда пускать родителя: «Мои дети», карточка ребёнка, read-only урок и результаты тестов.

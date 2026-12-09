@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { onUnmounted, ref } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { useAction, type Note } from '../action'
 import { api, downloadQr, errorText } from '../api'
 import FilesBlock from '../components/FilesBlock.vue'
 import ReceiptUpload from '../components/ReceiptUpload.vue'
-import { count, date, moment } from '../format'
+import WeekTimetable from '../components/WeekTimetable.vue'
+import { addDays, count, date, dayOf, moment, mondayOf, weekdayName, weekdayShort } from '../format'
 import { useSessionStore } from '../stores/session'
 import { confirm, haptic, inTelegram, openLink, openTelegramLink } from '../telegram'
-import type { Lesson, Message, Payment, PaymentDetails } from '../types'
+import { readMyCalendar, writeMyCalendar, type CalendarMode } from '../viewState'
+import type { DateStr, Lesson, Message, Payment, PaymentDetails } from '../types'
+
+const session = useSessionStore()
+const router = useRouter()
 
 // Файлы загружаются прямо здесь; в Telegram их можно также получить в чате бота.
 const telegram = inTelegram()
@@ -23,6 +29,16 @@ const error = ref<string | null>(null)
 const pending = ref<number | null>(null)
 // Последний ответ по каждому уроку
 const notes = ref<Record<number, { text: string; ok: boolean }>>({})
+
+// Вид «Мои уроки» помнится на аккаунт: возврат с карточки урока и Back в Telegram
+// не теряют режим, неделю и день. Первый заход — прежний список (viewState.ts).
+const savedView = readMyCalendar(session.me?.id ?? 0)
+// «Сегодня» — me.today в поясе зрителя (как и времена уроков); часы устройства —
+// запасной вариант, если профиль ещё не пришёл.
+const today = session.me?.today ?? localToday()
+const mode = ref<CalendarMode>(savedView?.mode ?? 'list')
+const weekStart = ref<DateStr>(savedView?.week ?? mondayOf(today))
+const selected = ref<DateStr>(savedView?.day ?? today)
 
 // QR-превью: blob с подписью → object URL; plain src="/api/..." в TMA не откроется.
 const qrSrc = ref<string | null>(null)
@@ -55,12 +71,87 @@ async function loadQr(): Promise<void> {
   }
 }
 
+// День по устройству в «ГГГГ-ММ-ДД»: запасной вариант к me.today.
+function localToday(): DateStr {
+  const now = new Date()
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+}
+
+// Лента ученика — только предстоящие уроки, прошлых недель в ней нет: назад
+// листаем до текущей недели, вперёд — до последней недели с уроком.
+const firstWeek = mondayOf(today)
+const lastWeek = computed<DateStr>(() => {
+  const days = (lessons.value ?? []).map((l) => dayOf(l.start)).sort()
+  const last = days[days.length - 1]
+  return last === undefined ? firstWeek : mondayOf(last)
+})
+const canPrevWeek = computed(() => weekStart.value > firstWeek)
+const canNextWeek = computed(() => weekStart.value < lastWeek.value)
+
+interface CalendarDay {
+  day: DateStr
+  lessons: Lesson[]
+}
+
+const calendarDays = computed<CalendarDay[]>(() => {
+  const byDay = new Map<DateStr, Lesson[]>()
+  for (const l of lessons.value ?? []) {
+    const day = dayOf(l.start)
+    const list = byDay.get(day)
+    if (list) list.push(l)
+    else byDay.set(day, [l])
+  }
+  return Array.from({ length: 7 }, (_, i) => {
+    const day = addDays(weekStart.value, i)
+    return { day, lessons: byDay.get(day) ?? [] }
+  })
+})
+
+// День по умолчанию: текущая неделя — сегодня, остальные — первый день с уроком.
+function defaultDay(week: DateStr): DateStr {
+  if (week === firstWeek) return today
+  const last = addDays(week, 6)
+  return (lessons.value ?? []).map((l) => dayOf(l.start)).find((d) => d >= week && d <= last) ?? week
+}
+
+// Повторная загрузка ленты не должна оставить календарь на неделе, которой в ней нет.
+function reconcile(): void {
+  if (lessons.value === null) return
+  if (weekStart.value < firstWeek) weekStart.value = firstWeek
+  if (weekStart.value > lastWeek.value) weekStart.value = lastWeek.value
+  if (selected.value < weekStart.value || selected.value > addDays(weekStart.value, 6)) {
+    selected.value = defaultDay(weekStart.value)
+  }
+}
+
+function stepWeek(delta: number): void {
+  const next = addDays(weekStart.value, delta)
+  if (next < firstWeek || next > lastWeek.value) return
+  weekStart.value = next
+  selected.value = defaultDay(next)
+}
+
+// Клик по дню в сетке недели открывает этот день, как в WeekView.
+function selectDay(day: DateStr): void {
+  selected.value = day
+  mode.value = 'day'
+}
+
+function lessonHref(l: Lesson): string {
+  return router.resolve({ name: 'my-lesson', params: { id: l.id } }).href
+}
+
+watch([mode, weekStart, selected], () => {
+  writeMyCalendar(session.me?.id ?? 0, { mode: mode.value, week: weekStart.value, day: selected.value })
+})
+
 async function load(): Promise<void> {
   error.value = null
   try {
     const [my, payments] = await Promise.all([api.my(), api.myPayments()])
     if (disposed) return
     lessons.value = my.lessons
+    reconcile()
     payment.value = payments.payment
     details.value = payments.details
     receiptSent.value = payments.receipt_sent
@@ -122,7 +213,6 @@ function join(l: Lesson): void {
 }
 
 // Смена пароля: своя пара busy/run, чтобы не пересекаться с действиями уроков.
-const session = useSessionStore()
 const { busy: accountBusy, run: runAccount } = useAction()
 const current = ref('')
 const newPassword = ref('')
@@ -189,8 +279,50 @@ async function refreshMe(): Promise<void> {
       <p class="alert alert-danger mb-2">{{ error }}</p>
       <button class="btn btn-outline-danger btn-sm" @click="load">Повторить</button>
     </template>
-    <p v-if="lessons !== null && lessons.length === 0" class="text-body-secondary">Ближайших уроков нет</p>
-    <ul v-if="lessons !== null && lessons.length > 0" class="list-group">
+    <!-- Вид «Мои уроки»: список по умолчанию, календарь — дополнительный вид
+         той же ленты api.my(). Режим, неделя и день помнятся на аккаунт. -->
+    <template v-if="lessons !== null">
+      <div class="calendar-controls d-flex flex-wrap gap-2 mb-3" role="group" aria-label="Вид расписания">
+        <button type="button" class="btn btn-outline-secondary btn-sm" :class="{ active: mode === 'list' }" :aria-pressed="mode === 'list'" @click="mode = 'list'">Список</button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" :class="{ active: mode === 'week' }" :aria-pressed="mode === 'week'" @click="mode = 'week'">Неделя</button>
+        <button type="button" class="btn btn-outline-secondary btn-sm" :class="{ active: mode === 'day' }" :aria-pressed="mode === 'day'" @click="mode = 'day'">День</button>
+      </div>
+      <section v-if="mode !== 'list'" class="mb-3" aria-label="Расписание">
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+          <h2 class="h6 text-uppercase mb-0">Неделя {{ date(weekStart) }} – {{ date(addDays(weekStart, 6)) }}</h2>
+          <div class="d-flex gap-2" role="group" aria-label="Недели">
+            <button type="button" class="btn btn-outline-secondary btn-icon" aria-label="Предыдущая неделя" :disabled="!canPrevWeek" @click="stepWeek(-7)">
+              <i class="bi bi-chevron-left" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="btn btn-outline-secondary btn-icon" aria-label="Следующая неделя" :disabled="!canNextWeek" @click="stepWeek(7)">
+              <i class="bi bi-chevron-right" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+        <div v-if="mode === 'day'" class="calendar-days mb-2" role="group" aria-label="Дни недели">
+          <button v-for="d in calendarDays" :key="d.day" type="button"
+            :aria-pressed="d.day === selected"
+            :aria-current="d.day === today ? 'date' : undefined"
+            :aria-label="`${weekdayName(d.day)}, ${date(d.day)}${d.day === today ? ', сегодня' : ''}`"
+            @click="selected = d.day">
+            <span class="dow">{{ weekdayShort(d.day) }}</span>
+            <span>{{ Number(d.day.slice(8, 10)) }}</span>
+          </button>
+        </div>
+        <WeekTimetable
+          :days="calendarDays"
+          :selected="selected"
+          :today="today"
+          :mode="mode === 'week' ? 'week' : 'day'"
+          :start="session.me?.work_start"
+          :end="session.me?.work_end"
+          :lesson-href="lessonHref"
+          @select-day="selectDay"
+        />
+      </section>
+    </template>
+    <p v-if="mode === 'list' && lessons !== null && lessons.length === 0" class="text-body-secondary">Ближайших уроков нет</p>
+    <ul v-if="mode === 'list' && lessons !== null && lessons.length > 0" class="list-group">
       <li v-for="l in lessons" :key="l.id" class="list-group-item">
         <p class="mb-0">{{ line(l) }}</p>
         <!-- Срок и факт сдачи ДЗ («Готово»); строки API — местное время репетитора. -->
@@ -215,6 +347,7 @@ async function refreshMe(): Promise<void> {
             </button>
           </template>
           <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)"><i class="bi bi-camera-video" aria-hidden="true"></i> Подключиться</button>
+          <RouterLink :to="{ name: 'my-lesson', params: { id: l.id } }" class="btn btn-outline-secondary btn-sm"><i class="bi bi-info-circle" aria-hidden="true"></i> Подробнее</RouterLink>
         </div>
         <p v-if="l.locked" class="text-body-secondary mt-2 mb-0">{{ l.locked }}</p>
         <p v-if="notes[l.id]" class="mt-2 mb-0" :class="notes[l.id].ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ notes[l.id].text }}</p>
@@ -241,3 +374,78 @@ async function refreshMe(): Promise<void> {
     </section>
   </main>
 </template>
+
+<style scoped>
+/* Вид «Мои уроки»: кнопки вида и листалка недель — тач-цели 44px, как у
+   панели недели репетитора; полоса дней — та же сетка 7 колонок. */
+.calendar-controls .btn {
+  min-height: 44px;
+}
+
+.calendar-controls .btn-icon {
+  min-width: 44px;
+}
+
+.calendar-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.calendar-days button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 56px;
+  padding: 4px 2px;
+  font: inherit;
+  font-size: 0.75rem;
+  line-height: 1.1;
+  color: var(--island-ink);
+  background-color: var(--island-surface);
+  border: 1px solid var(--island-line);
+  border-radius: var(--island-radius-sm);
+}
+
+.calendar-days button:hover {
+  background-color: color-mix(in srgb, var(--island-ink) 4%, var(--island-surface));
+}
+
+.calendar-days button:focus-visible {
+  outline: 2px solid var(--island-ink);
+  outline-offset: 2px;
+}
+
+.calendar-days button[aria-pressed='true'] {
+  color: var(--island-btn-text);
+  background-color: var(--island-btn-bg);
+  border-color: var(--island-btn-bg);
+}
+
+.calendar-days button[aria-current='date'] {
+  box-shadow: inset 0 0 0 2px var(--island-ink);
+}
+
+/* В выбранном дне кольцо «сегодня» перекрашивается в цвет текста заливки. */
+.calendar-days button[aria-pressed='true'][aria-current='date'] {
+  box-shadow: inset 0 0 0 2px var(--island-btn-text);
+}
+
+.calendar-days .dow {
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  opacity: 0.7;
+}
+
+@media (hover: none) {
+  .calendar-days button:hover {
+    background-color: var(--island-surface);
+  }
+
+  .calendar-days button[aria-pressed='true']:hover {
+    background-color: var(--island-btn-bg);
+  }
+}
+</style>

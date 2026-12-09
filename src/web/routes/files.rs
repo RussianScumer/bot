@@ -2,6 +2,7 @@
 //! добавления, списки, очистка и отдача файлов (с диска потоком, из Telegram прокси).
 use crate::{
     bot::role::Role,
+    db::{AttachmentSource, ReplacementFile},
     models::{Material, MaterialKind, Student, Work},
     service::{self, Refusal},
     storage,
@@ -23,10 +24,11 @@ use serde::{Deserialize, Serialize};
 use teloxide::{net::Download, prelude::*};
 use tokio_util::io::ReaderStream;
 
-/// Telegram-файл больше лимита браузера: отдаём отказ с подсказкой открыть в боте.
-pub const TOO_BIG_FOR_BROWSER: &str = "Файл больше 20 МБ — откройте его через бота";
+/// Telegram-файл больше предела скачивания через Bot API.
+pub const TOO_BIG_FOR_BROWSER: &str =
+    "Файл больше 20 МБ. Отправителю нужно загрузить оригинал через сайт";
 
-/// Файл или текст в списках: url есть у любой файловой строки, у текста — null.
+/// Текст или вложение урока. У доступного файла есть ссылка на скачивание.
 #[derive(Serialize)]
 pub struct FileItem {
     id: i64,
@@ -36,19 +38,24 @@ pub struct FileItem {
     mime: Option<String>,
     size: Option<i64>,
     url: Option<String>,
+    needs_web_upload: bool,
 }
 
 impl FileItem {
     pub fn new(source: &str, m: &Material) -> Self {
+        let needs_web_upload = pending_web_upload(m);
         FileItem {
             id: m.id,
             kind: m.kind,
             text: m.text.clone(),
             filename: m.filename.clone(),
             mime: m.mime.clone(),
-            size: m.size,
-            url: (m.file_id.is_some() || m.path.is_some())
+            size: m
+                .size
+                .filter(|size| *size != storage::TELEGRAM_OVERSIZE_UNKNOWN),
+            url: (!needs_web_upload && (m.file_id.is_some() || m.path.is_some()))
                 .then(|| format!("/api/files/{source}/{}", m.id)),
+            needs_web_upload,
         }
     }
 }
@@ -131,6 +138,56 @@ pub(super) async fn parse_upload(
     Ok((filename, mime, bytes, caption))
 }
 
+/// Разбирает multipart загрузки вложения: поле `file` обязательно и пишется
+/// на диск потоком, `text` — необязательная подпись; она может идти до файла
+/// или после. Тип проверяется до записи на диск, пустая подпись не сохраняется.
+async fn parse_lesson_upload(
+    config: &crate::config::Config,
+    mut multipart: Multipart,
+) -> Result<(String, String, storage::Stored, Option<String>), ApiError> {
+    let bad = || ApiError::BadRequest("Неверный запрос".into());
+    let mut file = None;
+    let mut caption = None;
+    while let Some(mut field) = multipart.next_field().await.map_err(|_| bad())? {
+        match field.name() {
+            Some("file") => {
+                if file.is_some() {
+                    return Err(bad());
+                }
+                let filename = field.file_name().unwrap_or("файл").to_string();
+                let mime = field.content_type().unwrap_or("").to_string();
+                // Тип известен до тела: неподходящий файл не пишем на диск.
+                if !storage::allowed_lesson_mime(&mime) {
+                    return Err(Refusal::Invalid(storage::BAD_TYPE.into()).into());
+                }
+                let stored =
+                    storage::save_stream(&config.uploads_dir, config.lesson_file_max(), field)
+                        .await?
+                        .map_err(|text| ApiError::from(Refusal::Invalid(text)))?;
+                file = Some((filename, mime, stored));
+            }
+            Some("text") => {
+                let mut bytes = Vec::new();
+                while let Some(chunk) = field.chunk().await.map_err(|_| bad())? {
+                    if bytes.len() + chunk.len() > 1024 * 1024 {
+                        return Err(Refusal::Invalid("Подпись больше 1 МБ".into()).into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                caption = Some(String::from_utf8(bytes).map_err(|_| bad())?);
+            }
+            _ => {}
+        }
+    }
+    let Some((filename, mime, stored)) = file else {
+        return Err(bad());
+    };
+    let caption = caption
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    Ok((filename, mime, stored, caption))
+}
+
 /// Загрузка файла материала: черновик материалов этого урока у репетитора.
 pub async fn upload_material(
     State(state): State<AppState>,
@@ -138,14 +195,15 @@ pub async fn upload_material(
     ApiPath(id): ApiPath<i64>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
-    let (filename, mime, bytes, caption) = parse_upload(multipart).await?;
+    let (filename, mime, mut stored, caption) =
+        parse_lesson_upload(&state.config, multipart).await?;
     let id = service::lessons::add_material_file(
         &state.config,
         &state.db,
         id,
         &filename,
         &mime,
-        &bytes,
+        &mut stored,
         caption.as_deref(),
     )
     .await??;
@@ -158,6 +216,59 @@ pub async fn upload_material(
     ))
 }
 
+/// Замена недоступного Telegram-файла с сохранением строки и подписи.
+pub async fn replace_attachment(
+    State(state): State<AppState>,
+    caller: Caller,
+    ApiPath((source, id)): ApiPath<(String, i64)>,
+    multipart: Multipart,
+) -> Result<(StatusCode, Json<Added>), ApiError> {
+    let source_kind = attachment_source(&source)?;
+    let (owner_id, material) = find_attachment(&state, source_kind, id).await?;
+    let allowed = match (&caller.role, source_kind) {
+        (Role::Tutor, AttachmentSource::Materials | AttachmentSource::Homework) => true,
+        (Role::Student(student), AttachmentSource::Works) => student.id == owner_id,
+        _ => false,
+    };
+    if !allowed {
+        return Err(Refusal::NotFound("Файл не найден").into());
+    }
+    let file_id = material
+        .file_id
+        .as_deref()
+        .filter(|_| pending_web_upload(&material));
+    let Some(file_id) = file_id else {
+        return Err(
+            Refusal::Invalid("Заменить можно файл, ожидающий загрузки через сайт".into()).into(),
+        );
+    };
+    let (filename, mime, mut stored, caption) =
+        parse_lesson_upload(&state.config, multipart).await?;
+    let replacement = ReplacementFile {
+        kind: service::kind_from_mime(&mime),
+        filename: service::upload_filename(&filename),
+        mime: &mime,
+        size: stored.size as i64,
+        path: &stored.name,
+        text: caption.as_deref(),
+    };
+    if !state
+        .db
+        .replace_attachment(source_kind, id, file_id, replacement)
+        .await?
+    {
+        return Err(Refusal::NotFound("Файл не найден").into());
+    }
+    stored.keep();
+    Ok((
+        StatusCode::OK,
+        Json(Added {
+            id,
+            url: Some(format!("/api/files/{source}/{id}")),
+        }),
+    ))
+}
+
 /// Загрузка файла задания: черновик задания этого урока у репетитора.
 pub async fn upload_homework(
     State(state): State<AppState>,
@@ -165,14 +276,15 @@ pub async fn upload_homework(
     ApiPath(id): ApiPath<i64>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
-    let (filename, mime, bytes, caption) = parse_upload(multipart).await?;
+    let (filename, mime, mut stored, caption) =
+        parse_lesson_upload(&state.config, multipart).await?;
     let id = service::homework::add_homework_file(
         &state.config,
         &state.db,
         id,
         &filename,
         &mime,
-        &bytes,
+        &mut stored,
         caption.as_deref(),
     )
     .await??;
@@ -192,7 +304,8 @@ pub async fn upload_work(
     ApiPath(id): ApiPath<i64>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
-    let (filename, mime, bytes, caption) = parse_upload(multipart).await?;
+    let (filename, mime, mut stored, caption) =
+        parse_lesson_upload(&state.config, multipart).await?;
     let id = service::homework::add_work_file(
         &state.config,
         &state.db,
@@ -200,7 +313,7 @@ pub async fn upload_work(
         id,
         &filename,
         &mime,
-        &bytes,
+        &mut stored,
         caption.as_deref(),
     )
     .await??;
@@ -315,7 +428,7 @@ pub async fn set_work_comment(
 
 /// Чьи работы видны в списках урока: репетитору все, ученику свои,
 /// родителю — всех его детей, получателей урока.
-enum ListView {
+pub(super) enum ListView {
     Tutor,
     Student(Student),
     Parent(Vec<Student>),
@@ -323,7 +436,11 @@ enum ListView {
 
 /// Доступ к спискам урока: урок существует; ученику — только его урок,
 /// родителю — урок хотя бы одного его ребёнка. Чужой урок выглядит как 404.
-async fn list_access(state: &AppState, caller: Caller, id: i64) -> Result<ListView, ApiError> {
+pub(super) async fn list_access(
+    state: &AppState,
+    caller: Caller,
+    id: i64,
+) -> Result<ListView, ApiError> {
     if state.db.lesson(id).await?.is_none() {
         return Err(Refusal::NotFound("Урок не найден").into());
     }
@@ -403,6 +520,32 @@ pub async fn list_works(
     Ok(Json(Works { works: works.iter().map(WorkItem::from).collect() }))
 }
 
+pub(super) fn pending_web_upload(material: &Material) -> bool {
+    material.file_id.is_some()
+        && material.path.is_none()
+        && material
+            .size
+            .is_some_and(storage::exceeds_telegram_download_limit)
+}
+
+fn attachment_source(source: &str) -> Result<AttachmentSource, ApiError> {
+    AttachmentSource::from_route(source)
+        .ok_or_else(|| ApiError::BadRequest("Неверный запрос".into()))
+}
+
+async fn find_attachment(
+    state: &AppState,
+    source: AttachmentSource,
+    id: i64,
+) -> Result<(i64, Material), ApiError> {
+    let row = match source {
+        AttachmentSource::Materials => state.db.material_file(id).await?,
+        AttachmentSource::Homework => state.db.homework_file(id).await?,
+        AttachmentSource::Works => state.db.work_file(id).await?,
+    };
+    row.ok_or_else(|| Refusal::NotFound("Файл не найден").into())
+}
+
 /// Отдача файла: с диска потоком, из Telegram — прокси через get_file.
 /// Репетитору можно всё; ученику — материалы и ДЗ его уроков и только свои работы;
 /// родителю — материалы и ДЗ уроков детей и работы всех детей.
@@ -411,15 +554,8 @@ pub async fn download(
     caller: Caller,
     ApiPath((source, id)): ApiPath<(String, i64)>,
 ) -> Result<Response, ApiError> {
-    let row = match source.as_str() {
-        "materials" => state.db.material_file(id).await?,
-        "homework" => state.db.homework_file(id).await?,
-        "works" => state.db.work_file(id).await?,
-        _ => return Err(ApiError::BadRequest("Неверный запрос".into())),
-    };
-    let Some((owner_id, material)) = row else {
-        return Err(Refusal::NotFound("Файл не найден").into());
-    };
+    let source_kind = attachment_source(&source)?;
+    let (owner_id, material) = find_attachment(&state, source_kind, id).await?;
     let allowed = match &caller.role {
         Role::Tutor => true,
         Role::Student(student) => match source.as_str() {
@@ -473,13 +609,34 @@ pub async fn download(
         // Текстовая строка: файла нет.
         return Err(Refusal::NotFound("Файл не найден").into());
     };
-    // Файл в Telegram: узнаём размер и путь, большие браузеру не отдаём.
-    let file = state
-        .bot
-        .get_file(file_id.as_str())
-        .await
-        .map_err(|_| Refusal::Invalid(TOO_BIG_FOR_BROWSER.into()))?;
-    if file.size as usize > storage::MAX_SIZE {
+    if pending_web_upload(&material) {
+        return Err(Refusal::Invalid(TOO_BIG_FOR_BROWSER.into()).into());
+    }
+    let file = match state.bot.get_file(file_id.as_str()).await {
+        Ok(file) => file,
+        Err(err) if storage::telegram_file_too_big(&err) => {
+            state
+                .db
+                .mark_oversized_attachment(
+                    source_kind,
+                    id,
+                    file_id,
+                    storage::TELEGRAM_OVERSIZE_UNKNOWN,
+                )
+                .await?;
+            return Err(Refusal::Invalid(TOO_BIG_FOR_BROWSER.into()).into());
+        }
+        Err(_) => {
+            return Err(ApiError::Internal(anyhow::anyhow!(
+                "Telegram не вернул файл {id}"
+            )));
+        }
+    };
+    if file.size != u32::MAX && storage::exceeds_telegram_download_limit(i64::from(file.size)) {
+        state
+            .db
+            .mark_oversized_attachment(source_kind, id, file_id, i64::from(file.size))
+            .await?;
         return Err(Refusal::Invalid(TOO_BIG_FOR_BROWSER.into()).into());
     }
     let mut response =
@@ -614,6 +771,7 @@ mod tests {
                 "mime": "image/png",
                 "size": 8,
                 "url": format!("/api/files/materials/{mid}"),
+                "needs_web_upload": false,
             }]})
         );
 
@@ -774,7 +932,8 @@ mod tests {
 
     #[tokio::test]
     async fn upload_type_and_size() {
-        let app = testing::app("files-type-size").await;
+        // Предел 1 МБ: отказ проверяется маленьким телом, без 50 МиБ.
+        let app = testing::app_with_limit("files-type-size", 1).await;
         let (state, config) = (&app.state, &app.state.config);
         let ivan = student(&state.db, 42, "Иван").await;
         let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
@@ -791,15 +950,27 @@ mod tests {
             .await,
             (StatusCode::UNPROCESSABLE_ENTITY, err(storage::BAD_TYPE))
         );
+        // Неподходящий тип и слишком большой файл не оставляют файлов на диске.
+        assert!(!state.config.uploads_dir.exists());
+        let big = vec![0u8; 1024 * 1024 + 1];
         assert_eq!(
             upload(
                 &app,
                 &uri,
                 Some(TUTOR_ID),
-                upload_body("big.png", "image/png", &vec![0u8; storage::MAX_SIZE + 1], None)
+                upload_body("big.png", "image/png", &big, None)
             )
             .await,
-            (StatusCode::UNPROCESSABLE_ENTITY, err(storage::TOO_BIG))
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err(&storage::too_big(1024 * 1024))
+            )
+        );
+        assert!(
+            std::fs::read_dir(&state.config.uploads_dir)
+                .unwrap()
+                .next()
+                .is_none()
         );
         // Multipart без файла: только подпись.
         let boundary = "----bot-test-boundary";
@@ -841,6 +1012,298 @@ mod tests {
             upload(&app, "/api/lessons/abc/materials/upload", Some(TUTOR_ID), png()).await,
             (StatusCode::BAD_REQUEST, err(BAD))
         );
+        let _ = std::fs::remove_dir_all(&state.config.uploads_dir);
+    }
+
+    #[tokio::test]
+    async fn replace_telegram_material_flow() {
+        let app = testing::app_with_limit("files-replace", 1).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let now = now_utc(config);
+        // Telegram-строка с известным большим размером: браузер её не отдаст.
+        state
+            .db
+            .add_material(
+                id,
+                MaterialKind::Document,
+                Some("tg-file"),
+                Some(30 * 1024 * 1024),
+                Some("старая подпись"),
+                now,
+            )
+            .await
+            .unwrap();
+        let mid = state.db.materials(id).await.unwrap().last().unwrap().id;
+
+        let (status, body) = get(
+            &app,
+            &format!("/api/lessons/{id}/materials"),
+            Some(TUTOR_ID),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["materials"][0]["needs_web_upload"], true);
+        assert_eq!(body["materials"][0]["size"], 30 * 1024 * 1024);
+
+        let (status, body) = upload(
+            &app,
+            &format!("/api/files/materials/{mid}/replace"),
+            Some(TUTOR_ID),
+            upload_body(
+                "новый.pdf",
+                "application/pdf",
+                b"pdf-data",
+                Some("новая подпись"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            json!({"id": mid, "url": format!("/api/files/materials/{mid}")})
+        );
+
+        let (owner, row) = state.db.material_file(mid).await.unwrap().unwrap();
+        assert_eq!(owner, id);
+        assert_eq!(row.id, mid);
+        assert_eq!(row.kind, MaterialKind::Document);
+        assert_eq!(row.file_id, None);
+        assert!(row.path.is_some());
+        assert_eq!(row.filename.as_deref(), Some("новый.pdf"));
+        assert_eq!(row.mime.as_deref(), Some("application/pdf"));
+        assert_eq!(row.size, Some(8));
+        assert_eq!(row.text.as_deref(), Some("новая подпись"));
+
+        // Список: id прежний, флаг погас.
+        let (_, body) = get(
+            &app,
+            &format!("/api/lessons/{id}/materials"),
+            Some(TUTOR_ID),
+        )
+        .await;
+        assert_eq!(body["materials"][0]["id"], mid);
+        assert_eq!(body["materials"][0]["needs_web_upload"], false);
+        assert_eq!(
+            body["materials"][0]["url"],
+            json!(format!("/api/files/materials/{mid}"))
+        );
+
+        // Скачивание отдаёт новые байты с новым типом.
+        let (status, headers, bytes) = testing::call_raw(
+            &app.router,
+            Method::GET,
+            &format!("/api/files/materials/{mid}"),
+            Some(42),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"pdf-data");
+        assert_eq!(headers["content-type"], "application/pdf");
+        assert_eq!(headers["content-length"], "8");
+
+        // Без поля `text` прежняя подпись остаётся.
+        state
+            .db
+            .add_material(
+                id,
+                MaterialKind::Document,
+                Some("tg-2"),
+                Some(30 * 1024 * 1024),
+                Some("прежняя"),
+                now,
+            )
+            .await
+            .unwrap();
+        let second = state.db.materials(id).await.unwrap().last().unwrap().id;
+        let (status, _) = upload(
+            &app,
+            &format!("/api/files/materials/{second}/replace"),
+            Some(TUTOR_ID),
+            upload_body("b.pdf", "application/pdf", b"x", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, row) = state.db.material_file(second).await.unwrap().unwrap();
+        assert_eq!(row.text.as_deref(), Some("прежняя"));
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+    }
+
+    #[tokio::test]
+    async fn needs_web_upload_flag() {
+        let app = testing::app_with_limit("files-needs-replace", 1).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let now = now_utc(config);
+        // Маленький Telegram-файл: браузер отдаст.
+        state
+            .db
+            .add_material(
+                id,
+                MaterialKind::Document,
+                Some("small"),
+                Some(100),
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        // Старая Telegram-строка без размера: считаем, что может не отдаться.
+        state
+            .db
+            .add_material(id, MaterialKind::Document, Some("old"), None, None, now)
+            .await
+            .unwrap();
+        // Текст и файл с диска менять не нужно.
+        state
+            .db
+            .add_material(id, MaterialKind::Text, None, None, Some("текст"), now)
+            .await
+            .unwrap();
+        let disk = storage::save(&config.uploads_dir, b"disk").await.unwrap();
+        state
+            .db
+            .add_material_file(
+                id,
+                MaterialKind::Document,
+                "d.pdf",
+                "application/pdf",
+                disk.size as i64,
+                &disk.name,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+
+        let (status, body) = get(
+            &app,
+            &format!("/api/lessons/{id}/materials"),
+            Some(TUTOR_ID),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let flags: Vec<bool> = body["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["needs_web_upload"].as_bool().unwrap())
+            .collect();
+        assert_eq!(flags, vec![false, false, false, false]);
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
+    }
+
+    #[tokio::test]
+    async fn replace_material_refusals() {
+        let app = testing::app_with_limit("files-replace-refusals", 1).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let now = now_utc(config);
+        state
+            .db
+            .add_material(
+                id,
+                MaterialKind::Document,
+                Some("tg-a"),
+                Some(30 * 1024 * 1024),
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let mid = state.db.materials(id).await.unwrap().last().unwrap().id;
+        let replace = |mid: i64| format!("/api/files/materials/{mid}/replace");
+        let files = || {
+            std::fs::read_dir(&config.uploads_dir)
+                .map(|d| d.count())
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            upload(&app, &replace(mid + 1000), Some(TUTOR_ID), png()).await,
+            (StatusCode::NOT_FOUND, err("Файл не найден"))
+        );
+        // Текстовая строка не заменяется.
+        state
+            .db
+            .add_material(id, MaterialKind::Text, None, None, Some("текст"), now)
+            .await
+            .unwrap();
+        let text = state.db.materials(id).await.unwrap().last().unwrap().id;
+        assert_eq!(
+            upload(&app, &replace(text), Some(TUTOR_ID), png()).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err("Заменить можно файл, ожидающий загрузки через сайт")
+            )
+        );
+        // Отказы не оставляют файлов на диске.
+        assert_eq!(files(), 0);
+
+        // Превышение предела: строка не меняется, файла-сироты нет.
+        let before = state.db.material_file(mid).await.unwrap().unwrap().1;
+        let big = vec![0u8; 1024 * 1024 + 1];
+        assert_eq!(
+            upload(
+                &app,
+                &replace(mid),
+                Some(TUTOR_ID),
+                upload_body("big.png", "image/png", &big, None)
+            )
+            .await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err(&storage::too_big(1024 * 1024))
+            )
+        );
+        assert_eq!(
+            state.db.material_file(mid).await.unwrap().unwrap().1,
+            before
+        );
+        assert_eq!(files(), 0);
+
+        // Строка с диска уже не Telegram-файл.
+        post(
+            &app,
+            &format!("/api/lessons/{id}/materials/start"),
+            Some(TUTOR_ID),
+        )
+        .await;
+        let (status, body) = upload(
+            &app,
+            &format!("/api/lessons/{id}/materials/upload"),
+            Some(TUTOR_ID),
+            png(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let disk = body["id"].as_i64().unwrap();
+        assert_eq!(
+            upload(&app, &replace(disk), Some(TUTOR_ID), png()).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err("Заменить можно файл, ожидающий загрузки через сайт")
+            )
+        );
+        assert_eq!(files(), 1);
+
+        // Роли.
+        parent(&state.db, 55, "Ольга").await;
+        for (user, status, text) in [
+            (Some(42), StatusCode::NOT_FOUND, "Файл не найден"),
+            (Some(55), StatusCode::NOT_FOUND, "Файл не найден"),
+            (None, StatusCode::UNAUTHORIZED, NO_AUTH),
+        ] {
+            assert_eq!(
+                upload(&app, &replace(mid), user, png()).await,
+                (status, err(text))
+            );
+        }
+        let _ = std::fs::remove_dir_all(&config.uploads_dir);
     }
 
     #[tokio::test]
@@ -919,6 +1382,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn student_replaces_large_telegram_work_in_browser() {
+        use crate::db::{AttachmentTarget, IncomingAttachment};
+
+        let app = testing::app_with_limit("files-large-browser-work", 25).await;
+        let state = &app.state;
+        let ivan = student(&state.db, 42, "Иван").await;
+        student(&state.db, 43, "Пётр").await;
+        let lesson = book(state, Who::Student(ivan.id), tomorrow(&state.config, 10)).await;
+        let contents = vec![b'x'; 21 * 1024 * 1024];
+        state
+            .db
+            .add_incoming_attachment(
+                AttachmentTarget::Work(ivan.id),
+                lesson,
+                IncomingAttachment {
+                    kind: MaterialKind::Video,
+                    file_id: Some("too-big"),
+                    text: Some("решение"),
+                    filename: Some("решение.mp4"),
+                    size: Some(contents.len() as i64),
+                },
+                now_utc(&state.config),
+            )
+            .await
+            .unwrap();
+        let id = state.db.student_works(lesson, ivan.id).await.unwrap()[0].id;
+        let url = format!("/api/files/works/{id}");
+        let replace = format!("{url}/replace");
+        assert_eq!(
+            upload(&app, &replace, Some(43), png()).await,
+            (StatusCode::NOT_FOUND, err("Файл не найден")),
+        );
+        assert_eq!(
+            upload(&app, &replace, Some(TUTOR_ID), png()).await,
+            (StatusCode::NOT_FOUND, err("Файл не найден")),
+        );
+        assert_eq!(
+            upload(
+                &app,
+                &replace,
+                Some(42),
+                upload_body("решение.mp4", "video/mp4", &contents, None)
+            )
+            .await,
+            (StatusCode::OK, json!({ "id": id, "url": url })),
+        );
+        let (status, headers, body) = testing::call_raw(
+            &app.router,
+            Method::GET,
+            &url,
+            Some(TUTOR_ID),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "video/mp4");
+        assert!(body == contents);
+        let (_, work) = state.db.work_file(id).await.unwrap().unwrap();
+        assert_eq!(work.text.as_deref(), Some("решение"));
+        let _ = std::fs::remove_dir_all(&state.config.uploads_dir);
+    }
+
+    #[tokio::test]
     async fn text_adds() {
         let app = testing::app("files-text-adds").await;
         let (state, config) = (&app.state, &app.state.config);
@@ -954,6 +1481,7 @@ mod tests {
                 "mime": null,
                 "size": null,
                 "url": null,
+                "needs_web_upload": false,
             }]})
         );
     }
@@ -972,7 +1500,14 @@ mod tests {
         let now = now_utc(config);
         state
             .db
-            .add_material(id, MaterialKind::Text, None, Some("Читать гл. 1"), now)
+            .add_material(
+                id,
+                MaterialKind::Text,
+                None,
+                None,
+                Some("Читать гл. 1"),
+                now,
+            )
             .await
             .unwrap();
         state
@@ -1050,7 +1585,14 @@ mod tests {
         for id in [g, p] {
             state
                 .db
-                .add_material(id, MaterialKind::Text, None, Some("Читать гл. 1"), now)
+                .add_material(
+                    id,
+                    MaterialKind::Text,
+                    None,
+                    None,
+                    Some("Читать гл. 1"),
+                    now,
+                )
                 .await
                 .unwrap();
             state
@@ -1381,7 +1923,7 @@ mod tests {
             .unwrap();
         state
             .db
-            .add_material(id, MaterialKind::Text, None, Some("текст"), now)
+            .add_material(id, MaterialKind::Text, None, None, Some("текст"), now)
             .await
             .unwrap();
         let tid = state.db.materials(id).await.unwrap().last().unwrap().id;
@@ -1452,7 +1994,14 @@ mod tests {
         let now = now_utc(config);
         state
             .db
-            .add_material(id, MaterialKind::Document, Some("tg-file"), Some("подпись"), now)
+            .add_material(
+                id,
+                MaterialKind::Document,
+                Some("tg-file"),
+                None,
+                Some("подпись"),
+                now,
+            )
             .await
             .unwrap();
         let mid = state.db.materials(id).await.unwrap().last().unwrap().id;
@@ -1478,10 +2027,10 @@ mod tests {
             );
         }
 
-        // Файл больше лимита: отказ с подсказкой открыть через бота.
+        // Файл больше лимита Telegram: отказ с подсказкой загрузить оригинал.
         state
             .db
-            .add_material(id, MaterialKind::Document, Some("too-big"), None, now)
+            .add_material(id, MaterialKind::Document, Some("too-big"), None, None, now)
             .await
             .unwrap();
         let big = state.db.materials(id).await.unwrap().last().unwrap().id;
@@ -1490,20 +2039,59 @@ mod tests {
             (StatusCode::UNPROCESSABLE_ENTITY, err(TOO_BIG_FOR_BROWSER))
         );
 
-        // Недостижимый Bot API: get_file не отвечает — тот же отказ.
+        state
+            .db
+            .add_material(
+                id,
+                MaterialKind::Document,
+                Some("hosted-too-big"),
+                None,
+                None,
+                now,
+            )
+            .await
+            .unwrap();
+        let legacy = state.db.materials(id).await.unwrap().last().unwrap().id;
+        assert_eq!(
+            get(
+                &app,
+                &format!("/api/files/materials/{legacy}"),
+                Some(TUTOR_ID)
+            )
+            .await,
+            (StatusCode::UNPROCESSABLE_ENTITY, err(TOO_BIG_FOR_BROWSER))
+        );
+        let (_, list) = get(
+            &app,
+            &format!("/api/lessons/{id}/materials"),
+            Some(TUTOR_ID),
+        )
+        .await;
+        let item = list["materials"].as_array().unwrap().last().unwrap();
+        assert_eq!(item["needs_web_upload"], true);
+        assert!(item["size"].is_null());
+
+        // Недостижимый Bot API: get_file не отвечает — размер неизвестен.
         let app = testing::app("files-tg-unreachable").await;
         let (state, config) = (&app.state, &app.state.config);
         let ivan = student(&state.db, 42, "Иван").await;
         let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
         state
             .db
-            .add_material(id, MaterialKind::Document, Some("tg-file"), None, now_utc(config))
+            .add_material(
+                id,
+                MaterialKind::Document,
+                Some("tg-file"),
+                None,
+                None,
+                now_utc(config),
+            )
             .await
             .unwrap();
         let mid = state.db.materials(id).await.unwrap().last().unwrap().id;
         assert_eq!(
             get(&app, &format!("/api/files/materials/{mid}"), Some(TUTOR_ID)).await,
-            (StatusCode::UNPROCESSABLE_ENTITY, err(TOO_BIG_FOR_BROWSER))
+            (StatusCode::INTERNAL_SERVER_ERROR, err("Внутренняя ошибка"))
         );
     }
 

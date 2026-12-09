@@ -531,6 +531,7 @@ mod tests {
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: std::path::PathBuf::new(),
             uploads_dir: std::path::PathBuf::new(),
+            lesson_file_max_mb: 50,
             fcm_service_account: None,
         }
     }

@@ -2,7 +2,7 @@
 use crate::{
     bot::role::Role,
     db::ViewerId,
-    service::{self, now_utc},
+    service::{self, Refusal, now_utc},
     web::{
         AppState,
         auth::{self, Caller, StudentCaller},
@@ -47,6 +47,30 @@ pub async fn lessons(
         LessonDto::load_all_in(viewer.tz, &state.config, &state.db, &lessons, Some(&student))
             .await?;
     Ok(Json(MyLessons { lessons }))
+}
+
+/// Один урок ученика в любом статусе и в любое время: прошедший или идущий
+/// урок тоже открывается. Чужой урок выглядит как 404, чтобы не раскрывать его.
+pub async fn lesson(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+    ApiPath(id): ApiPath<i64>,
+) -> Result<Json<LessonDto>, ApiError> {
+    let Some(lesson) = state.db.lesson(id).await? else {
+        return Err(Refusal::NotFound("Урок не найден").into());
+    };
+    if !state.db.lesson_recipients(id).await?.contains(&student.user_id) {
+        return Err(Refusal::NotFound("Урок не найден").into());
+    }
+    let viewer = ViewerTz::load(
+        &state.db,
+        state.config.behavior().timezone,
+        ViewerId::Student(student.id),
+    )
+    .await?;
+    let dto = LessonDto::load_in(viewer.tz, &state.config, &state.db, &lesson, Some(&student))
+        .await?;
+    Ok(Json(dto))
 }
 
 /// Баннер оплат ученика: последний неоплаченный счёт, реквизиты и «чек отправлен».
@@ -231,6 +255,7 @@ mod tests {
                 own,
                 MaterialKind::Text,
                 None,
+                None,
                 Some("Читать гл. 1"),
                 now_utc(config),
             )
@@ -350,6 +375,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn my_lesson_detail_opens_past_and_ongoing() {
+        let app = testing::app("my-lesson-detail").await;
+        let state = &app.state;
+        let ivan = student(&state.db, 42, "Иван").await;
+        student(&state.db, 43, "Пётр").await;
+        let now = chrono::Utc::now();
+        let past = UtcInterval::new(now - TimeDelta::hours(2), now - TimeDelta::hours(1));
+        let ongoing = UtcInterval::new(now - TimeDelta::minutes(30), now + TimeDelta::minutes(30));
+        let Booking::Added(lessons) = state
+            .db
+            .add_lessons(Who::Student(ivan.id), &[past, ongoing])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+
+        // Прошедший и идущий уроки не попадают в ленту предстоящих…
+        let (status, feed) =
+            testing::call(&app.router, Method::GET, "/api/my", Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(feed["lessons"].as_array().unwrap().is_empty());
+
+        // …но открываются точечным запросом.
+        for lesson in &lessons {
+            let (status, body) = testing::call(
+                &app.router,
+                Method::GET,
+                &format!("/api/my/lessons/{}", lesson.id),
+                Some(42),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["id"], lesson.id);
+        }
+
+        let not_found = (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}));
+        // Чужой ученик не видит урок.
+        assert_eq!(
+            testing::call(
+                &app.router,
+                Method::GET,
+                &format!("/api/my/lessons/{}", lessons[0].id),
+                Some(43),
+                None,
+            )
+            .await,
+            not_found
+        );
+        // Неизвестный урок — тот же 404.
+        assert_eq!(
+            testing::call(
+                &app.router,
+                Method::GET,
+                &format!("/api/my/lessons/{}", lessons[0].id + 1000),
+                Some(42),
+                None,
+            )
+            .await,
+            not_found
+        );
+    }
+
+    #[tokio::test]
     async fn my_roles() {
         let app = testing::app("my-roles").await;
         let get = |id| testing::call(&app.router, Method::GET, "/api/my", id, None);
@@ -444,7 +534,7 @@ mod tests {
         for id in [own, foreign] {
             state
                 .db
-                .add_material(id, MaterialKind::Text, None, Some("Текст"), now_utc(config))
+                .add_material(id, MaterialKind::Text, None, None, Some("Текст"), now_utc(config))
                 .await
                 .unwrap();
         }

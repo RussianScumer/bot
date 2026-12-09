@@ -51,6 +51,7 @@ pub fn config() -> Config {
         http_addr: "0.0.0.0:8080".parse().unwrap(),
         webapp_dir: std::env::temp_dir().join("bot-test-web-nodir"),
         uploads_dir: std::env::temp_dir().join("bot-test-uploads"),
+        lesson_file_max_mb: 50,
         fcm_service_account: None,
     }
 }
@@ -60,8 +61,31 @@ pub async fn app(name: &str) -> TestApp {
     app_with_api(name, url::Url::parse("http://127.0.0.1:9/").unwrap()).await
 }
 
+/// Приложение с меньшим пределом файла материала: отказ проверяется без
+/// настоящих 50 МиБ. Папка загрузок у приложения своя, чтобы искать в ней сирот.
+pub async fn app_with_limit(name: &str, lesson_file_max_mb: u64) -> TestApp {
+    let uploads_dir =
+        std::env::temp_dir().join(format!("bot-test-uploads-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&uploads_dir);
+    let config = Config {
+        lesson_file_max_mb,
+        uploads_dir,
+        ..config()
+    };
+    app_with_config(
+        name,
+        url::Url::parse("http://127.0.0.1:9/").unwrap(),
+        config,
+    )
+    .await
+}
+
 /// То же, но Bot API по адресу `api`.
 pub async fn app_with_api(name: &str, api: url::Url) -> TestApp {
+    app_with_config(name, api, config()).await
+}
+
+async fn app_with_config(name: &str, api: url::Url, config: Config) -> TestApp {
     let db_path =
         std::env::temp_dir().join(format!("bot-test-webapi-{name}-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
@@ -70,7 +94,7 @@ pub async fn app_with_api(name: &str, api: url::Url) -> TestApp {
         .unwrap();
     let bot = Bot::new(TOKEN).set_api_url(api);
     let state = AppState {
-        config: Arc::new(config()),
+        config: Arc::new(config),
         db,
         bot,
     };
@@ -338,6 +362,12 @@ pub async fn telegram_stub() -> url::Url {
                 .ok()
                 .and_then(|v| v["file_id"].as_str().map(str::to_string));
             match file_id {
+                Some(file_id) if file_id == "hosted-too-big" => axum::Json(json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": "Bad Request: file is too big",
+                }))
+                .into_response(),
                 Some(file_id) if !file_id.is_empty() => {
                     // «too-big» — файл больше лимита браузера, остальные — 18 байт.
                     let size = if file_id == "too-big" {

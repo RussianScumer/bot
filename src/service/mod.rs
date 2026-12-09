@@ -61,6 +61,25 @@ pub fn locked(config: &Config, lesson: &LessonDetails) -> Option<&'static str> {
     }
 }
 
+/// Имя файла без пробелов по краям; пустое — «файл».
+pub(crate) fn upload_filename(filename: &str) -> &str {
+    let filename = filename.trim();
+    if filename.is_empty() {
+        "файл"
+    } else {
+        filename
+    }
+}
+
+/// Вид материала по MIME: картинка — фото, остальное — документ.
+pub(crate) fn kind_from_mime(mime: &str) -> MaterialKind {
+    if mime.trim().to_ascii_lowercase().starts_with("image/") {
+        MaterialKind::Photo
+    } else {
+        MaterialKind::Document
+    }
+}
+
 /// Проверяет и сохраняет файл из браузера: разрешённый тип, размер, имя без
 /// пробелов по краям (пустое — «файл»), вид по MIME (image/* — фото, иначе
 /// документ). Общий шаг загрузок материалов, заданий и работ; возвращает
@@ -77,13 +96,8 @@ pub(crate) async fn save_upload<'a>(
     if bytes.len() > storage::MAX_SIZE {
         return Ok(Err(Refusal::Invalid(storage::TOO_BIG.into())));
     }
-    let filename = filename.trim();
-    let filename = if filename.is_empty() { "файл" } else { filename };
-    let kind = if mime.trim().to_ascii_lowercase().starts_with("image/") {
-        MaterialKind::Photo
-    } else {
-        MaterialKind::Document
-    };
+    let filename = upload_filename(filename);
+    let kind = kind_from_mime(mime);
     let stored = storage::save(&config.uploads_dir, bytes).await?;
     Ok(Ok((filename, kind, stored)))
 }

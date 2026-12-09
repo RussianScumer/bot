@@ -1,9 +1,9 @@
 //! Домашнее задание и сдача работ: проверки, запись в базу и уведомления.
 //! Экранов здесь нет.
 
-use super::{Refusal, save_upload};
 use super::lessons::{Reply, draft_expires};
 use super::now_utc;
+use super::{Refusal, kind_from_mime, upload_filename};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -56,7 +56,7 @@ pub async fn add_homework_file(
     lesson_id: i64,
     filename: &str,
     mime: &str,
-    bytes: &[u8],
+    stored: &mut storage::Stored,
     text: Option<&str>,
 ) -> Result<Result<i64, Refusal>> {
     let Some(lesson) = db.lesson(lesson_id).await? else {
@@ -68,15 +68,11 @@ pub async fn add_homework_file(
     if db.draft(config.id, now_utc(config)).await? != Some((lesson_id, DraftKind::Homework)) {
         return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
     }
-    let (filename, kind, stored) = match save_upload(config, filename, mime, bytes).await? {
-        Ok(saved) => saved,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
     let id = db
         .add_homework_file(
             lesson_id,
-            kind,
-            filename,
+            kind_from_mime(mime),
+            upload_filename(filename),
             mime,
             stored.size as i64,
             &stored.name,
@@ -84,6 +80,7 @@ pub async fn add_homework_file(
             now_utc(config),
         )
         .await?;
+    stored.keep();
     // Пока репетитор присылает задание, черновик не истекает.
     db.start_draft(
         config.id,
@@ -159,7 +156,7 @@ pub async fn send_homework(
         return Ok(Err(Refusal::NotFound("Задания нет")));
     }
     Ok(Ok(
-        if notify::send_materials(bot, &config.uploads_dir, user_id, &homework).await {
+        if notify::send_materials(bot, config, user_id, lesson_id, &homework).await {
             Reply {
                 message: "Задание отправлено",
                 delivered: true,
@@ -307,7 +304,7 @@ pub async fn add_work_file(
     lesson_id: i64,
     filename: &str,
     mime: &str,
-    bytes: &[u8],
+    stored: &mut storage::Stored,
     text: Option<&str>,
 ) -> Result<Result<i64, Refusal>> {
     // Чужой урок для ученика выглядит так же, как несуществующий.
@@ -329,16 +326,12 @@ pub async fn add_work_file(
     {
         return Ok(Err(Refusal::Locked("Черновик не начат или устарел")));
     }
-    let (filename, kind, stored) = match save_upload(config, filename, mime, bytes).await? {
-        Ok(saved) => saved,
-        Err(refusal) => return Ok(Err(refusal)),
-    };
     let id = db
         .add_work_file(
             lesson_id,
             student.id,
-            kind,
-            filename,
+            kind_from_mime(mime),
+            upload_filename(filename),
             mime,
             stored.size as i64,
             &stored.name,
@@ -346,6 +339,7 @@ pub async fn add_work_file(
             now_utc(config),
         )
         .await?;
+    stored.keep();
     // Пока ученик присылает работы, черновик не истекает.
     db.start_draft(
         student.user_id,
@@ -533,7 +527,7 @@ pub async fn send_works(
         if works.is_empty() {
             return Ok(Err(Refusal::NotFound("Работ нет")));
         }
-        notify::send_materials(bot, &config.uploads_dir, user_id, &works).await
+        notify::send_materials(bot, config, user_id, lesson_id, &works).await
     } else {
         let works = db.works(lesson_id).await?;
         if works.is_empty() {
@@ -545,7 +539,7 @@ pub async fn send_works(
             delivered &=
                 notify::send(bot, user_id, format!("Работа: {}", chunk[0].student_name)).await;
             let materials: Vec<Material> = chunk.iter().map(Material::from).collect();
-            delivered &= notify::send_materials(bot, &config.uploads_dir, user_id, &materials).await;
+            delivered &= notify::send_materials(bot, config, user_id, lesson_id, &materials).await;
         }
         delivered
     };
@@ -708,6 +702,7 @@ mod tests {
             http_addr: "0.0.0.0:8080".parse().unwrap(),
             webapp_dir: std::path::PathBuf::new(),
             uploads_dir: std::path::PathBuf::new(),
+            lesson_file_max_mb: 50,
             fcm_service_account: None,
         }
     }

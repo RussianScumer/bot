@@ -492,7 +492,7 @@ mod tests {
             .await
             .unwrap();
         db.mark_submitted(group_partial, ivan.id, now).await.unwrap();
-        db.add_material(group_partial, MaterialKind::Text, None, Some("Материал"), now)
+        db.add_material(group_partial, MaterialKind::Text, None, None, Some("Материал"), now)
             .await
             .unwrap();
         // Одиночный урок: сдал единственный ученик — «сдали все».

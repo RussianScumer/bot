@@ -4,12 +4,14 @@ use super::error::ApiError;
 use crate::service::Refusal;
 use axum::{
     Router,
+    extract::DefaultBodyLimit,
     routing::{delete, get, post, put},
 };
 
 pub mod auth;
 pub mod bookings;
 pub mod devices;
+pub mod file_archives;
 pub mod files;
 pub mod lessons;
 pub mod me;
@@ -26,7 +28,12 @@ pub mod tests;
 /// Ответ на неизвестный адрес API.
 pub const NOT_FOUND: &str = "Не найдено";
 
-pub fn api() -> Router<AppState> {
+/// Предел тела загрузки материалов: настройка в байтах плюс запас на поля multipart.
+pub fn lesson_upload_limit(lesson_file_max: usize) -> DefaultBodyLimit {
+    DefaultBodyLimit::max(lesson_file_max.saturating_add(1024 * 1024))
+}
+
+pub fn api(lesson_file_max: usize) -> Router<AppState> {
     Router::new()
         .route("/auth/logout", post(auth::logout))
         .route("/auth/telegram", post(auth::telegram))
@@ -40,6 +47,7 @@ pub fn api() -> Router<AppState> {
         .route("/me", get(me::me))
         .route("/me/timezone", put(me::set_timezone))
         .route("/my", get(my::lessons))
+        .route("/my/lessons/{id}", get(my::lesson))
         .route("/my/payments", get(my::payments))
         .route("/lessons/{id}/cant-come", post(my::cant_come))
         .route("/lessons/{id}/materials/send", post(my::send_materials))
@@ -75,7 +83,11 @@ pub fn api() -> Router<AppState> {
         .route("/lessons/{id}/materials", get(files::list_materials))
         .route(
             "/lessons/{id}/materials/upload",
-            post(files::upload_material).layer(tests::upload_limit()),
+            post(files::upload_material).layer(lesson_upload_limit(lesson_file_max)),
+        )
+        .route(
+            "/files/{source}/{id}/replace",
+            post(files::replace_attachment).layer(lesson_upload_limit(lesson_file_max)),
         )
         .route("/lessons/{id}/materials/text", post(files::text_material))
         .route(
@@ -86,13 +98,13 @@ pub fn api() -> Router<AppState> {
         .route("/lessons/{id}/homework", get(files::list_homework))
         .route(
             "/lessons/{id}/homework/upload",
-            post(files::upload_homework).layer(tests::upload_limit()),
+            post(files::upload_homework).layer(lesson_upload_limit(lesson_file_max)),
         )
         .route("/lessons/{id}/homework/text", post(files::text_homework))
         .route("/lessons/{id}/homework/works", get(files::list_works))
         .route(
             "/lessons/{id}/homework/works/upload",
-            post(files::upload_work).layer(tests::upload_limit()),
+            post(files::upload_work).layer(lesson_upload_limit(lesson_file_max)),
         )
         .route("/lessons/{id}/homework/works/text", post(files::text_work))
         .route("/lessons/{id}/homework/works/clear", post(files::clear_works))
@@ -101,6 +113,7 @@ pub fn api() -> Router<AppState> {
         .route("/homework", get(lessons::homework_overview))
         .route("/works/{id}/comment", post(files::set_work_comment))
         .route("/files/{source}/{id}", get(files::download))
+        .route("/lessons/{id}/files/{source}/zip", get(file_archives::archive))
         .route("/students", get(people::students).post(people::add_student))
         .route("/students/{id}", delete(people::remove_student))
         .route("/students/{id}/password", post(people::reset_password))

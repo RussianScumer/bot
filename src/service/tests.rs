@@ -1121,6 +1121,7 @@ mod tests {
                 "bot-test-service-tests-uploads-{}",
                 std::process::id()
             )),
+            lesson_file_max_mb: 50,
             fcm_service_account: None,
         }
     }

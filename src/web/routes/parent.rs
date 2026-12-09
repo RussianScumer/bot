@@ -558,7 +558,7 @@ mod tests {
             .unwrap();
         state
             .db
-            .add_material(m, MaterialKind::Text, None, Some("Читать гл. 1"), now)
+            .add_material(m, MaterialKind::Text, None, None, Some("Читать гл. 1"), now)
             .await
             .unwrap();
 
