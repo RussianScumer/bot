@@ -11,7 +11,7 @@ use crate::models::{
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
 use crate::web_login::{self, WebLoginError};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, NaiveDate, SubsecRound, TimeDelta, Utc};
 use chrono_tz::Tz;
 use sqlx::{
@@ -236,6 +236,40 @@ const SESSION_USER_SQL: &str =
     "SELECT u.id, u.username, u.name FROM sessions s JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ? AND s.expires_at > ?";
 
+/// Таблицы подрядчика: их строки получили `owner_id` в миграции владельцев.
+/// Список закрытый: имена подставляются в SQL только отсюда.
+const TENANT_TABLES: [&str; 29] = [
+    "students",
+    "parents",
+    "parent_students",
+    "groups",
+    "group_members",
+    "lessons",
+    "reminders_sent",
+    "materials",
+    "homework",
+    "homework_works",
+    "homework_submissions",
+    "homework_reminders_sent",
+    "homework_overdue_sent",
+    "material_drafts",
+    "invites",
+    "tests",
+    "test_assignments",
+    "test_submissions",
+    "test_uploads",
+    "payments",
+    "payment_receipts",
+    "payment_consumptions",
+    "payment_reminders_sent",
+    "lesson_warnings",
+    "student_comments",
+    "app_settings",
+    "payment_settings",
+    "digests_sent",
+    "releases_sent",
+];
+
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -254,6 +288,221 @@ impl Db {
             .context("не удалось применить миграции")?;
 
         Ok(Db { pool })
+    }
+
+    /// Первый кабинет и владелец прежних строк: создаёт репетитора `admin_id`,
+    /// если `tutors` пуста, назначает NULL-владельцев единственному репетитору и
+    /// записывает роли пользователей. Повторный вызов идемпотентен; вызывается
+    /// на каждом старте, пока старые запросы ещё пишут `owner_id IS NULL`.
+    pub async fn bootstrap_owner(&self, admin_id: i64) -> Result<()> {
+        let now = Utc::now().trunc_subsecs(0);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let tutor_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM tutors ORDER BY id")
+            .fetch_all(&mut *tx)
+            .await?;
+
+        // `owner` — выбранный кабинет; `created` — имя, если кабинет создан этим вызовом.
+        let mut created: Option<String> = None;
+        let owner: Option<i64> = match tutor_ids.as_slice() {
+            [] => {
+                let existing: Option<String> =
+                    sqlx::query_scalar("SELECT name FROM users WHERE id = ?")
+                        .bind(admin_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                let name = existing
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "Мой кабинет".to_string());
+                // Существующую строку не трогаем: username, имя и часовой пояс
+                // администратора остаются как были.
+                sqlx::query(
+                    "INSERT INTO users (id, username, name) VALUES (?, NULL, ?)
+                     ON CONFLICT(id) DO NOTHING",
+                )
+                .bind(admin_id)
+                .bind(&name)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO tutors (id, name, status, created_at, activated_at)
+                     VALUES (?, ?, 'active', ?, ?)",
+                )
+                .bind(admin_id)
+                .bind(&name)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                created = Some(name);
+                Some(admin_id)
+            }
+            [id] => Some(*id),
+            ids => {
+                let mut empty = Vec::new();
+                for table in TENANT_TABLES {
+                    let (total, owned): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
+                        sqlx::AssertSqlSafe(format!(
+                            "SELECT COUNT(*), COUNT(owner_id) FROM {table}"
+                        )),
+                    )
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if total != owned {
+                        empty.push(table);
+                    }
+                }
+                if !empty.is_empty() {
+                    bail!(
+                        "не могу назначить владельца: в базе несколько репетиторов ({}), \
+                         а без owner_id остались строки в таблицах {empty:?}",
+                        ids.len()
+                    );
+                }
+                None
+            }
+        };
+
+        let mut adopted: Vec<(&'static str, u64)> = Vec::new();
+        if let Some(owner) = owner {
+            for table in TENANT_TABLES {
+                // Имя таблицы — из закрытого списка TENANT_TABLES, данные только через `?`.
+                let (total, owned): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT COUNT(*), COUNT(owner_id) FROM {table}"
+                    )),
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {table} SET owner_id = ? WHERE owner_id IS NULL"
+                )))
+                .bind(owner)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                let (total_after, owned_after): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
+                    sqlx::AssertSqlSafe(format!(
+                        "SELECT COUNT(*), COUNT(owner_id) FROM {table}"
+                    )),
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                if total_after != total {
+                    bail!(
+                        "назначение владельца изменило число строк в {table}: \
+                         было {total}, стало {total_after}"
+                    );
+                }
+                if owned_after != total_after {
+                    bail!("после назначения владельца в {table} остались строки без owner_id");
+                }
+                if updated as i64 != total - owned {
+                    bail!(
+                        "в {table} обновлено {updated} строк, а без владельца было {}",
+                        total - owned
+                    );
+                }
+                adopted.push((table, updated));
+            }
+        }
+
+        // Роли: репетитор важнее любых членств; дальше — ученик или родитель,
+        // и только когда роль ещё не выбрана. Обе строки — флаг неоднозначности.
+        sqlx::query(
+            "UPDATE users SET role = 'tutor', legacy_ambiguous = 0
+             WHERE id IN (SELECT id FROM tutors)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE users SET role = NULL, legacy_ambiguous = 1
+             WHERE id NOT IN (SELECT id FROM tutors)
+               AND EXISTS (SELECT 1 FROM students s WHERE s.user_id = users.id)
+               AND EXISTS (SELECT 1 FROM parents p WHERE p.user_id = users.id)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE users SET role = 'student'
+             WHERE role IS NULL AND id NOT IN (SELECT id FROM tutors)
+               AND EXISTS (SELECT 1 FROM students s WHERE s.user_id = users.id)
+               AND NOT EXISTS (SELECT 1 FROM parents p WHERE p.user_id = users.id)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE users SET role = 'parent'
+             WHERE role IS NULL AND id NOT IN (SELECT id FROM tutors)
+               AND EXISTS (SELECT 1 FROM parents p WHERE p.user_id = users.id)
+               AND NOT EXISTS (SELECT 1 FROM students s WHERE s.user_id = users.id)",
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        // Активный кабинет: только если ещё не выбран; ученик важнее родителя.
+        sqlx::query(
+            "UPDATE users SET active_tutor_id = (
+                 SELECT s.owner_id FROM students s
+                 WHERE s.user_id = users.id AND s.active = 1 AND s.owner_id IS NOT NULL
+                 ORDER BY s.id LIMIT 1)
+             WHERE active_tutor_id IS NULL
+               AND EXISTS (SELECT 1 FROM students s
+                           WHERE s.user_id = users.id AND s.active = 1
+                             AND s.owner_id IS NOT NULL)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE users SET active_tutor_id = (
+                 SELECT p.owner_id FROM parents p
+                 WHERE p.user_id = users.id AND p.active = 1 AND p.owner_id IS NOT NULL
+                 ORDER BY p.id LIMIT 1)
+             WHERE active_tutor_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM students s
+                               WHERE s.user_id = users.id AND s.active = 1
+                                 AND s.owner_id IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM parents p
+                           WHERE p.user_id = users.id AND p.active = 1
+                             AND p.owner_id IS NOT NULL)",
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&mut *tx)
+            .await?;
+        if !fk.is_empty() {
+            bail!(
+                "PRAGMA foreign_key_check нашёл {} нарушений после назначения владельца",
+                fk.len()
+            );
+        }
+        tx.commit().await?;
+
+        if let Some(name) = created {
+            log::info!("Создан кабинет {admin_id} «{name}»");
+        } else if let Some(owner) = owner {
+            log::info!("Кабинет уже есть: {owner}");
+            if owner != admin_id {
+                log::warn!(
+                    "ADMIN_ID={admin_id} не совпадает с сохранённым репетитором {owner}: \
+                     владельцы не меняются, смените ADMIN_ID обратно"
+                );
+            }
+        } else {
+            log::warn!(
+                "В базе {} репетитора(ов), усыновлять NULL-строки не требуется",
+                tutor_ids.len()
+            );
+        }
+        if let Some(owner) = owner {
+            for (table, updated) in adopted {
+                log::info!("owner bootstrap: {table}: {updated} строк -> репетитор {owner}");
+            }
+        }
+        Ok(())
     }
 
     /// Добавляет пользователя или обновляет username и имя, если он уже есть.
@@ -7715,6 +7964,551 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Полный снимок репетиторов: сравнение до/после доказывает идемпотентность.
+    async fn tutor_rows(db: &Db) -> Vec<(i64, String, String, String, Option<String>)> {
+        sqlx::query_as("SELECT id, name, status, created_at, activated_at FROM tutors ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Снимок идентичности пользователей: роль, флаг неоднозначности, кабинет.
+    async fn identity_rows(db: &Db) -> Vec<(i64, Option<String>, i64, Option<i64>)> {
+        sqlx::query_as(
+            "SELECT id, role, legacy_ambiguous, active_tutor_id FROM users ORDER BY id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Таблицы подрядчика, где есть строки без владельца.
+    async fn null_owner_tables(db: &Db) -> Vec<&'static str> {
+        let mut tables = Vec::new();
+        for table in TENANT_TABLES {
+            let (total, owned): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
+                sqlx::AssertSqlSafe(format!("SELECT COUNT(*), COUNT(owner_id) FROM {table}")),
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if total != owned {
+                tables.push(table);
+            }
+        }
+        tables
+    }
+
+    /// Таблицы подрядчика, где есть строки с владельцем, отличным от `owner`.
+    async fn tables_not_owned_by(db: &Db, owner: i64) -> Vec<&'static str> {
+        let mut tables = Vec::new();
+        for table in TENANT_TABLES {
+            let stray: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE owner_id IS NOT ?"
+            )))
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if stray > 0 {
+                tables.push(table);
+            }
+        }
+        tables
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_sets_admin_and_keeps_counts() {
+        let (db, path, before) = legacy_db("bootstrap").await;
+
+        db.bootstrap_owner(1).await.unwrap();
+
+        // Один кабинет: id администратора, его имя, сразу активирован.
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(tutors.len(), 1);
+        assert_eq!(tutors[0].0, 1);
+        assert_eq!(tutors[0].1, "Репетитор");
+        assert_eq!(tutors[0].2, "active");
+        assert!(!tutors[0].3.is_empty());
+        assert!(tutors[0].4.is_some());
+
+        // Прежние строки users не переписаны: те же id, username и имена.
+        let users: Vec<(i64, Option<String>, String)> =
+            sqlx::query_as("SELECT id, username, name FROM users ORDER BY id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            users,
+            [
+                (-4, Some("web".to_string()), "Веб".to_string()),
+                (1, Some("tutor".to_string()), "Репетитор".to_string()),
+                (2, Some("student".to_string()), "Иван".to_string()),
+                (3, Some("parent".to_string()), "Ольга".to_string()),
+            ]
+        );
+
+        // Роли: репетитор важнее членств; у ученика и родителя один вид строк.
+        assert_eq!(
+            identity_rows(&db).await,
+            [
+                (-4, None, 0, None),
+                (1, Some("tutor".to_string()), 0, None),
+                (2, Some("student".to_string()), 0, Some(1)),
+                (3, Some("parent".to_string()), 0, Some(1)),
+            ]
+        );
+
+        // Ни одна строка не потеряна и не осталась без владельца.
+        for (i, table) in TENANT_TABLES.iter().enumerate() {
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, before[i], "{table}");
+            let owned: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(owner_id) FROM {table}"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(owned, count, "{table}");
+            let stray: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE owner_id IS NOT 1"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(stray, 0, "{table}");
+        }
+
+        // Прежние id на месте, старые чтения возвращают те же строки и значения.
+        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT id, owner_id FROM students")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [(10, Some(1))]);
+        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT id, owner_id FROM parents")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [(20, Some(1))]);
+        let rows: Vec<(i64, Option<i64>)> = sqlx::query_as("SELECT id, owner_id FROM groups")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, [(100, Some(1))]);
+        let rows: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, owner_id FROM lessons ORDER BY id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(200, Some(1)), (201, Some(1))]);
+        let rows: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, owner_id FROM student_comments")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(1000, Some(1))]);
+        let ids: Vec<i64> = db
+            .active_students()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, [10]);
+        let ids: Vec<i64> = db
+            .groups()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(ids, [100]);
+        assert_eq!(db.lesson(200).await.unwrap().unwrap().title, "Иван");
+
+        // Настройки — те же строки и значения, владелец назначен по owner_id.
+        let settings: (i64, Option<i64>, String) =
+            sqlx::query_as("SELECT id, owner_id, timezone FROM app_settings")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(settings, (1, Some(1), "Europe/Moscow".to_string()));
+        let payment: (i64, Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT id, owner_id, phone FROM payment_settings")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(payment, (1, Some(1), Some("+70000000000".to_string())));
+        assert_eq!(
+            db.app_settings().await.unwrap().unwrap().timezone,
+            "Europe/Moscow"
+        );
+        assert_eq!(
+            db.payment_settings().await.unwrap().phone.as_deref(),
+            Some("+70000000000")
+        );
+        for table in ["digests_sent", "releases_sent"] {
+            let owned: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE owner_id = 1"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(owned, 1, "{table}");
+        }
+
+        // Сессии и одноразовые входы не тронуты: кабинет в них выбирает слайс 4.
+        let sessions: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT user_id, tutor_id FROM sessions")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(sessions, [(1, None)]);
+        let logins: Vec<(Option<i64>, Option<String>)> =
+            sqlx::query_as("SELECT tutor_id, used_at FROM web_logins")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(logins, [(None, None)]);
+
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let triggers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(triggers, 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_idempotent() {
+        let (db, path) = test_db("bootstrap-fresh").await;
+
+        db.bootstrap_owner(7).await.unwrap();
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(tutors.len(), 1);
+        assert_eq!(tutors[0].0, 7);
+        assert_eq!(tutors[0].1, "Мой кабинет");
+        assert_eq!(tutors[0].2, "active");
+        assert!(!tutors[0].3.is_empty());
+        assert!(tutors[0].4.is_some());
+        let name: String = sqlx::query_scalar("SELECT name FROM users WHERE id = 7")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(name, "Мой кабинет");
+        assert_eq!(
+            identity_rows(&db).await,
+            [(7, Some("tutor".to_string()), 0, None)]
+        );
+        for table in TENANT_TABLES {
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+
+        // Настоящий порядок старта: после bootstrap_owner ensure_app_settings
+        // засевает строку без владельца — её забирает следующий старт.
+        let seed = AppSettings {
+            digest_time: Some("21:00".to_string()),
+            timezone: "Europe/Moscow".to_string(),
+            work_start: "09:00".to_string(),
+            work_end: "21:00".to_string(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            reminder_minutes: "5,30,1440".to_string(),
+            payment_reminder_days: "1,3".to_string(),
+            homework_reminder_hours: "3,24".to_string(),
+        };
+        db.ensure_app_settings(&seed).await.unwrap();
+        let settings: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, owner_id FROM app_settings")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(settings, [(1, None)]);
+
+        let tutors_before = tutor_rows(&db).await;
+        let identity_before = identity_rows(&db).await;
+        db.bootstrap_owner(7).await.unwrap();
+        assert_eq!(tutor_rows(&db).await, tutors_before);
+        assert_eq!(identity_rows(&db).await, identity_before);
+        let settings: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, owner_id FROM app_settings")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(settings, [(1, Some(7))]);
+        assert!(tables_not_owned_by(&db, 7).await.is_empty());
+
+        // Третий старт не меняет ничего.
+        let tutors_after = tutor_rows(&db).await;
+        let identity_after = identity_rows(&db).await;
+        db.bootstrap_owner(7).await.unwrap();
+        assert_eq!(tutor_rows(&db).await, tutors_after);
+        assert_eq!(identity_rows(&db).await, identity_after);
+        assert!(tables_not_owned_by(&db, 7).await.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_readopts_transitional_rows() {
+        let (db, path, _) = legacy_db("transition").await;
+        db.bootstrap_owner(1).await.unwrap();
+
+        // Старые запросы пока не знают про owner_id: их строки приходят без владельца.
+        db.upsert_user(&user(4, None, "Пётр")).await.unwrap();
+        let late = db.add_student(4, "Пётр", None).await.unwrap();
+        assert_eq!(late.id, 11);
+        db.start_draft(
+            4,
+            200,
+            DraftKind::Materials,
+            Utc::now() + TimeDelta::hours(1),
+        )
+        .await
+        .unwrap();
+        db.mark_digest(NaiveDate::from_ymd_opt(2026, 12, 2).unwrap())
+            .await
+            .unwrap();
+
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+            .bind(late.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, None);
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM material_drafts WHERE user_id = 4")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, None);
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM digests_sent WHERE day = '2026-12-02'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, None);
+
+        // Другой ADMIN_ID не создаёт второй кабинет и не переписывает владельцев.
+        db.bootstrap_owner(3).await.unwrap();
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(tutors.len(), 1);
+        assert_eq!(tutors[0].0, 1);
+        assert_eq!(tutors[0].1, "Репетитор");
+        assert_eq!(tutors[0].2, "active");
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 5);
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = 3")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(role.as_deref(), Some("parent"));
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+            .bind(late.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(1));
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM material_drafts WHERE user_id = 4")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(1));
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM digests_sent WHERE day = '2026-12-02'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(1));
+        let row: (Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT role, active_tutor_id FROM users WHERE id = 4")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (Some("student".to_string()), Some(1)));
+        assert!(tables_not_owned_by(&db, 1).await.is_empty());
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_keeps_admin_on_role_overlap() {
+        let (db, path, _) = legacy_db("overlap").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        // Администратор уже ученик и родитель — допустимое прежнее пересечение;
+        // у нового пользователя тоже обе строки.
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (5, 'both', 'Оба')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO students (id, user_id, name) VALUES (11, 1, 'Репетитор')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO parents (id, user_id, name, created_at) VALUES (21, 1, 'Репетитор', ?)",
+        )
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO students (id, user_id, name) VALUES (12, 5, 'Оба')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO parents (id, user_id, name, created_at) VALUES (22, 5, 'Оба', ?)")
+            .bind(now)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        // Старт не падает на допустимом пересечении: роль репетитора важнее.
+        db.bootstrap_owner(1).await.unwrap();
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(tutors.len(), 1);
+        assert_eq!(tutors[0].0, 1);
+        assert_eq!(
+            identity_rows(&db).await,
+            [
+                (-4, None, 0, None),
+                // У репетитора есть активная строка ученика, её владелец — он сам.
+                (1, Some("tutor".to_string()), 0, Some(1)),
+                (2, Some("student".to_string()), 0, Some(1)),
+                (3, Some("parent".to_string()), 0, Some(1)),
+                (5, None, 1, Some(1)),
+            ]
+        );
+        assert!(db.student_by_user_id(1).await.unwrap().is_some());
+        assert!(db.parent_by_user_id(1).await.unwrap().is_some());
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 5);
+        assert!(null_owner_tables(&db).await.is_empty());
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        let triggers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(triggers, 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_refuses_ambiguous_owner() {
+        let (db, path, _) = legacy_db("multi").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (9, 'second', 'Второй')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (9, 'Второй', 'active', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.upsert_user(&user(10, None, "Новый")).await.unwrap();
+        let late = db.add_student(10, "Новый", None).await.unwrap();
+
+        // Два кабинета и строка без владельца: угадывать нельзя, старт падает.
+        let err = db.bootstrap_owner(1).await.unwrap_err().to_string();
+        assert!(err.contains("несколько"), "{err}");
+        assert!(err.contains("students"), "{err}");
+
+        // Транзакция откатилась целиком: ни владельца, ни роли.
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+            .bind(late.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, None);
+        let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(tutors, 2);
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(role, None);
+
+        // Разрешение вручную: строка получает владельца, повторный старт проходит.
+        sqlx::query("UPDATE students SET owner_id = 9 WHERE id = ?")
+            .bind(late.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.bootstrap_owner(1).await.unwrap();
+        let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(tutors, 2);
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+            .bind(late.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(9));
+        let row: (Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT role, active_tutor_id FROM users WHERE id = 10")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (Some("student".to_string()), Some(9)));
+        assert!(null_owner_tables(&db).await.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn groups_upsert_and_membership() {
         let path = std::env::temp_dir().join(format!("bot-test-groups-{}.db", std::process::id()));
@@ -9204,39 +9998,6 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
-
-    /// Таблицы подрядчика: их строки получили `owner_id` в миграции владельцев.
-    const TENANT_TABLES: [&str; 29] = [
-        "students",
-        "parents",
-        "parent_students",
-        "groups",
-        "group_members",
-        "lessons",
-        "reminders_sent",
-        "materials",
-        "homework",
-        "homework_works",
-        "homework_submissions",
-        "homework_reminders_sent",
-        "homework_overdue_sent",
-        "material_drafts",
-        "invites",
-        "tests",
-        "test_assignments",
-        "test_submissions",
-        "test_uploads",
-        "payments",
-        "payment_receipts",
-        "payment_consumptions",
-        "payment_reminders_sent",
-        "lesson_warnings",
-        "student_comments",
-        "app_settings",
-        "payment_settings",
-        "digests_sent",
-        "releases_sent",
-    ];
 
     /// Таблицы схемы до миграции владельцев: 29 таблиц подрядчика и семь общих.
     /// `tutors` сюда не входит: до миграции её ещё нет.

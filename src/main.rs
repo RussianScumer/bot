@@ -43,6 +43,8 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Arc::new(Config::from_env()?);
     let db = Db::connect(&config.database_url).await?;
+    // Все прежние строки и первый кабинет: до настроек, jobs, веба и диспетчера.
+    db.bootstrap_owner(config.id).await?;
     // Настройки расписания живут в базе: env — только seed первого старта.
     let seed = config.behavior();
     let stored = db.ensure_app_settings(&seed.to_row()).await?;
