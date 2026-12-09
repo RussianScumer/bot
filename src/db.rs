@@ -7063,6 +7063,658 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// База со всеми миграциями до владельцев и по одной строке в каждой
+    /// таблице схемы. Возвращает открытую базу, путь и счётчики строк до старта.
+    async fn legacy_db(name: &str) -> (Db, std::path::PathBuf, Vec<i64>) {
+        use chrono::{TimeDelta, TimeZone};
+
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-owners-{name}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема до миграции владельцев: 29 таблиц подрядчика и семь общих.
+        sqlx::migrate!("./migrations")
+            .run_to(20261207000001, &pool)
+            .await
+            .unwrap();
+
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, 'tutor', 'Репетитор')",
+            "INSERT INTO users (id, username, name) VALUES (2, 'student', 'Иван')",
+            "INSERT INTO users (id, username, name) VALUES (3, 'parent', 'Ольга')",
+            "INSERT INTO users (id, username, name) VALUES (-4, 'web', 'Веб')",
+            "INSERT INTO students (id, user_id, name) VALUES (10, 2, 'Иван')",
+            "INSERT INTO groups (id, name) VALUES (100, 'Group A')",
+            "INSERT INTO group_members (group_id, student_id) VALUES (100, 10)",
+            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (1, '20:00', 'Europe/Moscow', '09:00', '21:00', 30, 60,
+                 '5,30,1440', '1,3', '3,24')",
+            "INSERT INTO payment_settings (id, phone) VALUES (1, '+70000000000')",
+            "INSERT INTO releases_sent (id) VALUES ('2026-10-28')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO parents (id, user_id, name, created_at) VALUES (20, 3, 'Ольга', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO parent_students (parent_id, student_id) VALUES (20, 10)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (lesson, student, group) in [(200, Some(10), None), (201, None, Some(100))] {
+            sqlx::query(
+                "INSERT INTO lessons (id, student_id, group_id, starts_at, ends_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(lesson)
+            .bind(student)
+            .bind(group)
+            .bind(now)
+            .bind(now + TimeDelta::hours(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO reminders_sent (lesson_id, minutes_before) VALUES (200, 60)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO materials (lesson_id, kind, text, created_at)
+             VALUES (200, 'text', 'Повторить дроби', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (2, 200, 'materials', ?)",
+        )
+        .bind(now + TimeDelta::hours(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, text, created_at)
+             VALUES (200, 'text', 'Задачи', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_works (lesson_id, student_id, kind, text, created_at)
+             VALUES (200, 10, 'text', 'Решение', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at)
+             VALUES (200, 10, ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_reminders_sent (lesson_id, student_id, hours_before)
+             VALUES (200, 10, 24)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO homework_overdue_sent (lesson_id, sent_at) VALUES (200, ?)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at)
+             VALUES ('legacy', 'Маша', 'student', ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tests (id, title, json, answers, allow_retakes, created_at)
+             VALUES (300, 'Тест', '{\"v\":1}', '{\"q1\":\"a\"}', 0, ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO test_assignments (id, test_id, student_id, lesson_id, json, answers,
+                 created_at)
+             VALUES (400, 300, 10, 200, '{\"v\":1}', '{\"q1\":\"a\"}', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO test_submissions (id, assignment_id, answers, status, submitted_at)
+             VALUES (500, 400, '{}', 'submitted', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO test_uploads (id, assignment_id, question, filename, mime, size, path,
+                 created_at)
+             VALUES (600, 400, 'q1', 'a.png', 'image/png', 1, 'rnd', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO payments (id, student_id, lessons, amount, due, created_at)
+             VALUES (700, 10, 4, 8000, ?, ?)",
+        )
+        .bind(due)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO payment_receipts (id, payment_id, path, filename, mime, size,
+                 uploader_role, uploader_id, created_at)
+             VALUES (800, 700, 'rnd', 'r.png', 'image/png', 1, 'student', 2, ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO payment_consumptions (id, payment_id, lesson_id, student_id, delta,
+                 reason, created_at)
+             VALUES (900, 700, 200, 10, -1, 'attended', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO payment_reminders_sent (payment_id, days_before) VALUES (700, 3)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO lesson_warnings (lesson_id, student_id, warned_at) VALUES (200, 10, ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO student_comments (id, student_id, text, created_at)
+             VALUES (1000, 10, 'Внимательно', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO digests_sent (day) VALUES (?)")
+            .bind(day)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at)
+             VALUES ('hash-1', 1, ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(30))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO web_logins (token, user_id, created_at, expires_at)
+             VALUES ('wtok', 1, ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::minutes(10))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (-4, 'login', 'hash', ?)",
+        )
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO devices (token, user_id, created_at, updated_at)
+             VALUES ('fcm-1', 1, ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO telegram_links (token, user_id, created_at, expires_at)
+             VALUES ('tltok', -4, ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::minutes(10))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO login_attempts (key, at) VALUES ('ip:127.0.0.1', ?)")
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut before = Vec::new();
+        for table in legacy_tables() {
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM \"{table}\""
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            before.push(count);
+        }
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        (db, path, before)
+    }
+
+    #[tokio::test]
+    async fn migration_creates_tutors_and_owner_columns() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-owners-fresh-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+
+        // Первый старт создаёт схему, второй обязан быть пустым повтором.
+        Db::connect(&url).await.unwrap();
+        let db = Db::connect(&url).await.unwrap();
+
+        let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(tutors, 0);
+
+        for table in TENANT_TABLES {
+            let owner: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT name, \"notnull\" FROM pragma_table_info('{table}')
+                 WHERE name = 'owner_id'"
+            )))
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(owner, [("owner_id".to_string(), 0)], "{table}");
+            let fk: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM pragma_foreign_key_list('{table}')
+                 WHERE \"table\" = 'tutors' AND \"from\" = 'owner_id' AND \"to\" = 'id'"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(fk, 1, "{table}");
+        }
+
+        let role: (i64, Option<String>) = sqlx::query_as(
+            "SELECT \"notnull\", dflt_value FROM pragma_table_info('users')
+             WHERE name = 'role'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(role, (0, None));
+        let ambiguous: (i64, Option<String>) = sqlx::query_as(
+            "SELECT \"notnull\", dflt_value FROM pragma_table_info('users')
+             WHERE name = 'legacy_ambiguous'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(ambiguous, (1, Some("0".to_string())));
+        let active: i64 = sqlx::query_scalar(
+            "SELECT \"notnull\" FROM pragma_table_info('users') WHERE name = 'active_tutor_id'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(active, 0);
+        let active_fk: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_foreign_key_list('users')
+             WHERE \"table\" = 'tutors' AND \"from\" = 'active_tutor_id' AND \"to\" = 'id'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(active_fk, 1);
+
+        for table in ["sessions", "web_logins"] {
+            let tutor: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT \"notnull\" FROM pragma_table_info('{table}') WHERE name = 'tutor_id'"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(tutor, 0, "{table}");
+            let fk: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM pragma_foreign_key_list('{table}')
+                 WHERE \"table\" = 'tutors' AND \"from\" = 'tutor_id' AND \"to\" = 'id'"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(fk, 1, "{table}");
+        }
+
+        for index in [
+            "tutors_status",
+            "students_owner",
+            "parents_owner",
+            "lessons_owner_starts_at",
+            "payments_owner",
+            "invites_owner",
+            "tests_owner",
+            "materials_owner",
+            "homework_owner",
+            "test_assignments_owner",
+            "student_comments_owner",
+        ] {
+            let found: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+            )
+            .bind(index)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(found, 1, "{index}");
+        }
+
+        let triggers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(triggers, 0);
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn migration_preserves_legacy_rows_and_fks() {
+        let (db, path, before) = legacy_db("rows").await;
+
+        let mut after = Vec::new();
+        for table in legacy_tables() {
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM \"{table}\""
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            after.push(count);
+        }
+        assert_eq!(after, before);
+        let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(tutors, 0);
+
+        // Старые id на месте, а прежние чтения по-прежнему видят строки.
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM students ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [10]);
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM lessons ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [200, 201]);
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM groups ORDER BY id")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [100]);
+        let ids: Vec<i64> = db
+            .active_students()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, [10]);
+        let ids: Vec<i64> = db
+            .groups()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert_eq!(ids, [100]);
+        assert_eq!(db.lesson(200).await.unwrap().unwrap().title, "Иван");
+        assert_eq!(
+            db.app_settings().await.unwrap().unwrap().timezone,
+            "Europe/Moscow"
+        );
+        assert_eq!(
+            db.payment_settings().await.unwrap().phone.as_deref(),
+            Some("+70000000000")
+        );
+
+        // Миграция ничего не записала: все владельцы и роли пусты.
+        for table in TENANT_TABLES {
+            let owned: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM \"{table}\" WHERE owner_id IS NOT NULL"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(owned, 0, "{table}");
+        }
+        let identified: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM users
+             WHERE role IS NOT NULL OR legacy_ambiguous <> 0 OR active_tutor_id IS NOT NULL",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(identified, 0);
+        for table in ["sessions", "web_logins"] {
+            let bound: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE tutor_id IS NOT NULL"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(bound, 0, "{table}");
+        }
+
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(integrity, "ok");
+
+        // Пересборки не было: старые ключи и CHECK остались в DDL.
+        let normalize = |ddl: &str| ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (table, needle) in [
+            (
+                "students",
+                "user_id INTEGER NOT NULL UNIQUE REFERENCES users (id)",
+            ),
+            (
+                "parents",
+                "user_id INTEGER NOT NULL UNIQUE REFERENCES users (id)",
+            ),
+            ("groups", "name TEXT NOT NULL UNIQUE COLLATE NOCASE"),
+            ("app_settings", "CHECK (id = 1)"),
+            ("payment_settings", "CHECK (id = 1)"),
+            ("digests_sent", "day TEXT PRIMARY KEY NOT NULL"),
+            ("releases_sent", "id TEXT PRIMARY KEY NOT NULL"),
+        ] {
+            let ddl: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert!(normalize(&ddl).contains(needle), "{table}: {ddl}");
+        }
+        let rebuilt: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table' AND (name GLOB '*_old' OR name GLOB '*_new')",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert!(rebuilt.is_empty(), "{rebuilt:?}");
+        let triggers: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(triggers, 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn migration_keeps_legacy_keys_and_upserts() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let (db, path, _) = legacy_db("keys").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+        // Старые ключи по-прежнему отвергают дубли.
+        for sql in [
+            "INSERT INTO students (user_id, name) VALUES (2, 'X')",
+            "INSERT INTO parents (user_id, name, created_at)
+             VALUES (3, 'X', '2026-11-03T10:00:00Z')",
+            "INSERT INTO groups (name) VALUES ('group a')",
+            "INSERT INTO app_settings (id, timezone, work_start, work_end, step_minutes,
+                 lesson_minutes, reminder_minutes, payment_reminder_days, homework_reminder_hours)
+             VALUES (2, 'UTC', '09:00', '21:00', 30, 60, '5', '1', '3')",
+            "INSERT INTO payment_settings (id) VALUES (2)",
+            "INSERT INTO digests_sent (day) VALUES ('2026-12-01')",
+            "INSERT INTO releases_sent (id) VALUES ('2026-10-28')",
+        ] {
+            assert!(sqlx::query(sql).execute(&db.pool).await.is_err(), "{sql}");
+        }
+
+        // Старые пути записи проходят без изменений.
+        db.upsert_user(&user(2, None, "Иван")).await.unwrap();
+        assert_eq!(db.add_student(2, "Иван", None).await.unwrap().id, 10);
+        assert_eq!(db.upsert_group("Group A").await.unwrap().id, 100);
+        db.link_child(20, 10).await.unwrap();
+        db.link_child(20, 10).await.unwrap();
+        let row = db.app_settings().await.unwrap().unwrap();
+        db.save_app_settings(&row).await.unwrap();
+        db.save_app_settings(&row).await.unwrap();
+        assert_eq!(db.ensure_app_settings(&row).await.unwrap(), row);
+        db.set_payment_phone(Some("+7")).await.unwrap();
+        db.set_payment_phone(None).await.unwrap();
+        db.start_draft(2, 200, DraftKind::Materials, now + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        db.start_draft(2, 200, DraftKind::Materials, now + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        assert!(db.mark_digest(day + TimeDelta::days(1)).await.unwrap());
+        assert!(!db.mark_digest(day + TimeDelta::days(1)).await.unwrap());
+        assert!(db.mark_release("2026-11-01").await.unwrap());
+        assert!(!db.mark_release("2026-11-01").await.unwrap());
+        db.create_session(1, "hash-2", now, now + TimeDelta::days(1))
+            .await
+            .unwrap();
+        db.create_web_login("wtok-2", 1, now, now + TimeDelta::minutes(10))
+            .await
+            .unwrap();
+
+        // Новый владелец — настоящая ссылка, а не мёртвая колонка.
+        sqlx::query(
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (1, 'Кабинет', 'active', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE students SET owner_id = 1 WHERE id = 10")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("DELETE FROM tutors WHERE id = 1")
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("INSERT INTO tutors (id, name, created_at) VALUES (999, 'X', ?)")
+                .bind(now)
+                .execute(&db.pool)
+                .await
+                .is_err()
+        );
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn groups_upsert_and_membership() {
         let path = std::env::temp_dir().join(format!("bot-test-groups-{}.db", std::process::id()));
@@ -8551,6 +9203,56 @@ mod tests {
         assert!(!db.mark_release("2026-10-28").await.unwrap());
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Таблицы подрядчика: их строки получили `owner_id` в миграции владельцев.
+    const TENANT_TABLES: [&str; 29] = [
+        "students",
+        "parents",
+        "parent_students",
+        "groups",
+        "group_members",
+        "lessons",
+        "reminders_sent",
+        "materials",
+        "homework",
+        "homework_works",
+        "homework_submissions",
+        "homework_reminders_sent",
+        "homework_overdue_sent",
+        "material_drafts",
+        "invites",
+        "tests",
+        "test_assignments",
+        "test_submissions",
+        "test_uploads",
+        "payments",
+        "payment_receipts",
+        "payment_consumptions",
+        "payment_reminders_sent",
+        "lesson_warnings",
+        "student_comments",
+        "app_settings",
+        "payment_settings",
+        "digests_sent",
+        "releases_sent",
+    ];
+
+    /// Таблицы схемы до миграции владельцев: 29 таблиц подрядчика и семь общих.
+    /// `tutors` сюда не входит: до миграции её ещё нет.
+    fn legacy_tables() -> Vec<&'static str> {
+        TENANT_TABLES
+            .into_iter()
+            .chain([
+                "users",
+                "sessions",
+                "web_logins",
+                "web_accounts",
+                "devices",
+                "telegram_links",
+                "login_attempts",
+            ])
+            .collect()
     }
 
     /// Свежая база для тестов библиотеки тестов.

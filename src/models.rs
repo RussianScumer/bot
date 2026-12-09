@@ -582,3 +582,41 @@ pub struct HomeworkLesson {
     pub starts_at: DateTime<Utc>,
     pub due: Option<DateTime<Utc>>,
 }
+
+/// Кабинет репетитора; `id` — id этого же пользователя, поэтому второй кабинет
+/// невозможен. `activated_at` пуст, пока кабинет не подтверждён.
+#[derive(Debug, Clone, FromRow)]
+pub struct Tutor {
+    pub id: i64,
+    pub name: String,
+    pub status: TutorStatus,
+    pub created_at: DateTime<Utc>,
+    pub activated_at: Option<DateTime<Utc>>,
+}
+
+/// Состояние кабинета: активный обслуживается, приостановленный — нет.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum TutorStatus {
+    Active,
+    Suspended,
+}
+
+/// Роль одна на id; ученик и родитель — членство в кабинете, а не запись.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum AccountRole {
+    Tutor,
+    Student,
+    Parent,
+}
+
+/// Личные колонки роли отдельной записью: `User` собирается множеством
+/// структурных литералов, и поля роли в него добавлять нельзя. `legacy_ambiguous`
+/// помечает старую базу, где у id есть и ученик, и родитель.
+#[derive(Debug, Clone, FromRow)]
+pub struct UserRole {
+    pub role: Option<AccountRole>,
+    pub legacy_ambiguous: bool,
+    pub active_tutor_id: Option<i64>,
+}
