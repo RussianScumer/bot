@@ -137,14 +137,20 @@ pub struct SessionViewer {
     pub parent: Option<Parent>,
 }
 
-/// Записи роли пользователя без области кабинета и владелец выбранной строки.
+/// Записи роли пользователя без области кабинета и владелец действующей строки.
 /// Единственное чтение людей без области: привязка Telegram ищет web-аккаунт до
 /// того, как у него появится кабинет, и уведомляет владельца найденной строки.
+///
+/// `owner` — владелец строки, которая решает роль (`Role::from_records`):
+/// активный ученик важнее активного родителя, иначе выбранная строка.
+/// `tutors` — число кабинетов в том же снимке: владелец `NULL` допустим только
+/// в базе без кабинетов, иначе это неразличимая догадка.
 #[derive(Debug, Clone)]
 pub struct IdentityRecords {
     pub student: Option<Student>,
     pub parent: Option<Parent>,
     pub owner: Option<i64>,
+    pub tutors: usize,
 }
 
 /// Занятое уроком время вместе с id урока: переносимые уроки по id отличаются от чужих.
@@ -230,9 +236,10 @@ macro_rules! target_lessons_sql {
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
                     COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
-             LEFT JOIN students s ON s.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
-             WHERE l.status = 'active' AND ? <= l.starts_at AND ",
+             LEFT JOIN students s ON s.id = l.student_id AND s.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
+             WHERE l.status = 'active' AND ? <= l.starts_at
+               AND (s.id IS NOT NULL OR g.id IS NOT NULL) AND ",
             $condition,
             " ORDER BY l.starts_at"
         )
@@ -989,21 +996,29 @@ impl Db {
         user_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Result<Accepted<Student>, InviteError>> {
-        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let invite = sqlx::query_as::<_, Invite>(
-            "SELECT id, token, name, note, kind, created_at, expires_at, used_by
+        let invite = sqlx::query_as::<_, InviteWithOwner>(
+            "SELECT id, token, name, note, kind, created_at, expires_at, used_by, owner_id
              FROM invites WHERE token = ?",
         )
         .bind(token)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(invite) = invite else {
+        let Some(InviteWithOwner { invite, owner_id: stored_owner }) = invite else {
             return Ok(Err(InviteError::NotFound));
         };
         // Родительское приглашение принимается только через accept_parent_invite.
         if invite.kind != InviteKind::Student {
+            return Ok(Err(InviteError::NotFound));
+        }
+        // Кабинет — строка приглашения, а не дескриптор вызывающего: сохранённый
+        // владелец должен быть активен, а ручка со своим кабинетом принимает только
+        // его приглашение. Приостановленный или неразличимый владелец — не найдено.
+        let Some(owner) = invite_owner_on(&mut *tx, stored_owner).await? else {
+            return Ok(Err(InviteError::NotFound));
+        };
+        if self.owner.is_some() && self.owner != owner {
             return Ok(Err(InviteError::NotFound));
         }
         // Сначала состояние самой ссылки, как было в базе до слайса: чужое
@@ -1076,21 +1091,28 @@ impl Db {
         user_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Result<Accepted<Parent>, InviteError>> {
-        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
-        let invite = sqlx::query_as::<_, Invite>(
-            "SELECT id, token, name, note, kind, created_at, expires_at, used_by
+        let invite = sqlx::query_as::<_, InviteWithOwner>(
+            "SELECT id, token, name, note, kind, created_at, expires_at, used_by, owner_id
              FROM invites WHERE token = ?",
         )
         .bind(token)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(invite) = invite else {
+        let Some(InviteWithOwner { invite, owner_id: stored_owner }) = invite else {
             return Ok(Err(InviteError::NotFound));
         };
         // Ученическое приглашение принимается только через accept_invite.
         if invite.kind != InviteKind::Parent {
+            return Ok(Err(InviteError::NotFound));
+        }
+        // Как в accept_invite: кабинет берётся из строки приглашения в этой же
+        // транзакции; чужой, приостановленный или неразличимый — не найдено.
+        let Some(owner) = invite_owner_on(&mut *tx, stored_owner).await? else {
+            return Ok(Err(InviteError::NotFound));
+        };
+        if self.owner.is_some() && self.owner != owner {
             return Ok(Err(InviteError::NotFound));
         }
         // Как в accept_invite: сначала состояние ссылки (чужое использование,
@@ -2145,15 +2167,24 @@ impl Db {
         .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
+        let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
-        let owner = student
-            .as_ref()
-            .and_then(|row| row.owner_id)
-            .or_else(|| parent.as_ref().and_then(|row| row.owner_id));
+        // Роль решает активный ученик, затем активный родитель; обе неактивные
+        // строки уведомления не дают, для них остаётся прежний приоритет ученика.
+        let owner = match (student.as_ref(), parent.as_ref()) {
+            (Some(student), _) if student.student.active => student.owner_id,
+            (_, Some(parent)) if parent.parent.active => parent.owner_id,
+            (Some(student), _) => student.owner_id,
+            (None, Some(parent)) => parent.owner_id,
+            (None, None) => None,
+        };
         Ok(IdentityRecords {
             student: student.map(|row| row.student),
             parent: parent.map(|row| row.parent),
             owner,
+            tutors: tutors as usize,
         })
     }
 
@@ -2418,13 +2449,14 @@ impl Db {
             "SELECT l.id AS lesson_id, l.starts_at,
                     COALESCE(s.name, '👥 ' || g.name) AS title,
                     (SELECT MIN(r.minutes_before) FROM reminders_sent r
-                     WHERE r.lesson_id = l.id) AS sent_min,
+                     WHERE r.lesson_id = l.id AND r.owner_id IS l.owner_id) AS sent_min,
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
                     COALESCE(s.board_url, g.board_url) AS board_url
              FROM lessons l
-             LEFT JOIN students s ON s.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students s ON s.id = l.student_id AND s.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active' AND (s.active = 1 OR l.group_id IS NOT NULL)
+               AND (s.id IS NOT NULL OR g.id IS NOT NULL)
                AND ? < l.starts_at AND l.starts_at <= ?
                AND (l.{filter})
              ORDER BY l.starts_at"
@@ -2453,9 +2485,10 @@ impl Db {
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
                     COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
-             LEFT JOIN students s ON s.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students s ON s.id = l.student_id AND s.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active' AND ? <= l.starts_at AND l.starts_at < ?
+               AND (s.id IS NOT NULL OR g.id IS NOT NULL)
                AND (l.{filter})
              ORDER BY l.starts_at"
         )))
@@ -2483,12 +2516,14 @@ impl Db {
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
                     COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
-             LEFT JOIN students s ON s.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students s ON s.id = l.student_id AND s.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active' AND ? <= l.starts_at
                AND (l.student_id = ?
                     OR l.group_id IN (SELECT m.group_id FROM group_members m
-                                      WHERE m.student_id = ?))
+                                      WHERE m.student_id = ?
+                                        AND m.owner_id IS l.owner_id))
+               AND (s.id IS NOT NULL OR g.id IS NOT NULL)
                AND (l.{filter})
              ORDER BY l.starts_at"
         )))
@@ -2512,9 +2547,10 @@ impl Db {
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
                     COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
-             LEFT JOIN students s ON s.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
-             WHERE l.id = ? AND (l.{filter})"
+             LEFT JOIN students s ON s.id = l.student_id AND s.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
+             WHERE l.id = ? AND (s.id IS NOT NULL OR g.id IS NOT NULL)
+               AND (l.{filter})"
         )))
         .bind(id);
         if let Some(owner) = owner {
@@ -2602,9 +2638,10 @@ impl Db {
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
                     COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
-             LEFT JOIN students s ON s.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students s ON s.id = l.student_id AND s.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active' AND l.series_id = ? AND ? <= l.starts_at
+               AND (s.id IS NOT NULL OR g.id IS NOT NULL)
                AND (l.{filter})
              ORDER BY l.starts_at"
         )))
@@ -2687,7 +2724,12 @@ impl Db {
             if let Some(owner) = owner {
                 query = query.bind(owner);
             }
-            query.execute(&mut *tx).await?;
+            let updated = query.execute(&mut *tx).await?;
+            if updated.rows_affected() == 0 {
+                // Строка `regroup` чужого кабинета или уже изменилась: весь перенос
+                // откатывается, чтобы серия не осталась наполовину перестроенной.
+                return Ok(Moving::Stale);
+            }
         }
 
         tx.commit().await?;
@@ -3274,17 +3316,23 @@ impl Db {
         if guard.fetch_optional(&self.pool).await?.is_none() {
             bail!("ученик вне кабинета: {student_id}");
         }
-        let result = sqlx::query(
+        // Условия владельца — в самой вставке: урок, задание и получатель
+        // проверяются тем же снимком, что и запись, и чужой id в связке не
+        // открывает сдачу. `NOT EXISTS` остаётся без области: пара (урок,
+        // ученик) — глобальный ключ строки сдачи.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
              SELECT ?, ?, ?, ?
              WHERE NOT EXISTS (
                  SELECT 1 FROM homework_submissions WHERE lesson_id = ? AND student_id = ?
              )
              AND EXISTS (
-                 SELECT 1 FROM lessons WHERE id = ? AND status <> 'cancelled'
+                 SELECT 1 FROM lessons
+                 WHERE id = ? AND status <> 'cancelled' AND ({filter})
              )
              AND EXISTS (
-                 SELECT 1 FROM homework WHERE lesson_id = ? AND kind = 'board'
+                 SELECT 1 FROM homework
+                 WHERE lesson_id = ? AND kind = 'board' AND ({filter})
              )
              AND EXISTS (
                  SELECT 1
@@ -3292,23 +3340,32 @@ impl Db {
                  JOIN students s
                    ON s.id = l.student_id
                    OR s.id IN (
-                       SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id
+                       SELECT m.student_id FROM group_members m
+                       WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id
                    )
                  WHERE l.id = ? AND s.id = ? AND s.active = 1
-             )",
-        )
+                   AND (l.{filter}) AND (s.{filter})
+             )"
+        )))
         .bind(lesson_id)
         .bind(student_id)
         .bind(at)
         .bind(owner)
         .bind(lesson_id)
         .bind(student_id)
-        .bind(lesson_id)
-        .bind(lesson_id)
-        .bind(lesson_id)
-        .bind(student_id)
-        .execute(&self.pool)
-        .await?;
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query = query.bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query = query.bind(lesson_id).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner).bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -3357,8 +3414,11 @@ impl Db {
              FROM lessons l
              JOIN students s
                ON s.id = l.student_id
-               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
-             LEFT JOIN homework_submissions hs ON hs.lesson_id = l.id AND hs.student_id = s.id
+               OR s.id IN (SELECT m.student_id FROM group_members m
+                           WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id)
+             LEFT JOIN homework_submissions hs
+               ON hs.lesson_id = l.id AND hs.student_id = s.id
+               AND hs.owner_id IS l.owner_id
              WHERE l.id = ? AND s.active = 1 AND (l.{filter}) AND (s.{filter})
              ORDER BY s.name, s.id"
         )))
@@ -3386,18 +3446,23 @@ impl Db {
                     COALESCE(ls.name, '👥 ' || g.name) AS title,
                     l.starts_at, l.homework_due AS due,
                     (SELECT MIN(r.hours_before) FROM homework_reminders_sent r
-                     WHERE r.lesson_id = l.id AND r.student_id = s.id) AS sent_hours
+                     WHERE r.lesson_id = l.id AND r.student_id = s.id
+                       AND r.owner_id IS l.owner_id) AS sent_hours
              FROM lessons l
              JOIN students s
                ON s.id = l.student_id
-               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
-             LEFT JOIN students ls ON ls.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+               OR s.id IN (SELECT m.student_id FROM group_members m
+                           WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id)
+             LEFT JOIN students ls ON ls.id = l.student_id AND ls.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active' AND s.active = 1
+               AND (ls.id IS NOT NULL OR g.id IS NOT NULL)
                AND l.homework_due IS NOT NULL AND l.homework_due <= ?
-               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
+               AND EXISTS (SELECT 1 FROM homework h
+                           WHERE h.lesson_id = l.id AND h.owner_id IS l.owner_id)
                AND NOT EXISTS (SELECT 1 FROM homework_submissions hs
-                               WHERE hs.lesson_id = l.id AND hs.student_id = s.id)
+                               WHERE hs.lesson_id = l.id AND hs.student_id = s.id
+                                 AND hs.owner_id IS l.owner_id)
                AND (l.{filter}) AND (s.{filter})
              ORDER BY l.homework_due, l.id, s.name, s.id"
         )))
@@ -3465,18 +3530,23 @@ impl Db {
                     (SELECT COUNT(*) FROM students s
                      WHERE (s.id = l.student_id
                             OR s.id IN (SELECT m.student_id FROM group_members m
-                                        WHERE m.group_id = l.group_id))
+                                        WHERE m.group_id = l.group_id
+                                          AND m.owner_id IS l.owner_id))
                        AND s.active = 1 AND (s.{filter})
                        AND NOT EXISTS (SELECT 1 FROM homework_submissions hs
-                                       WHERE hs.lesson_id = l.id AND hs.student_id = s.id)
+                                       WHERE hs.lesson_id = l.id AND hs.student_id = s.id
+                                         AND hs.owner_id IS l.owner_id)
                     ) AS not_submitted
              FROM lessons l
-             LEFT JOIN students ls ON ls.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students ls ON ls.id = l.student_id AND ls.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active'
+               AND (ls.id IS NOT NULL OR g.id IS NOT NULL)
                AND l.homework_due IS NOT NULL AND l.homework_due <= ?
-               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
-               AND NOT EXISTS (SELECT 1 FROM homework_overdue_sent o WHERE o.lesson_id = l.id)
+               AND EXISTS (SELECT 1 FROM homework h
+                           WHERE h.lesson_id = l.id AND h.owner_id IS l.owner_id)
+               AND NOT EXISTS (SELECT 1 FROM homework_overdue_sent o
+                               WHERE o.lesson_id = l.id AND o.owner_id IS l.owner_id)
                AND (l.{filter})
              ORDER BY l.homework_due, l.id"
         )));
@@ -3528,10 +3598,12 @@ impl Db {
             "SELECT l.id AS lesson_id, COALESCE(ls.name, '👥 ' || g.name) AS title,
                     l.starts_at, l.homework_due AS due
              FROM lessons l
-             LEFT JOIN students ls ON ls.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students ls ON ls.id = l.student_id AND ls.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status != 'cancelled'
-               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
+               AND (ls.id IS NOT NULL OR g.id IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM homework h
+                           WHERE h.lesson_id = l.id AND h.owner_id IS l.owner_id)
                AND (l.{filter})
              ORDER BY (l.homework_due IS NULL), l.homework_due, l.starts_at
              LIMIT ?"
@@ -3558,10 +3630,12 @@ impl Db {
             "SELECT l.id AS lesson_id, COALESCE(ls.name, '👥 ' || g.name) AS title,
                     l.starts_at, l.homework_due AS due
              FROM lessons l
-             LEFT JOIN students ls ON ls.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students ls ON ls.id = l.student_id AND ls.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status != 'cancelled'
-               AND EXISTS (SELECT 1 FROM homework h WHERE h.lesson_id = l.id)
+               AND (ls.id IS NOT NULL OR g.id IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM homework h
+                           WHERE h.lesson_id = l.id AND h.owner_id IS l.owner_id)
                AND ((l.homework_due >= ? AND l.homework_due < ?) OR l.homework_due < ?)
                AND (l.{filter})
              ORDER BY l.homework_due, l.starts_at"
@@ -4377,7 +4451,8 @@ impl Db {
              FROM lessons l
              JOIN students s
                ON s.id = l.student_id
-               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
+               OR s.id IN (SELECT m.student_id FROM group_members m
+                           WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id)
              WHERE l.id = ? AND s.active = 1 AND (s.{filter}) AND (l.{filter})
              ORDER BY s.name, s.id"
         )))
@@ -4975,12 +5050,14 @@ impl Db {
             "SELECT l.series_id, COALESCE(s.name, '👥 ' || g.name) AS title,
                     COUNT(*) AS lessons, MIN(l.starts_at) AS first
              FROM lessons l
-             LEFT JOIN students s ON s.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             LEFT JOIN students s ON s.id = l.student_id AND s.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active' AND l.series_id IS NOT NULL
                AND (l.student_id = ?
                     OR l.group_id IN (SELECT m.group_id FROM group_members m
-                                     WHERE m.student_id = ?))
+                                     WHERE m.student_id = ?
+                                       AND m.owner_id IS l.owner_id))
+               AND (s.id IS NOT NULL OR g.id IS NOT NULL)
                AND (l.{filter})
              GROUP BY l.series_id
              ORDER BY first"
@@ -5597,6 +5674,30 @@ fn sole_active_tutor(tutors: &[(i64, TutorStatus)]) -> Option<i64> {
     }
 }
 
+/// Кабинет строки приглашения в уже открытой транзакции вызывающего.
+/// Сохранённый `owner_id` — авторитет, но только для активного кабинета;
+/// приостановленный не обслуживается. Прежняя строка без владельца достаётся
+/// единственному активному кабинету базы (та же переходная политика, что в
+/// `invite_scope`), а база без кабинетов остаётся прежним режимом без области,
+/// то есть `Some(None)`. `None` — кабинет неразличим: приглашение не принимается.
+async fn invite_owner_on(
+    conn: &mut SqliteConnection,
+    stored: Option<i64>,
+) -> Result<Option<Option<i64>>> {
+    let tutors: Vec<(i64, TutorStatus)> =
+        sqlx::query_as("SELECT id, status FROM tutors ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await?;
+    match stored {
+        Some(owner) => Ok(tutors
+            .iter()
+            .any(|(id, status)| *id == owner && *status == TutorStatus::Active)
+            .then_some(Some(owner))),
+        None if tutors.is_empty() => Ok(Some(None)),
+        None => Ok(sole_active_tutor(&tutors).map(Some)),
+    }
+}
+
 /// Обслуживает ли активный кабинет `tutor` пользователя `user_id`: он сам
 /// репетитор или его активный участник. Одно правило для проверки сессии
 /// (`session_viewer`) и её выдачи (`create_tutor_session`).
@@ -5714,6 +5815,15 @@ struct StudentWithOwner {
 struct ParentWithOwner {
     #[sqlx(flatten)]
     parent: Parent,
+    owner_id: Option<i64>,
+}
+
+/// Приглашение вместе с владельцем строки: кабинет принятия берётся из `invites`,
+/// а не из дескриптора вызывающего.
+#[derive(sqlx::FromRow)]
+struct InviteWithOwner {
+    #[sqlx(flatten)]
+    invite: Invite,
     owner_id: Option<i64>,
 }
 
@@ -14047,6 +14157,118 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Кабинет принятия — сохранённый `invites.owner_id` из той же транзакции, а
+    /// не дескриптор вызывающего. Чужой scoped-дескриптор отказывает, общий
+    /// принимает в сохранённый кабинет, прежняя NULL-строка без владельца при
+    /// двух кабинетах не угадывается, а приостановленный владелец не обслуживается.
+    #[tokio::test]
+    async fn invite_accept_reads_stored_owner_in_transaction() {
+        let (db, path) = test_db("invite-stored-owner").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(7);
+        for (token, kind) in [("second", "student"), ("parent", "parent")] {
+            db.exec_test_sql(&format!(
+                "INSERT INTO invites (token, name, kind, created_at, expires_at, owner_id)
+                 VALUES ('{token}', 'Маша', '{kind}', '{}', '{}', 2)",
+                now.to_rfc3339(),
+                expires.to_rfc3339()
+            ))
+            .await
+            .unwrap();
+        }
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        db.upsert_user(&user(43, None, "Ольга")).await.unwrap();
+
+        // Чужой кабинет не принимает приглашение, даже зная токен.
+        assert_eq!(
+            db.scoped(1)
+                .accept_invite("second", 42, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::NotFound
+        );
+        assert_eq!(
+            db.scoped(1)
+                .accept_parent_invite("parent", 43, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::NotFound
+        );
+        assert!(db.scoped(1).student_by_user_id(42).await.unwrap().is_none());
+        assert!(db.scoped(1).parent_by_user_id(43).await.unwrap().is_none());
+
+        // Общий дескриптор берёт сохранённого владельца: членство и выбор — 2.
+        let student = db
+            .accept_invite("second", 42, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        let student_owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+                .bind(student.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(student_owner, Some(2));
+        let parent = db
+            .accept_parent_invite("parent", 43, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+        let parent_owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM parents WHERE id = ?")
+                .bind(parent.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(parent_owner, Some(2));
+        assert_eq!(db.user_role(42).await.unwrap().unwrap().active_tutor_id, Some(2));
+        assert_eq!(db.user_role(43).await.unwrap().unwrap().active_tutor_id, Some(2));
+
+        // Прежняя NULL-строка при двух кабинетах не угадывается.
+        db.exec_test_sql(&format!(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at, owner_id)
+             VALUES ('legacy', 'Пётр', 'student', '{}', '{}', NULL)",
+            now.to_rfc3339(),
+            expires.to_rfc3339()
+        ))
+        .await
+        .unwrap();
+        db.upsert_user(&user(44, None, "Пётр")).await.unwrap();
+        assert_eq!(
+            db.accept_invite("legacy", 44, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::NotFound
+        );
+
+        // Приостановленный сохранённый владелец не обслуживается: даже занятая
+        // ссылка отвечает «не найдено», а не состоянием ссылки.
+        sqlx::query("UPDATE tutors SET status = 'suspended' WHERE id = 2")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.upsert_user(&user(45, None, "Иван")).await.unwrap();
+        assert_eq!(
+            db.accept_invite("second", 45, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::NotFound
+        );
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn material_drafts_are_per_tutor() {
         let (db, path) = test_db("drafts-per-tutor").await;
@@ -16442,6 +16664,173 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Урок, связанный с учеником или группой другого кабинета, не отдаёт ни
+    /// своей строки, ни имени и ссылок чужой карточки: соединения и связки
+    /// ограничены владельцем урока.
+    #[tokio::test]
+    async fn lesson_reads_ignore_foreign_targets() {
+        let (db, path) = test_db("lessons-foreign-target").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s2: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO groups (id, name, owner_id) VALUES (100, 'Своя', 1), (200, 'Чужая', 2)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Два урока своего кабинета со ссылками на чужие карточки.
+        for (id, student, group, slot) in [
+            (1000_i64, Some(s2), None, at(10, 11)),
+            (2000, None, Some(200_i64), at(12, 13)),
+        ] {
+            sqlx::query(
+                "INSERT INTO lessons (id, student_id, group_id, starts_at, ends_at, status, owner_id)
+                 VALUES (?, ?, ?, ?, ?, 'active', 1)",
+            )
+            .bind(id)
+            .bind(student)
+            .bind(group)
+            .bind(slot.start)
+            .bind(slot.end)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        // Свои уроки: ученику и группе; в чужую группу этот же ученик попал
+        // строкой связки чужого владельца.
+        let Booking::Added(local) = db
+            .scoped(1)
+            .add_lessons(Who::Student(s1), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let local = local[0].id;
+        let Booking::Added(group) = db
+            .scoped(1)
+            .add_lessons(Who::Group(100), &[at(16, 17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let group = group[0].id;
+        sqlx::query(
+            "INSERT INTO group_members (group_id, student_id, owner_id)
+             VALUES (100, ?, 1), (200, ?, 2)",
+        )
+        .bind(s1)
+        .bind(s1)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Чужая карточка не даёт ни строки урока, ни подписи/ссылки.
+        assert!(db.scoped(1).lesson(1000).await.unwrap().is_none());
+        assert!(db.scoped(1).lesson(2000).await.unwrap().is_none());
+        assert_eq!(
+            db.scoped(1)
+                .lessons_between(at(0, 1).start, at(22, 23).start)
+                .await
+                .unwrap()
+                .iter()
+                .map(|lesson| lesson.id)
+                .collect::<Vec<_>>(),
+            [local, group]
+        );
+        assert_eq!(
+            db.scoped(1)
+                .upcoming_lessons(at(0, 1).start, at(22, 23).start)
+                .await
+                .unwrap()
+                .iter()
+                .map(|lesson| lesson.lesson_id)
+                .collect::<Vec<_>>(),
+            [local, group]
+        );
+        // Получатели строятся только по связке владельца урока: локальный
+        // ученик в чужой группе не становится получателем чужого урока.
+        assert!(db.scoped(1).lesson_recipients(2000).await.unwrap().is_empty());
+        assert_eq!(db.scoped(1).lesson_recipients(group).await.unwrap(), [10]);
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Если хотя бы одна строка `regroup` не обновилась (чужой кабинет или
+    /// исчезнувший урок), весь перенос откатывается как `Stale`: серия не
+    /// остаётся наполовину перестроенной.
+    #[tokio::test]
+    async fn move_lessons_regroup_failure_aborts_the_move() {
+        let (db, path) = test_db("move-regroup-stale").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s2: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let Booking::Added(own) = db
+            .scoped(1)
+            .add_lessons(Who::Student(s1), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let own = own[0].id;
+        let Booking::Added(foreign) = db
+            .scoped(2)
+            .add_lessons(Who::Student(s2), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("чужой кабинет пишет свой урок");
+        };
+        let foreign = foreign[0].id;
+
+        assert_eq!(
+            db.scoped(1)
+                .move_lessons(
+                    &[LessonMove { lesson_id: own, from: at(10, 11).start, to: at(20, 21) }],
+                    &[(foreign, Some(7))],
+                )
+                .await
+                .unwrap(),
+            Moving::Stale
+        );
+        // Перенос собственного урока откатился вместе с чужой строкой regroup.
+        let start: DateTime<Utc> =
+            sqlx::query_scalar("SELECT starts_at FROM lessons WHERE id = ?")
+                .bind(own)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(start, at(10, 11).start);
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn lesson_reminders_are_scoped_to_owner() {
         let (db, path) = test_db("reminders-scoped").await;
@@ -17147,6 +17536,88 @@ mod tests {
         assert!(db.scoped(1).homework(l1).await.unwrap().is_empty());
         assert_no_fk_violations(&db).await;
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Сдача на доске проверяет владельца урока, задания и получателя в одной
+    /// вставке: связка группы или задание другого кабинета не открывают запись.
+    #[tokio::test]
+    async fn board_submission_requires_same_owner_targets() {
+        let (db, path) = test_db("hw-board-owner-links").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let now = at(10, 11).start;
+        sqlx::query("INSERT INTO groups (id, name, owner_id) VALUES (200, 'Чужая', 2)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        // Свой урок с чужой группой: задание своё, но получатель — только
+        // через связку чужого владельца.
+        sqlx::query(
+            "INSERT INTO lessons (id, group_id, starts_at, ends_at, status, owner_id)
+             VALUES (1000, 200, ?, ?, 'active', 1)",
+        )
+        .bind(now)
+        .bind(at(10, 11).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, text, created_at, owner_id)
+             VALUES (1000, 'board', 'Своя доска', ?, 1)",
+        )
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO group_members (group_id, student_id, owner_id) VALUES (200, ?, 2)",
+        )
+        .bind(s1)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(!db.scoped(1).mark_submitted_once(1000, s1, now).await.unwrap());
+        assert!(db.scoped(1).lesson_recipients(1000).await.unwrap().is_empty());
+
+        // Свой урок и свой получатель, но задание на доске принадлежит другому
+        // кабинету: это не назначение для первого кабинета.
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+             VALUES (2000, ?, ?, ?, 'active', 1)",
+        )
+        .bind(s1)
+        .bind(at(12, 13).start)
+        .bind(at(12, 13).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, text, created_at, owner_id)
+             VALUES (2000, 'board', 'Чужая доска', ?, 2)",
+        )
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert!(!db.scoped(1).mark_submitted_once(2000, s1, now).await.unwrap());
+
+        let submitted: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM homework_submissions WHERE owner_id = 1")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(submitted, 0);
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

@@ -201,6 +201,28 @@ To announce a release, add a new entry at the top of `src/RELEASES.md` before me
 
 Every build is also tagged with the commit SHA. To roll back, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`.
 
+Migrations are forward-only and run automatically on startup. The multi-tutor releases rebuild tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`), and an older image cannot read the migrated database reliably. Take a database backup before every upgrade across such a release:
+
+```sh
+cd ~/bot
+docker compose ps
+sqlite3 data/bot.db ".backup data/bot.db.before-<new-sha>"
+```
+
+To roll back across a release that changed keys, stop the container and restore that pre-upgrade backup, keeping the `uploads/` folder:
+
+```sh
+cd ~/bot
+docker compose stop bot
+cp data/bot.db.before-<new-sha> data/bot.db
+# stale WAL files of the upgraded database must not be replayed
+rm -f data/bot.db-wal data/bot.db-shm
+# set the previous SHA in docker-compose.yml
+docker compose up -d
+```
+
+Without restoring the pre-upgrade backup, rolling back past a key-changing migration is unsupported: the old binary may refuse to start or read the rows under the wrong owner.
+
 ## Notes
 
 - Only one instance may poll Telegram per token. Stop the local bot once the server is running, otherwise you get `TerminatedByOtherGetUpdates`.

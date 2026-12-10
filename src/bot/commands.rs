@@ -890,29 +890,39 @@ async fn telegram_link_reply(
             return "Готово! Аккаунт привязан к Telegram.".to_string();
         }
     };
-    // Уведомление — владельцу строки; базовый кабинет остаётся запасным только
-    // для базы без кабинетов (тесты и прежние записи).
-    let owner = records.owner.unwrap_or(config.id);
+    // Уведомление — владельцу строки действующей роли: активный родитель важнее
+    // неактивного ученика. Без владельца адресат не угадывается, поэтому в базе
+    // с кабинетами уведомление не уходит; базовый кабинет остаётся запасным
+    // только для базы без кабинетов (тесты и прежние записи).
+    let owner = match records.owner {
+        Some(owner) => Some(owner),
+        None if records.tutors == 0 => Some(config.id),
+        None => None,
+    };
     match Role::from_records(config, user_id, records.student, records.parent) {
         Role::Student(student) => {
-            notify::send(
-                bot,
-                owner,
-                format!("Ученик {} привязал Telegram к web-аккаунту", student.name),
-            )
-            .await;
+            if let Some(owner) = owner {
+                notify::send(
+                    bot,
+                    owner,
+                    format!("Ученик {} привязал Telegram к web-аккаунту", student.name),
+                )
+                .await;
+            }
             format!(
                 "Готово, {}! Аккаунт привязан к Telegram. Ваши уроки: /my",
                 student.name
             )
         }
         Role::Parent(parent) => {
-            notify::send(
-                bot,
-                owner,
-                format!("Родитель {} привязал Telegram к web-аккаунту", parent.name),
-            )
-            .await;
+            if let Some(owner) = owner {
+                notify::send(
+                    bot,
+                    owner,
+                    format!("Родитель {} привязал Telegram к web-аккаунту", parent.name),
+                )
+                .await;
+            }
             format!(
                 "Готово, {}! Аккаунт привязан к Telegram. Дети: /children",
                 parent.name
@@ -1729,6 +1739,100 @@ mod tests {
                 format!("Ученик {} привязал Telegram к web-аккаунту", web.student.name)
             )]
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Уведомление идёт владельцу действующей роли: активный родитель важнее
+    /// неактивного ученика из другого кабинета.
+    #[tokio::test]
+    async fn telegram_link_reply_notifies_effective_role_owner() {
+        let (db, path) = open("telegram-link-effective").await;
+        seed_tutor(&db).await;
+        db.exec_test_sql(
+            "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Второй');
+             INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Второй', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .await
+        .unwrap();
+        let config = config();
+        let web = db
+            .scoped(2)
+            .create_web_parent("Ольга", "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        // Неактивный ученик в первом кабинете не должен перетягивать адресата.
+        db.exec_test_sql(&format!(
+            "INSERT INTO students (user_id, name, active, owner_id)
+             VALUES ({}, 'Маша', 0, 1)",
+            web.parent.user_id
+        ))
+        .await
+        .unwrap();
+        let now = config.now().with_timezone(&Utc);
+        db.create_telegram_link(
+            "link-token",
+            web.parent.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let text =
+            telegram_link_reply(&bot, &config, &db, &text_message(42, ""), "link-token").await;
+        assert!(text.contains("/children"));
+        assert_eq!(
+            testing::sent(&log),
+            vec![(
+                2,
+                format!(
+                    "Родитель {} привязал Telegram к web-аккаунту",
+                    web.parent.name
+                )
+            )]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Строка без владельца в базе с кабинетом — неразличимый адресат: ответ
+    /// приходит, а уведомление не уходит вместо догадки о кабинете.
+    #[tokio::test]
+    async fn telegram_link_reply_skips_unverified_owner() {
+        let (db, path) = open("telegram-link-unverified").await;
+        seed_tutor(&db).await;
+        let config = config();
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        db.exec_test_sql("UPDATE students SET owner_id = NULL")
+            .await
+            .unwrap();
+        let now = config.now().with_timezone(&Utc);
+        db.create_telegram_link(
+            "link-token",
+            web.student.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let text =
+            telegram_link_reply(&bot, &config, &db, &text_message(42, ""), "link-token").await;
+        assert!(text.contains("/my"));
+        assert!(testing::sent(&log).is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
