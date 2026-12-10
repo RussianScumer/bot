@@ -146,8 +146,11 @@ mod tests {
         db.upsert_user(&User { id: 42, username: None, name: "Маша".to_string() })
             .await
             .unwrap();
-        // Строка без владельца, как пишут старые запросы в проде.
-        db.add_student(42, "Маша", None).await.unwrap();
+        // Строка без владельца, как писали старые запросы в проде: путь создания
+        // уже ставит единственный кабинет, поэтому пишем её напрямую.
+        db.exec_test_sql("INSERT INTO students (user_id, name) VALUES (42, 'Маша')")
+            .await
+            .unwrap();
         let base = Arc::new(config());
         let ctx = AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone());
 
