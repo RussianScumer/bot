@@ -126,10 +126,24 @@ pub async fn link_screen(
         lines.push(notice.to_string());
     }
     lines.push(format!("{}: {}", kind.heading(), lesson.title));
-    lines.push(current.clone().unwrap_or_else(|| "не задана".to_string()));
+    lines.push(match (kind, current.as_deref()) {
+        (_, None) => "не задана".to_string(),
+        // Длинная ссылка на доску обрезается в тексте: Telegram не принимает
+        // сообщение длиннее 4096 символов. Сохранённый адрес и кнопка ниже полные.
+        (LinkKind::Board, Some(url)) => display_url(url),
+        // Трансляция показывает ссылку как раньше.
+        (LinkKind::Stream, Some(url)) => url.to_string(),
+    });
     lines.push(kind.hint().to_string());
     let mut rows = vec![vec![button("Готово", Action::MaterialsDone { lesson_id })]];
     if current.is_some() {
+        // Полную ссылку на доску можно открыть, даже если в тексте она обрезана.
+        if kind == LinkKind::Board
+            && let Some(url) = current.as_deref()
+            && let Some(button) = join_button(url, "🖼 Открыть доску")
+        {
+            rows.push(vec![button]);
+        }
         rows.push(vec![button("Удалить ссылку", kind.clear_action(lesson_id))]);
     }
     Ok(Screen::new(
@@ -185,6 +199,21 @@ pub async fn save(
     let mut card = lesson_screen(config, db, lesson_id).await?;
     card.text = format!("{}{}", kind.saved(), card.text);
     Ok(card)
+}
+
+/// Сколько символов ссылки показывать в тексте сообщения. Telegram не принимает
+/// сообщение длиннее 4096 символов, а карточку с полной длинной ссылкой не прочитать.
+const MAX_URL_CHARS: usize = 256;
+
+/// Ссылка для текста сообщения: длинная обрезается, чтобы карточка или экран не
+/// упирались в лимит Telegram. Сохранённый адрес и кнопки-ссылки остаются полными.
+pub fn display_url(url: &str) -> String {
+    if url.chars().count() <= MAX_URL_CHARS {
+        return url.to_string();
+    }
+    let mut short: String = url.chars().take(MAX_URL_CHARS - 1).collect();
+    short.push('…');
+    short
 }
 
 /// Кнопка-ссылка. `None`, если сохранённая ссылка больше не разбирается:
@@ -287,16 +316,30 @@ mod tests {
         .unwrap()
     }
 
-    /// Кнопки экрана как пары (текст, callback data).
-    fn buttons(screen: &Screen) -> Vec<(String, String)> {
+    /// Callback-кнопки экрана как пары (текст, данные).
+    fn callbacks(screen: &Screen) -> Vec<(String, String)> {
         screen
             .keyboard
             .inline_keyboard
             .iter()
             .flatten()
-            .map(|b| match &b.kind {
-                InlineKeyboardButtonKind::CallbackData(data) => (b.text.clone(), data.clone()),
-                other => panic!("не кнопка с данными: {other:?}"),
+            .filter_map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => Some((b.text.clone(), data.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// URL-кнопки экрана как пары (текст, адрес).
+    fn urls(screen: &Screen) -> Vec<(String, String)> {
+        screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| match &b.kind {
+                InlineKeyboardButtonKind::Url(url) => Some((b.text.clone(), url.to_string())),
+                _ => None,
             })
             .collect()
     }
@@ -306,6 +349,17 @@ mod tests {
         let button = join_button("https://zoom.us/j/1", "🎥 Подключиться").unwrap();
         assert_eq!(button.text, "🎥 Подключиться");
         assert!(join_button("not a link", "x").is_none());
+    }
+
+    #[test]
+    fn display_url_bounds_long_link() {
+        let short = "https://board.example/x";
+        assert_eq!(display_url(short), short);
+        let long = format!("https://board.example/{}", "a".repeat(5000));
+        let shown = display_url(&long);
+        assert_eq!(shown.chars().count(), MAX_URL_CHARS);
+        assert!(shown.ends_with('…'));
+        assert!(long.starts_with(shown.trim_end_matches('…')));
     }
 
     #[tokio::test]
@@ -321,9 +375,10 @@ mod tests {
         assert!(screen.text.starts_with("🖼 Ссылка на доску: Иван"));
         assert!(screen.text.contains("не задана"));
         assert_eq!(
-            buttons(&screen),
+            callbacks(&screen),
             [("Готово".to_string(), format!("mf:{id}"))]
         );
+        assert!(urls(&screen).is_empty());
         assert_eq!(
             db.draft(config.id, now_utc(&config)).await.unwrap(),
             Some((id, DraftKind::BoardLink))
@@ -352,11 +407,15 @@ mod tests {
             .unwrap();
         assert!(screen.text.contains("https://board.example/x"));
         assert_eq!(
-            buttons(&screen),
+            callbacks(&screen),
             [
                 ("Готово".to_string(), format!("mf:{id}")),
                 ("Удалить ссылку".to_string(), format!("bx:{id}")),
             ]
+        );
+        assert_eq!(
+            urls(&screen),
+            [("🖼 Открыть доску".to_string(), "https://board.example/x".to_string())]
         );
 
         // Мусор вместо ссылки: отказ, сохранённая ссылка цела, черновик жив.
@@ -387,6 +446,34 @@ mod tests {
         assert!(cleared.text.contains("Ссылка удалена"));
         assert!(cleared.text.contains("не задана"));
         assert_eq!(db.board_url(Who::Student(ivan.id)).await.unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Длинная ссылка в редакторе не раздувает экран, а полный адрес открывается кнопкой.
+    #[tokio::test]
+    async fn board_editor_bounds_long_link_but_keeps_button() {
+        let (db, path) = open("board-long").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let url = format!("https://board.example/{}", "a".repeat(5000));
+        assert!(
+            db.set_board_url(Who::Student(ivan.id), Some(&url))
+                .await
+                .unwrap()
+        );
+
+        let screen = link_screen(&config, &db, id, LinkKind::Board, None)
+            .await
+            .unwrap();
+        assert!(screen.text.chars().count() < 4096);
+        assert!(screen.text.contains(&display_url(&url)));
+        assert!(!screen.text.contains(&url));
+        assert_eq!(
+            urls(&screen),
+            [("🖼 Открыть доску".to_string(), url.clone())]
+        );
+        assert_eq!(db.board_url(Who::Student(ivan.id)).await.unwrap(), Some(url));
         let _ = std::fs::remove_file(&path);
     }
 }

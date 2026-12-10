@@ -171,7 +171,7 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
         lines.push(format!("🔗 {url}"));
     }
     if let Some(url) = &lesson.board_url {
-        lines.push(format!("🖼 {url}"));
+        lines.push(format!("🖼 {}", stream::display_url(url)));
     }
 
     let materials = db.material_count(lesson.id).await?;
@@ -293,6 +293,14 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     )]);
     // Ссылка на доску тоже принадлежит ученику или группе, поэтому вне `locked`.
     rows.push(vec![button("🖼 Доска", Action::BoardLink { lesson_id })]);
+    // Полная ссылка на доску остаётся открываемой: в тексте карточки она обрезана.
+    if let Some(button) = lesson
+        .board_url
+        .as_deref()
+        .and_then(|url| stream::join_button(url, "🖼 Открыть доску"))
+    {
+        rows.push(vec![button]);
+    }
     rows.push(vec![to_week(config, &lesson)]);
     Ok(Screen::new(
         lines.join("\n"),
@@ -662,6 +670,17 @@ mod tests {
                         other => panic!("не callback-кнопка: {other:?}"),
                     })
                     .collect()
+            })
+            .collect()
+    }
+
+    /// Callback-кнопки экрана как пары: `rows` на URL-кнопках паникует.
+    fn callback_pairs(rows: Vec<Vec<InlineKeyboardButton>>) -> Vec<(String, String)> {
+        rows.into_iter()
+            .flatten()
+            .filter_map(|b| match b.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => Some((b.text, data)),
+                _ => None,
             })
             .collect()
     }
@@ -1098,10 +1117,12 @@ mod tests {
         let screen = lesson_screen(&config, &db, first).await.unwrap();
         assert!(screen.text.contains(&format!("🖼 {url}")));
         assert!(
-            rows(screen.keyboard.inline_keyboard)
-                .iter()
-                .flatten()
-                .any(|(text, data)| text == "🖼 Доска" && data == &format!("bl:{first}"))
+            callback_pairs(screen.keyboard.inline_keyboard.clone())
+                .contains(&("🖼 Доска".to_string(), format!("bl:{first}")))
+        );
+        assert!(
+            url_buttons(screen.keyboard.inline_keyboard)
+                .contains(&("🖼 Открыть доску".to_string(), url.to_string()))
         );
         let screen = my_screen(&config, &db, &ivan).await.unwrap();
         assert_eq!(
@@ -1138,6 +1159,44 @@ mod tests {
                 ("🖼 Иван".to_string(), url.to_string()),
                 ("🖼 👥 Python".to_string(), group_url.to_string()),
             ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Длинная ссылка на доску не раздувает карточку: в тексте она обрезана,
+    /// а в кнопке и в /my остаётся полный адрес.
+    #[tokio::test]
+    async fn long_board_url_keeps_card_short_and_button_full() {
+        let (db, path) = open("board-long").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let first = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let url = format!("https://board.example/{}", "a".repeat(5000));
+        assert!(
+            db.set_board_url(Who::Student(ivan.id), Some(&url))
+                .await
+                .unwrap()
+        );
+
+        let screen = lesson_screen(&config, &db, first).await.unwrap();
+        assert!(screen.text.chars().count() < 4096);
+        assert!(screen.text.contains(&format!("🖼 {}", stream::display_url(&url))));
+        assert!(!screen.text.contains(&url));
+        assert!(
+            url_buttons(screen.keyboard.inline_keyboard)
+                .contains(&("🖼 Открыть доску".to_string(), url.clone()))
+        );
+
+        let screen = my_screen(&config, &db, &ivan).await.unwrap();
+        assert!(!screen.text.contains(&url));
+        assert_eq!(
+            url_buttons(screen.keyboard.inline_keyboard),
+            [("🖼 Доска".to_string(), url.clone())]
+        );
+        // Сохранённый адрес не обрезан.
+        assert_eq!(
+            db.board_url(Who::Student(ivan.id)).await.unwrap(),
+            Some(url)
         );
         let _ = std::fs::remove_file(&path);
     }

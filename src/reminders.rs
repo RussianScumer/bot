@@ -393,4 +393,17 @@ mod tests {
         assert_eq!(buttons(student_keyboard(42, None, None)).len(), 1);
         assert_eq!(buttons(student_keyboard(42, None, Some("мусор"))).len(), 1);
     }
+
+    /// Длинная ссылка на доску остаётся полной: в напоминании это кнопка, не текст.
+    #[test]
+    fn long_board_link_stays_full_in_reminders() {
+        let url = format!("https://board.example/{}", "a".repeat(5000));
+        for keyboard in [
+            student_keyboard(42, None, Some(&url)),
+            tutor_keyboard(42, None, Some(&url)),
+        ] {
+            let rows = buttons(keyboard);
+            assert_eq!(rows[1], vec![("🖼 Доска".to_string(), url.clone())]);
+        }
+    }
 }
