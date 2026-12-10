@@ -608,6 +608,17 @@ pub async fn submit_on_board(
     lesson_id: i64,
 ) -> Result<Result<Reply, Refusal>> {
     let now = now_utc(config);
+    // Чужой или несуществующий урок отвечает «не найден» до записи:
+    // `mark_submitted_once` для урока вне кабинета возвращает ошибку, а не `false`.
+    // Сама вставка по-прежнему проверяет статус, задание, получателя и повтор.
+    if db.lesson(lesson_id).await?.is_none()
+        || !db
+            .lesson_recipients(lesson_id)
+            .await?
+            .contains(&student.user_id)
+    {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
     // Единственная авторитетная проверка: урок не отменён, задание на доске есть,
     // ученик — получатель урока, сдачи ещё нет. Уведомляем только после вставки.
     if db.mark_submitted_once(lesson_id, student.id, now).await? {
