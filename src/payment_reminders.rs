@@ -67,8 +67,11 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
             continue;
         };
         // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
-        // чем слать одно и то же напоминание каждые 15 минут.
-        db.mark_payment_reminded(payment.id, due).await?;
+        // чем слать одно и то же напоминание каждые 15 минут. false — отметку держит
+        // чужая строка (глобальный ключ счёта и окна): отправлять нельзя.
+        if !db.mark_payment_reminded(payment.id, due).await? {
+            continue;
+        }
         let message = reminder_text(
             payment.lessons, payment.amount, payment.due, settings.phone.as_deref(),
         );
@@ -561,6 +564,87 @@ mod tests {
         tick(&bot, &configs, &db).await.unwrap();
         let rows = db.unpaid_payments_due(today, 3).await.unwrap();
         assert_eq!(sent_days(&rows, payment.id), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn send_due_skips_a_mark_it_could_not_record() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let config = testing::config().with_behavior(|b| b.payment_reminders = vec![1]);
+        let (db, path) = open("foreign-mark").await;
+        // `seed_tutor` живёт в тестах `src/db.rs`: здесь та же строка руками.
+        db.exec_test_sql(
+            "INSERT INTO users (id, name) VALUES
+                 (1, 'П'), (2, 'В'), (10, 'Иван'), (11, 'Мария');
+             INSERT INTO tutors (id, name, created_at) VALUES
+                 (1, 'П', '2026-11-01T00:00:00Z'),
+                 (2, 'В', '2026-11-01T00:00:00Z')",
+        )
+        .await
+        .unwrap();
+        let own = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let control = db.scoped(1).add_student(11, "Мария", None).await.unwrap();
+        let today = Utc::now().date_naive();
+        let now = Utc::now().trunc_subsecs(0);
+        let due = today + TimeDelta::days(1);
+        let blocked = db
+            .scoped(1)
+            .add_payment(own.id, None, None, 1, 1000, due, now)
+            .await
+            .unwrap();
+        let sent = db
+            .scoped(1)
+            .add_payment(control.id, None, None, 1, 1000, due, now)
+            .await
+            .unwrap();
+        // Глобальный ключ первого счёта занят невидимой строкой без владельца.
+        db.exec_test_sql(&format!(
+            "INSERT INTO payment_reminders_sent (payment_id, days_before, owner_id)
+             VALUES ({}, 1, NULL)",
+            blocked.id
+        ))
+        .await
+        .unwrap();
+
+        send_due(&bot, &config, &db.scoped(1)).await.unwrap();
+        // Отправлен только контрольный счёт: чужую отметку не переписываем.
+        let messages = testing::sent(&log);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].0, control.user_id);
+        assert!(messages[0].1.contains("Пора оплатить"), "{}", messages[0].1);
+        // Отметка осталась без владельца: чужую строку не переписали.
+        assert_eq!(
+            db.scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM payment_reminders_sent
+                 WHERE payment_id = {} AND owner_id IS NULL AND days_before = 1",
+                blocked.id
+            ))
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM payment_reminders_sent WHERE payment_id = {}",
+                blocked.id
+            ))
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM payment_reminders_sent
+                 WHERE payment_id = {} AND owner_id = 1",
+                sent.id
+            ))
+            .await
+            .unwrap(),
+            1
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

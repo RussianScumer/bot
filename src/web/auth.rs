@@ -467,9 +467,13 @@ impl FromRequestParts<AppState> for Caller {
     }
 }
 
-/// Только репетитор.
+/// Только репетитор; несёт уже разрешённые дескриптор и снимок кабинета.
+/// Второй раз кабинет не резолвить: `tenant_opt` сделал это один раз на заявку.
 pub struct Tutor {
     pub user: InitUser,
+    pub tutor: i64,
+    pub config: Arc<Config>,
+    pub db: Db,
 }
 
 impl FromRequestParts<AppState> for Tutor {
@@ -486,7 +490,7 @@ impl FromRequestParts<AppState> for Tutor {
         if !tenant.config.is_admin(tenant.user.id) {
             return Err(ApiError::Forbidden(TUTOR_ONLY));
         }
-        Ok(Tutor { user: tenant.user })
+        Ok(Tutor { user: tenant.user, tutor: tenant.tutor, config: tenant.config, db: tenant.db })
     }
 }
 

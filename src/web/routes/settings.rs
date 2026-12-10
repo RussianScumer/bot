@@ -121,9 +121,10 @@ fn row_for_db(settings: &BehaviorSettings) -> Result<crate::models::AppSettings,
     Ok(settings.to_row())
 }
 
-/// Настройки из живого снимка: память — фактическое поведение, БД — персистентность.
-pub async fn get(State(state): State<AppState>, _tutor: Tutor) -> Json<SettingsDto> {
-    Json(SettingsDto::from(&state.config.behavior()))
+/// Настройки из живого снимка кабинета: память — фактическое поведение,
+/// БД — персистентность.
+pub async fn get(tutor: Tutor) -> Json<SettingsDto> {
+    Json(SettingsDto::from(&tutor.config.behavior()))
 }
 
 /// Полная замена: разобрать → проверить → записать в БД → обновить снимок и кэш
@@ -140,11 +141,11 @@ pub async fn save(
 ) -> Result<Json<SettingsDto>, ApiError> {
     let settings = body.into_behavior()?;
     let row = row_for_db(&settings)?;
-    let tutor = tutor.user.id;
-    let db = state.db.clone();
+    let tutor_id = tutor.tutor;
+    let db = tutor.db;
     let configs = state.configs.clone();
     let config = tokio::spawn(async move {
-        configs.save(&db, tutor, &row, settings).await
+        configs.save(&db, tutor_id, &row, settings).await
     })
     .await
     .map_err(|err| ApiError::Internal(anyhow::anyhow!("сохранение настроек: {err}")))??;
@@ -153,9 +154,13 @@ pub async fn save(
 
 #[cfg(test)]
 mod tests {
-    use crate::web::{
-        auth::{NO_AUTH, TUTOR_ONLY},
-        testing::{self, TUTOR_ID, parent, student},
+    use super::row_for_db;
+    use crate::{
+        config::BehaviorSettings,
+        web::{
+            auth::{NO_AUTH, TUTOR_ONLY},
+            testing::{self, TUTOR_ID, parent, student},
+        },
     };
     use axum::http::{Method, StatusCode};
     use serde_json::{Value, json};
@@ -243,8 +248,12 @@ mod tests {
             )
         );
 
-        // GET читает память, а не БД: правка снимка видна сразу, строка не создаётся.
-        state.config.update_behavior(|b| b.step_minutes = 25);
+        // GET читает кэш кабинета, а не базовый снимок и не БД: правка кэша
+        // видна сразу, строка не создаётся.
+        state.configs.store(
+            TUTOR_ID,
+            BehaviorSettings { step_minutes: 25, ..BehaviorSettings::test_default() },
+        );
         assert_eq!(get(&app, URI, Some(TUTOR_ID)).await.1["step_minutes"], 25);
         assert_eq!(state.db.app_settings().await.unwrap(), None);
     }
@@ -283,27 +292,29 @@ mod tests {
         let app = testing::app("settings-race").await;
         let state = &app.state;
 
-        // Экстрактор `Tutor` резолвит конфиг кабинета на каждом запросе. Прогрев
-        // кэша до захвата write-lock: иначе первое сохранение застряло бы на
-        // чтении behavior ещё до записи, а тест держит write-lock как паузу
-        // после коммита.
-        state.configs.get(&state.db.scoped(TUTOR_ID)).await.unwrap();
+        // Экстрактор `Tutor` и `Configs::save` читают кэш кабинета. Прогрев до
+        // захвата write-lock: `Configs::save` должен дойти до публикации, а не
+        // застрять на первом чтении.
+        let scoped = state.db.scoped(TUTOR_ID);
+        state.configs.get(&scoped).await.unwrap();
 
-        // Держим снимок конфига: первое сохранение после коммита
-        // останавливается на обновлении памяти, пока тест не отпустит.
-        let held = state.config.behavior.write().unwrap();
+        // Держим кэш кабинетов: первое сохранение после коммита
+        // останавливается на публикации снимка, пока тест не отпустит.
+        let held = state.configs.lock_entries();
 
         let first = {
-            let router = app.router.clone();
+            let configs = state.configs.clone();
+            let db = scoped.clone();
             tokio::spawn(async move {
-                testing::call(
-                    &router,
-                    Method::PUT,
-                    URI,
-                    Some(TUTOR_ID),
-                    Some(changed("step_minutes", json!(30))),
-                )
-                .await
+                let behavior = BehaviorSettings {
+                    step_minutes: 30,
+                    reminders: vec![5],
+                    payment_reminders: vec![1],
+                    homework_reminders: vec![3],
+                    ..BehaviorSettings::test_default()
+                };
+                let row = row_for_db(&behavior).unwrap();
+                configs.save(&db, TUTOR_ID, &row, behavior).await
             })
         };
         let mut committed = false;
@@ -318,16 +329,18 @@ mod tests {
         assert!(committed, "первое сохранение не дошло до базы");
 
         let second = {
-            let router = app.router.clone();
+            let configs = state.configs.clone();
+            let db = scoped.clone();
             tokio::spawn(async move {
-                testing::call(
-                    &router,
-                    Method::PUT,
-                    URI,
-                    Some(TUTOR_ID),
-                    Some(changed("step_minutes", json!(45))),
-                )
-                .await
+                let behavior = BehaviorSettings {
+                    step_minutes: 45,
+                    reminders: vec![5],
+                    payment_reminders: vec![1],
+                    homework_reminders: vec![3],
+                    ..BehaviorSettings::test_default()
+                };
+                let row = row_for_db(&behavior).unwrap();
+                configs.save(&db, TUTOR_ID, &row, behavior).await
             })
         };
         // Ждём, пока второе сохранение встанет в очередь за мьютексом: только
@@ -350,30 +363,21 @@ mod tests {
         );
 
         drop(held);
-        let (first_status, first_body) = first.await.unwrap();
-        let (second_status, second_body) = second.await.unwrap();
-        assert_eq!(first_status, StatusCode::OK);
-        assert_eq!(second_status, StatusCode::OK);
-        // Ответы отражают собственные сохранения.
-        assert_eq!(first_body["step_minutes"], 30);
-        assert_eq!(second_body["step_minutes"], 45);
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        // Возвращённые снимки отражают собственные сохранения.
+        assert_eq!(first.behavior().step_minutes, 30);
+        assert_eq!(second.behavior().step_minutes, 45);
         // Оба сохранения прошли границу записи: очередь за мьютексом пуста.
         assert_eq!(state.configs.save_waiters(), 0);
 
-        // Последнее сохранение — и в базе, и во всех живых снимках.
+        // Последнее сохранение — и в базе, и в живом кэше кабинета.
         assert_eq!(
             state.db.app_settings().await.unwrap().unwrap().step_minutes,
             45
         );
-        assert_eq!(state.config.behavior().step_minutes, 45);
         assert_eq!(
-            state
-                .configs
-                .get(&state.db.scoped(TUTOR_ID))
-                .await
-                .unwrap()
-                .behavior()
-                .step_minutes,
+            state.configs.get(&scoped).await.unwrap().behavior().step_minutes,
             45
         );
         assert_eq!(
@@ -435,8 +439,8 @@ mod tests {
             })
         );
 
-        // Снимок обновился без перезапуска.
-        let behavior = state.config.behavior();
+        // Снимок кабинета обновился без перезапуска.
+        let behavior = state.configs.get(&state.db.scoped(TUTOR_ID)).await.unwrap().behavior();
         assert_eq!(behavior.timezone, chrono_tz::Europe::Moscow);
         assert_eq!(
             behavior.digest_time,
@@ -490,7 +494,13 @@ mod tests {
             Some("07:30")
         );
         assert_eq!(
-            state.config.behavior().digest_time,
+            state
+                .configs
+                .get(&state.db.scoped(TUTOR_ID))
+                .await
+                .unwrap()
+                .behavior()
+                .digest_time,
             Some(chrono::NaiveTime::from_hms_opt(7, 30, 0).unwrap())
         );
 
@@ -502,7 +512,16 @@ mod tests {
             state.db.app_settings().await.unwrap().unwrap().digest_time,
             None
         );
-        assert_eq!(state.config.behavior().digest_time, None);
+        assert_eq!(
+            state
+                .configs
+                .get(&state.db.scoped(TUTOR_ID))
+                .await
+                .unwrap()
+                .behavior()
+                .digest_time,
+            None
+        );
         assert_eq!(
             get(&app, URI, Some(TUTOR_ID)).await.1["digest_time"],
             Value::Null
@@ -576,7 +595,8 @@ mod tests {
 
         // Ни один отказ не тронул ни строку, ни снимок.
         assert_eq!(state.db.app_settings().await.unwrap(), None);
-        assert_eq!(state.config.behavior().step_minutes, 60);
-        assert_eq!(state.config.behavior().timezone, chrono_tz::UTC);
+        let behavior = state.configs.get(&state.db.scoped(TUTOR_ID)).await.unwrap().behavior();
+        assert_eq!(behavior.step_minutes, 60);
+        assert_eq!(behavior.timezone, chrono_tz::UTC);
     }
 }

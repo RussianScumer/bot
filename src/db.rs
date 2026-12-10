@@ -208,26 +208,6 @@ pub enum Moving {
     Stale,
 }
 
-/// Назначения с названием теста, именем ученика и последней сдачей.
-/// Последняя сдача — с наибольшим id: повторные сдачи идут по возрастанию.
-/// Условие — литерал внутри кода, данные только через `?`.
-macro_rules! assignment_info_sql {
-    ($tail:literal) => {
-        concat!(
-            "SELECT a.id, a.test_id, a.student_id, a.lesson_id, t.title, s.name AS student_name,
-                    t.allow_retakes, l.starts_at AS lesson_start, a.created_at,
-                    sub.status, sub.auto_score, sub.auto_total, sub.grade, sub.comment, sub.submitted_at
-             FROM test_assignments a
-             JOIN tests t ON t.id = a.test_id
-             JOIN students s ON s.id = a.student_id
-             LEFT JOIN lessons l ON l.id = a.lesson_id
-             LEFT JOIN test_submissions sub ON sub.id = (
-                 SELECT MAX(id) FROM test_submissions WHERE assignment_id = a.id) ",
-            $tail
-        )
-    };
-}
-
 macro_rules! target_lessons_sql {
     ($condition:literal) => {
         concat!(
@@ -322,12 +302,17 @@ const TENANT_TABLES: [&str; 29] = [
 // `homework_overdue_sent`, `material_drafts`, `student_comments`) со слайса 6
 // начинаются с `people_owner()` и фильтруют `owner_id`; `board_url`,
 // `set_board_url`, `can_manage_board` и `can_manage_lesson` следуют тому же
-// строгому правилу. Остальные таблицы TENANT_TABLES — `tests`, `test_assignments`,
+// строгому правилу. Библиотека тестов и деньги (`tests`, `test_assignments`,
 // `test_submissions`, `test_uploads`, `payments`, `payment_receipts`,
-// `payment_consumptions`, `payment_reminders_sent`, `lesson_warnings`, `invites`,
-// `app_settings`, `payment_settings`, `digests_sent`, `releases_sent` — пока без
-// фильтра; их область появится в слайсе 7. Гейт jobs до слайса 11 обслуживает не
-// больше одного кабинета, потому что книги отправок и настройки ещё общие.
+// `payment_consumptions`, `payment_reminders_sent`, `lesson_warnings`,
+// `payment_settings`) охвачены так же со слайса 7 задачи 1. Остальные таблицы
+// TENANT_TABLES со слайса 7 задачи 2 тоже начинаются с `people_owner()` и
+// фильтруют `owner_id`: `app_settings`, `digests_sent`, `releases_sent`.
+// `invites` — исключение: создание записывает `owner_id`, а поиск по токену и
+// принятие обслуживают владельца строки (NULL — только когда кабинет
+// единственный активный), потому что токен глобально уникален. Гейт jobs до
+// слайса 11 обслуживает не больше одного кабинета, потому что не все чтения
+// jobs разделены по кабинетам, а не потому что книги отправок общие.
 // Намеренно без области: `can_register`, `tutors_of_user`/`tutors_of_user_on`,
 // `active_tutor`/`active_tutor_on`, `invite_scope`, `active_tutors`, `tutors`,
 // `accept_telegram_link`, `identity_records` и чтения роли/сессии, принимающие
@@ -936,7 +921,9 @@ impl Db {
         Ok(student)
     }
 
-    /// Сохраняет приглашение с готовым токеном.
+    /// Сохраняет приглашение с готовым токеном; строка запоминает кабинет,
+    /// выписавший ссылку. Токен по-прежнему глобально уникален, а принятие
+    /// читает владельца из строки.
     pub async fn create_invite(
         &self,
         token: &str,
@@ -946,9 +933,10 @@ impl Db {
         created_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<Invite> {
+        let owner = self.people_owner().await?;
         let invite = sqlx::query_as::<_, Invite>(
-            "INSERT INTO invites (token, name, note, kind, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?)
+            "INSERT INTO invites (token, name, note, kind, created_at, expires_at, owner_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              RETURNING id, token, name, note, kind, created_at, expires_at, used_by",
         )
         .bind(token)
@@ -957,6 +945,7 @@ impl Db {
         .bind(kind)
         .bind(created_at)
         .bind(expires_at)
+        .bind(owner)
         .fetch_one(&self.pool)
         .await?;
         Ok(invite)
@@ -2823,18 +2812,24 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Отмечает, что сводка за `day` отправлена. `false`, если уже была отмечена.
+    /// Отмечает, что сводка за `day` отправлена этим кабинетом. `false`, если
+    /// уже была отмечена (своя строка; чужой день не помечает).
     pub async fn mark_digest(&self, day: NaiveDate) -> Result<bool> {
-        let result = sqlx::query("INSERT OR IGNORE INTO digests_sent (day) VALUES (?)")
+        let owner = self.people_owner().await?;
+        let result = sqlx::query("INSERT OR IGNORE INTO digests_sent (owner_id, day) VALUES (?, ?)")
+            .bind(owner)
             .bind(day)
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Отмечает, что новости версии `id` разосланы. `false`, если уже были отмечены.
+    /// Отмечает, что новости версии `id` разосланы этим кабинетом. `false`,
+    /// если уже были отмечены (своя строка; чужой выпуск не помечает).
     pub async fn mark_release(&self, id: &str) -> Result<bool> {
-        let result = sqlx::query("INSERT OR IGNORE INTO releases_sent (id) VALUES (?)")
+        let owner = self.people_owner().await?;
+        let result = sqlx::query("INSERT OR IGNORE INTO releases_sent (owner_id, id) VALUES (?, ?)")
+            .bind(owner)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -4528,7 +4523,7 @@ impl Db {
         Ok(ids)
     }
 
-    /// Создаёт тест в библиотеке.
+    /// Создаёт тест в библиотеке этого кабинета.
     pub async fn create_test(
         &self,
         title: &str,
@@ -4537,11 +4532,13 @@ impl Db {
         allow_retakes: bool,
         now: DateTime<Utc>,
     ) -> Result<Test> {
+        let owner = self.people_owner().await?;
         let test = sqlx::query_as::<_, Test>(
-            "INSERT INTO tests (title, json, answers, allow_retakes, created_at)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO tests (owner_id, title, json, answers, allow_retakes, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
              RETURNING id, title, json, answers, allow_retakes, created_at",
         )
+        .bind(owner)
         .bind(title)
         .bind(json)
         .bind(answers)
@@ -4552,28 +4549,39 @@ impl Db {
         Ok(test)
     }
 
-    /// Все тесты библиотеки, новые сверху.
+    /// Все тесты библиотеки этого кабинета, новые сверху.
     pub async fn tests(&self) -> Result<Vec<Test>> {
-        let tests = sqlx::query_as::<_, Test>(
-            "SELECT id, title, json, answers, allow_retakes, created_at FROM tests ORDER BY id DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Test>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, title, json, answers, allow_retakes, created_at
+             FROM tests WHERE ({filter}) ORDER BY id DESC"
+        )));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let tests = query.fetch_all(&self.pool).await?;
         Ok(tests)
     }
 
+    /// Тест этого кабинета; чужой id выглядит отсутствующим.
     pub async fn test_by_id(&self, id: i64) -> Result<Option<Test>> {
-        let test = sqlx::query_as::<_, Test>(
-            "SELECT id, title, json, answers, allow_retakes, created_at FROM tests WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Test>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, title, json, answers, allow_retakes, created_at
+             FROM tests WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let test = query.fetch_optional(&self.pool).await?;
         Ok(test)
     }
 
     /// Обновляет библиотечный тест; назначения хранят свои снимки и не меняются.
-    /// Возвращает `false`, если теста нет.
+    /// Возвращает `false`, если теста нет или он чужой.
     pub async fn update_test(
         &self,
         id: i64,
@@ -4582,39 +4590,60 @@ impl Db {
         answers: &str,
         allow_retakes: bool,
     ) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE tests SET title = ?, json = ?, answers = ?, allow_retakes = ? WHERE id = ?",
-        )
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tests SET title = ?, json = ?, answers = ?, allow_retakes = ?
+             WHERE id = ? AND ({filter})"
+        )))
         .bind(title)
         .bind(json)
         .bind(answers)
         .bind(allow_retakes)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
     /// Удаляет тест; сервис сначала проверяет, что назначений нет.
+    /// Чужой id выглядит отсутствующим.
     pub async fn delete_test(&self, id: i64) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM tests WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM tests WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
+    /// Сколько раз тест этого кабинета назначен.
     pub async fn test_assignment_count(&self, test_id: i64) -> Result<i64> {
-        let count =
-            sqlx::query_scalar("SELECT COUNT(*) FROM test_assignments WHERE test_id = ?")
-                .bind(test_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_assignments WHERE test_id = ? AND ({filter})"
+        )))
+        .bind(test_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
     /// Назначает тест ученикам: по строке на ученика со снимком json+answers.
     /// Все строки в одной транзакции: группа раскрывается целиком или никак.
+    /// Тест, ученик и урок должны быть своего кабинета, иначе ошибка
+    /// `тест вне кабинета` / `ученик вне кабинета` / `урок вне кабинета`
+    /// и ни одной строки.
     pub async fn assign_test(
         &self,
         test_id: i64,
@@ -4624,14 +4653,30 @@ impl Db {
         answers: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<TestAssignment>> {
+        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "tests", test_id, owner).await? {
+            bail!("тест вне кабинета: {test_id}");
+        }
+        for &student_id in student_ids {
+            if !owned_row_on(&mut *tx, "students", student_id, owner).await? {
+                bail!("ученик вне кабинета: {student_id}");
+            }
+        }
+        if let Some(lesson_id) = lesson_id {
+            if !owned_row_on(&mut *tx, "lessons", lesson_id, owner).await? {
+                bail!("урок вне кабинета: {lesson_id}");
+            }
+        }
         let mut assignments = Vec::with_capacity(student_ids.len());
         for &student_id in student_ids {
             let assignment = sqlx::query_as::<_, TestAssignment>(
-                "INSERT INTO test_assignments (test_id, student_id, lesson_id, json, answers, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)
+                "INSERT INTO test_assignments
+                     (owner_id, test_id, student_id, lesson_id, json, answers, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
                  RETURNING id, test_id, student_id, lesson_id, json, answers, created_at",
             )
+            .bind(owner)
             .bind(test_id)
             .bind(student_id)
             .bind(lesson_id)
@@ -4646,58 +4691,83 @@ impl Db {
         Ok(assignments)
     }
 
+    /// Назначение этого кабинета; чужой id выглядит отсутствующим.
     pub async fn assignment(&self, id: i64) -> Result<Option<TestAssignment>> {
-        let assignment = sqlx::query_as::<_, TestAssignment>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestAssignment>(sqlx::AssertSqlSafe(format!(
             "SELECT id, test_id, student_id, lesson_id, json, answers, created_at
-             FROM test_assignments WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM test_assignments WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let assignment = query.fetch_optional(&self.pool).await?;
         Ok(assignment)
     }
 
     /// Назначения теста с последней сдачей каждого ученика, по порядку назначения.
     pub async fn assignments_for_test(&self, test_id: i64) -> Result<Vec<AssignmentInfo>> {
-        assignment_infos(&self.pool, "a.test_id = ?", test_id).await
+        let owner = self.people_owner().await?;
+        assignment_infos(&self.pool, "a.test_id = ?", test_id, owner).await
     }
 
-    /// Назначения ученика, новые сверху.
+    /// Назначения ученика, новые сверху; чужой ученик выглядит отсутствующим.
     pub async fn assignments_for_student(&self, student_id: i64) -> Result<Vec<AssignmentInfo>> {
-        let rows = sqlx::query_as::<_, AssignmentInfo>(assignment_info_sql!(
-            "WHERE a.student_id = ? ORDER BY a.id DESC"
-        ))
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let sql = format!(
+            "{} WHERE a.student_id = ? AND (a.{}) ORDER BY a.id DESC",
+            assignment_info_sql(""),
+            people_filter(owner)
+        );
+        let mut query =
+            sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql)).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         Ok(rows)
     }
 
-    /// Назначения к уроку: все или только одного ученика.
+    /// Назначения к уроку: все или только одного ученика. Чужой урок или
+    /// ученик выглядит отсутствующим.
     pub async fn assignments_for_lesson(
         &self,
         lesson_id: i64,
         student_id: Option<i64>,
     ) -> Result<Vec<AssignmentInfo>> {
+        let owner = self.people_owner().await?;
         let rows = match student_id {
             Some(id) => {
-                sqlx::query_as::<_, AssignmentInfo>(assignment_info_sql!(
-                    "WHERE a.lesson_id = ? AND a.student_id = ? ORDER BY a.id"
-                ))
-                .bind(lesson_id)
-                .bind(id)
-                .fetch_all(&self.pool)
-                .await?
+                let sql = format!(
+                    "{} WHERE a.lesson_id = ? AND a.student_id = ? AND (a.{}) ORDER BY a.id",
+                    assignment_info_sql(""),
+                    people_filter(owner)
+                );
+                let mut query =
+                    sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql))
+                        .bind(lesson_id)
+                        .bind(id);
+                if let Some(owner) = owner {
+                    query = query.bind(owner);
+                }
+                query.fetch_all(&self.pool).await?
             }
-            None => assignment_infos(&self.pool, "a.lesson_id = ?", lesson_id).await?,
+            None => assignment_infos(&self.pool, "a.lesson_id = ?", lesson_id, owner).await?,
         };
         Ok(rows)
     }
 
     /// Удаляет назначение вместе с загрузками и сдачами (сервис сначала
     /// проверяет, что сдач нет; загрузки могли остаться без сдачи).
+    /// Чужое назначение не удаляется: `false`, строки на месте.
     pub async fn delete_assignment(&self, id: i64) -> Result<bool> {
+        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "test_assignments", id, owner).await? {
+            return Ok(false);
+        }
         sqlx::query("DELETE FROM test_uploads WHERE assignment_id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -4715,28 +4785,41 @@ impl Db {
     }
 
     /// Последняя сдача назначения (при повторных сдачах считается она).
+    /// Чужое назначение выглядит отсутствующим.
     pub async fn latest_submission(&self, assignment_id: i64) -> Result<Option<TestSubmission>> {
-        let submission = sqlx::query_as::<_, TestSubmission>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestSubmission>(sqlx::AssertSqlSafe(format!(
             "SELECT id, assignment_id, answers, auto_score, auto_total, grade, comment,
                     status, submitted_at, reviewed_at
-             FROM test_submissions WHERE assignment_id = ? ORDER BY id DESC LIMIT 1",
-        )
-        .bind(assignment_id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM test_submissions WHERE assignment_id = ? AND ({filter})
+             ORDER BY id DESC LIMIT 1"
+        )))
+        .bind(assignment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let submission = query.fetch_optional(&self.pool).await?;
         Ok(submission)
     }
 
+    /// Число сдач назначения этого кабинета.
     pub async fn submission_count(&self, assignment_id: i64) -> Result<i64> {
-        let count =
-            sqlx::query_scalar("SELECT COUNT(*) FROM test_submissions WHERE assignment_id = ?")
-                .bind(assignment_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_submissions WHERE assignment_id = ? AND ({filter})"
+        )))
+        .bind(assignment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
-    /// Записывает сдачу со статусом `submitted`.
+    /// Записывает сдачу со статусом `submitted`. Чужое назначение — ошибка
+    /// `назначение вне кабинета`, строка не пишется.
     pub async fn add_submission(
         &self,
         assignment_id: i64,
@@ -4745,13 +4828,18 @@ impl Db {
         auto_total: Option<i64>,
         now: DateTime<Utc>,
     ) -> Result<TestSubmission> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "test_assignments", assignment_id, owner).await? {
+            bail!("назначение вне кабинета: {assignment_id}");
+        }
         let submission = sqlx::query_as::<_, TestSubmission>(
             "INSERT INTO test_submissions
-                 (assignment_id, answers, auto_score, auto_total, status, submitted_at)
-             VALUES (?, ?, ?, ?, 'submitted', ?)
+                 (owner_id, assignment_id, answers, auto_score, auto_total, status, submitted_at)
+             VALUES (?, ?, ?, ?, ?, 'submitted', ?)
              RETURNING id, assignment_id, answers, auto_score, auto_total, grade, comment,
                        status, submitted_at, reviewed_at",
         )
+        .bind(owner)
         .bind(assignment_id)
         .bind(answers)
         .bind(auto_score)
@@ -4763,7 +4851,7 @@ impl Db {
     }
 
     /// Проверка репетитора: оценка и комментарий, статус `reviewed`.
-    /// Возвращает `false`, если сдачи нет.
+    /// Возвращает `false`, если сдачи нет или она чужая.
     pub async fn review_submission(
         &self,
         id: i64,
@@ -4771,20 +4859,26 @@ impl Db {
         comment: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let result = sqlx::query(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE test_submissions
-             SET grade = ?, comment = ?, status = 'reviewed', reviewed_at = ? WHERE id = ?",
-        )
+             SET grade = ?, comment = ?, status = 'reviewed', reviewed_at = ?
+             WHERE id = ? AND ({filter})"
+        )))
         .bind(grade)
         .bind(comment)
         .bind(now)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Записывает загруженный файл ответа.
+    /// Записывает загруженный файл ответа. Чужое назначение — ошибка
+    /// `назначение вне кабинета`, строка не пишется.
     pub async fn add_upload(
         &self,
         assignment_id: i64,
@@ -4795,11 +4889,17 @@ impl Db {
         path: &str,
         now: DateTime<Utc>,
     ) -> Result<TestUpload> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "test_assignments", assignment_id, owner).await? {
+            bail!("назначение вне кабинета: {assignment_id}");
+        }
         let upload = sqlx::query_as::<_, TestUpload>(
-            "INSERT INTO test_uploads (assignment_id, question, filename, mime, size, path, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO test_uploads
+                 (owner_id, assignment_id, question, filename, mime, size, path, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING id, assignment_id, question, filename, mime, size, path, created_at",
         )
+        .bind(owner)
         .bind(assignment_id)
         .bind(question)
         .bind(filename)
@@ -4812,52 +4912,71 @@ impl Db {
         Ok(upload)
     }
 
+    /// Файл ответа этого кабинета; чужой id выглядит отсутствующим.
     pub async fn upload(&self, id: i64) -> Result<Option<TestUpload>> {
-        let upload = sqlx::query_as::<_, TestUpload>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestUpload>(sqlx::AssertSqlSafe(format!(
             "SELECT id, assignment_id, question, filename, mime, size, path, created_at
-             FROM test_uploads WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM test_uploads WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let upload = query.fetch_optional(&self.pool).await?;
         Ok(upload)
     }
 
-    /// Файлы назначения в порядке загрузки.
+    /// Файлы назначения этого кабинета в порядке загрузки.
     pub async fn uploads_for_assignment(&self, assignment_id: i64) -> Result<Vec<TestUpload>> {
-        let uploads = sqlx::query_as::<_, TestUpload>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestUpload>(sqlx::AssertSqlSafe(format!(
             "SELECT id, assignment_id, question, filename, mime, size, path, created_at
-             FROM test_uploads WHERE assignment_id = ? ORDER BY id",
-        )
-        .bind(assignment_id)
-        .fetch_all(&self.pool)
-        .await?;
+             FROM test_uploads WHERE assignment_id = ? AND ({filter}) ORDER BY id"
+        )))
+        .bind(assignment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let uploads = query.fetch_all(&self.pool).await?;
         Ok(uploads)
     }
 
-    /// Сколько тестов назначено к уроку (всем ученикам).
+    /// Сколько тестов этого кабинета назначено к уроку (всем ученикам).
     pub async fn lesson_test_count(&self, lesson_id: i64) -> Result<i64> {
-        let count =
-            sqlx::query_scalar("SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ?")
-                .bind(lesson_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
-    /// Сколько тестов назначено к уроку одному ученику.
+    /// Сколько тестов этого кабинета назначено к уроку одному ученику.
     pub async fn student_lesson_test_count(
         &self,
         lesson_id: i64,
         student_id: i64,
     ) -> Result<i64> {
-        let count = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ? AND student_id = ?",
-        )
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_assignments
+             WHERE lesson_id = ? AND student_id = ? AND ({filter})"
+        )))
         .bind(lesson_id)
-        .bind(student_id)
-        .fetch_one(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
@@ -4896,7 +5015,8 @@ impl Db {
     /// отбрасываются, как у всех времён в базе. Проверки сумм и серии — на сервисе;
     /// здесь отрицательная сумма, нулевое число занятий или несуществующий ученик
     /// дают ошибку базы (CHECK и внешний ключ). `lesson_id` — счёт за один урок
-    /// (per_lesson); проверки на сервисе.
+    /// (per_lesson); проверки на сервисе. Чужой ученик или урок отвергаются до
+    /// вставки: `ученик вне кабинета` / `урок вне кабинета`.
     pub async fn add_payment(
         &self,
         student_id: i64,
@@ -4907,11 +5027,22 @@ impl Db {
         due: NaiveDate,
         now: DateTime<Utc>,
     ) -> Result<Payment> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "students", student_id, owner).await? {
+            bail!("ученик вне кабинета: {student_id}");
+        }
+        if let Some(lesson_id) = lesson_id {
+            if !owned_row_on(&self.pool, "lessons", lesson_id, owner).await? {
+                bail!("урок вне кабинета: {lesson_id}");
+            }
+        }
         let payment = sqlx::query_as::<_, Payment>(
-            "INSERT INTO payments (student_id, series_id, lesson_id, lessons, amount, due, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO payments
+                (owner_id, student_id, series_id, lesson_id, lessons, amount, due, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at",
         )
+        .bind(owner)
         .bind(student_id)
         .bind(series_id)
         .bind(lesson_id)
@@ -4924,54 +5055,65 @@ impl Db {
         Ok(payment)
     }
 
-    /// Счета ученика, новые сверху (id по убыванию).
+    /// Счета ученика, новые сверху (id по убыванию); чужие счета не видны.
     pub async fn payments_for_student(&self, student_id: i64) -> Result<Vec<Payment>> {
-        let payments = sqlx::query_as::<_, Payment>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
-             FROM payments WHERE student_id = ? ORDER BY id DESC",
-        )
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+             FROM payments WHERE student_id = ? AND ({}) ORDER BY id DESC",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, Payment>(sqlx::AssertSqlSafe(sql)).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let payments = query.fetch_all(&self.pool).await?;
         Ok(payments)
     }
 
-    /// Счёт по id; `None`, если его нет.
+    /// Счёт по id; `None`, если его нет или он чужой.
     pub async fn payment_by_id(&self, id: i64) -> Result<Option<Payment>> {
-        let payment = sqlx::query_as::<_, Payment>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
-             FROM payments WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM payments WHERE id = ? AND ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, Payment>(sqlx::AssertSqlSafe(sql)).bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let payment = query.fetch_optional(&self.pool).await?;
         Ok(payment)
     }
 
     /// Частичная правка счёта. Оплата ставит `paid_at` только при переходе
     /// «не оплачен → оплачен», снятие оплаты очищает его; правка остальных полей
-    /// `paid_at` не трогает. `None` — счёта с таким id нет.
+    /// `paid_at` не трогает. `None` — счёта с таким id нет или он чужой.
     pub async fn update_payment(
         &self,
         id: i64,
         patch: &PaymentPatch,
         now: DateTime<Utc>,
     ) -> Result<Option<Payment>> {
-        update_payment(&self.pool, id, patch, now).await
+        let owner = self.people_owner().await?;
+        update_payment(&self.pool, owner, id, patch, now).await
     }
 
     /// Частичная правка счёта с per_lesson-списанием в одной транзакции
     /// `BEGIN IMMEDIATE`: если после правки счёт за урок (`lesson_id`) оплачен,
     /// добавляется строка журнала `paid`/−1 (INSERT OR IGNORE — повторная оплата
-    /// вторую строку не создаёт). Снятие оплаты строку не убирает. `None` — счёта нет.
+    /// вторую строку не создаёт). Снятие оплаты строку не убирает. `None` — счёта
+    /// нет или он чужой.
     pub async fn update_payment_with_consumption(
         &self,
         id: i64,
         patch: &PaymentPatch,
         now: DateTime<Utc>,
     ) -> Result<Option<Payment>> {
+        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let payment = update_payment(&mut *tx, id, patch, now).await?;
+        let payment = update_payment(&mut *tx, owner, id, patch, now).await?;
         if let Some(p) = &payment {
             if p.paid {
                 if let Some(lesson_id) = p.lesson_id {
@@ -4979,6 +5121,7 @@ impl Db {
                     // уже имела строку (идемпотентный пропуск, UNIQUE).
                     insert_consumption(
                         &mut *tx,
+                        owner,
                         p.id,
                         Some(lesson_id),
                         p.student_id,
@@ -4995,9 +5138,14 @@ impl Db {
     }
 
     /// Удаляет счёт вместе с отметками напоминаний, чеками и строками журнала.
-    /// Файлы чеков на диске не трогает (это сервис). `false`, если счёта нет.
+    /// Файлы чеков на диске не трогает (это сервис). `false`, если счёта нет или
+    /// он чужой. Дети удаляются по id счёта: владелец счёта владеет ими.
     pub async fn delete_payment(&self, id: i64) -> Result<bool> {
+        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "payments", id, owner).await? {
+            return Ok(false);
+        }
         sqlx::query("DELETE FROM payment_reminders_sent WHERE payment_id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -5010,82 +5158,104 @@ impl Db {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        let result = sqlx::query("DELETE FROM payments WHERE id = ?")
+        sqlx::query("DELETE FROM payments WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(result.rows_affected() > 0)
+        Ok(true)
     }
 
     /// Текущий счёт ученика: последний неоплаченный, а если все оплачены —
-    /// последний вообще. `None`, если счетов нет.
+    /// последний вообще. `None`, если счетов нет или они чужие.
     pub async fn current_payment(&self, student_id: i64) -> Result<Option<Payment>> {
-        let payment = sqlx::query_as::<_, Payment>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
-             FROM payments WHERE student_id = ? ORDER BY paid, id DESC LIMIT 1",
-        )
-        .bind(student_id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM payments WHERE student_id = ? AND ({}) ORDER BY paid, id DESC LIMIT 1",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, Payment>(sqlx::AssertSqlSafe(sql)).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let payment = query.fetch_optional(&self.pool).await?;
         Ok(payment)
     }
 
     /// Остаток счёта: lessons плюс сумма delta журнала (списания отрицательны,
-    /// ручная правка +1 возвращает занятие). None — счёта нет.
-    /// Оплаченность не проверяется: остаток считается у любого счёта.
+    /// ручная правка +1 возвращает занятие). None — счёта нет или он чужой.
+    /// Оплаченность не проверяется: остаток считается у любого счёта; строки
+    /// журнала другого владельца в остаток не входят.
     pub async fn payment_balance(&self, payment_id: i64) -> Result<Option<i64>> {
-        let balance = sqlx::query_scalar::<_, i64>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT p.lessons + COALESCE((SELECT SUM(c.delta) FROM payment_consumptions c
-             WHERE c.payment_id = p.id), 0) FROM payments p WHERE p.id = ?",
-        )
-        .bind(payment_id)
-        .fetch_optional(&self.pool)
-        .await?;
+             WHERE c.payment_id = p.id AND c.owner_id IS p.owner_id), 0)
+             FROM payments p WHERE p.id = ? AND (p.{})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(payment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let balance = query.fetch_optional(&self.pool).await?;
         Ok(balance)
     }
 
     /// FIFO: старейший оплаченный счёт с остатком > 0 (ORDER BY paid_at, id).
-    /// `None`, если таких счетов нет.
+    /// `None`, если таких счетов нет или они чужие.
     pub async fn fifo_payment(&self, student_id: i64) -> Result<Option<Payment>> {
-        let payment = sqlx::query_as::<_, Payment>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT p.id, p.student_id, p.series_id, p.lesson_id, p.lessons, p.amount, p.due, p.paid,
                     p.paid_at, p.created_at
              FROM payments p
              WHERE p.student_id = ? AND p.paid = 1
                AND p.lessons + COALESCE((SELECT SUM(c.delta) FROM payment_consumptions c
-                                         WHERE c.payment_id = p.id), 0) > 0
+                                         WHERE c.payment_id = p.id
+                                           AND c.owner_id IS p.owner_id), 0) > 0
+               AND (p.{})
              ORDER BY p.paid_at, p.id LIMIT 1",
-        )
-        .bind(student_id)
-        .fetch_optional(&self.pool)
-        .await?;
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, Payment>(sqlx::AssertSqlSafe(sql)).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let payment = query.fetch_optional(&self.pool).await?;
         Ok(payment)
     }
 
     /// Счёт за конкретный урок (per_lesson): последний созданный, оплаченный или нет.
     /// None — такого счёта нет. Статус урока и получателей проверяет сервис.
     pub async fn payment_for_lesson(&self, student_id: i64, lesson_id: i64) -> Result<Option<Payment>> {
-        let payment = sqlx::query_as::<_, Payment>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at
-             FROM payments WHERE student_id = ? AND lesson_id = ? ORDER BY id DESC LIMIT 1",
-        )
-        .bind(student_id)
-        .bind(lesson_id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM payments WHERE student_id = ? AND lesson_id = ? AND ({})
+             ORDER BY id DESC LIMIT 1",
+            people_filter(owner)
+        );
+        let mut query =
+            sqlx::query_as::<_, Payment>(sqlx::AssertSqlSafe(sql)).bind(student_id).bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let payment = query.fetch_optional(&self.pool).await?;
         Ok(payment)
     }
 
     /// Статистика оплат: оплачено за `[from, to)` по `paid_at` (границы месяца в UTC
     /// считает сервис) и не оплачено сейчас, без периода. Убранные из списка ученики
-    /// тоже считаются: долг остаётся.
+    /// тоже считаются: долг остаётся. Чужие счета не считаются.
     pub async fn payment_stats(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<PaymentStats> {
-        let stats = sqlx::query_as::<_, PaymentStats>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT
                 COALESCE(SUM(CASE WHEN paid = 1 AND ? <= paid_at AND paid_at < ?
                     THEN 1 ELSE 0 END), 0) AS paid_count,
@@ -5093,14 +5263,18 @@ impl Db {
                     THEN amount ELSE 0 END), 0) AS paid_amount,
                 COALESCE(SUM(CASE WHEN paid = 0 THEN 1 ELSE 0 END), 0) AS unpaid_count,
                 COALESCE(SUM(CASE WHEN paid = 0 THEN amount ELSE 0 END), 0) AS unpaid_amount
-             FROM payments",
-        )
-        .bind(from)
-        .bind(to)
-        .bind(from)
-        .bind(to)
-        .fetch_one(&self.pool)
-        .await?;
+             FROM payments WHERE ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, PaymentStats>(sqlx::AssertSqlSafe(sql))
+            .bind(from)
+            .bind(to)
+            .bind(from)
+            .bind(to);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let stats = query.fetch_one(&self.pool).await?;
         Ok(stats)
     }
 
@@ -5144,66 +5318,88 @@ impl Db {
     /// Неоплаченные счета активных учеников со сроком не позже `today + max_days`,
     /// включая просроченные, вместе с Telegram id ученика и самой близкой уже
     /// отправленной отметкой. Учеников без Telegram (user_id < 0) не отсеивает:
-    /// это делает notify::send.
+    /// это делает notify::send. Чужие счета, ученики и отметки не видны.
     pub async fn unpaid_payments_due(
         &self,
         today: NaiveDate,
         max_days: u64,
     ) -> Result<Vec<PaymentReminder>> {
-        let payments = sqlx::query_as::<_, PaymentReminder>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT p.*, s.user_id,
                     (SELECT MIN(r.days_before) FROM payment_reminders_sent r
-                     WHERE r.payment_id = p.id) AS sent_days
+                     WHERE r.payment_id = p.id AND r.owner_id IS p.owner_id) AS sent_days
              FROM payments p
-             JOIN students s ON s.id = p.student_id
-             WHERE p.paid = 0 AND s.active = 1 AND p.due <= ?
+             JOIN students s ON s.id = p.student_id AND s.owner_id IS p.owner_id
+             WHERE p.paid = 0 AND s.active = 1 AND p.due <= ? AND (p.{})
              ORDER BY p.due, p.id",
-        )
-        .bind(today + TimeDelta::days(max_days as i64))
-        .fetch_all(&self.pool)
-        .await?;
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, PaymentReminder>(sqlx::AssertSqlSafe(sql))
+            .bind(today + TimeDelta::days(max_days as i64));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let payments = query.fetch_all(&self.pool).await?;
         Ok(payments)
     }
 
     /// Отмечает, что напоминание за `days_before` дней о счёте отправлено.
-    /// Повторная отметка ничего не меняет.
-    pub async fn mark_payment_reminded(&self, payment_id: i64, days_before: u64) -> Result<()> {
-        sqlx::query(
-            "INSERT OR IGNORE INTO payment_reminders_sent (payment_id, days_before) VALUES (?, ?)",
+    /// `true` — отметку записал этот вызов, `false` — отметка уже была или
+    /// глобальный ключ `(payment_id, days_before)` держит невидимая строка:
+    /// отправлять в обоих случаях нельзя. Чужой счёт — `счёт вне кабинета`.
+    pub async fn mark_payment_reminded(&self, payment_id: i64, days_before: u64) -> Result<bool> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+            bail!("счёт вне кабинета: {payment_id}");
+        }
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO payment_reminders_sent (payment_id, days_before, owner_id)
+             VALUES (?, ?, ?)",
         )
         .bind(payment_id)
         .bind(days_before as i64)
+        .bind(owner)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
-    /// Реквизиты репетитора для оплаты. Отсутствие строки читается как все поля
-    /// `None` (строка не создаётся).
+    /// Реквизиты кабинета для оплаты: своя строка или прежняя строка без
+    /// владельца в базе без кабинетов. Отсутствие строки читается как все поля
+    /// `None` (строка не создаётся); чужая строка не видна.
     pub async fn payment_settings(&self) -> Result<PaymentSettings> {
-        let settings = sqlx::query_as::<_, PaymentSettings>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT phone, qr_path, qr_filename, qr_mime, qr_size
-             FROM payment_settings WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(settings.unwrap_or_default())
+             FROM payment_settings WHERE ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, PaymentSettings>(sqlx::AssertSqlSafe(sql));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        Ok(query.fetch_optional(&self.pool).await?.unwrap_or_default())
     }
 
     /// Телефон хранится как передан: trim и пустая строка — на сервисе.
-    /// `None` стирает телефон. Строка создаётся лениво.
+    /// `None` стирает телефон. Своя строка создаётся лениво; безликое
+    /// бесхозное состояние базы без кабинетов сохраняет прежнюю строку.
     pub async fn set_payment_phone(&self, phone: Option<&str>) -> Result<()> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO payment_settings (id, phone) VALUES (1, ?)
-             ON CONFLICT(id) DO UPDATE SET phone = excluded.phone",
+            "INSERT INTO payment_settings (owner_id, phone) VALUES (?, ?)
+             ON CONFLICT DO UPDATE SET phone = excluded.phone",
         )
+        .bind(owner)
         .bind(phone)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Заменяет QR целиком; строка создаётся лениво. Телефон не трогает.
+    /// Заменяет QR целиком; своя строка создаётся лениво. Телефон не трогает,
+    /// чужую строку тоже.
     pub async fn set_payment_qr(
         &self,
         path: &str,
@@ -5211,13 +5407,15 @@ impl Db {
         mime: &str,
         size: i64,
     ) -> Result<()> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO payment_settings (id, qr_path, qr_filename, qr_mime, qr_size)
-             VALUES (1, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET qr_path = excluded.qr_path,
+            "INSERT INTO payment_settings (owner_id, qr_path, qr_filename, qr_mime, qr_size)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET qr_path = excluded.qr_path,
                 qr_filename = excluded.qr_filename, qr_mime = excluded.qr_mime,
                 qr_size = excluded.qr_size",
         )
+        .bind(owner)
         .bind(path)
         .bind(filename)
         .bind(mime)
@@ -5227,41 +5425,56 @@ impl Db {
         Ok(())
     }
 
-    /// Обнуляет все четыре QR-поля; телефон не трогает. Без строки — ничего не делает.
+    /// Обнуляет все четыре QR-поля своей строки; телефон не трогает. Без строки
+    /// — ничего не делает.
     pub async fn clear_payment_qr(&self) -> Result<()> {
-        sqlx::query(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "UPDATE payment_settings SET qr_path = NULL, qr_filename = NULL, qr_mime = NULL,
-                qr_size = NULL WHERE id = 1",
-        )
-        .execute(&self.pool)
-        .await?;
+                qr_size = NULL WHERE ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query.execute(&self.pool).await?;
         Ok(())
     }
 
-    /// Настройки расписания: единственная строка `id = 1`. Пустая база — `None`,
-    /// чтение строку не создаёт.
+    /// Настройки расписания этого кабинета: одна строка на репетитора плюс
+    /// безвладельная строка режима без кабинетов. Пустая база — `None`, чтение
+    /// строку не создаёт; чужая строка выглядит отсутствующей, а безвладельный
+    /// дескриптор при нескольких кабинетах отказывает.
     pub async fn app_settings(&self) -> Result<Option<AppSettings>> {
-        let settings = sqlx::query_as::<_, AppSettings>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, AppSettings>(sqlx::AssertSqlSafe(format!(
             "SELECT digest_time, timezone, work_start, work_end, step_minutes,
                     lesson_minutes, reminder_minutes, payment_reminder_days,
                     homework_reminder_hours
-             FROM app_settings WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM app_settings WHERE ({filter})"
+        )));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let settings = query.fetch_optional(&self.pool).await?;
         Ok(settings)
     }
 
-    /// Засевает строку настроек, если её ещё нет, и возвращает актуальную.
-    /// Существующую строку не трогает: env — только seed первого старта.
+    /// Засевает строку настроек этого кабинета, если её ещё нет, и возвращает
+    /// актуальную. Существующую строку не трогает: env — только seed первого
+    /// старта.
     pub async fn ensure_app_settings(&self, seed: &AppSettings) -> Result<AppSettings> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+            "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
                  step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
                  homework_reminder_hours)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO NOTHING",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO NOTHING",
         )
+        .bind(owner)
         .bind(&seed.digest_time)
         .bind(&seed.timezone)
         .bind(&seed.work_start)
@@ -5274,26 +5487,30 @@ impl Db {
         .execute(&self.pool)
         .await?;
         // После INSERT строка обязана быть; fetch_one вернёт ошибку, если её нет.
-        let stored = sqlx::query_as::<_, AppSettings>(
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, AppSettings>(sqlx::AssertSqlSafe(format!(
             "SELECT digest_time, timezone, work_start, work_end, step_minutes,
                     lesson_minutes, reminder_minutes, payment_reminder_days,
                     homework_reminder_hours
-             FROM app_settings WHERE id = 1",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+             FROM app_settings WHERE ({filter})"
+        )));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let stored = query.fetch_one(&self.pool).await?;
         Ok(stored)
     }
 
-    /// Полностью заменяет строку настроек (все девять колонок); строка
-    /// создаётся, если её нет.
+    /// Полностью заменяет строку настроек этого кабинета (все девять колонок);
+    /// строка создаётся, если её нет. Чужую строку не видит и не меняет.
     pub async fn save_app_settings(&self, settings: &AppSettings) -> Result<()> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+            "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
                  step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
                  homework_reminder_hours)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET
                  digest_time = excluded.digest_time,
                  timezone = excluded.timezone,
                  work_start = excluded.work_start,
@@ -5304,6 +5521,7 @@ impl Db {
                  payment_reminder_days = excluded.payment_reminder_days,
                  homework_reminder_hours = excluded.homework_reminder_hours",
         )
+        .bind(owner)
         .bind(&settings.digest_time)
         .bind(&settings.timezone)
         .bind(&settings.work_start)
@@ -5319,61 +5537,99 @@ impl Db {
     }
 
     /// Предупреждение «не смогу» об уроке, идемпотентно на пару (урок, ученик):
-    /// `true` — строка создана этим вызовом, `false` — уже была, исходное время
-    /// сохраняется. Статус урока и права проверяет сервис, не база.
+    /// `true` — строка создана этим вызовом, `false` — своя строка уже была,
+    /// исходное время сохраняется. Чужой урок или ученик — ошибка
+    /// `урок вне кабинета` / `ученик вне кабинета`; пару, занятую строкой другого
+    /// кабинета, не выдаёт за «уже записано». Статус урока и права проверяет
+    /// сервис, не база.
     pub async fn add_lesson_warning(
         &self,
         lesson_id: i64,
         student_id: i64,
         now: DateTime<Utc>,
     ) -> Result<bool> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "lessons", lesson_id, owner).await? {
+            bail!("урок вне кабинета: {lesson_id}");
+        }
+        if !owned_row_on(&self.pool, "students", student_id, owner).await? {
+            bail!("ученик вне кабинета: {student_id}");
+        }
         let result = sqlx::query(
-            "INSERT OR IGNORE INTO lesson_warnings (lesson_id, student_id, warned_at)
-             VALUES (?, ?, ?)",
+            "INSERT OR IGNORE INTO lesson_warnings (lesson_id, student_id, warned_at, owner_id)
+             VALUES (?, ?, ?, ?)",
         )
         .bind(lesson_id)
         .bind(student_id)
         .bind(now.trunc_subsecs(0))
+        .bind(owner)
         .execute(&self.pool)
         .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() > 0 {
+            return Ok(true);
+        }
+        let sql = format!(
+            "SELECT 1 FROM lesson_warnings WHERE lesson_id = ? AND student_id = ? AND ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(lesson_id).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        if query.fetch_optional(&self.pool).await?.is_some() {
+            return Ok(false);
+        }
+        bail!(
+            "предупреждение принадлежит другому кабинету: урок {lesson_id}, ученик {student_id}"
+        );
     }
 
-    /// Было ли предупреждение об этом уроке от этого ученика.
+    /// Было ли предупреждение об этом уроке от этого ученика; чужая строка не видна.
     pub async fn lesson_warning_exists(&self, lesson_id: i64, student_id: i64) -> Result<bool> {
-        let found = sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM lesson_warnings WHERE lesson_id = ? AND student_id = ? LIMIT 1",
-        )
-        .bind(lesson_id)
-        .bind(student_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(found.is_some())
+        let owner = self.people_owner().await?;
+        let sql = format!(
+            "SELECT 1 FROM lesson_warnings WHERE lesson_id = ? AND student_id = ? AND ({}) LIMIT 1",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+            .bind(lesson_id)
+            .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        Ok(query.fetch_optional(&self.pool).await?.is_some())
     }
 
-    /// Предупреждение «не смогу» с временем; `None`, если его не было.
+    /// Предупреждение «не смогу» с временем; `None`, если его не было или оно чужое.
     pub async fn lesson_warning(
         &self,
         lesson_id: i64,
         student_id: i64,
     ) -> Result<Option<LessonWarning>> {
-        let warning = sqlx::query_as::<_, LessonWarning>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT lesson_id, student_id, warned_at FROM lesson_warnings
-             WHERE lesson_id = ? AND student_id = ?",
-        )
-        .bind(lesson_id)
-        .bind(student_id)
-        .fetch_optional(&self.pool)
-        .await?;
+             WHERE lesson_id = ? AND student_id = ? AND ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, LessonWarning>(sqlx::AssertSqlSafe(sql))
+            .bind(lesson_id)
+            .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let warning = query.fetch_optional(&self.pool).await?;
         Ok(warning)
     }
 
     /// INSERT OR IGNORE. `true` — строка создана этим вызовом; `false` — пара
-    /// (lesson_id, student_id) уже имела строку журнала (идемпотентный пропуск,
-    /// UNIQUE). Вызывающий обязан передавать допустимые пары delta/reason:
-    /// INSERT OR IGNORE молча пропускает и нарушения CHECK (delta вне −1/0/1,
-    /// неизвестный reason), возвращая тот же `false`. Пары фиксированы планом:
-    /// attended −1, absence_burn −1, paid −1, pending 0, forgiven 0, manual ±1.
+    /// (lesson_id, student_id) уже имела свою строку журнала (идемпотентный
+    /// пропуск, UNIQUE). Чужой счёт, урок или ученик отвергаются до вставки.
+    /// Пару, занятую строкой другого кабинета, не выдаёт за «уже записано».
+    /// Вызывающий обязан передавать допустимые пары delta/reason: INSERT OR IGNORE
+    /// молча пропускает и нарушения CHECK (delta вне −1/0/1, неизвестный reason),
+    /// возвращая тот же `false`. Пары фиксированы планом: attended −1,
+    /// absence_burn −1, paid −1, pending 0, forgiven 0, manual ±1.
     pub async fn insert_consumption(
         &self,
         payment_id: i64,
@@ -5383,11 +5639,15 @@ impl Db {
         reason: ConsumptionReason,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        insert_consumption(&self.pool, payment_id, lesson_id, student_id, delta, reason, now).await
+        let owner = self.people_owner().await?;
+        let mut conn = self.pool.acquire().await?;
+        insert_consumption(&mut conn, owner, payment_id, lesson_id, student_id, delta, reason, now)
+            .await
     }
 
-    /// Ручная правка ±1: reason 'manual', урок NULL. Проверки «счёт ученика,
-    /// оплачен, остаток» — в сервисе, не в базе.
+    /// Ручная правка ±1: reason 'manual', урок NULL. Чужой счёт или ученик
+    /// отвергаются до вставки. Проверки «счёт ученика, оплачен, остаток» — в
+    /// сервисе, не в базе.
     pub async fn add_manual_consumption(
         &self,
         payment_id: i64,
@@ -5395,12 +5655,20 @@ impl Db {
         delta: i64,
         now: DateTime<Utc>,
     ) -> Result<Consumption> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+            bail!("счёт вне кабинета: {payment_id}");
+        }
+        if !owned_row_on(&self.pool, "students", student_id, owner).await? {
+            bail!("ученик вне кабинета: {student_id}");
+        }
         let consumption = sqlx::query_as::<_, Consumption>(
             "INSERT INTO payment_consumptions
-                (payment_id, lesson_id, student_id, delta, reason, created_at)
-             VALUES (?, NULL, ?, ?, 'manual', ?)
+                (owner_id, payment_id, lesson_id, student_id, delta, reason, created_at)
+             VALUES (?, ?, NULL, ?, ?, 'manual', ?)
              RETURNING id, payment_id, lesson_id, student_id, delta, reason, created_at",
         )
+        .bind(owner)
         .bind(payment_id)
         .bind(student_id)
         .bind(delta)
@@ -5411,132 +5679,181 @@ impl Db {
     }
 
     /// «Списать»: pending → absence_burn/−1, payment_id заменяется на переданный
-    /// (FIFO на момент решения). None — строки нет или она не pending.
+    /// (FIFO на момент решения). None — строки нет, она не pending или чужая;
+    /// чужой целевой счёт — `счёт вне кабинета`.
     pub async fn burn_pending(&self, id: i64, payment_id: i64) -> Result<Option<Consumption>> {
-        let consumption = sqlx::query_as::<_, Consumption>(
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+            bail!("счёт вне кабинета: {payment_id}");
+        }
+        let sql = format!(
             "UPDATE payment_consumptions SET reason = 'absence_burn', delta = -1, payment_id = ?
-             WHERE id = ? AND reason = 'pending'
+             WHERE id = ? AND reason = 'pending' AND ({})
              RETURNING id, payment_id, lesson_id, student_id, delta, reason, created_at",
-        )
-        .bind(payment_id)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+            people_filter(owner)
+        );
+        let mut query =
+            sqlx::query_as::<_, Consumption>(sqlx::AssertSqlSafe(sql)).bind(payment_id).bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let consumption = query.fetch_optional(&self.pool).await?;
         Ok(consumption)
     }
 
     /// «Простить»: pending → forgiven/0; payment_id и created_at не меняются.
-    /// None — строки нет или она не pending.
+    /// None — строки нет, она не pending или чужая.
     pub async fn forgive_pending(&self, id: i64) -> Result<Option<Consumption>> {
-        let consumption = sqlx::query_as::<_, Consumption>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "UPDATE payment_consumptions SET reason = 'forgiven', delta = 0
-             WHERE id = ? AND reason = 'pending'
+             WHERE id = ? AND reason = 'pending' AND ({})
              RETURNING id, payment_id, lesson_id, student_id, delta, reason, created_at",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, Consumption>(sqlx::AssertSqlSafe(sql)).bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let consumption = query.fetch_optional(&self.pool).await?;
         Ok(consumption)
     }
 
-    /// Строка журнала по id; `None`, если её нет.
+    /// Строка журнала по id; `None`, если её нет или она чужая.
     pub async fn consumption_by_id(&self, id: i64) -> Result<Option<Consumption>> {
-        let consumption = sqlx::query_as::<_, Consumption>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, payment_id, lesson_id, student_id, delta, reason, created_at
-             FROM payment_consumptions WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM payment_consumptions WHERE id = ? AND ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, Consumption>(sqlx::AssertSqlSafe(sql)).bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let consumption = query.fetch_optional(&self.pool).await?;
         Ok(consumption)
     }
 
-    /// Строка журнала по уроку и ученику (UNIQUE — не больше одной).
+    /// Строка журнала по уроку и ученику (UNIQUE — не больше одной); чужая не видна.
     pub async fn consumption_for_lesson(
         &self,
         lesson_id: i64,
         student_id: i64,
     ) -> Result<Option<Consumption>> {
-        let consumption = sqlx::query_as::<_, Consumption>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, payment_id, lesson_id, student_id, delta, reason, created_at
-             FROM payment_consumptions WHERE lesson_id = ? AND student_id = ?",
-        )
-        .bind(lesson_id)
-        .bind(student_id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM payment_consumptions WHERE lesson_id = ? AND student_id = ? AND ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, Consumption>(sqlx::AssertSqlSafe(sql))
+            .bind(lesson_id)
+            .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let consumption = query.fetch_optional(&self.pool).await?;
         Ok(consumption)
     }
 
-    /// История списаний ученика, новые сверху, с началом урока.
+    /// История списаний ученика, новые сверху, с началом урока; чужие строки и
+    /// уроки не видны.
     pub async fn consumptions_for_student(
         &self,
         student_id: i64,
     ) -> Result<Vec<ConsumptionHistory>> {
-        let rows = sqlx::query_as::<_, ConsumptionHistory>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT c.id, c.payment_id, c.lesson_id, c.student_id, c.delta, c.reason, c.created_at,
                     l.starts_at AS lesson_start
              FROM payment_consumptions c
-             LEFT JOIN lessons l ON l.id = c.lesson_id
-             WHERE c.student_id = ?
+             LEFT JOIN lessons l ON l.id = c.lesson_id AND l.owner_id IS c.owner_id
+             WHERE c.student_id = ? AND (c.{})
              ORDER BY c.created_at DESC, c.id DESC",
-        )
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+            people_filter(owner)
+        );
+        let mut query =
+            sqlx::query_as::<_, ConsumptionHistory>(sqlx::AssertSqlSafe(sql)).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         Ok(rows)
     }
 
-    /// Очередь pending-строк ученика, новые сверху, с именем и уроком.
+    /// Очередь pending-строк ученика, новые сверху, с именем и уроком; чужие
+    /// строки и связанные строки не видны.
     pub async fn pending_consumptions(&self, student_id: i64) -> Result<Vec<PendingConsumption>> {
-        let rows = sqlx::query_as::<_, PendingConsumption>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT c.id, c.student_id, s.name AS student_name, c.lesson_id,
                     l.starts_at AS lesson_start,
                     COALESCE(ls.name, '👥 ' || g.name) AS lesson_title, c.created_at
              FROM payment_consumptions c
-             JOIN students s ON s.id = c.student_id
-             JOIN lessons l ON l.id = c.lesson_id
-             LEFT JOIN students ls ON ls.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+             JOIN students s ON s.id = c.student_id AND s.owner_id IS c.owner_id
+             JOIN lessons l ON l.id = c.lesson_id AND l.owner_id IS c.owner_id
+             LEFT JOIN students ls ON ls.id = l.student_id AND ls.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE c.student_id = ? AND c.reason = 'pending' AND c.lesson_id IS NOT NULL
+               AND (c.{})
              ORDER BY c.created_at DESC, c.id DESC",
-        )
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+            people_filter(owner)
+        );
+        let mut query =
+            sqlx::query_as::<_, PendingConsumption>(sqlx::AssertSqlSafe(sql)).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         Ok(rows)
     }
 
     /// Кандидаты для фоновой задачи: прошедшие (ends_at <= now) активные уроки
     /// с отметкой × активные участники в режиме package, без строки журнала.
     /// Предупреждённые пропуски возвращаются с warned = true — задача их пропускает.
+    /// Ученик и группа принадлежат владельцу урока; чужие строки не видны.
     pub async fn consumption_candidates(&self, now: DateTime<Utc>) -> Result<Vec<ConsumptionCandidate>> {
-        let rows = sqlx::query_as::<_, ConsumptionCandidate>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT l.id AS lesson_id, s.id AS student_id, s.name AS student_name,
                     COALESCE(ls.name, '👥 ' || g.name) AS lesson_title, l.starts_at, l.attendance,
                     EXISTS (SELECT 1 FROM lesson_warnings w
-                            WHERE w.lesson_id = l.id AND w.student_id = s.id) AS warned
+                            WHERE w.lesson_id = l.id AND w.student_id = s.id
+                              AND w.owner_id IS l.owner_id) AS warned
              FROM lessons l
              JOIN students s
-               ON s.id = l.student_id
-               OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
-             LEFT JOIN students ls ON ls.id = l.student_id
-             LEFT JOIN groups g ON g.id = l.group_id
+               ON (s.id = l.student_id OR s.id IN (
+                     SELECT m.student_id FROM group_members m
+                     WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id
+                       AND EXISTS (SELECT 1 FROM students ms
+                                   WHERE ms.id = m.student_id AND ms.owner_id IS l.owner_id)
+                       AND EXISTS (SELECT 1 FROM groups mg
+                                   WHERE mg.id = m.group_id AND mg.owner_id IS l.owner_id)))
+              AND s.owner_id IS l.owner_id
+             LEFT JOIN students ls ON ls.id = l.student_id AND ls.owner_id IS l.owner_id
+             LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
              WHERE l.status = 'active' AND s.active = 1
                AND l.ends_at <= ? AND l.attendance IS NOT NULL
                AND (CASE WHEN l.group_id IS NULL THEN s.payment_mode_individual
                          ELSE s.payment_mode_group END) = 'package'
                AND NOT EXISTS (SELECT 1 FROM payment_consumptions c
-                               WHERE c.lesson_id = l.id AND c.student_id = s.id)
+                               WHERE c.lesson_id = l.id AND c.student_id = s.id
+                                 AND c.owner_id IS l.owner_id)
+               AND (l.{})
              ORDER BY l.ends_at, l.id, s.name, s.id",
-        )
-        .bind(now)
-        .fetch_all(&self.pool)
-        .await?;
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, ConsumptionCandidate>(sqlx::AssertSqlSafe(sql)).bind(now);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         Ok(rows)
     }
 
-    /// Чек к счёту: файл на диске. Mime, права и принадлежность счёта проверяет сервис.
+    /// Чек к счёту: файл на диске. Mime, права и принадлежность счёта проверяет
+    /// сервис; чужой счёт отвергается до вставки. Владелец чека — владелец счёта.
     pub async fn add_receipt(
         &self,
         payment_id: i64,
@@ -5548,12 +5865,17 @@ impl Db {
         uploader_id: i64,
         now: DateTime<Utc>,
     ) -> Result<PaymentReceipt> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+            bail!("счёт вне кабинета: {payment_id}");
+        }
         let receipt = sqlx::query_as::<_, PaymentReceipt>(
             "INSERT INTO payment_receipts
-                (payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (owner_id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at",
         )
+        .bind(owner)
         .bind(payment_id)
         .bind(path)
         .bind(filename)
@@ -5567,54 +5889,92 @@ impl Db {
         Ok(receipt)
     }
 
-    /// Чеки счёта, новые сверху (id DESC).
+    /// Чеки счёта, новые сверху (id DESC); чужие чеки не видны.
     pub async fn receipts_for_payment(&self, payment_id: i64) -> Result<Vec<PaymentReceipt>> {
-        let receipts = sqlx::query_as::<_, PaymentReceipt>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at
-             FROM payment_receipts WHERE payment_id = ? ORDER BY id DESC",
-        )
-        .bind(payment_id)
-        .fetch_all(&self.pool)
-        .await?;
+             FROM payment_receipts WHERE payment_id = ? AND ({}) ORDER BY id DESC",
+            people_filter(owner)
+        );
+        let mut query =
+            sqlx::query_as::<_, PaymentReceipt>(sqlx::AssertSqlSafe(sql)).bind(payment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let receipts = query.fetch_all(&self.pool).await?;
         Ok(receipts)
     }
 
-    /// Чек по id; None — нет.
+    /// Чек по id; None — нет или чужой.
     pub async fn receipt_by_id(&self, id: i64) -> Result<Option<PaymentReceipt>> {
-        let receipt = sqlx::query_as::<_, PaymentReceipt>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at
-             FROM payment_receipts WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM payment_receipts WHERE id = ? AND ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, PaymentReceipt>(sqlx::AssertSqlSafe(sql)).bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let receipt = query.fetch_optional(&self.pool).await?;
         Ok(receipt)
     }
 
-    /// Число чеков счёта; 0, если чеков нет.
+    /// Число чеков счёта; 0, если чеков нет или они чужие.
     pub async fn receipt_count(&self, payment_id: i64) -> Result<i64> {
-        let count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM payment_receipts WHERE payment_id = ?",
-        )
-        .bind(payment_id)
-        .fetch_one(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let sql = format!(
+            "SELECT COUNT(*) FROM payment_receipts WHERE payment_id = ? AND ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(payment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
+}
+
+/// Назначения с названием теста, именем ученика и последней сдачей.
+/// Последняя сдача — с наибольшим id: повторные сдачи идут по возрастанию.
+/// Тест, ученик, урок и сдача читаются только вместе с тем же владельцем;
+/// вызывающий добавляет свой `WHERE`.
+fn assignment_info_sql(tail: &str) -> String {
+    format!(
+        "SELECT a.id, a.test_id, a.student_id, a.lesson_id, t.title, s.name AS student_name,
+                t.allow_retakes, l.starts_at AS lesson_start, a.created_at,
+                sub.status, sub.auto_score, sub.auto_total, sub.grade, sub.comment, sub.submitted_at
+         FROM test_assignments a
+         JOIN tests t ON t.id = a.test_id AND t.owner_id IS a.owner_id
+         JOIN students s ON s.id = a.student_id AND s.owner_id IS a.owner_id
+         LEFT JOIN lessons l ON l.id = a.lesson_id AND l.owner_id IS a.owner_id
+         LEFT JOIN test_submissions sub ON sub.id = (
+             SELECT MAX(id) FROM test_submissions
+             WHERE assignment_id = a.id AND test_submissions.owner_id IS a.owner_id) {tail}"
+    )
 }
 
 async fn assignment_infos(
     pool: &SqlitePool,
     condition: &str,
     id: i64,
+    owner: Option<i64>,
 ) -> Result<Vec<AssignmentInfo>> {
     // Условие — внутренний литерал («a.test_id = ?» или «a.lesson_id = ?»),
     // данные только через `?`, поэтому динамическая строка безопасна.
-    let sql = format!("{} WHERE {condition} ORDER BY a.id", assignment_info_sql!(""));
-    let rows = sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_all(pool)
-        .await?;
+    let sql = format!(
+        "{} WHERE {condition} AND (a.{}) ORDER BY a.id",
+        assignment_info_sql(""),
+        people_filter(owner)
+    );
+    let mut query = sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql)).bind(id);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    let rows = query.fetch_all(pool).await?;
     Ok(rows)
 }
 
@@ -5636,8 +5996,10 @@ where
 }
 
 /// `Db::update_payment` для любого executor: и пула, и открытой транзакции.
+/// `owner` — уже разрешённый кабинет; чужая строка не меняется.
 async fn update_payment<'e, E>(
     executor: E,
+    owner: Option<i64>,
     id: i64,
     patch: &PaymentPatch,
     now: DateTime<Utc>,
@@ -5647,7 +6009,7 @@ where
 {
     // В CASE сравнивается СТАРОЕ значение paid: SQLite вычисляет правые части
     // SET по строке до обновления, поэтому порядок присваиваний не важен.
-    let payment = sqlx::query_as::<_, Payment>(
+    let sql = format!(
         "UPDATE payments SET
             paid_at = CASE
                 WHEN ? = 1 AND paid = 0 THEN ?
@@ -5658,50 +6020,91 @@ where
             amount = COALESCE(?, amount),
             due = COALESCE(?, due),
             lessons = COALESCE(?, lessons)
-         WHERE id = ?
+         WHERE id = ? AND ({})
          RETURNING id, student_id, series_id, lesson_id, lessons, amount, due, paid, paid_at, created_at",
-    )
-    .bind(patch.paid)
-    .bind(now.trunc_subsecs(0))
-    .bind(patch.paid)
-    .bind(patch.paid)
-    .bind(patch.amount)
-    .bind(patch.due)
-    .bind(patch.lessons)
-    .bind(id)
-    .fetch_optional(executor)
-    .await?;
+        people_filter(owner)
+    );
+    let mut query = sqlx::query_as::<_, Payment>(sqlx::AssertSqlSafe(sql))
+        .bind(patch.paid)
+        .bind(now.trunc_subsecs(0))
+        .bind(patch.paid)
+        .bind(patch.paid)
+        .bind(patch.amount)
+        .bind(patch.due)
+        .bind(patch.lessons)
+        .bind(id);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    let payment = query.fetch_optional(executor).await?;
     Ok(payment)
 }
 
-/// `Db::insert_consumption` для любого executor: и пула, и открытой транзакции.
-/// Контракт bool — в доке метода.
-async fn insert_consumption<'e, E>(
-    executor: E,
+/// `Db::insert_consumption` для уже открытого соединения и транзакции.
+/// Владельца разрешает метод; здесь только проверки и запись. Контракт bool —
+/// в доке метода; занятая чужим кабинетом пара — ошибка, не `false`.
+async fn insert_consumption(
+    conn: &mut SqliteConnection,
+    owner: Option<i64>,
     payment_id: i64,
     lesson_id: Option<i64>,
     student_id: i64,
     delta: i64,
     reason: ConsumptionReason,
     now: DateTime<Utc>,
-) -> Result<bool>
-where
-    E: Executor<'e, Database = Sqlite>,
-{
+) -> Result<bool> {
+    if !owned_row_on(&mut *conn, "payments", payment_id, owner).await? {
+        bail!("счёт вне кабинета: {payment_id}");
+    }
+    if !owned_row_on(&mut *conn, "students", student_id, owner).await? {
+        bail!("ученик вне кабинета: {student_id}");
+    }
+    if let Some(lesson_id) = lesson_id {
+        if !owned_row_on(&mut *conn, "lessons", lesson_id, owner).await? {
+            bail!("урок вне кабинета: {lesson_id}");
+        }
+    }
     let result = sqlx::query(
         "INSERT OR IGNORE INTO payment_consumptions
-            (payment_id, lesson_id, student_id, delta, reason, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+            (owner_id, payment_id, lesson_id, student_id, delta, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(owner)
     .bind(payment_id)
     .bind(lesson_id)
     .bind(student_id)
     .bind(delta)
     .bind(reason)
     .bind(now.trunc_subsecs(0))
-    .execute(executor)
+    .execute(&mut *conn)
     .await?;
-    Ok(result.rows_affected() > 0)
+    if result.rows_affected() > 0 {
+        return Ok(true);
+    }
+    // OR IGNORE молчит и о UNIQUE-паре, и о нарушении CHECK. Ручная строка
+    // (урок NULL) с UNIQUE не сталкивается: false — прежний контракт.
+    let Some(lesson_id) = lesson_id else {
+        return Ok(false);
+    };
+    let occupied: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT owner_id FROM payment_consumptions WHERE lesson_id = ? AND student_id = ?")
+            .bind(lesson_id)
+            .bind(student_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match occupied {
+        // Пару отверг CHECK, строки нет: прежний контракт.
+        None => Ok(false),
+        Some(row_owner) => {
+            if row_owner == owner {
+                Ok(false)
+            } else {
+                bail!(
+                    "списание принадлежит другому кабинету: урок {lesson_id}, ученик {student_id}"
+                );
+            }
+        }
+    }
 }
 
 /// Таблица и id строки, к которой относится ссылка на доску.
@@ -5733,6 +6136,30 @@ fn people_filter(owner: Option<i64>) -> &'static str {
         Some(_) => PEOPLE_OWNER_FILTER,
         None => PEOPLE_LEGACY_FILTER,
     }
+}
+
+/// Есть ли строка `id` таблицы `table` в области `owner`. Имя таблицы приходит
+/// только закрытым литералом из места вызова; владельца уже разрешил
+/// `people_owner()`. Возвращает `false` для чужой строки и для отсутствующей.
+/// В открытой транзакции передаётся `&mut *tx`, чтобы она осталась пригодной.
+async fn owned_row_on<'e, E>(
+    executor: E,
+    table: &'static str,
+    id: i64,
+    owner: Option<i64>,
+) -> Result<bool>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let sql = format!(
+        "SELECT 1 FROM {table} WHERE id = ? AND ({})",
+        people_filter(owner)
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    Ok(query.fetch_optional(executor).await?.is_some())
 }
 
 /// Переходное правило для строк без владельца: кабинет угадывается, только если
@@ -6936,10 +7363,11 @@ mod tests {
         assert_eq!(due[1].due, soon.due);
         assert_eq!(due[1].sent_days, None);
 
-        // Отметки: повтор не ломает, sent_days — самая близкая (MIN).
-        db.mark_payment_reminded(soon.id, 3).await.unwrap();
-        db.mark_payment_reminded(soon.id, 3).await.unwrap();
-        db.mark_payment_reminded(soon.id, 1).await.unwrap();
+        // Отметки: повтор не ломает, sent_days — самая близкая (MIN). Возврат:
+        // true — отметка записана, false — уже была.
+        assert!(db.mark_payment_reminded(soon.id, 3).await.unwrap());
+        assert!(!db.mark_payment_reminded(soon.id, 3).await.unwrap());
+        assert!(db.mark_payment_reminded(soon.id, 1).await.unwrap());
         let due = db.unpaid_payments_due(today, 3).await.unwrap();
         let soon_row = due.iter().find(|r| r.id == soon.id).unwrap();
         assert_eq!(soon_row.sent_days, Some(1));
@@ -6962,7 +7390,7 @@ mod tests {
         assert!(due.iter().any(|r| r.id == w.id && r.user_id == -1));
 
         // Удаление счёта убирает и отметки, без ошибки внешнего ключа.
-        db.mark_payment_reminded(overdue.id, 3).await.unwrap();
+        assert!(db.mark_payment_reminded(overdue.id, 3).await.unwrap());
         assert!(db.delete_payment(overdue.id).await.unwrap());
         let marks: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM payment_reminders_sent WHERE payment_id = ?",
@@ -7122,9 +7550,10 @@ mod tests {
         assert_eq!(count, 1);
 
         // CHECK: частичный QR запрещён.
-        let partial = sqlx::query("UPDATE payment_settings SET qr_mime = NULL WHERE id = 1")
-            .execute(&db.pool)
-            .await;
+        let partial =
+            sqlx::query("UPDATE payment_settings SET qr_mime = NULL WHERE owner_id IS NULL")
+                .execute(&db.pool)
+                .await;
         assert!(partial.is_err());
 
         // Очистка QR не трогает телефон.
@@ -7140,11 +7569,13 @@ mod tests {
         db.set_payment_phone(None).await.unwrap();
         assert_eq!(db.payment_settings().await.unwrap().phone, None);
 
-        // CHECK id: вторая строка запрещена.
+        // Вторая строка без владельца запрещена частичным индексом.
         let second = sqlx::query("INSERT INTO payment_settings (id, phone) VALUES (2, 'x')")
             .execute(&db.pool)
-            .await;
-        assert!(second.is_err());
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(second.contains("payment_settings_legacy_single"), "{second}");
 
         // Перезапуск: значения сохраняются.
         db.set_payment_phone(Some("+7 999 123-45-67")).await.unwrap();
@@ -7168,6 +7599,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_settings_are_per_tutor() {
+        let (db, path) = test_db("pay-settings-owners").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_tutor(&db, 3, "Третий", "active").await;
+
+        // У каждого кабинета свои телефон и QR; чужие значения не видны.
+        db.scoped(1).set_payment_phone(Some("+1")).await.unwrap();
+        db.scoped(2).set_payment_phone(Some("+2")).await.unwrap();
+        db.scoped(1).set_payment_qr("q1", "a.png", "image/png", 10).await.unwrap();
+        let first = db.scoped(1).payment_settings().await.unwrap();
+        assert_eq!(first.phone.as_deref(), Some("+1"));
+        assert_eq!(first.qr_path.as_deref(), Some("q1"));
+        assert_eq!(first.qr_filename.as_deref(), Some("a.png"));
+        assert_eq!(first.qr_mime.as_deref(), Some("image/png"));
+        assert_eq!(first.qr_size, Some(10));
+        let second = db.scoped(2).payment_settings().await.unwrap();
+        assert_eq!(second.phone.as_deref(), Some("+2"));
+        assert_eq!(second.qr_path, None);
+        assert_eq!(second.qr_size, None);
+        assert_eq!(db.scoped(3).payment_settings().await.unwrap(), PaymentSettings::default());
+
+        // Очистка QR одного кабинета не трогает ни свой телефон, ни чужую строку.
+        db.scoped(1).clear_payment_qr().await.unwrap();
+        let first = db.scoped(1).payment_settings().await.unwrap();
+        assert_eq!(first.phone.as_deref(), Some("+1"));
+        assert_eq!(first.qr_path, None);
+        assert_eq!(db.scoped(2).payment_settings().await.unwrap().phone.as_deref(), Some("+2"));
+
+        // Ключ телефона — на кабинет, а не один счётчик строк.
+        let dup = sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (1, 'x')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dup.contains("payment_settings.owner_id"), "{dup}");
+        sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (3, 'x')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        // Безвладельная строка остаётся одна; кабинет её не видит и не меняет.
+        sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (NULL, 'legacy')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy = sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (NULL, 'legacy')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(legacy.contains("payment_settings_legacy_single"), "{legacy}");
+        assert_eq!(db.scoped(1).payment_settings().await.unwrap().phone.as_deref(), Some("+1"));
+
+        // Без кабинета на базе с несколькими кабинетами — отказ, не чужое чтение.
+        let err = db.payment_settings().await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -7203,6 +7698,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        let rows: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, owner_id FROM app_settings")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(1, None)]);
 
         // Повторный ensure с другим seed не перезаписывает существующую строку.
         let other = AppSettings {
@@ -7228,8 +7729,9 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
 
-        // CHECK id: вторая строка запрещена (остальные поля валидны, чтобы
-        // сработал именно CHECK (id = 1), а не NOT NULL).
+        // Без кабинетов остаётся одна безвладельная строка: второй NULL-владелец
+        // отвергается частичным индексом (остальные поля валидны, чтобы сработал
+        // именно он, а не NOT NULL).
         let second = sqlx::query(
             "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
                  step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
@@ -7237,10 +7739,79 @@ mod tests {
              VALUES (2, NULL, 'UTC', '09:00', '21:00', 60, 60, '5', '1', '3')",
         )
         .execute(&db.pool)
-        .await;
-        assert!(second.is_err());
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(second.contains("index 'app_settings_legacy_single'"), "{second}");
         assert_eq!(db.app_settings().await.unwrap().as_ref(), Some(&other));
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn app_settings_are_per_tutor() {
+        let (db, path) = test_db("app-settings-owners").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+
+        let first = AppSettings {
+            digest_time: Some("21:00".to_string()),
+            timezone: "Europe/Moscow".to_string(),
+            work_start: "09:00".to_string(),
+            work_end: "21:00".to_string(),
+            step_minutes: 30,
+            lesson_minutes: 60,
+            reminder_minutes: "5,30".to_string(),
+            payment_reminder_days: "1,3".to_string(),
+            homework_reminder_hours: "3,24".to_string(),
+        };
+        let second = AppSettings {
+            digest_time: None,
+            timezone: "UTC".to_string(),
+            work_start: "10:00".to_string(),
+            work_end: "18:00".to_string(),
+            step_minutes: 45,
+            lesson_minutes: 45,
+            reminder_minutes: "10,60".to_string(),
+            payment_reminder_days: "2,7".to_string(),
+            homework_reminder_hours: "12".to_string(),
+        };
+
+        // У каждого кабинета своя строка; повторный ensure её не перезаписывает.
+        assert_eq!(db.scoped(1).ensure_app_settings(&first).await.unwrap(), first);
+        assert_eq!(db.scoped(2).ensure_app_settings(&second).await.unwrap(), second);
+        assert_eq!(db.scoped(1).ensure_app_settings(&second).await.unwrap(), first);
+        assert_eq!(db.scoped(1).app_settings().await.unwrap().as_ref(), Some(&first));
+        assert_eq!(db.scoped(2).app_settings().await.unwrap().as_ref(), Some(&second));
+
+        // save первого кабинета не трогает второй.
+        let mut saved = first.clone();
+        saved.step_minutes = 90;
+        db.scoped(1).save_app_settings(&saved).await.unwrap();
+        assert_eq!(db.scoped(1).app_settings().await.unwrap().as_ref(), Some(&saved));
+        assert_eq!(db.scoped(2).app_settings().await.unwrap().as_ref(), Some(&second));
+
+        // Вторая строка того же владельца отвергается ключом owner_id.
+        let dup = sqlx::query(
+            "INSERT INTO app_settings (owner_id, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (1, 'UTC', '09:00', '21:00', 60, 60, '5', '1', '3')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(dup.contains("UNIQUE constraint failed: app_settings.owner_id"), "{dup}");
+
+        // Безвладельный дескриптор при двух кабинетах отказывает: не угадывает.
+        let err = db.app_settings().await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+        let err = db.save_app_settings(&first).await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -7280,7 +7851,7 @@ mod tests {
         // Предупреждение на пару (урок, ученик), а не на урок целиком.
         assert!(db.add_lesson_warning(lid, maria.id, now).await.unwrap());
 
-        // Внешние ключи: урок и ученик должны существовать.
+        // Отсутствующие урок и ученик отвергаются сторожем до вставки (не FK).
         assert!(db.add_lesson_warning(999, ivan.id, now).await.is_err());
         assert!(db.add_lesson_warning(lid, 999, now).await.is_err());
 
@@ -9654,6 +10225,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn payment_settings_migration_preserves_legacy_row() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-payment-settings-legacy-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема прямо перед переносом реквизитов на кабинет.
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000004, &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO payment_settings (id, phone, qr_path, qr_filename, qr_mime, qr_size)
+             VALUES (1, '+70000000000', 'rand', 'qr.png', 'image/png', 2048)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        // Строка переживает пересборку: id, телефон, QR и владелец (пока NULL).
+        let row: (i64, Option<i64>, Option<String>, Option<String>, Option<String>,
+            Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT id, owner_id, phone, qr_path, qr_filename, qr_mime, qr_size
+             FROM payment_settings",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                1,
+                None,
+                Some("+70000000000".to_string()),
+                Some("rand".to_string()),
+                Some("qr.png".to_string()),
+                Some("image/png".to_string()),
+                Some(2048),
+            )
+        );
+        let normalize = |ddl: &str| ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(
+            normalize(&ddl).contains("owner_id INTEGER UNIQUE REFERENCES tutors (id)"),
+            "{ddl}"
+        );
+        assert!(!normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'payment_settings_legacy_single'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+        let settings = db.payment_settings().await.unwrap();
+        assert_eq!(settings.phone.as_deref(), Some("+70000000000"));
+        assert_eq!(settings.qr_path.as_deref(), Some("rand"));
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_settings_migration_rollback_keeps_legacy() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-payment-settings-rollback-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000004, &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO payment_settings (id, phone, qr_path, qr_filename, qr_mime, qr_size)
+             VALUES (1, '+70000000000', 'rand', 'qr.png', 'image/png', 2048)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Миграция целиком в транзакции: откат возвращает старую таблицу.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
+            "../migrations/20261210000005_payment_settings_per_tutor.sql"
+        ).to_string()))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+
+        let normalize = |ddl: &str| ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
+        let row: (i64, Option<String>) =
+            sqlx::query_as("SELECT id, phone FROM payment_settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (1, Some("+70000000000".to_string())));
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'payment_settings_legacy_single'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 0);
+
+        // Настоящий мигратор применяет файл и переносит строку.
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
+        let row: (i64, Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT id, owner_id, phone FROM payment_settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (1, None, Some("+70000000000".to_string())));
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'payment_settings_legacy_single'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn migration_keeps_homework_and_adds_board_kind() {
         let path = std::env::temp_dir().join(format!(
             "bot-test-migration-board-homework-{}.db",
@@ -10286,6 +11027,10 @@ mod tests {
             "material_drafts_legacy_user",
             "lessons_owner_starts_at",
             "payments_owner",
+            "payment_settings_legacy_single",
+            "app_settings_legacy_single",
+            "digests_sent_legacy_day",
+            "releases_sent_legacy_id",
             "invites_owner",
             "tests_owner",
             "materials_owner",
@@ -10381,6 +11126,14 @@ mod tests {
             db.payment_settings().await.unwrap().phone.as_deref(),
             Some("+70000000000")
         );
+        // Прежние строки денег и тестов остаются доступны в режиме без кабинетов.
+        assert!(db.payment_by_id(700).await.unwrap().is_some());
+        assert!(db.receipt_by_id(800).await.unwrap().is_some());
+        assert!(db.consumption_by_id(900).await.unwrap().is_some());
+        assert!(db.assignment(400).await.unwrap().is_some());
+        assert!(db.latest_submission(400).await.unwrap().is_some());
+        assert!(db.upload(600).await.unwrap().is_some());
+        assert!(db.lesson_warning(200, 10).await.unwrap().is_some());
 
         // Миграция ничего не записала: все владельцы и роли пусты.
         for table in TENANT_TABLES {
@@ -10442,10 +11195,19 @@ mod tests {
                 "groups",
                 &["name TEXT NOT NULL COLLATE NOCASE", "UNIQUE (owner_id, name)"][..],
             ),
-            ("app_settings", &["CHECK (id = 1)"][..]),
-            ("payment_settings", &["CHECK (id = 1)"][..]),
-            ("digests_sent", &["day TEXT PRIMARY KEY NOT NULL"][..]),
-            ("releases_sent", &["id TEXT PRIMARY KEY NOT NULL"][..]),
+            (
+                "app_settings",
+                &[
+                    "id INTEGER PRIMARY KEY NOT NULL",
+                    "owner_id INTEGER UNIQUE REFERENCES tutors (id)",
+                ][..],
+            ),
+            (
+                "payment_settings",
+                &["owner_id INTEGER UNIQUE REFERENCES tutors (id)"][..],
+            ),
+            ("digests_sent", &["day TEXT NOT NULL", "PRIMARY KEY (owner_id, day)"][..]),
+            ("releases_sent", &["id TEXT NOT NULL", "PRIMARY KEY (owner_id, id)"][..]),
         ] {
             let ddl: String = sqlx::query_scalar(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -10458,6 +11220,14 @@ mod tests {
                 assert!(normalize(&ddl).contains(needle), "{table}: {needle}: {ddl}");
             }
         }
+        // Пересобранная таблица больше не ограничивает число строк одним id.
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(!normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
         let rebuilt: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master
              WHERE type = 'table' AND (name GLOB '*_old' OR name GLOB '*_new')",
@@ -10485,7 +11255,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
 
-        // Старые ключи по-прежнему отвергают дубли.
+        // Старые ключи по-прежнему отвергают дубли: теперь их держат частичные
+        // индексы безвладельного режима.
         for sql in [
             "INSERT INTO students (user_id, name) VALUES (2, 'X')",
             "INSERT INTO parents (user_id, name, created_at)
@@ -10494,7 +11265,6 @@ mod tests {
             "INSERT INTO app_settings (id, timezone, work_start, work_end, step_minutes,
                  lesson_minutes, reminder_minutes, payment_reminder_days, homework_reminder_hours)
              VALUES (2, 'UTC', '09:00', '21:00', 30, 60, '5', '1', '3')",
-            "INSERT INTO payment_settings (id) VALUES (2)",
             "INSERT INTO digests_sent (day) VALUES ('2026-12-01')",
             "INSERT INTO releases_sent (id) VALUES ('2026-10-28')",
         ] {
@@ -10940,8 +11710,8 @@ mod tests {
             assert_eq!(count, 0, "{table}");
         }
 
-        // Настоящий порядок старта: после bootstrap_owner ensure_app_settings
-        // засевает строку без владельца — её забирает следующий старт.
+        // Настоящий порядок старта: ensure_app_settings на безвладельном
+        // дескрипторе сразу пишет строку единственного активного кабинета.
         let seed = AppSettings {
             digest_time: Some("21:00".to_string()),
             timezone: "Europe/Moscow".to_string(),
@@ -10959,8 +11729,9 @@ mod tests {
                 .fetch_all(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(settings, [(1, None)]);
+        assert_eq!(settings, [(1, Some(7))]);
 
+        // Второй bootstrap — пустой повтор, а не присвоение этой строки.
         let tutors_before = tutor_rows(&db).await;
         let identity_before = identity_rows(&db).await;
         db.bootstrap_owner(7).await.unwrap();
@@ -11063,9 +11834,8 @@ mod tests {
         db.bootstrap_owner(1).await.unwrap();
 
         // Запись людей уже знает кабинет: единственный активный репетитор
-        // получает строку сразу. Черновик следует за разрешённым кабинетом;
-        // отметка дайджеста пока пишется без владельца: её путь переедет в
-        // слайс 7.
+        // получает строку сразу. Черновик и отметка дайджеста следуют за тем
+        // же разрешённым кабинетом.
         db.upsert_user(&user(4, None, "Пётр")).await.unwrap();
         let late = db.add_student(4, "Пётр", None).await.unwrap();
         assert_eq!(late.id, 11);
@@ -11098,7 +11868,7 @@ mod tests {
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(owner, None);
+        assert_eq!(owner, Some(1));
 
         // Другой ADMIN_ID отвергается до обслуживания: чужой кабинет не начинается,
         // владельцы и роли не меняются.
@@ -11457,6 +12227,19 @@ mod tests {
             .unwrap();
             assert_eq!(owned, 0, "{table}");
         }
+        // Пересобранная строка реквизитов тоже не усыновлена: транзакция откатилась
+        // целиком, хотя payment_settings обрабатывается раньше releases_sent.
+        let payment: (Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT owner_id, phone FROM payment_settings")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(payment, (None, Some("+70000000000".to_string())));
+        let payment_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(payment_rows, 1);
         assert_eq!(
             identity_rows(&db).await,
             [
@@ -13959,7 +14742,8 @@ mod tests {
         let expires = now + TimeDelta::days(7);
 
         // Строку приглашения читает токен, а не дескриптор: владелец — 9.
-        db.create_invite("owned", "Маша", None, InviteKind::Student, now, expires)
+        db.scoped(1)
+            .create_invite("owned", "Маша", None, InviteKind::Student, now, expires)
             .await
             .unwrap();
         sqlx::query("UPDATE invites SET owner_id = 9 WHERE token = 'owned'")
@@ -13973,7 +14757,8 @@ mod tests {
 
         // Приостановленный кабинет не обслуживается: приглашение как не найденное.
         seed_tutor(&db, 8, "Третий", "suspended").await;
-        db.create_invite("suspended", "Пётр", None, InviteKind::Parent, now, expires)
+        db.scoped(1)
+            .create_invite("suspended", "Пётр", None, InviteKind::Parent, now, expires)
             .await
             .unwrap();
         sqlx::query("UPDATE invites SET owner_id = 8 WHERE token = 'suspended'")
@@ -13993,9 +14778,17 @@ mod tests {
         let (db, path) = test_db("invite-scope-legacy").await;
         db.bootstrap_owner(1).await.unwrap();
         let now = Utc::now().trunc_subsecs(0);
-        db.create_invite("legacy", "Маша", None, InviteKind::Student, now, now + TimeDelta::days(7))
-            .await
-            .unwrap();
+        // Безвладельную строку пишем напрямую: scoped `create_invite` записал бы
+        // владельца и уничтожил смысл проверки.
+        sqlx::query(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at)
+             VALUES ('legacy', 'Маша', 'student', ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
         // Единственный кабинет и он активен: старую строку обслуживаем.
         assert_eq!(
@@ -14015,6 +14808,253 @@ mod tests {
         assert_no_fk_violations(&db).await;
 
         drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn create_invite_binds_the_calling_tutor() {
+        let (db, path) = test_db("invite-owner").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        db.scoped(2)
+            .create_invite(
+                "owned",
+                "Маша",
+                None,
+                InviteKind::Student,
+                now,
+                now + TimeDelta::days(7),
+            )
+            .await
+            .unwrap();
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM invites WHERE token = 'owned'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(2));
+        assert_eq!(
+            db.invite_scope("owned").await.unwrap(),
+            Some((InviteKind::Student, 2, None))
+        );
+
+        // Выписанный кабинет принимает ссылку, чужой — как не найденную.
+        assert!(matches!(
+            db.scoped(1).accept_invite("owned", 42, now).await.unwrap(),
+            Err(InviteError::NotFound)
+        ));
+
+        // Токен остаётся глобально уникальным: вторая строка — ошибка.
+        let dup = sqlx::query(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at)
+             VALUES ('owned', 'Пётр', 'student', ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&db.pool)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(dup.contains("UNIQUE constraint failed: invites.token"), "{dup}");
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn migration_settings_keys_are_per_tutor() {
+        let (db, path) = test_db("settings-keys").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let day = "2026-12-03";
+
+        let settings_sql =
+            "INSERT INTO app_settings (owner_id, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (?, 'UTC', '09:00', '21:00', 60, 60, '5', '1', '3')";
+        for owner in [1_i64, 2] {
+            sqlx::query(settings_sql)
+                .bind(owner)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let dup = sqlx::query(settings_sql)
+            .bind(1_i64)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dup.contains("UNIQUE constraint failed: app_settings.owner_id"), "{dup}");
+
+        // Одна безвладельная строка — режим без кабинетов; вторая запрещена.
+        sqlx::query(settings_sql)
+            .bind(None::<i64>)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy = sqlx::query(settings_sql)
+            .bind(None::<i64>)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            legacy.contains("UNIQUE constraint failed: index 'app_settings_legacy_single'"),
+            "{legacy}"
+        );
+
+        // Отметки: (кабинет, день) и (кабинет, выпуск) — ключи каждого кабинета.
+        for owner in [1_i64, 2] {
+            sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (?, ?)")
+                .bind(owner)
+                .bind(day)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let dup = sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (1, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: digests_sent.owner_id, digests_sent.day"),
+            "{dup}"
+        );
+        sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (NULL, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy = sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (NULL, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(legacy.contains("UNIQUE constraint failed: digests_sent.day"), "{legacy}");
+
+        for owner in [1_i64, 2] {
+            sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (?, '2026-10-28')")
+                .bind(owner)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let dup = sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (1, '2026-10-28')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: releases_sent.owner_id, releases_sent.id"),
+            "{dup}"
+        );
+        sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (NULL, '2026-10-28')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy =
+            sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (NULL, '2026-10-28')")
+                .execute(&db.pool)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(legacy.contains("UNIQUE constraint failed: releases_sent.id"), "{legacy}");
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn settings_migration_rolls_back_to_old_keys() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-settings-rollback-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема прямо перед пересборкой настроек и книг отправок.
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000005, &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (1, '21:00', 'Europe/Moscow', '09:00', '21:00', 60, 60, '5', '1', '3')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO digests_sent (day) VALUES ('2026-12-03')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO releases_sent (id) VALUES ('2026-10-28')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // DDL в SQLite транзакционен: откат возвращает старые ключи и строки.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261210000006_settings_invites_per_tutor.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+
+        let normalize = |ddl: &str| ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (table, needle) in [
+            ("app_settings", "CHECK (id = 1)"),
+            ("digests_sent", "day TEXT PRIMARY KEY NOT NULL"),
+            ("releases_sent", "id TEXT PRIMARY KEY NOT NULL"),
+        ] {
+            let ddl: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(normalize(&ddl).contains(needle), "{table}: {needle}: {ddl}");
+        }
+        let settings: (i64, String) =
+            sqlx::query_as("SELECT id, timezone FROM app_settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(settings, (1, "Europe/Moscow".to_string()));
+        let day: String = sqlx::query_scalar("SELECT day FROM digests_sent")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(day, "2026-12-03");
+        let release: String = sqlx::query_scalar("SELECT id FROM releases_sent")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(release, "2026-10-28");
+
+        pool.close().await;
         let _ = std::fs::remove_file(&path);
     }
 
@@ -15299,6 +16339,55 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[tokio::test]
+    async fn sent_books_are_per_tutor() {
+        let (db, path) = test_db("sent-books-owners").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+
+        // Один и тот же день и выпуск помечаются каждым кабинетом отдельно.
+        assert!(db.scoped(1).mark_digest(day).await.unwrap());
+        assert!(!db.scoped(1).mark_digest(day).await.unwrap());
+        assert!(db.scoped(2).mark_digest(day).await.unwrap());
+        assert!(!db.scoped(2).mark_digest(day).await.unwrap());
+        assert!(db.scoped(1).mark_release("2026-10-28").await.unwrap());
+        assert!(!db.scoped(1).mark_release("2026-10-28").await.unwrap());
+        assert!(db.scoped(2).mark_release("2026-10-28").await.unwrap());
+        assert!(!db.scoped(2).mark_release("2026-10-28").await.unwrap());
+
+        // Ключи отметок — пара (владелец, день) и (владелец, выпуск).
+        let dup = sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (1, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: digests_sent.owner_id, digests_sent.day"),
+            "{dup}"
+        );
+        let dup = sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (1, '2026-10-28')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: releases_sent.owner_id, releases_sent.id"),
+            "{dup}"
+        );
+
+        // Безвладельный дескриптор при двух кабинетах не пишет общую отметку.
+        let err = db.mark_digest(day).await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+        let err = db.mark_release("2026-11-01").await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Таблицы схемы до миграции владельцев: 29 таблиц подрядчика и семь общих.
     /// `tutors` сюда не входит: до миграции её ещё нет.
     fn legacy_tables() -> Vec<&'static str> {
@@ -15490,6 +16579,274 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_library_is_per_tutor() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("tests-owners").await;
+        let now = Utc::now().trunc_subsecs(0);
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let foreign_student = db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+
+        let own = db
+            .scoped(1)
+            .create_test("Свой", "{\"v\":1}", "{}", false, now)
+            .await
+            .unwrap();
+        let foreign = db
+            .scoped(2)
+            .create_test("Чужой", "{\"v\":2}", "{}", false, now)
+            .await
+            .unwrap();
+
+        // Чужая библиотека не видна и не меняется; своя — на месте.
+        let ids: Vec<i64> = db
+            .scoped(1)
+            .tests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [own.id]);
+        assert!(db.scoped(1).test_by_id(foreign.id).await.unwrap().is_none());
+        assert!(
+            !db.scoped(1)
+                .update_test(foreign.id, "Взлом", "{}", "{}", true)
+                .await
+                .unwrap()
+        );
+        assert!(!db.scoped(1).delete_test(foreign.id).await.unwrap());
+        let untouched = db.scoped(2).test_by_id(foreign.id).await.unwrap().unwrap();
+        assert_eq!(untouched.title, "Чужой");
+
+        // Чужой тест или ученик отвергаются до вставки.
+        let err = db
+            .scoped(1)
+            .assign_test(foreign.id, &[own_student.id], None, "{}", "{}", now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("тест вне кабинета"), "{err}");
+        let err = db
+            .scoped(1)
+            .assign_test(own.id, &[foreign_student.id], None, "{}", "{}", now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ученик вне кабинета"), "{err}");
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_assignments")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Свой тест без назначений удаляется.
+        assert!(db.scoped(1).delete_test(own.id).await.unwrap());
+        assert!(db.scoped(1).test_by_id(own.id).await.unwrap().is_none());
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_assignments_and_uploads_are_per_tutor() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("assignments-owners").await;
+        let now = Utc::now().trunc_subsecs(0);
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let foreign_student = db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+        let own = db
+            .scoped(1)
+            .create_test("Свой", "{\"v\":1}", "{}", true, now)
+            .await
+            .unwrap();
+        let Booking::Added(own_lessons) = db
+            .scoped(1)
+            .add_lessons(Who::Student(own_student.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let own_lesson = own_lessons[0].id;
+        let Booking::Added(foreign_lessons) = db
+            .scoped(2)
+            .add_lessons(Who::Student(foreign_student.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let foreign_lesson = foreign_lessons[0].id;
+
+        let a = db
+            .scoped(1)
+            .assign_test(
+                own.id,
+                &[own_student.id],
+                Some(own_lesson),
+                "{\"v\":1}",
+                "{}",
+                now,
+            )
+            .await
+            .unwrap()
+            .remove(0);
+
+        // Чужое назначение и его урок выглядят отсутствующими; своё видно целым.
+        assert!(db.scoped(2).assignment(a.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(2)
+                .assignments_for_test(own.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(2)
+                .assignments_for_lesson(own_lesson, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(2)
+                .assignments_for_student(own_student.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(1)
+                .assignments_for_lesson(foreign_lesson, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let own_info = db.scoped(1).assignments_for_test(own.id).await.unwrap();
+        assert_eq!(own_info.len(), 1);
+        assert_eq!(own_info[0].title, "Свой");
+        assert_eq!(own_info[0].student_name, "Иван");
+        assert_eq!(own_info[0].lesson_start, Some(at(10, 11).start));
+
+        // Чужая сдача не пишется и не видна; своя проверяется.
+        let err = db
+            .scoped(2)
+            .add_submission(a.id, "{}", None, None, now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("назначение вне кабинета"),
+            "{err}"
+        );
+        let sub = db
+            .scoped(1)
+            .add_submission(a.id, "{}", Some(1), Some(1), now)
+            .await
+            .unwrap();
+        assert!(db.scoped(2).latest_submission(a.id).await.unwrap().is_none());
+        assert_eq!(db.scoped(2).submission_count(a.id).await.unwrap(), 0);
+        assert!(db.scoped(1).latest_submission(a.id).await.unwrap().is_some());
+        assert_eq!(db.scoped(1).submission_count(a.id).await.unwrap(), 1);
+        assert!(
+            !db.scoped(2)
+                .review_submission(sub.id, "5", None, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.scoped(1)
+                .review_submission(sub.id, "5", None, now)
+                .await
+                .unwrap()
+        );
+
+        // Чужая загрузка не пишется и не видна; счётчики уроков свои.
+        let err = db
+            .scoped(2)
+            .add_upload(a.id, "q1", "a.png", "image/png", 1, "rnd", now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("назначение вне кабинета"),
+            "{err}"
+        );
+        let u = db
+            .scoped(1)
+            .add_upload(a.id, "q1", "a.png", "image/png", 1, "rnd", now)
+            .await
+            .unwrap();
+        assert!(db.scoped(2).upload(u.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(2)
+                .uploads_for_assignment(a.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.scoped(1).uploads_for_assignment(a.id).await.unwrap().len(),
+            1
+        );
+        assert_eq!(db.scoped(1).lesson_test_count(own_lesson).await.unwrap(), 1);
+        assert_eq!(
+            db.scoped(1)
+                .student_lesson_test_count(own_lesson, own_student.id)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.scoped(2).lesson_test_count(own_lesson).await.unwrap(), 0);
+        assert_eq!(
+            db.scoped(2)
+                .student_lesson_test_count(own_lesson, own_student.id)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Чужое удаление ничего не трогает; своё убирает детей вместе с родителем.
+        assert!(!db.scoped(2).delete_assignment(a.id).await.unwrap());
+        assert!(db.scoped(1).assignment(a.id).await.unwrap().is_some());
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_submissions")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_uploads")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(db.scoped(1).delete_assignment(a.id).await.unwrap());
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_submissions")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_uploads")
+                .await
+                .unwrap(),
+            0
+        );
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -18612,6 +19969,555 @@ mod tests {
         assert_eq!(materials[0].id, all[0].id);
         assert_eq!(materials[1].id, all[1].id);
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payments_are_per_tutor() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("payments-owners").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let foreign_student = db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+        let Booking::Added(own_lessons) = db
+            .scoped(1)
+            .add_lessons(Who::Student(own_student.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let own_lesson = own_lessons[0].id;
+        let Booking::Added(foreign_lessons) = db
+            .scoped(2)
+            .add_lessons(Who::Student(foreign_student.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let foreign_lesson = foreign_lessons[0].id;
+
+        let own = db
+            .scoped(1)
+            .add_payment(own_student.id, None, None, 4, 6000, due, now)
+            .await
+            .unwrap();
+        let foreign = db
+            .scoped(2)
+            .add_payment(foreign_student.id, None, None, 2, 3000, due, now)
+            .await
+            .unwrap();
+        let per = db
+            .scoped(1)
+            .add_payment(own_student.id, None, Some(own_lesson), 1, 1500, due, now)
+            .await
+            .unwrap();
+        db.scoped(1)
+            .update_payment(
+                own.id,
+                &PaymentPatch { paid: Some(true), ..Default::default() },
+                now,
+            )
+            .await
+            .unwrap();
+
+        // Чужие счета, их ученики и остатки не видны.
+        assert!(db.scoped(2).payment_by_id(own.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(2)
+                .payments_for_student(own_student.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(2)
+                .current_payment(own_student.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.scoped(2).payment_balance(own.id).await.unwrap(), None);
+        assert!(
+            db.scoped(2)
+                .fifo_payment(own_student.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.scoped(1)
+                .payment_for_lesson(own_student.id, own_lesson)
+                .await
+                .unwrap()
+                .map(|p| p.id),
+            Some(per.id)
+        );
+        assert!(
+            db.scoped(2)
+                .payment_for_lesson(own_student.id, own_lesson)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.scoped(1)
+                .fifo_payment(own_student.id)
+                .await
+                .unwrap()
+                .map(|p| p.id),
+            Some(own.id)
+        );
+
+        // Чужая правка и удаление ничего не меняют.
+        assert!(
+            db.scoped(2)
+                .update_payment(
+                    own.id,
+                    &PaymentPatch { amount: Some(1), ..Default::default() },
+                    now,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.scoped(2)
+                .update_payment_with_consumption(
+                    own.id,
+                    &PaymentPatch { paid: Some(false), ..Default::default() },
+                    now,
+                )
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!db.scoped(2).delete_payment(own.id).await.unwrap());
+        assert_eq!(
+            db.scoped(1).payment_by_id(own.id).await.unwrap().unwrap().amount,
+            6000
+        );
+
+        // Чужой ученик или урок отвергаются до вставки.
+        let err = db
+            .scoped(1)
+            .add_payment(foreign_student.id, None, None, 1, 100, due, now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ученик вне кабинета"), "{err}");
+        let err = db
+            .scoped(1)
+            .add_payment(own_student.id, None, Some(foreign_lesson), 1, 100, due, now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("урок вне кабинета"), "{err}");
+
+        // Статистика считает только свои счета.
+        let from = now - TimeDelta::days(1);
+        let to = now + TimeDelta::days(1);
+        assert_eq!(
+            db.scoped(1).payment_stats(from, to).await.unwrap(),
+            PaymentStats { paid_count: 1, paid_amount: 6000, unpaid_count: 1, unpaid_amount: 1500 }
+        );
+        assert_eq!(
+            db.scoped(2).payment_stats(from, to).await.unwrap(),
+            PaymentStats { paid_count: 0, paid_amount: 0, unpaid_count: 1, unpaid_amount: 3000 }
+        );
+
+        // Чек к чужому счёту отвергается; свой виден только своему кабинету.
+        let err = db
+            .scoped(2)
+            .add_receipt(
+                own.id,
+                "r0",
+                "c.png",
+                "image/png",
+                1,
+                ReceiptRole::Student,
+                foreign_student.user_id,
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("счёт вне кабинета"), "{err}");
+        let receipt = db
+            .scoped(1)
+            .add_receipt(
+                own.id,
+                "r1",
+                "c.png",
+                "image/png",
+                1,
+                ReceiptRole::Student,
+                own_student.user_id,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.scoped(2)
+                .receipts_for_payment(own.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.scoped(2).receipt_by_id(receipt.id).await.unwrap().is_none());
+        assert_eq!(db.scoped(2).receipt_count(own.id).await.unwrap(), 0);
+
+        // Ручное списание с чужого счёта отвергается; своё видно.
+        let err = db
+            .scoped(2)
+            .add_manual_consumption(own.id, own_student.id, -1, now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("счёт вне кабинета"), "{err}");
+        db.scoped(1)
+            .add_manual_consumption(own.id, own_student.id, -1, now)
+            .await
+            .unwrap();
+
+        // Удаление счёта убирает чек и журнал; чужой счёт остаётся.
+        assert!(db.scoped(1).delete_payment(own.id).await.unwrap());
+        assert!(db.scoped(1).payment_by_id(own.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(1)
+                .payment_by_id(foreign.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            db.scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM payment_receipts WHERE payment_id = {}",
+                own.id
+            ))
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM payment_consumptions WHERE payment_id = {}",
+                own.id
+            ))
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(db.scoped(2).payment_by_id(foreign.id).await.unwrap().is_some());
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn receipts_and_consumptions_are_per_tutor() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("consumptions-owners").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let foreign_student = db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+        let Booking::Added(own_lessons) = db
+            .scoped(1)
+            .add_lessons(
+                Who::Student(own_student.id),
+                &[at(10, 11), at(12, 13), at(14, 15), at(8, 9)],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2, l3, l4) =
+            (own_lessons[0].id, own_lessons[1].id, own_lessons[2].id, own_lessons[3].id);
+        let Booking::Added(foreign_lessons) = db
+            .scoped(2)
+            .add_lessons(Who::Student(foreign_student.id), &[at(16, 17)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let foreign_lesson = foreign_lessons[0].id;
+        let own = db
+            .scoped(1)
+            .add_payment(own_student.id, None, None, 8, 12000, due, now)
+            .await
+            .unwrap();
+        let foreign_payment = db
+            .scoped(2)
+            .add_payment(foreign_student.id, None, Some(foreign_lesson), 1, 1500, due, now)
+            .await
+            .unwrap();
+
+        // Своя строка создаётся один раз; чужому кабинету не видна.
+        assert!(
+            db.scoped(1)
+                .insert_consumption(own.id, Some(l1), own_student.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.scoped(1)
+                .insert_consumption(own.id, Some(l1), own_student.id, -1, ConsumptionReason::Attended, now)
+                .await
+                .unwrap()
+        );
+        let row = db
+            .scoped(1)
+            .consumption_for_lesson(l1, own_student.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.scoped(2).consumption_by_id(row.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(2)
+                .consumption_for_lesson(l1, own_student.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.scoped(2)
+                .consumptions_for_student(own_student.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(2)
+                .pending_consumptions(own_student.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.scoped(1).consumption_by_id(row.id).await.unwrap().map(|c| c.id),
+            Some(row.id)
+        );
+        assert_eq!(
+            db.scoped(1)
+                .consumptions_for_student(own_student.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Чужой счёт отвергается сторожем до UNIQUE-пары.
+        let err = db
+            .scoped(2)
+            .insert_consumption(own.id, Some(l1), own_student.id, 0, ConsumptionReason::Pending, now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("счёт вне кабинета"), "{err}");
+
+        // Захваченная чужим кабинетом пара — ошибка, а не «уже записано».
+        db.exec_test_sql(&format!(
+            "DELETE FROM payment_consumptions WHERE lesson_id = {l1} AND student_id = {sid};
+             INSERT INTO payment_consumptions
+                 (owner_id, payment_id, lesson_id, student_id, delta, reason, created_at)
+             VALUES (2, {}, {l1}, {sid}, -1, 'attended', '2026-11-03T10:00:00Z')",
+            own.id,
+            sid = own_student.id
+        ))
+        .await
+        .unwrap();
+        let err = db
+            .scoped(1)
+            .insert_consumption(own.id, Some(l1), own_student.id, -1, ConsumptionReason::Attended, now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "списание принадлежит другому кабинету: урок {l1}, ученик {}",
+                own_student.id
+            )),
+            "{err}"
+        );
+
+        // Pending-поток: чужой кабинет не решает и не списывает.
+        assert!(
+            db.scoped(1)
+                .insert_consumption(own.id, Some(l2), own_student.id, 0, ConsumptionReason::Pending, now)
+                .await
+                .unwrap()
+        );
+        let pending = db
+            .scoped(1)
+            .consumption_for_lesson(l2, own_student.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.scoped(1)
+                .pending_consumptions(own_student.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db.scoped(2).forgive_pending(pending.id).await.unwrap().is_none());
+        // Целевой счёт чужого кабинета отвергается сторожем до UPDATE.
+        let err = db.scoped(2).burn_pending(pending.id, own.id).await.unwrap_err();
+        assert!(err.to_string().contains("счёт вне кабинета"), "{err}");
+        let forgiven = db.scoped(1).forgive_pending(pending.id).await.unwrap().unwrap();
+        assert_eq!(forgiven.reason, ConsumptionReason::Forgiven);
+        assert!(db.scoped(1).forgive_pending(pending.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(1)
+                .insert_consumption(own.id, Some(l3), own_student.id, 0, ConsumptionReason::Pending, now)
+                .await
+                .unwrap()
+        );
+        let fresh = db
+            .scoped(1)
+            .consumption_for_lesson(l3, own_student.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let burned = db.scoped(1).burn_pending(fresh.id, own.id).await.unwrap().unwrap();
+        assert_eq!(burned.reason, ConsumptionReason::AbsenceBurn);
+        assert_eq!(burned.delta, -1);
+        assert!(
+            db.scoped(2)
+                .burn_pending(fresh.id, foreign_payment.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Кандидаты: свой прошедший урок с отметкой виден только своему кабинету.
+        assert!(db.scoped(1).set_attendance(l4, Some(Attendance::Attended)).await.unwrap());
+        let scan = Utc.with_ymd_and_hms(2026, 11, 3, 18, 0, 0).unwrap();
+        let rows = db.scoped(1).consumption_candidates(scan).await.unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.lesson_id == l4 && r.student_id == own_student.id),
+            "{rows:?}"
+        );
+        assert!(db.scoped(2).consumption_candidates(scan).await.unwrap().is_empty());
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_warnings_are_per_tutor() {
+        use chrono::TimeZone;
+        let (db, path) = test_db("warnings-owners").await;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 9, 0, 0).unwrap();
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let foreign_student = db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+        let Booking::Added(own_lessons) = db
+            .scoped(1)
+            .add_lessons(Who::Student(own_student.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2) = (own_lessons[0].id, own_lessons[1].id);
+
+        // Своё предупреждение создаётся один раз; повтор сохраняет время.
+        assert!(
+            db.scoped(1)
+                .add_lesson_warning(l1, own_student.id, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.scoped(1)
+                .add_lesson_warning(l1, own_student.id, now + TimeDelta::hours(1))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.scoped(1)
+                .lesson_warning(l1, own_student.id)
+                .await
+                .unwrap()
+                .map(|w| w.warned_at),
+            Some(now)
+        );
+
+        // Чужое предупреждение не видно; чужой урок не принимает запись.
+        assert!(
+            db.scoped(2)
+                .lesson_warning(l1, own_student.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !db.scoped(2)
+                .lesson_warning_exists(l1, own_student.id)
+                .await
+                .unwrap()
+        );
+        assert!(db.scoped(1).lesson_warning_exists(l1, own_student.id).await.unwrap());
+        let err = db
+            .scoped(2)
+            .add_lesson_warning(l1, own_student.id, now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("урок вне кабинета"), "{err}");
+        let err = db
+            .scoped(1)
+            .add_lesson_warning(l1, foreign_student.id, now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ученик вне кабинета"), "{err}");
+
+        // Пара, занятая строкой другого кабинета, — ошибка, а не «уже записано».
+        db.exec_test_sql(&format!(
+            "INSERT INTO lesson_warnings (lesson_id, student_id, warned_at, owner_id)
+             VALUES ({l2}, {}, '2026-11-03T09:00:00Z', 2)",
+            own_student.id
+        ))
+        .await
+        .unwrap();
+        assert!(
+            !db.scoped(1)
+                .lesson_warning_exists(l2, own_student.id)
+                .await
+                .unwrap()
+        );
+        let err = db
+            .scoped(1)
+            .add_lesson_warning(l2, own_student.id, now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!(
+                "предупреждение принадлежит другому кабинету: урок {l2}, ученик {}",
+                own_student.id
+            )),
+            "{err}"
+        );
+
+        // Несуществующий урок отвергается сторожем до FK.
+        assert!(db.scoped(1).add_lesson_warning(999, own_student.id, now).await.is_err());
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
