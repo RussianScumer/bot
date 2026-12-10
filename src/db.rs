@@ -6751,16 +6751,23 @@ async fn active_tutor_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Op
 /// ученика/родителя более чем в одном кабинете, любая активность — как в
 /// миграции 9 и привязке Telegram) не имеет доказанного выбора в сессии:
 /// прежняя строка без кабинета не должна переезжать к случайному владельцу,
-/// в том числе если членство появилось уже после миграции. Свой кабинет
-/// репетитора детерминирован и сохраняется; единственный прежний кабинет
-/// резолвится как раньше.
+/// в том числе если членство появилось уже после миграции. Кабинет из
+/// правила 5 принимается, только если совпал с единственным владельцем
+/// членств: сохранённый `active_tutor_id` старой неоднозначной пары без
+/// членства выбор в сессии не доказывает. Свой кабинет репетитора
+/// детерминирован и сохраняется; строки без владельца (старые данные)
+/// достаются единственному активному кабинету — та же переходная политика,
+/// что в `accept_telegram_link`.
 async fn unbound_tutor_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Option<i64>> {
     let tutor = active_tutor_on(&mut *conn, user_id).await?;
     if tutor == Some(user_id) {
         return Ok(tutor);
     }
-    let owners: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT owner_id) FROM (
+    let Some(tutor) = tutor else {
+        return Ok(None);
+    };
+    let (rows, owners, owner): (i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(DISTINCT owner_id), MIN(owner_id) FROM (
              SELECT owner_id FROM students WHERE user_id = ?
              UNION ALL
              SELECT owner_id FROM parents WHERE user_id = ?
@@ -6770,10 +6777,17 @@ async fn unbound_tutor_on(conn: &mut SqliteConnection, user_id: i64) -> Result<O
     .bind(user_id)
     .fetch_one(&mut *conn)
     .await?;
-    if owners > 1 {
+    if owners == 1 {
+        return Ok((owner == Some(tutor)).then_some(tutor));
+    }
+    if owners > 1 || rows == 0 {
         return Ok(None);
     }
-    Ok(tutor)
+    let tutors: Vec<(i64, TutorStatus)> =
+        sqlx::query_as("SELECT id, status FROM tutors ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(sole_active_tutor(&tutors).filter(|sole| *sole == tutor))
 }
 
 /// `tutors_of_user` для произвольного соединения: список кабинетов и членства
@@ -9420,6 +9434,83 @@ mod tests {
             assert_eq!(viewer.tutor, Some(tutor));
             assert_eq!(viewer.student.as_ref().map(|row| row.user_id), Some(42));
         }
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Прежняя сессия без кабинета следует только единственному владельцу
+    /// членств: сохранённый `active_tutor_id` старой неоднозначной пары без
+    /// членства не доказывает выбор. Свой кабинет репетитора и единственное
+    /// членство резолвятся как раньше.
+    #[tokio::test]
+    async fn unbound_session_requires_sole_membership_owner() {
+        let (db, path) = test_db("session-unbound-owner").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        sqlx::query(
+            "UPDATE users SET role = NULL, legacy_ambiguous = 1, active_tutor_id = 2
+             WHERE id = 10",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        db.create_session(10, "legacy", now, expires).await.unwrap();
+        // Сохранён кабинет 2, а членство одно — в кабинете 1: сессия не выбирает.
+        let viewer = db.session_viewer("legacy", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, None);
+        assert!(viewer.student.is_none());
+        assert!(viewer.parent.is_none());
+
+        // То же единственное членство без сохранённого выбора резолвится.
+        sqlx::query("UPDATE users SET legacy_ambiguous = 0, active_tutor_id = NULL WHERE id = 10")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let viewer = db.session_viewer("legacy", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, Some(1));
+        assert_eq!(viewer.student.unwrap().user_id, 10);
+
+        // Свой кабинет репетитора сохраняется и при членстве в другом.
+        seed_tutor(&db, 20, "Свой", "active").await;
+        db.scoped(1).add_student(20, "Свой", None).await.unwrap();
+        db.create_session(20, "own", now, expires).await.unwrap();
+        let viewer = db.session_viewer("own", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, Some(20));
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Строка без владельца резолвится только единственным активным кабинетом
+    /// (переходное правило старых данных); второй кабинет делает её неразличимой.
+    #[tokio::test]
+    async fn unbound_session_keeps_null_owner_fallback() {
+        let (db, path) = test_db("session-unbound-null").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_student_row(&db, 30, None, true).await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        db.create_session(30, "legacy", now, expires).await.unwrap();
+
+        let viewer = db.session_viewer("legacy", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, Some(1));
+        assert_eq!(viewer.student.unwrap().user_id, 30);
+
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let viewer = db.session_viewer("legacy", now).await.unwrap().unwrap();
+        assert_eq!(viewer.tutor, None);
+        assert!(viewer.student.is_none());
 
         assert_no_fk_violations(&db).await;
         drop(db);
