@@ -2037,16 +2037,37 @@ impl Db {
             Who::Student(id) => (Some(id), None),
             Who::Group(id) => (None, Some(id)),
         };
+        // Новый урок получает владельца явно: кабинет ученика или группы, а для
+        // строки без владельца — кабинет дескриптора. Так новый урок не зависит
+        // от переходного правила `BOARD_OWNER_FILTER` при нескольких кабинетах.
+        let target_owner = match who {
+            Who::Student(id) => {
+                sqlx::query_scalar::<_, Option<i64>>("SELECT owner_id FROM students WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+            Who::Group(id) => {
+                sqlx::query_scalar::<_, Option<i64>>("SELECT owner_id FROM groups WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+        }
+        .flatten();
+        let owner = target_owner.or(self.owner);
         let mut added = Vec::with_capacity(lessons.len());
         for lesson in lessons {
             let lesson = sqlx::query_as::<_, Lesson>(
-                "INSERT INTO lessons (student_id, group_id, starts_at, ends_at) VALUES (?, ?, ?, ?)
+                "INSERT INTO lessons (student_id, group_id, starts_at, ends_at, owner_id)
+                 VALUES (?, ?, ?, ?, ?)
                  RETURNING id, student_id, group_id, starts_at, ends_at, series_id, status, reminded",
             )
             .bind(student_id)
             .bind(group_id)
             .bind(lesson.start)
             .bind(lesson.end)
+            .bind(owner)
             .fetch_one(&mut *tx)
             .await?;
             added.push(lesson);
@@ -2545,6 +2566,46 @@ impl Db {
             now,
         )
         .await
+    }
+
+    /// Записывает задание на доске из живого черновика репетитора и удаляет этот
+    /// черновик одной транзакцией. Черновик удаляется только при совпадении
+    /// пользователя, урока, вида и срока; без такого совпадения задание не пишется
+    /// и возвращается `false` — повторное сообщение не добавит второе задание.
+    pub async fn add_homework_from_draft(
+        &self,
+        user_id: i64,
+        lesson_id: i64,
+        draft_kind: DraftKind,
+        text: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let consumed = sqlx::query(
+            "DELETE FROM material_drafts
+             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?",
+        )
+        .bind(user_id)
+        .bind(lesson_id)
+        .bind(draft_kind)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at)
+             VALUES (?, ?, NULL, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(MaterialKind::Board)
+        .bind(text)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Все задания урока в порядке добавления.
@@ -3329,28 +3390,6 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
-    }
-
-    /// Удаляет живой черновик, только если он принадлежит этому уроку и виду;
-    /// `true` — черновик закрыт сейчас. Старая кнопка не закрывает чужой черновик.
-    pub async fn end_draft_if(
-        &self,
-        user_id: i64,
-        lesson_id: i64,
-        kind: DraftKind,
-        now: DateTime<Utc>,
-    ) -> Result<bool> {
-        let result = sqlx::query(
-            "DELETE FROM material_drafts
-             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?",
-        )
-        .bind(user_id)
-        .bind(lesson_id)
-        .bind(kind)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
     }
 
     /// Находит группу по имени без учёта регистра или создаёт её. Имя обрезается по краям.
@@ -13613,6 +13652,48 @@ mod tests {
         assert!(db.scoped(1).can_manage_lesson(id).await.unwrap());
         assert!(!db.scoped(99).can_manage_lesson(id).await.unwrap());
 
+        // Новый урок кабинета получает владельца при вставке, даже если ученик
+        // ещё без владельца: иначе при втором кабинете он стал бы недоступен.
+        let Booking::Added(owned) = db
+            .scoped(1)
+            .add_lessons(Who::Student(ivan.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let owned_id = owned[0].id;
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM lessons WHERE id = ?")
+                .bind(owned_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(1));
+
+        // Общий дескриптор берёт владельца цели: урок не отрывается от кабинета
+        // ученика, даже если запись идёт из другого места.
+        sqlx::query("UPDATE students SET owner_id = 1 WHERE id = ?")
+            .bind(ivan.id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let Booking::Added(from_target) = db
+            .add_lessons(Who::Student(ivan.id), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let target_id = from_target[0].id;
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM lessons WHERE id = ?")
+                .bind(target_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(1));
+
         // Строку с владельцем видит только её кабинет.
         sqlx::query("UPDATE lessons SET owner_id = 1 WHERE id = ?")
             .bind(id)
@@ -13642,6 +13723,11 @@ mod tests {
         assert!(!db.scoped(1).can_manage_lesson(id).await.unwrap());
         assert!(!db.scoped(2).can_manage_lesson(id).await.unwrap());
         assert!(db.can_manage_lesson(id).await.unwrap());
+        // Уроки с явным владельцем остаются доступны только своему кабинету.
+        assert!(db.scoped(1).can_manage_lesson(owned_id).await.unwrap());
+        assert!(!db.scoped(2).can_manage_lesson(owned_id).await.unwrap());
+        assert!(db.scoped(1).can_manage_lesson(target_id).await.unwrap());
+        assert!(!db.scoped(2).can_manage_lesson(target_id).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

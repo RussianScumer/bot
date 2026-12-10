@@ -68,7 +68,12 @@ pub async fn add_board_homework(
     ApiJson(body): ApiJson<BoardBody>,
 ) -> Result<StatusCode, ApiError> {
     // Кабинет настроенного репетитора: чужой урок ему не виден, как и в боте.
-    let db = super::people::cabinet_db(&state, &tutor).await?;
+    // Без активного кабинета (в том числе приостановленного) запись не идёт:
+    // общего запасного пути у этого маршрута нет.
+    let Some(owner) = state.db.active_tutor(tutor.user.id).await? else {
+        return Err(ApiError::Forbidden("Кабинет недоступен"));
+    };
+    let db = state.db.scoped(owner);
     service::homework::add_board_homework(&state.config, &db, id, &body.text).await??;
     service::homework::assign_notice(&state.bot, &state.config, &db, id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1743,8 +1748,6 @@ mod tests {
     async fn board_homework_route() {
         let app = testing::app("lessons-board-homework").await;
         let (state, config) = (&app.state, &app.state.config);
-        // Настроенный кабинет: маршрут работает через его дескриптор, а не общий.
-        state.db.bootstrap_owner(TUTOR_ID).await.unwrap();
         let ivan = student(&state.db, 42, "Иван").await;
         let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
         let router = &app.router;
@@ -1758,6 +1761,22 @@ mod tests {
             )
             .await
         };
+
+        // Без активного кабинета (в том числе приостановленного) запись закрыта:
+        // общего запасного дескриптора у маршрута нет.
+        assert_eq!(
+            add(
+                id.to_string(),
+                Some(TUTOR_ID),
+                Some(json!({"text": "  Сделать на доске  "}))
+            )
+            .await,
+            (StatusCode::FORBIDDEN, err("Кабинет недоступен"))
+        );
+        assert_eq!(state.db.homework_count(id).await.unwrap(), 0);
+
+        // Настроенный кабинет: маршрут работает через его дескриптор, а не общий.
+        state.db.bootstrap_owner(TUTOR_ID).await.unwrap();
 
         // Описание обрезается и сохраняется обычным заданием на доске.
         assert_eq!(

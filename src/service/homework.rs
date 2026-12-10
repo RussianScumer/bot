@@ -73,14 +73,14 @@ pub async fn start_board_homework(
     Ok(Ok(lesson))
 }
 
-/// Добавляет задание на доске: описание обязательно, черновик не трогается и
-/// уведомления нет — их решает «Готово» или маршрут браузера.
-pub async fn add_board_homework(
+/// Общие проверки описания задания на доске: урок существует и доступен кабинету,
+/// не отменён, описание не пустое. Возвращает обрезанный текст.
+async fn board_homework_text<'a>(
     config: &Config,
     db: &Db,
     lesson_id: i64,
-    text: &str,
-) -> Result<Result<(), Refusal>> {
+    text: &'a str,
+) -> Result<Result<&'a str, Refusal>> {
     let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok(Err(Refusal::NotFound("Урок не найден")));
     };
@@ -96,6 +96,21 @@ pub async fn add_board_homework(
             "Опишите задание: что сделать на доске".to_string(),
         )));
     }
+    Ok(Ok(text))
+}
+
+/// Добавляет задание на доске: описание обязательно, черновик не трогается и
+/// уведомления нет — его отправляет маршрут браузера.
+pub async fn add_board_homework(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    text: &str,
+) -> Result<Result<(), Refusal>> {
+    let text = match board_homework_text(config, db, lesson_id, text).await? {
+        Ok(text) => text,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     db.add_homework(
         lesson_id,
         MaterialKind::Board,
@@ -105,6 +120,31 @@ pub async fn add_board_homework(
     )
     .await?;
     Ok(Ok(()))
+}
+
+/// Добавляет задание на доске по открытому черновику бота: проверки те же, но
+/// закрытие черновика и вставка задания идут одной транзакцией. `false` — черновик
+/// уже закрыт, просрочен или принадлежит другому уроку/виду; ничего не записано.
+pub async fn add_board_homework_from_draft(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    text: &str,
+) -> Result<Result<bool, Refusal>> {
+    let text = match board_homework_text(config, db, lesson_id, text).await? {
+        Ok(text) => text,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let added = db
+        .add_homework_from_draft(
+            config.id,
+            lesson_id,
+            DraftKind::Board,
+            text,
+            now_utc(config),
+        )
+        .await?;
+    Ok(Ok(added))
 }
 
 /// Загрузка файла задания из браузера: живой черновик задания этого урока,

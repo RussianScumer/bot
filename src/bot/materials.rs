@@ -112,7 +112,7 @@ pub async fn on_message(bot: Bot, msg: Message, ctx: AppContext) -> ResponseResu
     let role = current.role;
     // Репетитор прикрепляет материалы или задание; роль уже решена кабинетом.
     if matches!(role, Role::Tutor) {
-        let reply = attach(&config, &db, &msg).await.unwrap_or_else(|err| {
+        let reply = attach(&bot, &config, &db, &msg).await.unwrap_or_else(|err| {
             log::error!("Не удалось сохранить материал: {err:#}");
             Some(Screen::new(
                 "Что-то пошло не так, попробуйте ещё раз",
@@ -163,7 +163,7 @@ fn hint(role: &Role) -> &'static str {
 
 /// Сохраняет сообщение репетитора из черновика: материал, ссылку на трансляцию или доску,
 /// задание ДЗ или длительность урока. `None` — черновика нет, отвечать не нужно.
-async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen>> {
+async fn attach(bot: &Bot, config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen>> {
     let Some((lesson_id, kind)) = db.draft(config.id, now_utc(config)).await? else {
         return Ok(None);
     };
@@ -182,7 +182,7 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
             return super::homework::attach(config, db, lesson_id, msg).await;
         }
         DraftKind::Board => {
-            return super::homework::attach_board(config, db, lesson_id, msg)
+            return super::homework::attach_board(bot, config, db, lesson_id, msg)
                 .await
                 .map(Some);
         }

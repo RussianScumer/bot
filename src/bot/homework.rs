@@ -79,15 +79,14 @@ pub async fn board_screen(
     if count > 0 {
         lines.push(format!("На доске: {count}"));
     }
-    Ok(Screen::new(
-        lines.join("\n"),
-        InlineKeyboardMarkup::new([vec![button("Готово", Action::BoardHomeworkDone { lesson_id })]]),
-    ))
+    Ok(back_to_lesson(&lines.join("\n"), lesson_id))
 }
 
-/// Сохраняет сообщение репетитора как описание задания на доске из черновика `Board`.
+/// Сохраняет одно описание задания на доске из живого черновика `Board`: задание и
+/// закрытие черновика идут одной транзакцией, ученики получают уведомление сразу.
 /// Не текст или пустое сообщение — повторный экран с подсказкой; черновик живёт дальше.
 pub(super) async fn attach_board(
+    bot: &Bot,
     config: &Config,
     db: &Db,
     lesson_id: i64,
@@ -114,35 +113,35 @@ pub(super) async fn attach_board(
         )
         .await;
     }
-    if let Err(refusal) = homework::add_board_homework(config, db, lesson_id, description).await? {
-        return Ok(match refusal {
-            Refusal::NotFound(_) => {
-                db.end_draft(config.id).await?;
-                lesson_gone()
-            }
-            Refusal::Locked(reason) => {
-                db.end_draft(config.id).await?;
-                back_to_lesson(&format!("{reason}, задание не сохранено"), lesson_id)
-            }
-            refusal => back_to_lesson(&refusal.text(), lesson_id),
-        });
+    match homework::add_board_homework_from_draft(config, db, lesson_id, description).await? {
+        Ok(true) => {}
+        // Черновик уже закрыт или принадлежит другому запросу: второе задание
+        // не появляется и уведомление не уходит.
+        Ok(false) => return lesson_screen(config, db, lesson_id).await,
+        Err(refusal) => {
+            return Ok(match refusal {
+                Refusal::NotFound(_) => {
+                    db.end_draft(config.id).await?;
+                    lesson_gone()
+                }
+                Refusal::Locked(reason) => {
+                    db.end_draft(config.id).await?;
+                    back_to_lesson(&format!("{reason}, задание не сохранено"), lesson_id)
+                }
+                refusal => back_to_lesson(&refusal.text(), lesson_id),
+            });
+        }
     }
-    // Пока репетитор присылает описание, черновик не истекает.
-    db.start_draft(
-        config.id,
-        lesson_id,
-        DraftKind::Board,
-        lessons::draft_expires(config),
-    )
-    .await?;
+    // Недошедшее уведомление уже залогировано; результат доставки не показываем.
+    homework::assign_notice(bot, config, db, lesson_id).await?;
     let count = db.board_homework_count(lesson_id).await?;
-    Ok(Screen::new(
-        format!(
+    Ok(back_to_lesson(
+        &format!(
             "📋 Добавлено к уроку {}, {}. На доске: {count}",
             lesson.title,
             text::moment(config.local(lesson.starts_at))
         ),
-        InlineKeyboardMarkup::new([vec![button("Готово", Action::BoardHomeworkDone { lesson_id })]]),
+        lesson_id,
     ))
 }
 
@@ -151,20 +150,6 @@ pub(super) async fn attach_board(
 pub async fn done(bot: &Bot, config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
     db.end_draft(config.id).await?;
     if db.homework_count(lesson_id).await? > 0 {
-        // Недошедшее уведомление уже залогировано; результат доставки не показываем.
-        homework::assign_notice(bot, config, db, lesson_id).await?;
-    }
-    lesson_screen(config, db, lesson_id).await
-}
-
-/// «Готово» экрана задания на доске: закрывает черновик, только если он всё ещё
-/// принадлежит этому уроку и виду «доска», и только тогда рассылает задание.
-/// Старая кнопка другого урока чужой черновик не трогает и ничего не шлёт.
-pub async fn board_done(bot: &Bot, config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
-    let closed = db
-        .end_draft_if(config.id, lesson_id, DraftKind::Board, now_utc(config))
-        .await?;
-    if closed && db.board_homework_count(lesson_id).await? > 0 {
         // Недошедшее уведомление уже залогировано; результат доставки не показываем.
         homework::assign_notice(bot, config, db, lesson_id).await?;
     }
@@ -772,8 +757,10 @@ mod tests {
         let config = config();
         let ivan = student(&db, 1, "Иван").await;
         let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let tg = Bot::new("0:test").set_api_url(testing::send_stub(log.clone()).await);
 
-        // Экран: заголовок, обязательное описание и одна кнопка «Готово».
+        // Экран: заголовок, обязательное описание и возврат к карточке урока.
         let screen = board_screen(&config, &db, id, None).await.unwrap();
         let lesson = db.lesson(id).await.unwrap().unwrap();
         assert_eq!(
@@ -786,7 +773,7 @@ mod tests {
         );
         assert_eq!(
             buttons(&screen),
-            [("Готово".to_string(), format!("bd:{id}"))]
+            [("« К уроку".to_string(), format!("ls:{id}"))]
         );
         assert_eq!(
             db.draft(config.id, now_utc(&config)).await.unwrap(),
@@ -794,7 +781,7 @@ mod tests {
         );
 
         // Пустое сообщение оставляет черновик и просит описание.
-        let screen = attach_board(&config, &db, id, &text_message(1, "   "))
+        let screen = attach_board(&tg, &config, &db, id, &text_message(1, "   "))
             .await
             .unwrap();
         assert!(
@@ -807,18 +794,17 @@ mod tests {
             Some((id, DraftKind::Board))
         );
 
-        // Текст сохраняется заданием на доске, черновик продлевается.
-        let screen = attach_board(&config, &db, id, &text_message(1, "Сделать на доске"))
+        // Валидное описание сохраняется заданием на доске, черновик закрывается,
+        // ученики получают уведомление сразу.
+        let screen = attach_board(&tg, &config, &db, id, &text_message(1, "Сделать на доске"))
             .await
             .unwrap();
         assert!(screen.text.contains("На доске: 1"));
         let board = db.homework(id).await.unwrap().pop().unwrap();
         assert_eq!(board.kind, MaterialKind::Board);
         assert_eq!(db.board_homework_count(id).await.unwrap(), 1);
-        assert_eq!(
-            db.draft(config.id, now_utc(&config)).await.unwrap(),
-            Some((id, DraftKind::Board))
-        );
+        assert_eq!(db.draft(config.id, now_utc(&config)).await.unwrap(), None);
+        assert_eq!(testing::sent(&log).len(), 1);
 
         // Меню ученика: ссылка на доску и «Сдал на доске»; после сдачи кнопки сдачи нет.
         let url = "https://board.example/ivan";
@@ -860,44 +846,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn board_done_closes_only_its_draft() {
-        let (db, path) = open("board-done").await;
+    async fn board_save_takes_one_prompt_once() {
+        let (db, path) = open("board-save").await;
         let config = config();
         let ivan = student(&db, 2, "Иван").await;
         let petr = student(&db, 3, "Пётр").await;
         let board_lesson = lesson_of(&db, &ivan, tomorrow(11)).await;
         let other_lesson = lesson_of(&db, &petr, tomorrow(12)).await;
-        db.add_homework(
-            board_lesson,
-            MaterialKind::Board,
-            None,
-            Some("Доска"),
-            now_utc(&config),
-        )
-        .await
-        .unwrap();
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new("0:test").set_api_url(testing::send_stub(log.clone()).await);
 
-        // Живой черновик другого экрана старая кнопка не закрывает и не уведомляет.
+        // Один открытый запрос принимает ровно одно описание: два одновременных
+        // сообщения сохраняют одно задание и шлют одно уведомление.
         board_screen(&config, &db, board_lesson, None).await.unwrap();
+        let first_msg = text_message(1, "Первое");
+        let second_msg = text_message(1, "Второе");
+        let (first, second) = tokio::join!(
+            attach_board(&bot, &config, &db, board_lesson, &first_msg),
+            attach_board(&bot, &config, &db, board_lesson, &second_msg),
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(db.board_homework_count(board_lesson).await.unwrap(), 1);
+        assert_eq!(testing::sent(&log).len(), 1);
+        assert_eq!(db.draft(config.id, now_utc(&config)).await.unwrap(), None);
+
+        // Без нового открытого запроса сообщение ничего не добавляет и молчит.
+        attach_board(&bot, &config, &db, board_lesson, &text_message(1, "Третье"))
+            .await
+            .unwrap();
+        assert_eq!(db.board_homework_count(board_lesson).await.unwrap(), 1);
+        assert_eq!(testing::sent(&log).len(), 1);
+
+        // Чужой живой черновик не трогается и не уведомляет.
         attach_screen(&config, &db, other_lesson, None).await.unwrap();
-        let screen = board_done(&bot, &config, &db, board_lesson).await.unwrap();
+        attach_board(&bot, &config, &db, board_lesson, &text_message(1, "Чужой"))
+            .await
+            .unwrap();
+        assert_eq!(db.board_homework_count(board_lesson).await.unwrap(), 1);
         assert_eq!(
             db.draft(config.id, now_utc(&config)).await.unwrap(),
             Some((other_lesson, DraftKind::Homework))
         );
-        assert!(testing::sent(&log).is_empty());
-        assert!(screen.text.contains("Иван"));
+        assert_eq!(testing::sent(&log).len(), 1);
 
-        // Свой живой черновик закрывается, задание уходит один раз; повтор молчит.
+        // Новый запрос добавляет ещё одно задание и шлёт ещё одно уведомление.
         board_screen(&config, &db, board_lesson, None).await.unwrap();
-        board_done(&bot, &config, &db, board_lesson).await.unwrap();
-        assert_eq!(db.draft(config.id, now_utc(&config)).await.unwrap(), None);
-        assert_eq!(testing::sent(&log).len(), 1);
-        board_done(&bot, &config, &db, board_lesson).await.unwrap();
-        assert_eq!(testing::sent(&log).len(), 1);
+        attach_board(&bot, &config, &db, board_lesson, &text_message(1, "Второе задание"))
+            .await
+            .unwrap();
+        assert_eq!(db.board_homework_count(board_lesson).await.unwrap(), 2);
+        assert_eq!(testing::sent(&log).len(), 2);
 
         let _ = std::fs::remove_file(&path);
     }
