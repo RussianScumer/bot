@@ -572,7 +572,14 @@ impl FromRequestParts<AppState> for ParentCaller {
 /// Загрузка чека: только активный ученик или активный родитель (item 7).
 /// Репетитор и посторонний — 403 RECEIPT_UPLOAD_ONLY (у чека свой отказ, не
 /// TUTOR_ONLY/STRANGER); без подписи — 401. Роль проверяется на каждый запрос.
-pub struct ReceiptCaller(pub Role);
+/// Несёт уже разрешённый кабинет, чтобы обработчики не читали
+/// `AppState.db`/`AppState.config`.
+pub struct ReceiptCaller {
+    pub role: Role,
+    pub tutor: i64,
+    pub config: Arc<Config>,
+    pub db: Db,
+}
 
 impl FromRequestParts<AppState> for ReceiptCaller {
     type Rejection = ApiError;
@@ -585,7 +592,12 @@ impl FromRequestParts<AppState> for ReceiptCaller {
             return Err(ApiError::Forbidden(RECEIPT_UPLOAD_ONLY));
         };
         if matches!(tenant.role, Role::Student(_) | Role::Parent(_)) {
-            Ok(ReceiptCaller(tenant.role))
+            Ok(ReceiptCaller {
+                role: tenant.role,
+                tutor: tenant.tutor,
+                config: tenant.config,
+                db: tenant.db,
+            })
         } else {
             Err(ApiError::Forbidden(RECEIPT_UPLOAD_ONLY))
         }

@@ -75,18 +75,18 @@ pub async fn upload(
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<ReceiptAdded>), ApiError> {
     let (filename, mime, bytes, _caption) = parse_upload(multipart).await?;
-    let (student, role, uploader_id) = match caller.0 {
+    let (student, role, uploader_id) = match &caller.role {
         Role::Student(student) => {
             let uploader_id = student.user_id;
-            (student, ReceiptRole::Student, uploader_id)
+            (student.clone(), ReceiptRole::Student, uploader_id)
         }
         Role::Parent(parent) => {
             // Счёт должен принадлежать активному привязанному ребёнку; чужой
             // выглядит как отсутствующий (item 11), текст — PAYMENT_GONE.
-            let Some(payment) = state.db.payment_by_id(id).await? else {
+            let Some(payment) = caller.db.payment_by_id(id).await? else {
                 return Err(Refusal::NotFound(payments::PAYMENT_GONE).into());
             };
-            let student = state
+            let student = caller
                 .db
                 .children_of_parent(parent.id)
                 .await?
@@ -102,8 +102,8 @@ pub async fn upload(
     };
     let receipt = payments::upload_receipt(
         &state.bot,
-        &state.config,
-        &state.db,
+        &caller.config,
+        &caller.db,
         &student,
         id,
         role,
@@ -124,14 +124,10 @@ pub async fn upload(
 
 /// Чеки счёта, новые сверху. Только репетитор; существования счёта не проверяем —
 /// у отсутствующего счёта чеков нет (пустой список).
-pub async fn list(
-    State(state): State<AppState>,
-    _tutor: Tutor,
-    ApiPath(id): ApiPath<i64>,
-) -> Result<Json<Receipts>, ApiError> {
-    let receipts = state.db.receipts_for_payment(id).await?;
+pub async fn list(tutor: Tutor, ApiPath(id): ApiPath<i64>) -> Result<Json<Receipts>, ApiError> {
+    let receipts = tutor.db.receipts_for_payment(id).await?;
     Ok(Json(Receipts {
-        receipts: receipts.iter().map(|r| ReceiptDto::new(&state.config, r)).collect(),
+        receipts: receipts.iter().map(|r| ReceiptDto::new(&tutor.config, r)).collect(),
     }))
 }
 
@@ -139,21 +135,17 @@ pub async fn list(
 /// родителям этого ученика; роль перепроверяется на каждый запрос. Всем
 /// остальным, как и при отсутствии файла, — 404 «Файл не найден» (образец
 /// files::download / payment_settings::download_qr).
-pub async fn download(
-    State(state): State<AppState>,
-    caller: Caller,
-    ApiPath(id): ApiPath<i64>,
-) -> Result<Response, ApiError> {
-    let Some(receipt) = state.db.receipt_by_id(id).await? else {
+pub async fn download(caller: Caller, ApiPath(id): ApiPath<i64>) -> Result<Response, ApiError> {
+    let Some(receipt) = caller.db.receipt_by_id(id).await? else {
         return Err(Refusal::NotFound("Файл не найден").into());
     };
-    let Some(payment) = state.db.payment_by_id(receipt.payment_id).await? else {
+    let Some(payment) = caller.db.payment_by_id(receipt.payment_id).await? else {
         return Err(Refusal::NotFound("Файл не найден").into());
     };
     let allowed = match &caller.role {
         Role::Tutor => true,
         Role::Student(student) => student.id == payment.student_id,
-        Role::Parent(parent) => state
+        Role::Parent(parent) => caller
             .db
             .parents_of_student(payment.student_id)
             .await?
@@ -163,7 +155,7 @@ pub async fn download(
     if !allowed {
         return Err(Refusal::NotFound("Файл не найден").into());
     }
-    let path = storage::path(&state.config.uploads_dir, &receipt.path);
+    let path = storage::path(&caller.config.uploads_dir, &receipt.path);
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| Refusal::NotFound("Файл не найден"))?;
@@ -196,7 +188,7 @@ mod tests {
         storage,
         web::{
             auth::{NO_AUTH, RECEIPT_UPLOAD_ONLY, STRANGER, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, iso, parent, student, upload_body},
+            testing::{self, TUTOR_ID, iso, parent, second_tutor, student, upload_body},
         },
     };
     use axum::{
@@ -805,6 +797,108 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             err("Файл не найден")
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_upload_cannot_cross_tutor() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app = testing::app_with_api(
+            "receipts-two-tutors",
+            testing::send_stub(log.clone()).await,
+        )
+        .await;
+        let other = second_tutor(&app).await;
+        let a = app.state.db.scoped(TUTOR_ID);
+        let b = app.state.db.scoped(other);
+        let ivan = student(&a, 42, "Иван").await;
+        let olga = parent(&a, 55, "Ольга").await;
+        a.link_child(olga.id, ivan.id).await.unwrap();
+        let boy = student(&b, 77, "Чужой").await;
+        let vera = parent(&b, 66, "Вера").await;
+        b.link_child(vera.id, boy.id).await.unwrap();
+        let config_b = app.state.configs.get(&b).await.unwrap();
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let p = b
+            .add_payment(boy.id, None, None, 1, 500, due, now_utc(&config_b))
+            .await
+            .unwrap();
+        let uri = format!("/api/payments/{}/receipts", p.id);
+        let file = |rid: i64| format!("/api/receipts/{rid}/file");
+
+        // Ученик B загружает чек на свой счёт; уведомление идёт репетитору B.
+        let (status, body) = upload(
+            &app,
+            &uri,
+            Some(77),
+            upload_body("чек.png", "image/png", b"receipt", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let rid = body["id"].as_i64().unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![(
+                other,
+                "🧾 Чужой: получен чек об оплате на 500 ₽ (загрузил ученик)".to_string()
+            )]
+        );
+
+        // Список чеков не проверяет существование счёта: чужой счёт для
+        // репетитора A выглядит как отсутствующий — пустой список.
+        assert_eq!(
+            get(&app, &uri, Some(TUTOR_ID)).await,
+            (StatusCode::OK, json!({"receipts": []}))
+        );
+        assert_eq!(
+            get(&app, &uri, Some(TUTOR_ID)).await,
+            get(&app, "/api/payments/999999/receipts", Some(TUTOR_ID)).await
+        );
+
+        // Чужой чек для репетитора A, ученика A и родителя A — тот же 404,
+        // что у несуществующего файла; родитель B читает байты.
+        for user in [TUTOR_ID, 42, 55] {
+            let foreign = download(&app, &file(rid), Some(user)).await;
+            let absent = download(&app, "/api/receipts/999999/file", Some(user)).await;
+            assert_eq!(foreign.0, StatusCode::NOT_FOUND, "{user}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&foreign.2).unwrap(),
+                err("Файл не найден"),
+                "{user}"
+            );
+            assert_eq!((foreign.0, foreign.2), (absent.0, absent.2), "{user}");
+        }
+        let (status, _, bytes) = download(&app, &file(rid), Some(66)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"receipt");
+
+        // Загрузка на чужой счёт: у ученика A и родителя A тот же 404, что у
+        // несуществующего счёта; родитель B загружает и уведомляет репетитора B.
+        let png = || upload_body("чек.png", "image/png", b"refused", None);
+        for user in [42, 55] {
+            let foreign = upload(&app, &uri, Some(user), png()).await;
+            let absent = upload(&app, "/api/payments/999999/receipts", Some(user), png()).await;
+            assert_eq!(
+                foreign,
+                (StatusCode::NOT_FOUND, err(PAYMENT_GONE)),
+                "{user}"
+            );
+            assert_eq!(foreign, absent, "{user}");
+        }
+        let (status, _) = upload(&app, &uri, Some(66), png()).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (
+                    other,
+                    "🧾 Чужой: получен чек об оплате на 500 ₽ (загрузил ученик)".to_string()
+                ),
+                (
+                    other,
+                    "🧾 Чужой: получен чек об оплате на 500 ₽ (загрузил родитель)".to_string()
+                ),
+            ]
         );
     }
 }
