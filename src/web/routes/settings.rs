@@ -159,7 +159,7 @@ mod tests {
         config::BehaviorSettings,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, parent, student},
+            testing::{self, TUTOR_ID, parent, second_tutor, student},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -281,6 +281,44 @@ mod tests {
             app.state.db.app_settings().await.unwrap().unwrap().step_minutes,
             45
         );
+    }
+
+    /// Настройки одного кабинета не видны и не пишутся в другой: строка, живой
+    /// снимок и кэш остаются раздельными.
+    #[tokio::test]
+    async fn two_tutors_settings_are_separate() {
+        let app = testing::app("settings-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let a = app.state.db.scoped(TUTOR_ID);
+        let b = app.state.db.scoped(other);
+
+        // До сохранения у второго кабинета нет строки: снимок из общих умолчаний.
+        let (status, before_b) = get(&app, URI, Some(other)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(before_b["timezone"], "UTC");
+
+        let (status, saved) = put(
+            &app,
+            Some(TUTOR_ID),
+            changed("timezone", json!("Asia/Vladivostok")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["timezone"], "Asia/Vladivostok");
+
+        // Строка настроек — только у первого кабинета.
+        assert_eq!(
+            a.app_settings().await.unwrap().unwrap().timezone,
+            "Asia/Vladivostok"
+        );
+        assert!(b.app_settings().await.unwrap().is_none());
+
+        // Живой снимок тоже обновился только у первого.
+        assert_eq!(
+            get(&app, URI, Some(TUTOR_ID)).await,
+            (StatusCode::OK, saved.clone())
+        );
+        assert_eq!(get(&app, URI, Some(other)).await, (StatusCode::OK, before_b));
     }
 
     /// Два одновременных сохранения: пока первое стоит между коммитом и

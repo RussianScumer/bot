@@ -46,15 +46,14 @@ pub struct Created {
 }
 
 pub async fn check(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<CheckBody>,
 ) -> Result<Json<Checked>, ApiError> {
-    let today = state.config.now().date_naive();
+    let today = tutor.config.now().date_naive();
     near_date(today, body.start.date())?;
     let prepared = service::booking::prepare(
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         body.who.into(),
         body.start,
         body.weeks,
@@ -71,15 +70,15 @@ pub async fn check(
 
 pub async fn create(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<CreateBody>,
 ) -> Result<Json<Created>, ApiError> {
-    let today = state.config.now().date_naive();
+    let today = tutor.config.now().date_naive();
     near_date(today, body.start.date())?;
     let booked = service::booking::commit(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         body.who.into(),
         body.start,
         body.weeks,
@@ -99,7 +98,9 @@ mod tests {
         models::Who,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, CHANGED, TUTOR_ID, book, iso, student, tomorrow},
+            testing::{
+                self, CHANGED, TUTOR_ID, book, book_for, iso, second_tutor, student, tomorrow,
+            },
         },
     };
     use axum::http::{Method, StatusCode};
@@ -272,5 +273,75 @@ mod tests {
                 assert_eq!(err, json!({"error": TUTOR_ONLY}));
             }
         }
+    }
+
+    /// Чужой ученик и чужой урок для репетитора A неотличимы от несуществующих:
+    /// тот же отказ, а запись доходит только до своего кабинета.
+    #[tokio::test]
+    async fn tutor_a_cannot_book_b_student() {
+        let app = testing::app("bookings-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let a = app.state.db.scoped(TUTOR_ID);
+        let b = app.state.db.scoped(other);
+        let boy = student(&b, 77, "Чужой").await;
+        let router = &app.router;
+        let post = |uri: &'static str, user: i64, body: Value| async move {
+            testing::call(router, Method::POST, uri, Some(user), Some(body)).await
+        };
+        let start = tomorrow(&app.state.config, 10);
+        let t = iso(start);
+        let foreign = json!({"who": {"kind": "student", "id": boy.id}, "start": t, "weeks": 1});
+        let missing = json!({"who": {"kind": "student", "id": 999_999}, "start": t, "weeks": 1});
+
+        let refused = (
+            StatusCode::NOT_FOUND,
+            json!({"error": "Ученика нет в списке"}),
+        );
+        assert_eq!(
+            post("/api/bookings/check", TUTOR_ID, foreign.clone()).await,
+            refused
+        );
+        assert_eq!(
+            post("/api/bookings/check", TUTOR_ID, missing.clone()).await,
+            refused
+        );
+        let (status, checked) = post("/api/bookings/check", other, foreign.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(checked["title"], "Чужой");
+
+        let lesson = book_for(&app, other, Who::Student(boy.id), start).await;
+        let slots = |user: i64| async move {
+            testing::call(
+                router,
+                Method::GET,
+                &format!("/api/lessons/{lesson}/move/slots"),
+                Some(user),
+                None,
+            )
+            .await
+        };
+        let foreign_slots = slots(TUTOR_ID).await;
+        assert_eq!(
+            foreign_slots,
+            testing::call(
+                router,
+                Method::GET,
+                "/api/lessons/999999/move/slots",
+                Some(TUTOR_ID),
+                None
+            )
+            .await
+        );
+        assert_eq!(
+            foreign_slots,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
+        );
+        assert_eq!(slots(other).await.0, StatusCode::OK);
+
+        let booked = (StatusCode::NOT_FOUND, json!({"error": "Ученика нет в списке"}));
+        assert_eq!(post("/api/bookings", TUTOR_ID, foreign).await, booked);
+        assert_eq!(post("/api/bookings", TUTOR_ID, missing).await, booked);
+        assert!(a.lesson(lesson).await.unwrap().is_none());
+        assert!(b.lesson(lesson).await.unwrap().is_some());
     }
 }

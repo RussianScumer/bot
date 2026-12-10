@@ -3,14 +3,13 @@ use crate::{
     config::Config,
     service,
     web::{
-        AppState,
         auth::Tutor,
         dto::WhoDto,
         error::ApiError,
         extract::{ApiPath, ApiQuery, BAD_REQUEST, near_date},
     },
 };
-use axum::{Json, extract::State};
+use axum::Json;
 use chrono::{NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
@@ -85,11 +84,10 @@ fn range(
 }
 
 pub async fn free(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiQuery(query): ApiQuery<SlotsQuery>,
 ) -> Result<Json<Slots>, ApiError> {
-    let (from, days) = range(&state.config, query.from, query.days)?;
+    let (from, days) = range(&tutor.config, query.from, query.days)?;
     let who = match query.who {
         None => None,
         Some(raw) => {
@@ -98,20 +96,19 @@ pub async fn free(
             Some(who.into())
         }
     };
-    let list = service::booking::free_days(&state.config, &state.db, who, from, days).await?;
+    let list = service::booking::free_days(&tutor.config, &tutor.db, who, from, days).await?;
     Ok(Json(slots(list)))
 }
 
 pub async fn move_free(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiQuery(query): ApiQuery<MoveSlotsQuery>,
 ) -> Result<Json<Slots>, ApiError> {
-    let (from, days) = range(&state.config, query.from, query.days)?;
+    let (from, days) = range(&tutor.config, query.from, query.days)?;
     if query.busy {
         let (_, list) =
-            service::swapping::days(&state.config, &state.db, id, query.whole_series, from, days)
+            service::swapping::days(&tutor.config, &tutor.db, id, query.whole_series, from, days)
                 .await??;
         Ok(Json(Slots {
             days: list
@@ -133,8 +130,8 @@ pub async fn move_free(
         }))
     } else {
         let (_, list) = service::moving::free_days(
-            &state.config,
-            &state.db,
+            &tutor.config,
+            &tutor.db,
             id,
             query.whole_series,
             from,
