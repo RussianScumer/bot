@@ -603,6 +603,13 @@ pub struct Tutor {
     pub activated_at: Option<DateTime<Utc>>,
 }
 
+/// Результат создания кабинета: повтор владельца — `created = false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Workspace {
+    pub tutor: i64,
+    pub created: bool,
+}
+
 /// Состояние кабинета: активный обслуживается, приостановленный — нет.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]
@@ -654,3 +661,45 @@ impl std::fmt::Display for RoleConflict {
 }
 
 impl std::error::Error for RoleConflict {}
+
+/// Отказ создать кабинет: ответ пользователю, а не сбой базы.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignupRefusal {
+    ExistingRole,
+    LegacyAmbiguous,
+    Membership,
+    Suspended,
+    InvalidName,
+    InvalidTimezone(String),
+}
+
+impl SignupRefusal {
+    /// Текст отказа пользователю.
+    pub fn text(&self) -> String {
+        match self {
+            SignupRefusal::ExistingRole => "У вас уже есть роль в сервисе".to_string(),
+            SignupRefusal::LegacyAmbiguous => {
+                "Учётную запись нужно проверить в поддержке".to_string()
+            }
+            SignupRefusal::Membership => "Вы уже записаны к репетитору".to_string(),
+            SignupRefusal::Suspended => "Кабинет приостановлен. Напишите поддержке".to_string(),
+            SignupRefusal::InvalidName => {
+                "Название кабинета — от 1 до 80 символов".to_string()
+            }
+            SignupRefusal::InvalidTimezone(text) => text.clone(),
+        }
+    }
+
+    /// 403-текст отказа; `None` у ошибки проверки запроса (422).
+    pub fn forbidden_text(&self) -> Option<&'static str> {
+        match self {
+            SignupRefusal::ExistingRole => Some("У вас уже есть роль в сервисе"),
+            SignupRefusal::LegacyAmbiguous => {
+                Some("Учётную запись нужно проверить в поддержке")
+            }
+            SignupRefusal::Membership => Some("Вы уже записаны к репетитору"),
+            SignupRefusal::Suspended => Some("Кабинет приостановлен. Напишите поддержке"),
+            SignupRefusal::InvalidName | SignupRefusal::InvalidTimezone(_) => None,
+        }
+    }
+}

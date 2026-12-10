@@ -25,6 +25,7 @@ mod models;
 mod notify;
 mod payment_reminders;
 mod push;
+mod registration;
 mod releases;
 mod reminders;
 mod rich;
@@ -100,8 +101,10 @@ async fn main() -> anyhow::Result<()> {
             configs: configs.clone(),
             db: db.clone(),
             bot: bot.clone(),
-            // Самостоятельная регистрация кабинета выключена до слайса 9: там
-            // литерал заменит чтение `PUBLIC_REGISTRATION`.
+            // Самостоятельная регистрация кабинета закрыта до аудита двух
+            // кабинетов (слайс 11): там литерал заменит чтение
+            // `PUBLIC_REGISTRATION`. Тесты открывают флаг через
+            // `web::testing::app_with_registration`; чтения env здесь намеренно нет.
             registration_open: false,
         }));
     } else {

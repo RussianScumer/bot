@@ -24,6 +24,7 @@ pub mod receipts;
 pub mod settings;
 pub mod slots;
 pub mod tests;
+pub mod workspaces;
 
 /// Ответ на неизвестный адрес API.
 pub const NOT_FOUND: &str = "Не найдено";
@@ -42,6 +43,7 @@ pub fn api(lesson_file_max: usize) -> Router<AppState> {
         .route("/auth/password", post(auth::password))
         .route("/auth/password/change", post(auth::change_password))
         .route("/auth/info", get(auth::info))
+        .route("/workspaces", post(workspaces::create))
         .route("/devices", post(devices::register))
         .route("/devices/{token}", delete(devices::unregister))
         .route("/me", get(me::me))

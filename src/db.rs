@@ -5,9 +5,9 @@ use crate::models::{
     HomeworkReminder, HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails,
     LessonWarning, Material, MaterialKind, Parent, Payment, PaymentMode, PaymentReceipt,
     PaymentReminder, PaymentSettings, PaymentStats, PendingConsumption, ReceiptRole,
-    ReminderRecipient, RoleConflict, SeriesOption, Student, StudentComment, Test, TestAssignment,
-    TestSubmission, TestUpload, Tutor, TutorStatus, UpcomingLesson, User, UserRole, WebLogin, Who,
-    Work,
+    ReminderRecipient, RoleConflict, SeriesOption, SignupRefusal, Student, StudentComment, Test,
+    TestAssignment, TestSubmission, TestUpload, Tutor, TutorStatus, UpcomingLesson, User, UserRole,
+    WebLogin, Who, Work, Workspace,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
@@ -342,6 +342,8 @@ const TENANT_TABLES: [&str; 29] = [
 // `active_tutor`/`active_tutor_on`, `invite_scope`, `active_tutors`, `tutors`,
 // `accept_telegram_link`, `identity_records` и чтения роли/сессии, принимающие
 // кабинет (`role_records`, `session_viewer`).
+// `register_tutor` — глобальная запись провижининга: намеренно не зовёт `tenant()`
+// и пишет `users`/`tutors`/настройки нового кабинета одной транзакцией `BEGIN IMMEDIATE`.
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -874,6 +876,120 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(tutor)
+    }
+
+    /// Создаёт кабинет репетитора одной транзакцией: либо пользователь, кабинет,
+    /// настройки и выбор кабинета записаны целиком, либо ничего. Повтор активного
+    /// кабинета — чтение без записи (`created = false`), приостановленный и учётка
+    /// с ролью или членством — отказ. Глобальная запись личности: намеренно не
+    /// зовёт `tenant()` и перечислена в блоке методов выше.
+    pub async fn register_tutor(
+        &self,
+        user_id: i64,
+        user_name: &str,
+        workspace_name: &str,
+        seed: &AppSettings,
+    ) -> Result<Result<Workspace, SignupRefusal>> {
+        let now = Utc::now().trunc_subsecs(0);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let status: Option<TutorStatus> =
+            sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match status {
+            Some(TutorStatus::Suspended) => return Ok(Err(SignupRefusal::Suspended)),
+            Some(TutorStatus::Active) => {
+                return Ok(Ok(Workspace { tutor: user_id, created: false }));
+            }
+            None => {}
+        }
+
+        let identity: Option<(Option<AccountRole>, bool)> =
+            sqlx::query_as("SELECT role, legacy_ambiguous FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((role, ambiguous)) = identity {
+            if ambiguous {
+                return Ok(Err(SignupRefusal::LegacyAmbiguous));
+            }
+            if role.is_some() {
+                return Ok(Err(SignupRefusal::ExistingRole));
+            }
+        }
+
+        let member: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM students WHERE user_id = ?)
+                 OR EXISTS(SELECT 1 FROM parents WHERE user_id = ?)",
+        )
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if member != 0 {
+            return Ok(Err(SignupRefusal::Membership));
+        }
+
+        // Не `upsert_user`: имя и username существующей строки должны выжить.
+        sqlx::query(
+            "INSERT INTO users (id, username, name) VALUES (?, NULL, ?)
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(user_name)
+        .execute(&mut *tx)
+        .await?;
+        match ensure_role(&mut *tx, user_id, AccountRole::Tutor).await? {
+            Ok(()) => {}
+            Err(RoleConflict::Existing(_)) => return Ok(Err(SignupRefusal::ExistingRole)),
+            Err(RoleConflict::LegacyAmbiguous) => {
+                return Ok(Err(SignupRefusal::LegacyAmbiguous));
+            }
+        }
+
+        sqlx::query(
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (?, ?, 'active', ?, ?)",
+        )
+        .bind(user_id)
+        .bind(workspace_name)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(&seed.digest_time)
+        .bind(&seed.timezone)
+        .bind(&seed.work_start)
+        .bind(&seed.work_end)
+        .bind(seed.step_minutes)
+        .bind(seed.lesson_minutes)
+        .bind(&seed.reminder_minutes)
+        .bind(&seed.payment_reminder_days)
+        .bind(&seed.homework_reminder_hours)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO payment_settings (owner_id) VALUES (?) ON CONFLICT DO NOTHING")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE users SET active_tutor_id = ? WHERE id = ?")
+            .bind(user_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(Ok(Workspace { tutor: user_id, created: true }))
     }
 
     /// Активные кабинеты пользователя в порядке приоритета: сначала ученик с
@@ -13644,6 +13760,424 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(role, None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Настройки нового кабинета: все обязательные колонки заполнены.
+    fn signup_seed(zone: &str) -> AppSettings {
+        AppSettings {
+            digest_time: Some("21:00".to_string()),
+            timezone: zone.to_string(),
+            work_start: "09:00".to_string(),
+            work_end: "21:00".to_string(),
+            step_minutes: 60,
+            lesson_minutes: 60,
+            reminder_minutes: "5,30,1440".to_string(),
+            payment_reminder_days: "1,3".to_string(),
+            homework_reminder_hours: "3,24".to_string(),
+        }
+    }
+
+    /// Строка настроек целиком: владелец плюс девять колонок `AppSettings`.
+    type AppSettingsRow = (
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+    );
+
+    async fn app_settings_rows(db: &Db) -> Vec<AppSettingsRow> {
+        sqlx::query_as(
+            "SELECT owner_id, digest_time, timezone, work_start, work_end, step_minutes,
+                    lesson_minutes, reminder_minutes, payment_reminder_days,
+                    homework_reminder_hours
+             FROM app_settings ORDER BY owner_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Строка реквизитов целиком: владелец плюс пять колонок `PaymentSettings`.
+    type PaymentSettingsRow = (
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    );
+
+    async fn payment_settings_rows(db: &Db) -> Vec<PaymentSettingsRow> {
+        sqlx::query_as(
+            "SELECT owner_id, phone, qr_path, qr_filename, qr_mime, qr_size
+             FROM payment_settings ORDER BY owner_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn register_creates_tutor_and_settings() {
+        let (db, path) = test_db("register-create").await;
+        let seed = signup_seed("Europe/Moscow");
+
+        assert_eq!(
+            db.register_tutor(42, "Иван", "Кабинет Ивана", &seed).await.unwrap(),
+            Ok(Workspace { tutor: 42, created: true })
+        );
+
+        let user = db.user_by_id(42).await.unwrap().unwrap();
+        assert_eq!(user.name, "Иван");
+        assert_eq!(user.username, None);
+        let role = db.user_role(42).await.unwrap().unwrap();
+        assert_eq!(role.role, Some(AccountRole::Tutor));
+        assert!(!role.legacy_ambiguous);
+        assert_eq!(role.active_tutor_id, Some(42));
+        let tutor = db.tutor_row(42).await.unwrap().unwrap();
+        assert_eq!(tutor.name, "Кабинет Ивана");
+        assert_eq!(tutor.status, TutorStatus::Active);
+        assert!(tutor.activated_at.is_some());
+        assert_eq!(db.scoped(42).app_settings().await.unwrap(), Some(seed));
+        assert_eq!(
+            db.scoped(42).payment_settings().await.unwrap(),
+            PaymentSettings::default()
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM app_settings WHERE owner_id = 42"
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM payment_settings WHERE owner_id = 42"
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(db.login_by_user_id(42).await.unwrap(), None);
+        assert!(!db.can_register(42).await.unwrap());
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn register_retry_is_idempotent() {
+        let (db, path) = test_db("register-retry").await;
+        db.register_tutor(42, "Иван", "Кабинет Ивана", &signup_seed("Europe/Moscow"))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let tutors = tutor_rows(&db).await;
+        let identity = identity_rows(&db).await;
+        let user: (i64, Option<String>, String) =
+            sqlx::query_as("SELECT id, username, name FROM users WHERE id = 42")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        let settings = app_settings_rows(&db).await;
+        let payments = payment_settings_rows(&db).await;
+
+        assert_eq!(
+            db.register_tutor(
+                42,
+                "Другое имя",
+                "Другой кабинет",
+                &signup_seed("Asia/Vladivostok")
+            )
+            .await
+            .unwrap(),
+            Ok(Workspace { tutor: 42, created: false })
+        );
+
+        assert_eq!(tutor_rows(&db).await, tutors);
+        assert_eq!(identity_rows(&db).await, identity);
+        assert_eq!(
+            sqlx::query_as::<_, (i64, Option<String>, String)>(
+                "SELECT id, username, name FROM users WHERE id = 42"
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+            user
+        );
+        assert_eq!(app_settings_rows(&db).await, settings);
+        assert_eq!(payment_settings_rows(&db).await, payments);
+        assert_eq!(settings.len(), 1);
+        assert_eq!(payments.len(), 1);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn register_blocks_existing_role() {
+        let (db, path) = test_db("register-role").await;
+        db.upsert_user(&user(42, None, "Иван")).await.unwrap();
+        db.exec_test_sql("UPDATE users SET role = 'student' WHERE id = 42")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.register_tutor(42, "Иван", "Кабинет Ивана", &signup_seed("Europe/Moscow"))
+                .await
+                .unwrap(),
+            Err(SignupRefusal::ExistingRole)
+        );
+        assert!(db.tutor_row(42).await.unwrap().is_none());
+        assert!(app_settings_rows(&db).await.is_empty());
+        assert_eq!(
+            db.user_role(42).await.unwrap().unwrap().role,
+            Some(AccountRole::Student)
+        );
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn register_blocks_flagged_legacy_user() {
+        let (db, path) = test_db("register-legacy").await;
+        db.upsert_user(&user(42, None, "Оба")).await.unwrap();
+        db.exec_test_sql("UPDATE users SET legacy_ambiguous = 1 WHERE id = 42")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.register_tutor(42, "Оба", "Кабинет", &signup_seed("Europe/Moscow"))
+                .await
+                .unwrap(),
+            Err(SignupRefusal::LegacyAmbiguous)
+        );
+        assert!(db.tutor_row(42).await.unwrap().is_none());
+        assert!(app_settings_rows(&db).await.is_empty());
+        assert!(payment_settings_rows(&db).await.is_empty());
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn register_blocks_membership_without_role() {
+        let (db, path) = test_db("register-membership").await;
+        seed_tutor(&db, 1, "Репетитор", "active").await;
+        seed_student_row(&db, 42, Some(1), true).await;
+        assert_eq!(db.user_role(42).await.unwrap().unwrap().role, None);
+
+        assert_eq!(
+            db.register_tutor(42, "Ученик", "Кабинет", &signup_seed("Europe/Moscow"))
+                .await
+                .unwrap(),
+            Err(SignupRefusal::Membership)
+        );
+        assert!(db.tutor_row(42).await.unwrap().is_none());
+        assert!(app_settings_rows(&db).await.is_empty());
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn register_refuses_suspended_tutor() {
+        let (db, path) = test_db("register-suspended").await;
+        db.register_tutor(42, "Иван", "Кабинет Ивана", &signup_seed("Europe/Moscow"))
+            .await
+            .unwrap()
+            .unwrap();
+        db.exec_test_sql("UPDATE tutors SET status = 'suspended' WHERE id = 42")
+            .await
+            .unwrap();
+        let tutors = tutor_rows(&db).await;
+        let settings = app_settings_rows(&db).await;
+
+        assert_eq!(
+            db.register_tutor(42, "Иван", "Другой", &signup_seed("Asia/Vladivostok"))
+                .await
+                .unwrap(),
+            Err(SignupRefusal::Suspended)
+        );
+        assert_eq!(tutor_rows(&db).await, tutors);
+        assert_eq!(app_settings_rows(&db).await, settings);
+        assert_eq!(settings.len(), 1);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_concurrent_retries_create_one_workspace() {
+        let (db, path) = test_db("register-concurrent").await;
+        let seed = signup_seed("Europe/Moscow");
+
+        let (first, second) = tokio::join!(
+            db.register_tutor(42, "Иван", "Кабинет Ивана", &seed),
+            db.register_tutor(42, "Иван", "Кабинет Ивана", &seed)
+        );
+        let first = first.unwrap().unwrap();
+        let second = second.unwrap().unwrap();
+        assert_eq!(first.tutor, 42);
+        assert_eq!(second.tutor, 42);
+        // Ровно один создал кабинет, второй увидел готовый.
+        assert_ne!(first.created, second.created);
+
+        assert_eq!(tutor_rows(&db).await.len(), 1);
+        assert_eq!(app_settings_rows(&db).await.len(), 1);
+        assert_eq!(payment_settings_rows(&db).await.len(), 1);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_and_invite_are_serialized() {
+        let (db, path) = test_db("register-invite").await;
+        let now = Utc::now().trunc_subsecs(0);
+        seed_tutor(&db, 1, "Репетитор", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.scoped(1)
+            .create_invite(
+                "tok",
+                "Иван",
+                None,
+                InviteKind::Student,
+                now,
+                now + TimeDelta::days(1),
+            )
+            .await
+            .unwrap();
+
+        let seed = signup_seed("Europe/Moscow");
+        let tutor_db = db.scoped(1);
+        let (signup, invite) = tokio::join!(
+            db.register_tutor(10, "Иван", "Кабинет Ивана", &seed),
+            tutor_db.accept_invite("tok", 10, now)
+        );
+        let signup = signup.unwrap();
+        // Внешний отказ приглашения — `role_conflict`; внутренний — отказ ссылки.
+
+        let signup_won = match &signup {
+            Ok(workspace) => {
+                assert!(workspace.created);
+                assert_eq!(workspace.tutor, 10);
+                true
+            }
+            Err(SignupRefusal::ExistingRole) => false,
+            other => panic!("неожиданный исход регистрации: {other:?}"),
+        };
+        match (&invite, signup_won) {
+            (Err(err), true) => {
+                let text = format!("{err:#}");
+                assert!(text.contains("role_conflict"), "{text}");
+            }
+            (Ok(Ok(_)), false) => {}
+            _ => panic!("регистрация и приглашение не сериализовались"),
+        }
+
+        let role = db.user_role(10).await.unwrap().unwrap();
+        if signup_won {
+            assert_eq!(role.role, Some(AccountRole::Tutor));
+            assert_eq!(role.active_tutor_id, Some(10));
+            let students: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM students WHERE user_id = 10")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(students, 0);
+            let used: Option<i64> =
+                sqlx::query_scalar("SELECT used_by FROM invites WHERE token = 'tok'")
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(used, None);
+            assert_eq!(
+                db.tutor_row(10).await.unwrap().unwrap().status,
+                TutorStatus::Active
+            );
+        } else {
+            assert_eq!(role.role, Some(AccountRole::Student));
+            assert_eq!(role.active_tutor_id, Some(1));
+            let rows: Vec<(i64, Option<i64>)> =
+                sqlx::query_as("SELECT id, owner_id FROM students WHERE user_id = 10")
+                    .fetch_all(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].1, Some(1));
+            assert!(db.tutor_row(10).await.unwrap().is_none());
+        }
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn register_isolates_new_workspace_settings() {
+        let (db, path) = test_db("register-isolate").await;
+        seed_tutor(&db, 1, "Репетитор", "active").await;
+        db.scoped(1)
+            .ensure_app_settings(&signup_seed("Europe/Moscow"))
+            .await
+            .unwrap();
+        db.scoped(1).set_payment_phone(Some("+1")).await.unwrap();
+
+        let workspace = db
+            .register_tutor(42, "Иван", "Кабинет Ивана", &signup_seed("Asia/Vladivostok"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(workspace.created);
+
+        let settings = app_settings_rows(&db).await;
+        assert_eq!(settings.len(), 2);
+        let first = settings.iter().find(|row| row.0 == Some(1)).unwrap();
+        assert_eq!(first.2, "Europe/Moscow");
+        let second = settings.iter().find(|row| row.0 == Some(42)).unwrap();
+        assert_eq!(second.2, "Asia/Vladivostok");
+
+        assert_eq!(
+            db.scoped(1).payment_settings().await.unwrap().phone.as_deref(),
+            Some("+1")
+        );
+        assert_eq!(
+            db.scoped(42).payment_settings().await.unwrap(),
+            PaymentSettings::default()
+        );
+        assert_eq!(payment_settings_rows(&db).await.len(), 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM payment_settings WHERE owner_id IN (1, 42)"
+            )
+            .fetch_one(&db.pool)
+            .await
+            .unwrap(),
+            2
+        );
         assert_no_fk_violations(&db).await;
 
         drop(db);

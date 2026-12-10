@@ -24,9 +24,10 @@ pub struct AppState {
     pub configs: Arc<Configs>,
     pub db: Db,
     pub bot: Bot,
-    /// Открыта ли самостоятельная регистрация кабинета. Здесь всегда `false`:
-    /// флаг `PUBLIC_REGISTRATION` подключит слайс 9. Единственный потребитель —
-    /// `/api/me` для вошедшего по подписи Telegram без кабинета.
+    /// Открыта ли самостоятельная регистрация кабинета. В проде литерал
+    /// `false` держится до аудита двух кабинетов (слайс 11); открывают флаг
+    /// только тесты через `web::testing::app_with_registration`. Потребители —
+    /// `/api/me` и `POST /api/workspaces`.
     pub registration_open: bool,
 }
 
