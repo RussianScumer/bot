@@ -2279,22 +2279,24 @@ impl Db {
         Ok(ids)
     }
 
-    /// Занятые интервалы: активные уроки, пересекающиеся с `[from, to)`.
+    /// Занятые интервалы этого кабинета: активные уроки, пересекающиеся с `[from, to)`.
     pub async fn busy_intervals(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<UtcInterval>> {
-        busy_intervals(&self.pool, from, to).await
+        let owner = self.people_owner().await?;
+        busy_intervals(&self.pool, from, to, owner).await
     }
 
-    /// Активные уроки, пересекающиеся с `[from, to)`, вместе с id.
+    /// Активные уроки этого кабинета, пересекающиеся с `[from, to)`, вместе с id.
     pub async fn busy_lessons(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<BusyLesson>> {
-        busy_lessons(&self.pool, from, to).await
+        let owner = self.people_owner().await?;
+        busy_lessons(&self.pool, from, to, owner).await
     }
 
     /// Записывает уроки ученику или группе, если ни один не пересекается с уже занятым временем.
@@ -2303,8 +2305,10 @@ impl Db {
     ///
     /// Проверка и вставка идут в одной транзакции: экран подтверждения мог висеть
     /// долго, и за это время время могли занять. Кабинет пишет урок только своему
-    /// ученику или группе: чужой владелец — ошибка, вставки нет.
+    /// ученику или группе: чужой владелец или строка без владельца — ошибка, вставки
+    /// нет. Владелец урока — кабинет, разрешённый дескриптором.
     pub async fn add_lessons(&self, who: Who, lessons: &[UtcInterval]) -> Result<Booking> {
+        let owner = self.people_owner().await?;
         // IMMEDIATE сразу берёт блокировку на запись, поэтому между проверкой
         // и вставкой никто другой урок не запишет.
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -2313,7 +2317,7 @@ impl Db {
         for lesson in lessons {
             // Транзакция передаётся перезаимствованием: `&mut *tx` даёт `&mut SqliteConnection`,
             // а `tx` остаётся у нас для следующих запросов и commit.
-            if !busy_intervals(&mut *tx, lesson.start, lesson.end)
+            if !busy_intervals(&mut *tx, lesson.start, lesson.end, owner)
                 .await?
                 .is_empty()
             {
@@ -2329,9 +2333,9 @@ impl Db {
             Who::Student(id) => (Some(id), None),
             Who::Group(id) => (None, Some(id)),
         };
-        // Новый урок получает владельца явно: кабинет ученика или группы, а для
-        // строки без владельца — кабинет дескриптора. Так новый урок не зависит
-        // от переходного правила `BOARD_OWNER_FILTER` при нескольких кабинетах.
+        // Новый урок получает владельца кабинета, который его записывает: явный
+        // владелец дескриптора или единственный активный кабинет. Строка ученика или
+        // группы должна быть того же владельца, иначе урок не создаётся.
         let target_owner = match who {
             Who::Student(id) => {
                 sqlx::query_scalar::<_, Option<i64>>("SELECT owner_id FROM students WHERE id = ?")
@@ -2348,16 +2352,14 @@ impl Db {
         }
         .flatten();
         // Кабинет записывает урок только своему ученику или группе: устаревшая или
-        // подделанная кнопка не должна создавать урок в чужом кабинете. Общий
-        // дескриптор (фон, системные записи) сохраняет прежнее поведение.
-        if let (Some(cabinet), Some(target)) = (self.owner, target_owner)
-            && cabinet != target
-        {
+        // подделанная кнопка не должна создавать урок в чужом кабинете. Ученик или
+        // группа без владельца под активным кабинетом — тоже чужой: bootstrap
+        // такие строки не оставляет.
+        if target_owner != owner {
             bail!(
-                "кабинет {cabinet} не может записать урок ученику или группе другого кабинета ({target})"
+                "урок вне кабинета: ученик или группа другого кабинета или без владельца"
             );
         }
-        let owner = target_owner.or(self.owner);
         let mut added = Vec::with_capacity(lessons.len());
         for lesson in lessons {
             let lesson = sqlx::query_as::<_, Lesson>(
@@ -2377,12 +2379,17 @@ impl Db {
 
         if added.len() > 1 {
             let series_id = added[0].id;
+            let filter = people_filter(owner);
             for lesson in &mut added {
-                sqlx::query("UPDATE lessons SET series_id = ? WHERE id = ?")
-                    .bind(series_id)
-                    .bind(lesson.id)
-                    .execute(&mut *tx)
-                    .await?;
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE lessons SET series_id = ? WHERE id = ? AND ({filter})"
+                )))
+                .bind(series_id)
+                .bind(lesson.id);
+                if let Some(owner) = owner {
+                    query = query.bind(owner);
+                }
+                query.execute(&mut *tx).await?;
                 lesson.series_id = Some(series_id);
             }
         }
@@ -2391,13 +2398,16 @@ impl Db {
         Ok(Booking::Added(added))
     }
 
-    /// Активные уроки, начинающиеся в `(from, to]`: уроки активных учеников и все групповые.
+    /// Активные уроки этого кабинета, начинающиеся в `(from, to]`: уроки активных
+    /// учеников и все групповые.
     pub async fn upcoming_lessons(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<UpcomingLesson>> {
-        let lessons = sqlx::query_as::<_, UpcomingLesson>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, UpcomingLesson>(sqlx::AssertSqlSafe(format!(
             "SELECT l.id AS lesson_id, l.starts_at,
                     COALESCE(s.name, '👥 ' || g.name) AS title,
                     (SELECT MIN(r.minutes_before) FROM reminders_sent r
@@ -2409,23 +2419,28 @@ impl Db {
              LEFT JOIN groups g ON g.id = l.group_id
              WHERE l.status = 'active' AND (s.active = 1 OR l.group_id IS NOT NULL)
                AND ? < l.starts_at AND l.starts_at <= ?
-             ORDER BY l.starts_at",
-        )
+               AND (l.{filter})
+             ORDER BY l.starts_at"
+        )))
         .bind(from)
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(to);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let lessons = query.fetch_all(&self.pool).await?;
         Ok(lessons)
     }
 
-    /// Активные уроки, начинающиеся в `[from, to)`, по времени начала.
+    /// Активные уроки этого кабинета, начинающиеся в `[from, to)`, по времени начала.
     /// Уроки убранных из списка учеников тоже: они всё ещё занимают время.
     pub async fn lessons_between(
         &self,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Vec<LessonDetails>> {
-        let lessons = sqlx::query_as::<_, LessonDetails>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, LessonDetails>(sqlx::AssertSqlSafe(format!(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
@@ -2434,23 +2449,28 @@ impl Db {
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
              WHERE l.status = 'active' AND ? <= l.starts_at AND l.starts_at < ?
-             ORDER BY l.starts_at",
-        )
+               AND (l.{filter})
+             ORDER BY l.starts_at"
+        )))
         .bind(from)
-        .bind(to)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(to);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let lessons = query.fetch_all(&self.pool).await?;
         Ok(lessons)
     }
 
-    /// Активные уроки ученика и групп, где он участник, которые начинаются не раньше `from`,
-    /// по времени начала.
+    /// Активные уроки этого кабинета для ученика и групп, где он участник, которые
+    /// начинаются не раньше `from`, по времени начала.
     pub async fn student_lessons_from(
         &self,
         student_id: i64,
         from: DateTime<Utc>,
     ) -> Result<Vec<LessonDetails>> {
-        let lessons = sqlx::query_as::<_, LessonDetails>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, LessonDetails>(sqlx::AssertSqlSafe(format!(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
@@ -2462,19 +2482,24 @@ impl Db {
                AND (l.student_id = ?
                     OR l.group_id IN (SELECT m.group_id FROM group_members m
                                       WHERE m.student_id = ?))
-             ORDER BY l.starts_at",
-        )
+               AND (l.{filter})
+             ORDER BY l.starts_at"
+        )))
         .bind(from)
         .bind(student_id)
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let lessons = query.fetch_all(&self.pool).await?;
         Ok(lessons)
     }
 
-    /// Урок по id в любом статусе.
+    /// Урок этого кабинета по id в любом статусе.
     pub async fn lesson(&self, id: i64) -> Result<Option<LessonDetails>> {
-        let lesson = sqlx::query_as::<_, LessonDetails>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, LessonDetails>(sqlx::AssertSqlSafe(format!(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
@@ -2482,66 +2507,89 @@ impl Db {
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
-             WHERE l.id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             WHERE l.id = ? AND (l.{filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let lesson = query.fetch_optional(&self.pool).await?;
         Ok(lesson)
     }
 
-    /// Отменяет урок. `false`, если он уже отменён или его нет.
+    /// Отменяет урок этого кабинета. `false`, если он уже отменён, его нет или он
+    /// принадлежит другому кабинету.
     pub async fn cancel_lesson(&self, id: i64) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE lessons SET status = 'cancelled' WHERE id = ? AND status = 'active'",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE lessons SET status = 'cancelled'
+             WHERE id = ? AND status = 'active' AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
     /// Отметка репетитора о посещении: `None` снимает отметку.
-    /// Меняет только активный урок; `false`, если урока нет или он отменён.
+    /// Меняет только активный урок этого кабинета; `false`, если урока нет, он
+    /// отменён или принадлежит другому кабинету.
     /// Проверку «урок уже прошёл» делает сервис, не база.
     pub async fn set_attendance(&self, lesson_id: i64, mark: Option<Attendance>) -> Result<bool> {
-        let result =
-            sqlx::query("UPDATE lessons SET attendance = ? WHERE id = ? AND status = 'active'")
-                .bind(mark)
-                .bind(lesson_id)
-                .execute(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE lessons SET attendance = ?
+             WHERE id = ? AND status = 'active' AND ({filter})"
+        )))
+        .bind(mark)
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Отменяет активные уроки серии, начинающиеся не раньше `from`. Прошедшие
-    /// уроки остаются как были. Возвращает начала отменённых уроков по порядку.
+    /// Отменяет активные уроки серии этого кабинета, начинающиеся не раньше `from`.
+    /// Прошедшие уроки остаются как были. Возвращает начала отменённых уроков по
+    /// порядку.
     pub async fn cancel_series(
         &self,
         series_id: i64,
         from: DateTime<Utc>,
     ) -> Result<Vec<DateTime<Utc>>> {
-        let mut starts = sqlx::query_scalar::<_, DateTime<Utc>>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, DateTime<Utc>>(sqlx::AssertSqlSafe(format!(
             "UPDATE lessons SET status = 'cancelled'
-             WHERE series_id = ? AND status = 'active' AND ? <= starts_at
-             RETURNING starts_at",
-        )
+             WHERE series_id = ? AND status = 'active' AND ? <= starts_at AND ({filter})
+             RETURNING starts_at"
+        )))
         .bind(series_id)
-        .bind(from)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(from);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let mut starts = query.fetch_all(&self.pool).await?;
         // Порядок строк у RETURNING не гарантирован.
         starts.sort();
         Ok(starts)
     }
 
-    /// Активные уроки серии, начинающиеся не раньше `from`, по времени начала.
+    /// Активные уроки серии этого кабинета, начинающиеся не раньше `from`, по времени
+    /// начала.
     pub async fn series_lessons_from(
         &self,
         series_id: i64,
         from: DateTime<Utc>,
     ) -> Result<Vec<LessonDetails>> {
-        let lessons = sqlx::query_as::<_, LessonDetails>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, LessonDetails>(sqlx::AssertSqlSafe(format!(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
                     COALESCE(s.stream_url, g.stream_url) AS stream_url,
@@ -2550,12 +2598,15 @@ impl Db {
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
              WHERE l.status = 'active' AND l.series_id = ? AND ? <= l.starts_at
-             ORDER BY l.starts_at",
-        )
+               AND (l.{filter})
+             ORDER BY l.starts_at"
+        )))
         .bind(series_id)
-        .bind(from)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(from);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let lessons = query.fetch_all(&self.pool).await?;
         Ok(lessons)
     }
 
@@ -2574,12 +2625,14 @@ impl Db {
         moves: &[LessonMove],
         regroup: &[(i64, Option<i64>)],
     ) -> Result<Moving> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let moving: HashSet<i64> = moves.iter().map(|m| m.lesson_id).collect();
         let mut conflicts = Vec::new();
         for m in moves {
-            let mut busy = busy_lessons(&mut *tx, m.to.start, m.to.end).await?;
+            let mut busy = busy_lessons(&mut *tx, m.to.start, m.to.end, owner).await?;
             busy.retain(|b| !moving.contains(&b.lesson_id));
             if !busy.is_empty() {
                 conflicts.push(m.to);
@@ -2590,16 +2643,18 @@ impl Db {
         }
 
         for m in moves {
-            let updated = sqlx::query(
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE lessons SET starts_at = ?, ends_at = ?
-                 WHERE id = ? AND starts_at = ? AND status = 'active'",
-            )
+                 WHERE id = ? AND starts_at = ? AND status = 'active' AND ({filter})"
+            )))
             .bind(m.to.start)
             .bind(m.to.end)
             .bind(m.lesson_id)
-            .bind(m.from)
-            .execute(&mut *tx)
-            .await?;
+            .bind(m.from);
+            if let Some(owner) = owner {
+                query = query.bind(owner);
+            }
+            let updated = query.execute(&mut *tx).await?;
             if updated.rows_affected() == 0 {
                 // Без commit: уже перенесённые в этой транзакции уроки откатятся.
                 return Ok(Moving::Stale);
@@ -2607,17 +2662,25 @@ impl Db {
             // Отправленные напоминания относились к старому времени. Без отметок урок
             // напомнится заново, как только что записанный: перенесённый за 20 минут
             // до начала получит одно «за 30», а не все пропущенные.
-            sqlx::query("DELETE FROM reminders_sent WHERE lesson_id = ?")
-                .bind(m.lesson_id)
-                .execute(&mut *tx)
-                .await?;
+            let mut delete = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM reminders_sent WHERE lesson_id = ? AND ({filter})"
+            )))
+            .bind(m.lesson_id);
+            if let Some(owner) = owner {
+                delete = delete.bind(owner);
+            }
+            delete.execute(&mut *tx).await?;
         }
         for &(lesson_id, series_id) in regroup {
-            sqlx::query("UPDATE lessons SET series_id = ? WHERE id = ?")
-                .bind(series_id)
-                .bind(lesson_id)
-                .execute(&mut *tx)
-                .await?;
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE lessons SET series_id = ? WHERE id = ? AND ({filter})"
+            )))
+            .bind(series_id)
+            .bind(lesson_id);
+            if let Some(owner) = owner {
+                query = query.bind(owner);
+            }
+            query.execute(&mut *tx).await?;
         }
 
         tx.commit().await?;
@@ -2635,12 +2698,14 @@ impl Db {
     /// Начало, серия и отметки напоминаний не трогаются: напоминания привязаны к
     /// началу, а урок остаётся в своей серии даже при правке по одному.
     pub async fn set_lesson_ends(&self, ends: &[LessonEnd]) -> Result<Moving> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let editing: HashSet<i64> = ends.iter().map(|e| e.lesson_id).collect();
         let mut conflicts = Vec::new();
         for e in ends {
-            let mut busy = busy_lessons(&mut *tx, e.starts_at, e.new_end).await?;
+            let mut busy = busy_lessons(&mut *tx, e.starts_at, e.new_end, owner).await?;
             busy.retain(|b| !editing.contains(&b.lesson_id));
             if !busy.is_empty() {
                 conflicts.push(Interval::new(e.starts_at, e.new_end));
@@ -2652,16 +2717,19 @@ impl Db {
         }
 
         for e in ends {
-            let updated = sqlx::query(
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE lessons SET ends_at = ?
-                 WHERE id = ? AND starts_at = ? AND ends_at = ? AND status = 'active'",
-            )
+                 WHERE id = ? AND starts_at = ? AND ends_at = ? AND status = 'active'
+                   AND ({filter})"
+            )))
             .bind(e.new_end)
             .bind(e.lesson_id)
             .bind(e.starts_at)
-            .bind(e.old_end)
-            .execute(&mut *tx)
-            .await?;
+            .bind(e.old_end);
+            if let Some(owner) = owner {
+                query = query.bind(owner);
+            }
+            let updated = query.execute(&mut *tx).await?;
             if updated.rows_affected() == 0 {
                 // Без commit: уже изменённые в этой транзакции уроки откатятся.
                 return Ok(Moving::Stale);
@@ -2672,16 +2740,29 @@ impl Db {
         Ok(Moving::Moved)
     }
 
-    /// Отмечает, что напоминание за `minutes_before` минут об уроке отправлено.
-    /// Повторная отметка ничего не меняет.
+    /// Отмечает, что напоминание за `minutes_before` минут об уроке этого кабинета
+    /// отправлено. Повторная отметка ничего не меняет. Чужой урок — ошибка, отметки нет.
     pub async fn mark_reminded(&self, lesson_id: i64, minutes_before: u64) -> Result<()> {
-        sqlx::query(
-            "INSERT OR IGNORE INTO reminders_sent (lesson_id, minutes_before) VALUES (?, ?)",
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM lessons WHERE id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            guard = guard.bind(owner);
+        }
+        if guard.fetch_optional(&self.pool).await?.is_none() {
+            bail!("урок вне кабинета: {lesson_id}");
+        }
+        let query = sqlx::query(
+            "INSERT OR IGNORE INTO reminders_sent (lesson_id, minutes_before, owner_id)
+             VALUES (?, ?, ?)",
         )
         .bind(lesson_id)
         .bind(minutes_before as i64)
-        .execute(&self.pool)
-        .await?;
+        .bind(owner);
+        query.execute(&self.pool).await?;
         Ok(())
     }
 
@@ -3705,18 +3786,18 @@ impl Db {
         Ok(found.is_some())
     }
 
-    /// Может ли текущий дескриптор открывать урок и сохранять его задания:
-    /// общий — любой существующий, кабинет — только свой (и строку без владельца,
-    /// пока кабинет в базе единственный активный). Условие владельца — то же,
-    /// что у ссылки на доску.
+    /// Может ли текущий дескриптор открывать урок и сохранять его задания: только
+    /// урок своего кабинета. Строку без владельца кабинет не угадывает; её видит
+    /// только общий дескриптор базы без кабинетов.
     pub async fn can_manage_lesson(&self, lesson_id: i64) -> Result<bool> {
-        let sql = match self.owner {
-            None => "SELECT id FROM lessons WHERE id = ?".to_string(),
-            Some(_) => format!("SELECT id FROM lessons WHERE id = ? AND ({BOARD_OWNER_FILTER})"),
-        };
-        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(lesson_id);
-        if let Some(owner) = self.owner {
-            query = query.bind(owner).bind(owner);
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM lessons WHERE id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
         }
         let found: Option<i64> = query.fetch_optional(&self.pool).await?;
         Ok(found.is_some())
@@ -3910,9 +3991,9 @@ impl Db {
         Ok(true)
     }
 
-    /// Telegram id активных учеников, которым адресован урок: его ученик или участники
-    /// его группы по имени. Статус урока не смотрим: уведомление об отмене уходит уже
-    /// после отмены. Нет урока — пустой список.
+    /// Telegram id активных учеников этого кабинета, которым адресован урок: его ученик
+    /// или участники его группы по имени. Статус урока не смотрим: уведомление об
+    /// отмене уходит уже после отмены. Нет урока или он чужой — пустой список.
     pub async fn lesson_recipients(&self, lesson_id: i64) -> Result<Vec<i64>> {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
@@ -3922,12 +4003,12 @@ impl Db {
              JOIN students s
                ON s.id = l.student_id
                OR s.id IN (SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id)
-             WHERE l.id = ? AND s.active = 1 AND (s.{filter})
+             WHERE l.id = ? AND s.active = 1 AND (s.{filter}) AND (l.{filter})
              ORDER BY s.name, s.id"
         )))
         .bind(lesson_id);
         if let Some(owner) = owner {
-            query = query.bind(owner);
+            query = query.bind(owner).bind(owner);
         }
         let ids = query.fetch_all(&self.pool).await?;
         Ok(ids)
@@ -4266,25 +4347,34 @@ impl Db {
         Ok(count)
     }
 
-    /// Активные уроки ученика или группы, начинающиеся не раньше `from`:
-    /// для выбора урока при назначении теста.
+    /// Активные уроки этого кабинета для ученика или группы, начинающиеся не раньше
+    /// `from`: для выбора урока при назначении теста.
     pub async fn target_lessons_from(
         &self,
         who: Who,
         from: DateTime<Utc>,
     ) -> Result<Vec<LessonDetails>> {
-        let sql = match who {
-            Who::Student(_) => target_lessons_sql!("l.student_id = ?"),
-            Who::Group(_) => target_lessons_sql!("l.group_id = ?"),
+        let owner = self.people_owner().await?;
+        let sql = match (who, owner) {
+            (Who::Student(_), Some(_)) => {
+                target_lessons_sql!("l.student_id = ? AND l.owner_id = ?")
+            }
+            (Who::Student(_), None) => {
+                target_lessons_sql!("l.student_id = ? AND l.owner_id IS NULL")
+            }
+            (Who::Group(_), Some(_)) => target_lessons_sql!("l.group_id = ? AND l.owner_id = ?"),
+            (Who::Group(_), None) => {
+                target_lessons_sql!("l.group_id = ? AND l.owner_id IS NULL")
+            }
         };
         let id = match who {
             Who::Student(id) | Who::Group(id) => id,
         };
-        let lessons = sqlx::query_as::<_, LessonDetails>(sql)
-            .bind(from)
-            .bind(id)
-            .fetch_all(&self.pool)
-            .await?;
+        let mut query = sqlx::query_as::<_, LessonDetails>(sql).bind(from).bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let lessons = query.fetch_all(&self.pool).await?;
         Ok(lessons)
     }
 
@@ -4500,11 +4590,13 @@ impl Db {
         Ok(stats)
     }
 
-    /// Серии ученика для формы создания счёта: свои уроки и уроки групп, где он
+    /// Серии этого кабинета для ученика в форме счёта: свои уроки и уроки групп, где он
     /// участник, только активные, с числом активных уроков и началом самого раннего.
     /// `first` — в UTC; местную дату берёт сервис.
     pub async fn student_series(&self, student_id: i64) -> Result<Vec<SeriesOption>> {
-        let series = sqlx::query_as::<_, SeriesOption>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, SeriesOption>(sqlx::AssertSqlSafe(format!(
             "SELECT l.series_id, COALESCE(s.name, '👥 ' || g.name) AS title,
                     COUNT(*) AS lessons, MIN(l.starts_at) AS first
              FROM lessons l
@@ -4514,13 +4606,16 @@ impl Db {
                AND (l.student_id = ?
                     OR l.group_id IN (SELECT m.group_id FROM group_members m
                                      WHERE m.student_id = ?))
+               AND (l.{filter})
              GROUP BY l.series_id
-             ORDER BY first",
-        )
+             ORDER BY first"
+        )))
         .bind(student_id)
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let series = query.fetch_all(&self.pool).await?;
         Ok(series)
     }
 
@@ -5501,11 +5596,12 @@ async fn busy_intervals<'e, E>(
     executor: E,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    owner: Option<i64>,
 ) -> Result<Vec<UtcInterval>>
 where
     E: Executor<'e, Database = Sqlite>,
 {
-    let busy = busy_lessons(executor, from, to).await?;
+    let busy = busy_lessons(executor, from, to, owner).await?;
     Ok(busy.into_iter().map(|b| b.time).collect())
 }
 
@@ -5520,19 +5616,26 @@ async fn busy_lessons<'e, E>(
     executor: E,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    owner: Option<i64>,
 ) -> Result<Vec<BusyLesson>>
 where
     E: Executor<'e, Database = Sqlite>,
 {
-    let rows = sqlx::query_as::<_, (i64, DateTime<Utc>, DateTime<Utc>)>(
-        "SELECT id, starts_at, ends_at FROM lessons
-         WHERE status = 'active' AND starts_at < ? AND ? < ends_at
-         ORDER BY starts_at",
+    let filter = people_filter(owner);
+    let mut query = sqlx::query_as::<_, (i64, DateTime<Utc>, DateTime<Utc>)>(
+        sqlx::AssertSqlSafe(format!(
+            "SELECT id, starts_at, ends_at FROM lessons
+             WHERE status = 'active' AND starts_at < ? AND ? < ends_at
+               AND ({filter})
+             ORDER BY starts_at"
+        )),
     )
     .bind(to)
-    .bind(from)
-    .fetch_all(executor)
-    .await?;
+    .bind(from);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    let rows = query.fetch_all(executor).await?;
     Ok(rows
         .into_iter()
         .map(|(lesson_id, start, end)| BusyLesson {
@@ -15353,7 +15456,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lesson_scope_follows_cabinet_and_legacy_rows() {
+    async fn lesson_access_is_scoped_to_owner() {
         let (db, path) = test_db("lesson-scope").await;
         let ivan = pupil(&db, 1, "Иван").await;
         db.bootstrap_owner(1).await.unwrap();
@@ -15366,11 +15469,29 @@ mod tests {
         };
         let id = lessons[0].id;
 
-        // Строка без владельца: единственный активный кабинет видит её по
-        // переходному правилу, общий дескриптор — тоже; чужой id — нет.
-        assert!(db.can_manage_lesson(id).await.unwrap());
-        assert!(db.scoped(1).can_manage_lesson(id).await.unwrap());
+        // Урок получает владельца разрешённого кабинета.
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM lessons WHERE id = ?")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(1));
+
+        // Строка без владельца под активным кабинетом не видна ни общему
+        // дескриптору с единственным кабинетом, ни самому кабинету.
+        sqlx::query("UPDATE lessons SET owner_id = NULL WHERE id = ?")
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(!db.can_manage_lesson(id).await.unwrap());
+        assert!(!db.scoped(1).can_manage_lesson(id).await.unwrap());
         assert!(!db.scoped(99).can_manage_lesson(id).await.unwrap());
+        sqlx::query("UPDATE lessons SET owner_id = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
 
         // Новый урок кабинета получает владельца при вставке, даже если ученик
         // ещё без владельца: иначе при втором кабинете он стал бы недоступен.
@@ -15423,7 +15544,8 @@ mod tests {
         assert!(db.scoped(1).can_manage_lesson(id).await.unwrap());
         assert!(!db.scoped(99).can_manage_lesson(id).await.unwrap());
 
-        // Два активных кабинета: строку без владельца больше нельзя угадать.
+        // Два активных кабинета: строку без владельца больше нельзя угадать, а
+        // общий дескриптор не может выбрать кабинет.
         db.upsert_user(&user(2, None, "Второй")).await.unwrap();
         let now = Utc::now();
         sqlx::query(
@@ -15442,13 +15564,227 @@ mod tests {
             .unwrap();
         assert!(!db.scoped(1).can_manage_lesson(id).await.unwrap());
         assert!(!db.scoped(2).can_manage_lesson(id).await.unwrap());
-        assert!(db.can_manage_lesson(id).await.unwrap());
+        let err = db.can_manage_lesson(id).await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
         // Уроки с явным владельцем остаются доступны только своему кабинету.
         assert!(db.scoped(1).can_manage_lesson(owned_id).await.unwrap());
         assert!(!db.scoped(2).can_manage_lesson(owned_id).await.unwrap());
         assert!(db.scoped(1).can_manage_lesson(target_id).await.unwrap());
         assert!(!db.scoped(2).can_manage_lesson(target_id).await.unwrap());
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lessons_are_scoped_to_owner() {
+        let (db, path) = test_db("lessons-scoped").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s2: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+
+        // Один и тот же слот у разных кабинетов не конфликтует.
+        let Booking::Added(own) = db
+            .scoped(1)
+            .add_lessons(Who::Student(s1), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let l1 = own[0].id;
+        let Booking::Added(foreign) = db
+            .scoped(2)
+            .add_lessons(Who::Student(s2), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("второй кабинет пишет тот же слот независимо");
+        };
+        let l2 = foreign[0].id;
+        let Booking::Added(series) = db
+            .scoped(2)
+            .add_lessons(Who::Student(s2), &[at(12, 13), at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let series2 = series[0].series_id.unwrap();
+        let l3 = series[0].id;
+
+        // Чужой урок не читается и не меняется.
+        assert!(db.scoped(1).lesson(l2).await.unwrap().is_none());
+        assert_eq!(
+            db.scoped(1)
+                .upcoming_lessons(at(9, 10).start, at(16, 17).start)
+                .await
+                .unwrap()
+                .iter()
+                .map(|l| l.lesson_id)
+                .collect::<Vec<_>>(),
+            [l1]
+        );
+        assert_eq!(
+            db.scoped(1)
+                .lessons_between(at(9, 10).start, at(16, 17).start)
+                .await
+                .unwrap()
+                .iter()
+                .map(|l| l.id)
+                .collect::<Vec<_>>(),
+            [l1]
+        );
+        assert!(db
+            .scoped(1)
+            .student_lessons_from(s2, at(0, 1).start)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .scoped(1)
+            .target_lessons_from(Who::Student(s2), at(0, 1).start)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db.scoped(1).lesson_recipients(l2).await.unwrap().is_empty());
+        assert!(!db.scoped(1).cancel_lesson(l2).await.unwrap());
+        assert!(!db
+            .scoped(1)
+            .set_attendance(l2, Some(Attendance::Attended))
+            .await
+            .unwrap());
+
+        // Слот 12–13 у первого кабинета свободен: отказ даёт владелец, не конфликт.
+        assert_eq!(
+            db.scoped(1)
+                .move_lessons(
+                    &[LessonMove { lesson_id: l3, from: at(12, 13).start, to: at(22, 23) }],
+                    &[],
+                )
+                .await
+                .unwrap(),
+            Moving::Stale
+        );
+        assert_eq!(
+            db.scoped(1)
+                .set_lesson_ends(&[LessonEnd {
+                    lesson_id: l3,
+                    starts_at: at(12, 13).start,
+                    old_end: at(12, 13).end,
+                    new_end: at(12, 13).end + TimeDelta::minutes(30),
+                }])
+                .await
+                .unwrap(),
+            Moving::Stale
+        );
+        assert!(db
+            .scoped(1)
+            .cancel_series(series2, at(0, 1).start)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Общий дескриптор при двух кабинетах отказывается выбирать кабинет.
+        let err = db
+            .upcoming_lessons(at(0, 1).start, at(16, 17).start)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_reminders_are_scoped_to_owner() {
+        let (db, path) = test_db("reminders-scoped").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s2: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let l1: i64 = sqlx::query_scalar(
+            "INSERT INTO lessons (student_id, starts_at, ends_at, owner_id)
+             VALUES (?, ?, ?, 1) RETURNING id",
+        )
+        .bind(s1)
+        .bind(at(10, 11).start)
+        .bind(at(10, 11).end)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let l2: i64 = sqlx::query_scalar(
+            "INSERT INTO lessons (student_id, starts_at, ends_at, owner_id)
+             VALUES (?, ?, ?, 2) RETURNING id",
+        )
+        .bind(s2)
+        .bind(at(12, 13).start)
+        .bind(at(12, 13).end)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+        // Чужой урок не получает отметки.
+        let err = db.scoped(1).mark_reminded(l2, 30).await.unwrap_err().to_string();
+        assert!(err.contains("вне кабинета"), "{err}");
+        let foreign_marks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM reminders_sent WHERE lesson_id = ?")
+                .bind(l2)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(foreign_marks, 0);
+
+        // Своя отметка пишет владельца и видна в своём списке.
+        db.scoped(1).mark_reminded(l1, 30).await.unwrap();
+        let (lesson_id, owner): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT lesson_id, owner_id FROM reminders_sent WHERE lesson_id = ?",
+        )
+        .bind(l1)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(lesson_id, l1);
+        assert_eq!(owner, Some(1));
+        let upcoming = db
+            .scoped(1)
+            .upcoming_lessons(at(0, 1).start, at(13, 14).start)
+            .await
+            .unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].lesson_id, l1);
+        assert_eq!(upcoming[0].sent_min, Some(30));
+
+        // Второй кабинет отмечает свой урок и получает своего владельца.
+        db.scoped(2).mark_reminded(l2, 30).await.unwrap();
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM reminders_sent WHERE lesson_id = ?")
+                .bind(l2)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(2));
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -15509,8 +15845,9 @@ mod tests {
             .unwrap();
         assert_eq!(lessons_after, lessons_before);
 
-        // Общий дескриптор (фон) сохраняет владельца цели.
+        // Кабинет записывает своему ученику и получает владельца кабинета.
         let Booking::Added(system) = db
+            .scoped(2)
             .add_lessons(Who::Student(foreign), &[at(14, 15)])
             .await
             .unwrap()
@@ -15523,6 +15860,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner, Some(2));
+
+        // Общий дескриптор при двух кабинетах кабинет не угадывает.
+        let err = db
+            .add_lessons(Who::Student(foreign), &[at(16, 17)])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
 
         drop(db);
         let _ = std::fs::remove_file(&path);
