@@ -54,6 +54,8 @@ pub struct LessonDto {
     pub student_id: Option<i64>,
     pub group_id: Option<i64>,
     pub stream_url: Option<String>,
+    /// Ссылка на доску ученика или группы; null, если не задана.
+    pub board_url: Option<String>,
     /// Отметка о посещении: "attended" | "absent"; null, пока репетитор не отметил.
     pub attendance: Option<Attendance>,
     pub materials: i64,
@@ -124,6 +126,7 @@ impl LessonDto {
             student_id: lesson.student_id,
             group_id: lesson.group_id,
             stream_url: lesson.stream_url.clone(),
+            board_url: lesson.board_url.clone(),
             attendance: lesson.attendance,
             materials,
             homework,
@@ -398,6 +401,8 @@ pub struct StudentDto {
     pub name: String,
     pub note: Option<String>,
     pub stream_url: Option<String>,
+    /// Ссылка на доску ученика; null, если не задана.
+    pub board_url: Option<String>,
     /// Логин входа по паролю; `null` — ученик только через Telegram.
     pub login: Option<String>,
     /// Цена занятия в целых рублях; `null` — не задана.
@@ -416,6 +421,7 @@ impl StudentDto {
             name: student.name.clone(),
             note: student.note.clone(),
             stream_url: db.stream_url(Who::Student(student.id)).await?,
+            board_url: db.board_url(Who::Student(student.id)).await?,
             login: db.login_by_user_id(student.user_id).await?,
             price: student.price,
             lesson_minutes: student.lesson_minutes,
@@ -435,6 +441,8 @@ pub struct GroupDto {
     /// Длительность занятия в целых минутах; `null` — глобальная длительность.
     pub lesson_minutes: Option<i64>,
     pub stream_url: Option<String>,
+    /// Ссылка на доску группы; null, если не задана.
+    pub board_url: Option<String>,
     pub member_ids: Vec<i64>,
 }
 
@@ -445,6 +453,7 @@ impl GroupDto {
             name: group.name.clone(),
             lesson_minutes: group.lesson_minutes,
             stream_url: db.stream_url(Who::Group(group.id)).await?,
+            board_url: db.board_url(Who::Group(group.id)).await?,
             member_ids: db.group_member_ids(group.id).await?,
         })
     }
@@ -573,6 +582,7 @@ mod tests {
             group_id: None,
             title: "Иван".into(),
             stream_url: Some("https://meet.example/x".into()),
+            board_url: Some("https://board.example/x".into()),
             attendance: None,
             homework_due: None,
         };
@@ -599,6 +609,7 @@ mod tests {
                 "student_id": 3,
                 "group_id": null,
                 "stream_url": "https://meet.example/x",
+                "board_url": "https://board.example/x",
                 "attendance": null,
                 "materials": 2,
                 "homework": 0,
@@ -706,6 +717,7 @@ mod tests {
             group_id: None,
             title: "Иван".into(),
             stream_url: None,
+            board_url: None,
             attendance: None,
             // One day after the start: 17:00Z on 4 Nov is 03:00 on 5 Nov in Vladivostok.
             homework_due: Some(start + TimeDelta::days(1)),
@@ -830,6 +842,9 @@ mod tests {
         db.set_stream_url(Who::Student(student.id), Some("https://zoom.us/j/1"))
             .await
             .unwrap();
+        db.set_board_url(Who::Student(student.id), Some("https://board.example/x"))
+            .await
+            .unwrap();
         let group = db.upsert_group("Python").await.unwrap();
         db.toggle_member(group.id, student.id).await.unwrap();
 
@@ -837,14 +852,15 @@ mod tests {
         assert_eq!(
             value,
             json!({"id": student.id, "user_id": 5, "name": "Иван", "note": null,
-                "stream_url": "https://zoom.us/j/1", "login": null,
+                "stream_url": "https://zoom.us/j/1", "board_url": "https://board.example/x",
+                "login": null,
                 "price": null, "lesson_minutes": null, "payment": null})
         );
         let value = serde_json::to_value(GroupDto::load(db, &group).await.unwrap()).unwrap();
         assert_eq!(
             value,
             json!({"id": group.id, "name": "Python", "lesson_minutes": null,
-                "stream_url": null, "member_ids": [student.id]})
+                "stream_url": null, "board_url": null, "member_ids": [student.id]})
         );
         // Длительность группы видна в её DTO.
         db.set_group_lesson_minutes(group.id, Some(45)).await.unwrap();
@@ -878,7 +894,7 @@ mod tests {
         assert_eq!(
             value,
             json!({"id": web.student.id, "user_id": -1, "name": "Оля", "note": null,
-                "stream_url": null, "login": "79991112233",
+                "stream_url": null, "board_url": null, "login": "79991112233",
                 "price": null, "lesson_minutes": null, "payment": null})
         );
     }

@@ -67,6 +67,7 @@ export interface Lesson {
   student_id: number | null
   group_id: number | null
   stream_url: string | null
+  board_url: string | null
   /** Отметка о посещении; null, пока репетитор не отметил. */
   attendance: Attendance | null
   /** число материалов */
@@ -196,6 +197,7 @@ export interface Student {
   name: string
   note: string | null
   stream_url: string | null
+  board_url: string | null
   /** Логин входа по паролю; null — ученик только через Telegram. */
   login: string | null
   /** Цена занятия в целых рублях; null — не задана. */
@@ -316,6 +318,7 @@ export interface Group {
   /** Длительность занятия в целых минутах; null — стандартная длительность. */
   lesson_minutes: number | null
   stream_url: string | null
+  board_url: string | null
   /** может содержать id неактивных учеников */
   member_ids: number[]
 }

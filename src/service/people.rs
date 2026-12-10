@@ -478,23 +478,48 @@ pub async fn add_comment(
     Ok(Ok(comment))
 }
 
+/// Разобранная ссылка из `url`: `None` — стереть, `Some` — проверенная ссылка,
+/// не разобралась — отказ. `Result` здесь — `anyhow`, поэтому `std::result::Result`.
+fn link_value(url: Option<&str>) -> std::result::Result<Option<Url>, Refusal> {
+    let Some(text) = url else {
+        return Ok(None);
+    };
+    match parse_link(text) {
+        Some(url) => Ok(Some(url)),
+        None => Err(Refusal::Invalid(NOT_A_LINK.to_string())),
+    }
+}
+
 /// Сохраняет или (при `None`) убирает ссылку на трансляцию. Возвращает сохранённую ссылку.
 pub async fn set_stream_url(
     db: &Db,
     who: Who,
     url: Option<&str>,
 ) -> Result<Result<Option<String>, Refusal>> {
-    let url = match url {
-        Some(text) => match parse_link(text) {
-            Some(url) => Some(url),
-            None => return Ok(Err(Refusal::Invalid(NOT_A_LINK.to_string()))),
-        },
-        None => None,
+    let url = match link_value(url) {
+        Ok(url) => url,
+        Err(refusal) => return Ok(Err(refusal)),
     };
     if !db
         .set_stream_url(who, url.as_ref().map(Url::as_str))
         .await?
     {
+        return Ok(Err(Refusal::NotFound("Ученик или группа не найдены")));
+    }
+    Ok(Ok(url.map(String::from)))
+}
+
+/// Сохраняет или (при `None`) убирает ссылку на доску. Возвращает сохранённую ссылку.
+pub async fn set_board_url(
+    db: &Db,
+    who: Who,
+    url: Option<&str>,
+) -> Result<Result<Option<String>, Refusal>> {
+    let url = match link_value(url) {
+        Ok(url) => url,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if !db.set_board_url(who, url.as_ref().map(Url::as_str)).await? {
         return Ok(Err(Refusal::NotFound("Ученик или группа не найдены")));
     }
     Ok(Ok(url.map(String::from)))
@@ -830,6 +855,41 @@ mod tests {
         assert_eq!(db.stream_url(s).await.unwrap(), None);
         assert_eq!(
             set_stream_url(&db, Who::Group(999), Some("https://zoom.us/j/1"))
+                .await
+                .unwrap(),
+            Err(Refusal::NotFound("Ученик или группа не найдены"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_url_validates() {
+        let (db, path) = open("board").await;
+        user(&db, 1001, None, "Иван").await;
+        let s = Who::Student(db.add_student(1001, "Иван", None).await.unwrap().id);
+
+        assert_eq!(
+            set_board_url(&db, s, Some(" https://board.example/x "))
+                .await
+                .unwrap(),
+            Ok(Some("https://board.example/x".to_string()))
+        );
+        assert_eq!(
+            db.board_url(s).await.unwrap().as_deref(),
+            Some("https://board.example/x")
+        );
+        assert_eq!(
+            set_board_url(&db, s, Some("board.example/x")).await.unwrap(),
+            Err(Refusal::Invalid(NOT_A_LINK.to_string()))
+        );
+        assert_eq!(
+            db.board_url(s).await.unwrap().as_deref(),
+            Some("https://board.example/x")
+        );
+        assert_eq!(set_board_url(&db, s, None).await.unwrap(), Ok(None));
+        assert_eq!(db.board_url(s).await.unwrap(), None);
+        assert_eq!(
+            set_board_url(&db, Who::Group(999), Some("https://board.example/x"))
                 .await
                 .unwrap(),
             Err(Refusal::NotFound("Ученик или группа не найдены"))

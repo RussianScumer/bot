@@ -239,6 +239,9 @@ function saveDuration(): Promise<void> {
         <p v-if="lesson.stream_url" class="mb-2 text-break">
           <i class="bi bi-link-45deg" aria-hidden="true"></i> <a :href="lesson.stream_url" @click.prevent="openLink(lesson.stream_url)">{{ lesson.stream_url }}</a>
         </p>
+        <p v-if="lesson.board_url" class="mb-2 text-break">
+          <i class="bi bi-easel" aria-hidden="true"></i> <a :href="lesson.board_url" @click.prevent="openLink(lesson.board_url)">{{ lesson.board_url }}</a>
+        </p>
         <p v-if="lesson.materials > 0" class="mb-2"><i class="bi bi-paperclip" aria-hidden="true"></i> Материалов: {{ lesson.materials }}</p>
         <p v-if="lesson.homework > 0 && lesson.status !== 'cancelled'" class="mb-2"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задание: {{ lesson.homework }}</p>
         <p v-if="lesson.homework_due !== null" class="mb-2"><i class="bi bi-clock" aria-hidden="true"></i> Срок ДЗ: {{ moment(lesson.homework_due) }}</p>

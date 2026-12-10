@@ -762,6 +762,7 @@ mod tests {
             group_id,
             title: "Урок".into(),
             stream_url: None,
+            board_url: None,
             attendance: None,
             homework_due: None,
         }

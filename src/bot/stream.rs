@@ -1,9 +1,10 @@
-//! Ссылка на трансляцию: одна на ученика или группу, а не на урок.
+//! Ссылка на трансляцию или доску: одна на ученика или группу, а не на урок.
 //!
-//! Репетитор нажимает «🔗 Ссылка на трансляцию» у урока, и его следующее сообщение
-//! сохраняется как ссылка ученика или группы этого урока. Как и у материалов, режим
-//! «следующее сообщение» лежит в базе (`material_drafts`, вид `link`). Ссылку показывают
-//! напоминания, `/my` и карточка урока.
+//! Репетитор нажимает «🔗 Ссылка на трансляцию» или «🖼 Доска» у урока, и его следующее
+//! сообщение сохраняется как ссылка ученика или группы этого урока. Как и у материалов,
+//! режим «следующее сообщение» лежит в базе (`material_drafts`, вид `link` или `boardlink`).
+//! Ссылку на трансляцию показывают напоминания, `/my` и карточка урока; ссылку на доску —
+//! там же.
 
 use super::flow::Screen;
 use super::keyboards::button;
@@ -20,6 +21,78 @@ use teloxide::{
     types::{InlineKeyboardButton, InlineKeyboardMarkup},
 };
 
+/// Какая ссылка: на трансляцию или на доску. Экраны и сохранение общие,
+/// отличаются только строки, вид черновика и колонка.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Stream,
+    Board,
+}
+
+impl LinkKind {
+    /// Заголовок экрана.
+    fn heading(self) -> &'static str {
+        match self {
+            LinkKind::Stream => "🔗 Ссылка на трансляцию",
+            LinkKind::Board => "🖼 Ссылка на доску",
+        }
+    }
+
+    /// Подсказка под текущей ссылкой.
+    fn hint(self) -> &'static str {
+        match self {
+            LinkKind::Stream => {
+                "Пришлите ссылку, например https://… Она будет в каждом напоминании \
+                 и в /my у ученика"
+            }
+            LinkKind::Board => "Пришлите ссылку, например https://…",
+        }
+    }
+
+    /// Префикс карточки урока после сохранения.
+    fn saved(self) -> &'static str {
+        match self {
+            LinkKind::Stream => "Ссылка сохранена\n",
+            LinkKind::Board => "Ссылка на доску сохранена\n",
+        }
+    }
+
+    /// Вид черновика, который ждёт следующее сообщение репетитора.
+    fn draft(self) -> DraftKind {
+        match self {
+            LinkKind::Stream => DraftKind::Link,
+            LinkKind::Board => DraftKind::BoardLink,
+        }
+    }
+
+    /// Кнопка «Удалить ссылку».
+    fn clear_action(self, lesson_id: i64) -> Action {
+        match self {
+            LinkKind::Stream => Action::ClearStreamLink { lesson_id },
+            LinkKind::Board => Action::ClearBoardLink { lesson_id },
+        }
+    }
+
+    async fn current(self, db: &Db, who: Who) -> Result<Option<String>> {
+        match self {
+            LinkKind::Stream => db.stream_url(who).await,
+            LinkKind::Board => db.board_url(who).await,
+        }
+    }
+
+    async fn set(
+        self,
+        db: &Db,
+        who: Who,
+        url: Option<&str>,
+    ) -> Result<std::result::Result<Option<String>, Refusal>> {
+        match self {
+            LinkKind::Stream => people::set_stream_url(db, who, url).await,
+            LinkKind::Board => people::set_board_url(db, who, url).await,
+        }
+    }
+}
+
 /// Чья ссылка: ученика или группы урока.
 fn who_of(lesson: &LessonDetails) -> Option<Who> {
     match (lesson.student_id, lesson.group_id) {
@@ -35,6 +108,7 @@ pub async fn link_screen(
     config: &Config,
     db: &Db,
     lesson_id: i64,
+    kind: LinkKind,
     notice: Option<&str>,
 ) -> Result<Screen> {
     let Some(lesson) = db.lesson(lesson_id).await? else {
@@ -43,26 +117,20 @@ pub async fn link_screen(
     let Some(who) = who_of(&lesson) else {
         return Ok(lesson_gone());
     };
-    db.start_draft(config.id, lesson_id, DraftKind::Link, draft_expires(config))
+    db.start_draft(config.id, lesson_id, kind.draft(), draft_expires(config))
         .await?;
-    let current = db.stream_url(who).await?;
+    let current = kind.current(db, who).await?;
 
     let mut lines = Vec::new();
     if let Some(notice) = notice {
         lines.push(notice.to_string());
     }
-    lines.push(format!("🔗 Ссылка на трансляцию: {}", lesson.title));
+    lines.push(format!("{}: {}", kind.heading(), lesson.title));
     lines.push(current.clone().unwrap_or_else(|| "не задана".to_string()));
-    lines.push(
-        "Пришлите ссылку, например https://… Она будет в каждом напоминании и в /my у ученика"
-            .to_string(),
-    );
+    lines.push(kind.hint().to_string());
     let mut rows = vec![vec![button("Готово", Action::MaterialsDone { lesson_id })]];
     if current.is_some() {
-        rows.push(vec![button(
-            "Удалить ссылку",
-            Action::ClearStreamLink { lesson_id },
-        )]);
+        rows.push(vec![button("Удалить ссылку", kind.clear_action(lesson_id))]);
     }
     Ok(Screen::new(
         lines.join("\n"),
@@ -71,7 +139,7 @@ pub async fn link_screen(
 }
 
 /// «Удалить ссылку».
-pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
+pub async fn clear(config: &Config, db: &Db, lesson_id: i64, kind: LinkKind) -> Result<Screen> {
     let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok(lesson_gone());
     };
@@ -79,13 +147,19 @@ pub async fn clear(config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
         return Ok(lesson_gone());
     };
     // Ученика или группы может уже не быть: экран ниже покажет урок как есть.
-    let _ = people::set_stream_url(db, who, None).await?;
-    link_screen(config, db, lesson_id, Some("Ссылка удалена")).await
+    let _ = kind.set(db, who, None).await?;
+    link_screen(config, db, lesson_id, kind, Some("Ссылка удалена")).await
 }
 
 /// Сообщение репетитора при черновике-ссылке: сохраняет его как ссылку.
 /// Если это не ссылка, черновик остаётся.
-pub async fn save(config: &Config, db: &Db, lesson_id: i64, msg: &Message) -> Result<Screen> {
+pub async fn save(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    kind: LinkKind,
+    msg: &Message,
+) -> Result<Screen> {
     let Some(lesson) = db.lesson(lesson_id).await? else {
         db.end_draft(config.id).await?;
         return Ok(lesson_gone());
@@ -99,7 +173,7 @@ pub async fn save(config: &Config, db: &Db, lesson_id: i64, msg: &Message) -> Re
     let Some(text) = msg.text() else {
         return Ok(Screen::new(people::NOT_A_LINK, again()));
     };
-    match people::set_stream_url(db, who, Some(text)).await? {
+    match kind.set(db, who, Some(text)).await? {
         Ok(_) => {}
         Err(Refusal::NotFound(reason)) => {
             db.end_draft(config.id).await?;
@@ -109,7 +183,7 @@ pub async fn save(config: &Config, db: &Db, lesson_id: i64, msg: &Message) -> Re
     }
     db.end_draft(config.id).await?;
     let mut card = lesson_screen(config, db, lesson_id).await?;
-    card.text = format!("Ссылка сохранена\n{}", card.text);
+    card.text = format!("{}{}", kind.saved(), card.text);
     Ok(card)
 }
 
@@ -123,11 +197,196 @@ pub fn join_button(url: &str, label: impl Into<String>) -> Option<InlineKeyboard
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
+    use crate::models::{Student, User};
+    use crate::service::{booking, now_utc};
+    use chrono::NaiveDateTime;
+    use std::sync::RwLock;
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-stream-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    fn config() -> Config {
+        Config {
+            behavior: RwLock::new(BehaviorSettings::test_default()),
+            id: 1,
+            database_url: String::new(),
+            webapp_url: None,
+            site_url: None,
+            http_addr: "0.0.0.0:8080".parse().unwrap(),
+            webapp_dir: std::path::PathBuf::new(),
+            uploads_dir: std::path::PathBuf::new(),
+            lesson_file_max_mb: 50,
+            fcm_service_account: None,
+        }
+    }
+
+    /// Бот, который никуда не дозвонится: сообщение не доставляется сразу.
+    fn bot() -> Bot {
+        Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap())
+    }
+
+    fn tomorrow(h: u32) -> NaiveDateTime {
+        config()
+            .now()
+            .naive_local()
+            .date()
+            .succ_opt()
+            .unwrap()
+            .and_hms_opt(h, 0, 0)
+            .unwrap()
+    }
+
+    async fn student(db: &Db, id: i64, name: &str) -> Student {
+        db.upsert_user(&User {
+            id,
+            username: None,
+            name: name.to_string(),
+        })
+        .await
+        .unwrap();
+        db.add_student(id, name, None).await.unwrap()
+    }
+
+    /// Урок ученика: его id.
+    async fn lesson_of(db: &Db, student: &Student, start: NaiveDateTime) -> i64 {
+        booking::commit(
+            &bot(),
+            &config(),
+            db,
+            Who::Student(student.id),
+            start,
+            1,
+            false,
+        )
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+            .id
+    }
+
+    /// Текстовое сообщение репетитора в личном чате.
+    fn text_message(user_id: i64, text: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "message_id": 1,
+            "from": {"id": user_id, "is_bot": false, "first_name": "Репетитор"},
+            "chat": {"id": user_id, "type": "private", "first_name": "Репетитор"},
+            "date": 0,
+            "text": text,
+        }))
+        .unwrap()
+    }
+
+    /// Кнопки экрана как пары (текст, callback data).
+    fn buttons(screen: &Screen) -> Vec<(String, String)> {
+        screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => (b.text.clone(), data.clone()),
+                other => panic!("не кнопка с данными: {other:?}"),
+            })
+            .collect()
+    }
 
     #[test]
     fn join_button_skips_bad_link() {
         let button = join_button("https://zoom.us/j/1", "🎥 Подключиться").unwrap();
         assert_eq!(button.text, "🎥 Подключиться");
         assert!(join_button("not a link", "x").is_none());
+    }
+
+    #[tokio::test]
+    async fn board_link_screen_saves_and_clears() {
+        let (db, path) = open("board").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        let screen = link_screen(&config, &db, id, LinkKind::Board, None)
+            .await
+            .unwrap();
+        assert!(screen.text.starts_with("🖼 Ссылка на доску: Иван"));
+        assert!(screen.text.contains("не задана"));
+        assert_eq!(
+            buttons(&screen),
+            [("Готово".to_string(), format!("mf:{id}"))]
+        );
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((id, DraftKind::BoardLink))
+        );
+
+        // Сохранение: пробелы по краям обрезаются, карточка получает префикс, черновик закрыт.
+        let saved = save(
+            &config,
+            &db,
+            id,
+            LinkKind::Board,
+            &text_message(config.id, " https://board.example/x "),
+        )
+        .await
+        .unwrap();
+        assert!(saved.text.starts_with("Ссылка на доску сохранена"));
+        assert_eq!(
+            db.board_url(Who::Student(ivan.id)).await.unwrap().as_deref(),
+            Some("https://board.example/x")
+        );
+        assert_eq!(db.draft(config.id, now_utc(&config)).await.unwrap(), None);
+
+        // Экран показывает сохранённую ссылку и кнопку удаления.
+        let screen = link_screen(&config, &db, id, LinkKind::Board, None)
+            .await
+            .unwrap();
+        assert!(screen.text.contains("https://board.example/x"));
+        assert_eq!(
+            buttons(&screen),
+            [
+                ("Готово".to_string(), format!("mf:{id}")),
+                ("Удалить ссылку".to_string(), format!("bx:{id}")),
+            ]
+        );
+
+        // Мусор вместо ссылки: отказ, сохранённая ссылка цела, черновик жив.
+        link_screen(&config, &db, id, LinkKind::Board, None)
+            .await
+            .unwrap();
+        let refused = save(
+            &config,
+            &db,
+            id,
+            LinkKind::Board,
+            &text_message(config.id, "мусор"),
+        )
+        .await
+        .unwrap();
+        assert!(refused.text.contains(people::NOT_A_LINK));
+        assert_eq!(
+            db.board_url(Who::Student(ivan.id)).await.unwrap().as_deref(),
+            Some("https://board.example/x")
+        );
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((id, DraftKind::BoardLink))
+        );
+
+        // Удаление стирает колонку и показывает экран без ссылки.
+        let cleared = clear(&config, &db, id, LinkKind::Board).await.unwrap();
+        assert!(cleared.text.contains("Ссылка удалена"));
+        assert!(cleared.text.contains("не задана"));
+        assert_eq!(db.board_url(Who::Student(ivan.id)).await.unwrap(), None);
+        let _ = std::fs::remove_file(&path);
     }
 }

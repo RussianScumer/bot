@@ -11,7 +11,7 @@ use super::flow::Screen;
 use super::keyboards::button;
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
 use super::role::Role;
-use super::stream;
+use super::stream::{self, LinkKind};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::{AttachmentTarget, Db, IncomingAttachment};
@@ -161,14 +161,23 @@ fn hint(role: &Role) -> &'static str {
     }
 }
 
-/// Сохраняет сообщение репетитора из черновика: материал, ссылку, задание ДЗ или длительность урока.
-/// `None` — черновика нет, отвечать не нужно.
+/// Сохраняет сообщение репетитора из черновика: материал, ссылку на трансляцию или доску,
+/// задание ДЗ или длительность урока. `None` — черновика нет, отвечать не нужно.
 async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen>> {
     let Some((lesson_id, kind)) = db.draft(config.id, now_utc(config)).await? else {
         return Ok(None);
     };
     match kind {
-        DraftKind::Link => return stream::save(config, db, lesson_id, msg).await.map(Some),
+        DraftKind::Link => {
+            return stream::save(config, db, lesson_id, LinkKind::Stream, msg)
+                .await
+                .map(Some);
+        }
+        DraftKind::BoardLink => {
+            return stream::save(config, db, lesson_id, LinkKind::Board, msg)
+                .await
+                .map(Some);
+        }
         DraftKind::Homework => {
             return super::homework::attach(config, db, lesson_id, msg).await;
         }

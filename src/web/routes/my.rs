@@ -281,6 +281,7 @@ mod tests {
                 "student_id": ivan.id,
                 "group_id": null,
                 "stream_url": null,
+                "board_url": null,
                 "attendance": null,
                 "materials": 1,
                 "homework": 0,

@@ -115,6 +115,8 @@ pub struct UpcomingLesson {
     pub sent_min: Option<i64>,
     /// Ссылка на трансляцию ученика или группы урока.
     pub stream_url: Option<String>,
+    /// Ссылка на доску ученика или группы урока.
+    pub board_url: Option<String>,
 }
 
 /// Урок с подписью: для недели репетитора, карточки урока и `/my`.
@@ -133,6 +135,8 @@ pub struct LessonDetails {
     pub title: String,
     /// Ссылка на трансляцию ученика или группы урока.
     pub stream_url: Option<String>,
+    /// Ссылка на доску ученика или группы урока.
+    pub board_url: Option<String>,
     /// Отметка о посещении; `None`, пока репетитор не отметил.
     pub attendance: Option<Attendance>,
     /// Срок сдачи ДЗ (UTC); `None` — срок не задан.
@@ -236,12 +240,14 @@ impl From<&Work> for Material {
     }
 }
 
-/// Чем станет следующее сообщение: материал, ссылка, задание ДЗ, работа ученика или длительность урока.
+/// Чем станет следующее сообщение: материал, ссылка на трансляцию или доску, задание ДЗ,
+/// работа ученика или длительность урока.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]
 pub enum DraftKind {
     Materials,
     Link,
+    BoardLink,
     Homework,
     Submission,
     Duration,

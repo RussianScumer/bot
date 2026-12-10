@@ -13,7 +13,7 @@ use super::lessons;
 use super::materials;
 use super::reschedule;
 use super::role::Role;
-use super::stream;
+use super::stream::{self, LinkKind};
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::Db;
@@ -305,8 +305,18 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
             lessons::lesson_screen(config, db, lesson_id).await
         }
         Action::SubmissionDone { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
-        Action::StreamLink { lesson_id } => stream::link_screen(config, db, lesson_id, None).await,
-        Action::ClearStreamLink { lesson_id } => stream::clear(config, db, lesson_id).await,
+        Action::StreamLink { lesson_id } => {
+            stream::link_screen(config, db, lesson_id, LinkKind::Stream, None).await
+        }
+        Action::ClearStreamLink { lesson_id } => {
+            stream::clear(config, db, lesson_id, LinkKind::Stream).await
+        }
+        Action::BoardLink { lesson_id } => {
+            stream::link_screen(config, db, lesson_id, LinkKind::Board, None).await
+        }
+        Action::ClearBoardLink { lesson_id } => {
+            stream::clear(config, db, lesson_id, LinkKind::Board).await
+        }
         Action::GroupMembers { group_id } => groups::members_screen(config, db, group_id).await,
         Action::ToggleMember {
             group_id,

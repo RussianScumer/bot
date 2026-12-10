@@ -213,7 +213,8 @@ macro_rules! target_lessons_sql {
         concat!(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url,
+                    COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -2068,7 +2069,8 @@ impl Db {
                     COALESCE(s.name, '👥 ' || g.name) AS title,
                     (SELECT MIN(r.minutes_before) FROM reminders_sent r
                      WHERE r.lesson_id = l.id) AS sent_min,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url,
+                    COALESCE(s.board_url, g.board_url) AS board_url
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -2093,7 +2095,8 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url,
+                    COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -2117,7 +2120,8 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url,
+                    COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -2140,7 +2144,8 @@ impl Db {
         let lesson = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url,
+                    COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -2206,7 +2211,8 @@ impl Db {
         let lessons = sqlx::query_as::<_, LessonDetails>(
             "SELECT l.id, l.starts_at, l.ends_at, l.series_id, l.status,
                     l.student_id, l.group_id, COALESCE(s.name, '👥 ' || g.name) AS title,
-                    COALESCE(s.stream_url, g.stream_url) AS stream_url, l.attendance, l.homework_due
+                    COALESCE(s.stream_url, g.stream_url) AS stream_url,
+                    COALESCE(s.board_url, g.board_url) AS board_url, l.attendance, l.homework_due
              FROM lessons l
              LEFT JOIN students s ON s.id = l.student_id
              LEFT JOIN groups g ON g.id = l.group_id
@@ -3167,6 +3173,34 @@ impl Db {
         let (sql, id) = match who {
             Who::Student(id) => ("SELECT stream_url FROM students WHERE id = ?", id),
             Who::Group(id) => ("SELECT stream_url FROM groups WHERE id = ?", id),
+        };
+        let url: Option<Option<String>> = sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(url.flatten())
+    }
+
+    /// Сохраняет ссылку на доску ученика или группы, `None` стирает её.
+    /// Возвращает `false`, если такого ученика или группы нет.
+    pub async fn set_board_url(&self, who: Who, url: Option<&str>) -> Result<bool> {
+        let (sql, id) = match who {
+            Who::Student(id) => ("UPDATE students SET board_url = ? WHERE id = ?", id),
+            Who::Group(id) => ("UPDATE groups SET board_url = ? WHERE id = ?", id),
+        };
+        let result = sqlx::query(sql)
+            .bind(url)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Ссылка на доску ученика или группы.
+    pub async fn board_url(&self, who: Who) -> Result<Option<String>> {
+        let (sql, id) = match who {
+            Who::Student(id) => ("SELECT board_url FROM students WHERE id = ?", id),
+            Who::Group(id) => ("SELECT board_url FROM groups WHERE id = ?", id),
         };
         let url: Option<Option<String>> = sqlx::query_scalar(sql)
             .bind(id)
@@ -7896,6 +7930,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_keeps_drafts_and_adds_boardlink_kind() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-board-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема прямо до ссылки на доску: черновик с owner_id уже есть, вида boardlink — нет.
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000000, &pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Иван')",
+            "INSERT INTO tutors (id, name, created_at) VALUES (1, 'Иван', '2026-11-01T00:00:00Z')",
+            "INSERT INTO students (id, user_id, name) VALUES (3, 1, 'Иван')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status)
+             VALUES (7, 3, ?, ?, 'active')",
+        )
+        .bind(at(10, 11).start)
+        .bind(at(10, 11).end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at, owner_id)
+             VALUES (2, 7, 'link', ?, 1)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        // Черновик пережил пересборку таблицы вместе с owner_id.
+        let kept: (String, Option<i64>) =
+            sqlx::query_as("SELECT kind, owner_id FROM material_drafts WHERE user_id = 2")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(kept, ("link".to_string(), Some(1)));
+        // Новый вид проходит расширенный CHECK, неизвестный — нет.
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (5, 7, 'boardlink', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            db.draft(5, at(10, 11).start).await.unwrap(),
+            Some((7, DraftKind::BoardLink))
+        );
+        let bogus = sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (6, 7, 'bogus', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await;
+        assert!(bogus.is_err());
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        // Сирота с несуществующим уроком запрещена внешним ключом.
+        let orphan = sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (7, 999, 'boardlink', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await;
+        assert!(orphan.is_err());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn migration_parent_accounts_on_existing_db() {
         use chrono::{TimeDelta, TimeZone};
 
@@ -10804,6 +10932,94 @@ mod tests {
         assert_eq!(db.stream_url(Who::Student(ivan.id)).await.unwrap(), None);
         let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
         assert!(lesson.stream_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn board_url_of_student_and_group() {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-board-url-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        db.upsert_user(&user(1, None, "Иван")).await.unwrap();
+        let ivan = db.add_student(1, "Иван", None).await.unwrap();
+        let g = db.upsert_group("Пятый класс").await.unwrap();
+        db.toggle_member(g.id, ivan.id).await.unwrap();
+        let Booking::Added(own) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let Booking::Added(shared) = db
+            .add_lessons(Who::Group(g.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+
+        assert_eq!(db.board_url(Who::Student(ivan.id)).await.unwrap(), None);
+        let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
+        assert!(lesson.board_url.is_none());
+        assert_eq!(db.board_url(Who::Student(999)).await.unwrap(), None);
+
+        let (student_url, group_url) = ("https://board.example/ivan", "https://board.example/group");
+        assert!(
+            db.set_board_url(Who::Student(ivan.id), Some(student_url))
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.set_board_url(Who::Group(g.id), Some(group_url))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.set_board_url(Who::Student(999), Some(student_url))
+                .await
+                .unwrap()
+        );
+        assert!(!db.set_board_url(Who::Group(999), None).await.unwrap());
+        assert_eq!(
+            db.board_url(Who::Student(ivan.id))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(student_url)
+        );
+        assert_eq!(
+            db.board_url(Who::Group(g.id)).await.unwrap().as_deref(),
+            Some(group_url)
+        );
+
+        let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
+        assert_eq!(lesson.board_url.as_deref(), Some(student_url));
+        let lesson = db.lesson(shared[0].id).await.unwrap().unwrap();
+        assert_eq!(lesson.board_url.as_deref(), Some(group_url));
+        let mine = db
+            .student_lessons_from(ivan.id, at(0, 1).start)
+            .await
+            .unwrap();
+        let urls: Vec<_> = mine.iter().map(|l| l.board_url.as_deref()).collect();
+        assert_eq!(urls, [Some(student_url), Some(group_url)]);
+        let upcoming = db
+            .upcoming_lessons(at(0, 1).start, at(13, 14).start)
+            .await
+            .unwrap();
+        let urls: Vec<_> = upcoming.iter().map(|l| l.board_url.as_deref()).collect();
+        assert_eq!(urls, [Some(student_url), Some(group_url)]);
+
+        assert!(
+            db.set_board_url(Who::Student(ivan.id), None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.board_url(Who::Student(ivan.id)).await.unwrap(), None);
+        let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
+        assert!(lesson.board_url.is_none());
     }
 
     #[tokio::test]

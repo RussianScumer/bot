@@ -172,6 +172,7 @@ pub fn api(lesson_file_max: usize) -> Router<AppState> {
         .route("/groups/{id}/members/{student}", put(people::set_member))
         .route("/groups/{id}/lesson-minutes", put(people::set_group_lesson_minutes))
         .route("/stream-url", put(people::set_stream_url))
+        .route("/board-url", put(people::set_board_url))
         .route("/tests", get(tests::list).post(tests::create))
         .route(
             "/tests/{id}",

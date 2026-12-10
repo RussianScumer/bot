@@ -155,6 +155,10 @@ pub enum Action {
     StreamLink { lesson_id: i64 },
     /// Ссылка на трансляцию: удалить ссылку ученика или группы урока.
     ClearStreamLink { lesson_id: i64 },
+    /// Ссылка на доску: следующее сообщение репетитора станет ссылкой ученика или группы урока.
+    BoardLink { lesson_id: i64 },
+    /// Ссылка на доску: удалить ссылку ученика или группы урока.
+    ClearBoardLink { lesson_id: i64 },
     /// Группа: состав с галочками.
     GroupMembers { group_id: i64 },
     /// Группа: добавить ученика или убрать его из группы.
@@ -334,6 +338,8 @@ impl fmt::Display for Action {
             Action::ClearHomeworkDue { lesson_id } => write!(f, "ux:{lesson_id}"),
             Action::StreamLink { lesson_id } => write!(f, "sl:{lesson_id}"),
             Action::ClearStreamLink { lesson_id } => write!(f, "sx:{lesson_id}"),
+            Action::BoardLink { lesson_id } => write!(f, "bl:{lesson_id}"),
+            Action::ClearBoardLink { lesson_id } => write!(f, "bx:{lesson_id}"),
             Action::GroupMembers { group_id } => write!(f, "gm:{group_id}"),
             Action::ToggleMember {
                 group_id,
@@ -495,6 +501,12 @@ impl FromStr for Action {
                 lesson_id: number(id)?,
             },
             ["sx", id] => Action::ClearStreamLink {
+                lesson_id: number(id)?,
+            },
+            ["bl", id] => Action::BoardLink {
+                lesson_id: number(id)?,
+            },
+            ["bx", id] => Action::ClearBoardLink {
                 lesson_id: number(id)?,
             },
             ["gm", id] => Action::GroupMembers {
@@ -797,6 +809,12 @@ mod tests {
                 lesson_id: i64::MIN,
             },
             Action::ClearStreamLink {
+                lesson_id: i64::MIN,
+            },
+            Action::BoardLink {
+                lesson_id: i64::MIN,
+            },
+            Action::ClearBoardLink {
                 lesson_id: i64::MIN,
             },
             Action::GroupMembers { group_id: i64::MIN },

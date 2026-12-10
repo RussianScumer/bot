@@ -212,6 +212,10 @@ function join(l: Lesson): void {
   if (l.stream_url) openLink(l.stream_url)
 }
 
+function board(l: Lesson): void {
+  if (l.board_url) openLink(l.board_url)
+}
+
 // Смена пароля: своя пара busy/run, чтобы не пересекаться с действиями уроков.
 const { busy: accountBusy, run: runAccount } = useAction()
 const current = ref('')
@@ -347,6 +351,7 @@ async function refreshMe(): Promise<void> {
             </button>
           </template>
           <button v-if="l.stream_url" class="btn btn-outline-secondary btn-sm" @click="join(l)"><i class="bi bi-camera-video" aria-hidden="true"></i> Подключиться</button>
+          <button v-if="l.board_url" class="btn btn-outline-secondary btn-sm" @click="board(l)"><i class="bi bi-easel" aria-hidden="true"></i> Доска</button>
           <RouterLink :to="{ name: 'my-lesson', params: { id: l.id } }" class="btn btn-outline-secondary btn-sm"><i class="bi bi-info-circle" aria-hidden="true"></i> Подробнее</RouterLink>
         </div>
         <p v-if="l.locked" class="text-body-secondary mt-2 mb-0">{{ l.locked }}</p>

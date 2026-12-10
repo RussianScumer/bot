@@ -211,6 +211,9 @@ export const api = {
     request<Membership>('PUT', `/groups/${groupId}/members/${studentId}`, { member }),
   setStreamUrl: (who: Who, url: string | null) =>
     request<StreamUrl>('PUT', '/stream-url', { who, url }),
+  /** Ссылка на доску ученика или группы; null убирает её. */
+  setBoardUrl: (who: Who, url: string | null) =>
+    request<StreamUrl>('PUT', '/board-url', { who, url }),
   /** Длительность занятия ученика в целых минутах; null возвращает стандартную. Поле всегда присутствует в теле. */
   setStudentLessonMinutes: (studentId: number, minutes: number | null) =>
     request<{ lesson_minutes: number | null }>('PUT', `/students/${studentId}/lesson-minutes`, { lesson_minutes: minutes }),

@@ -5,6 +5,7 @@ import { api, errorText } from '../api'
 import BackLink from '../components/BackLink.vue'
 import FilesBlock from '../components/FilesBlock.vue'
 import { dayButton, dayOf, moment, time } from '../format'
+import { openLink } from '../telegram'
 import type { Lesson } from '../types'
 
 // Карточка урока ученика: заголовок и данные приходят отдельным запросом
@@ -51,6 +52,9 @@ watch(id, () => {
       <p v-if="lesson.homework > 0 || lesson.homework_due !== null" class="mb-1">
         <template v-if="lesson.homework_submitted"><i class="bi bi-check-circle text-success" aria-hidden="true"></i> ДЗ сдано</template>
         <template v-else><i class="bi bi-x-circle text-danger" aria-hidden="true"></i> ДЗ не сдано</template>
+      </p>
+      <p v-if="lesson.board_url" class="mb-1 text-break">
+        <i class="bi bi-easel" aria-hidden="true"></i> <a :href="lesson.board_url" @click.prevent="openLink(lesson.board_url)">{{ lesson.board_url }}</a>
       </p>
       <p v-if="lesson.locked" class="text-body-secondary mb-1">{{ lesson.locked }}</p>
       <FilesBlock v-if="lesson.materials > 0" :lesson-id="lesson.id" source="materials" mode="view" title="Материалы" @changed="load" />

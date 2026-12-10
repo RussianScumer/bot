@@ -437,6 +437,15 @@ pub async fn set_stream_url(
     Ok(Json(StreamDto { url }))
 }
 
+pub async fn set_board_url(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiJson(body): ApiJson<StreamBody>,
+) -> Result<Json<StreamDto>, ApiError> {
+    let url = people::set_board_url(&state.db, body.who.into(), body.url.as_deref()).await??;
+    Ok(Json(StreamDto { url }))
+}
+
 pub async fn set_student_lesson_minutes(
     State(state): State<AppState>,
     _tutor: Tutor,
@@ -554,8 +563,8 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": id, "user_id": 77, "name": "Маша", "note": null,
-                "stream_url": null, "login": null, "price": null, "lesson_minutes": null,
-                "payment": null, "delivered": false})
+                "stream_url": null, "board_url": null, "login": null, "price": null,
+                "lesson_minutes": null, "payment": null, "delivered": false})
         );
         let (status, again) = send(
             &app,
@@ -571,8 +580,8 @@ mod tests {
         assert_eq!(
             list,
             json!([{"id": id, "user_id": 77, "name": "Мария", "note": null,
-                "stream_url": null, "login": null, "price": null, "lesson_minutes": null,
-                "payment": null}])
+                "stream_url": null, "board_url": null, "login": null, "price": null,
+                "lesson_minutes": null, "payment": null}])
         );
 
         assert_eq!(
@@ -683,7 +692,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let g = body["id"].as_i64().unwrap();
         let empty = json!({"id": g, "name": "Python", "lesson_minutes": null,
-            "stream_url": null, "member_ids": []});
+            "stream_url": null, "board_url": null, "member_ids": []});
         assert_eq!(body, empty);
         assert_eq!(
             send(
@@ -732,7 +741,7 @@ mod tests {
             (
                 StatusCode::OK,
                 json!([{"id": g, "name": "Python", "lesson_minutes": null,
-                    "stream_url": null, "member_ids": [s]}])
+                    "stream_url": null, "board_url": null, "member_ids": [s]}])
             )
         );
         assert_eq!(
@@ -824,6 +833,40 @@ mod tests {
         assert_eq!(
             put(json!({"who": {"kind": "teacher", "id": 1}})).await,
             (StatusCode::BAD_REQUEST, err(BAD))
+        );
+    }
+
+    #[tokio::test]
+    async fn board_url_set_and_clear() {
+        let app = testing::app("people-board").await;
+        let s = student(&app.state.db, 42, "Иван").await.id;
+        let who = json!({"kind": "student", "id": s});
+        let put = |body: Value| {
+            let app = &app;
+            async move { send(app, Method::PUT, "/api/board-url", Some(body)).await }
+        };
+        let link = |list: Value| list[0]["board_url"].clone();
+
+        assert_eq!(
+            put(json!({"who": who, "url": " https://board.example/x "})).await,
+            (StatusCode::OK, json!({"url": "https://board.example/x"}))
+        );
+        let (_, list) = send(&app, Method::GET, "/api/students", None).await;
+        assert_eq!(link(list), "https://board.example/x");
+
+        assert_eq!(
+            put(json!({"who": who, "url": "board.example/x"})).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err("Это не ссылка. Пришлите ссылку, которая начинается с https://")
+            )
+        );
+        let (_, list) = send(&app, Method::GET, "/api/students", None).await;
+        assert_eq!(link(list), "https://board.example/x");
+
+        assert_eq!(
+            put(json!({"who": who, "url": null})).await,
+            (StatusCode::OK, json!({"url": null}))
         );
     }
 
@@ -993,15 +1036,15 @@ mod tests {
         assert_eq!(
             body,
             json!({"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
-                "stream_url": null, "login": "79991234567", "price": null,
-                "lesson_minutes": null, "payment": null, "password": password})
+                "stream_url": null, "board_url": null, "login": "79991234567",
+                "price": null, "lesson_minutes": null, "payment": null, "password": password})
         );
         assert_eq!(
             send(&app, Method::GET, "/api/students", None).await,
             (
                 StatusCode::OK,
                 json!([{"id": id, "user_id": -1, "name": "Маша", "note": "9 класс",
-                    "stream_url": null, "login": "79991234567",
+                    "stream_url": null, "board_url": null, "login": "79991234567",
                     "price": null, "lesson_minutes": null, "payment": null}])
             )
         );

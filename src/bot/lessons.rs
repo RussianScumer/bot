@@ -170,6 +170,9 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     if let Some(url) = &lesson.stream_url {
         lines.push(format!("🔗 {url}"));
     }
+    if let Some(url) = &lesson.board_url {
+        lines.push(format!("🖼 {url}"));
+    }
 
     let materials = db.material_count(lesson.id).await?;
     if materials > 0 {
@@ -288,6 +291,8 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
         "🔗 Ссылка на трансляцию",
         Action::StreamLink { lesson_id },
     )]);
+    // Ссылка на доску тоже принадлежит ученику или группе, поэтому вне `locked`.
+    rows.push(vec![button("🖼 Доска", Action::BoardLink { lesson_id })]);
     rows.push(vec![to_week(config, &lesson)]);
     Ok(Screen::new(
         lines.join("\n"),
@@ -381,11 +386,17 @@ pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Sc
     let mut rows = Vec::new();
     // Ссылки показанных уроков без повторов: у серии урока одна ссылка.
     let mut links: Vec<(&str, &str)> = Vec::new();
+    let mut boards: Vec<(&str, &str)> = Vec::new();
     for lesson in lessons.iter().take(MY_LESSONS) {
         if let Some(url) = lesson.stream_url.as_deref()
             && !links.iter().any(|(known, _)| *known == url)
         {
             links.push((url, lesson.title.as_str()));
+        }
+        if let Some(url) = lesson.board_url.as_deref()
+            && !boards.iter().any(|(known, _)| *known == url)
+        {
+            boards.push((url, lesson.title.as_str()));
         }
         let start = config.local(lesson.starts_at);
         lines.push(if lesson.group_id.is_some() {
@@ -419,6 +430,15 @@ pub async fn my_screen(config: &Config, db: &Db, student: &Student) -> Result<Sc
             "🎥 Подключиться".to_string()
         } else {
             format!("🎥 {title}")
+        };
+        rows.extend(stream::join_button(url, label).map(|b| vec![b]));
+    }
+    let single_board = boards.len() == 1;
+    for (url, title) in boards {
+        let label = if single_board {
+            "🖼 Доска".to_string()
+        } else {
+            format!("🖼 {title}")
         };
         rows.extend(stream::join_button(url, label).map(|b| vec![b]));
     }
@@ -642,6 +662,17 @@ mod tests {
                         other => panic!("не callback-кнопка: {other:?}"),
                     })
                     .collect()
+            })
+            .collect()
+    }
+
+    /// URL-кнопки экрана как пары (текст, адрес): `rows` на них паникует.
+    fn url_buttons(rows: Vec<Vec<InlineKeyboardButton>>) -> Vec<(String, String)> {
+        rows.into_iter()
+            .flatten()
+            .filter_map(|b| match b.kind {
+                InlineKeyboardButtonKind::Url(url) => Some((b.text, url.to_string())),
+                _ => None,
             })
             .collect()
     }
@@ -1033,6 +1064,80 @@ mod tests {
             rows(screen.keyboard.inline_keyboard)
                 .iter()
                 .any(|row| { row.contains(&(format!("📝 {day}"), format!("ho:{id}"))) })
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_link_on_card_and_my() {
+        let (db, path) = open("board-link").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let first = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let second = lesson_of(&db, &ivan, tomorrow(13)).await;
+
+        // Без ссылки на карточке нет строки со ссылкой, но кнопка «🖼 Доска» есть:
+        // через неё ссылку и задают, как у трансляции.
+        let screen = lesson_screen(&config, &db, first).await.unwrap();
+        assert!(!screen.text.lines().any(|line| line.starts_with("🖼 ")));
+        assert!(
+            rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(text, data)| text == "🖼 Доска" && data == &format!("bl:{first}"))
+        );
+
+        // Ссылка ученика: строка на карточке, кнопка «🖼 Доска» и одна ссылка в /my
+        // на два урока.
+        let url = "https://board.example/ivan";
+        assert!(
+            db.set_board_url(Who::Student(ivan.id), Some(url))
+                .await
+                .unwrap()
+        );
+        let screen = lesson_screen(&config, &db, first).await.unwrap();
+        assert!(screen.text.contains(&format!("🖼 {url}")));
+        assert!(
+            rows(screen.keyboard.inline_keyboard)
+                .iter()
+                .flatten()
+                .any(|(text, data)| text == "🖼 Доска" && data == &format!("bl:{first}"))
+        );
+        let screen = my_screen(&config, &db, &ivan).await.unwrap();
+        assert_eq!(
+            url_buttons(screen.keyboard.inline_keyboard),
+            [("🖼 Доска".to_string(), url.to_string())]
+        );
+
+        // У группового урока своя ссылка: в /my две кнопки с названиями уроков,
+        // общая ссылка ученика не повторяется.
+        let python = db.upsert_group("Python").await.unwrap();
+        db.toggle_member(python.id, ivan.id).await.unwrap();
+        let start = tomorrow(15).and_utc();
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Group(python.id),
+                &[Interval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        assert!(lessons[0].id > second);
+        let group_url = "https://board.example/python";
+        assert!(
+            db.set_board_url(Who::Group(python.id), Some(group_url))
+                .await
+                .unwrap()
+        );
+        let screen = my_screen(&config, &db, &ivan).await.unwrap();
+        assert_eq!(
+            url_buttons(screen.keyboard.inline_keyboard),
+            [
+                ("🖼 Иван".to_string(), url.to_string()),
+                ("🖼 👥 Python".to_string(), group_url.to_string()),
+            ]
         );
         let _ = std::fs::remove_file(&path);
     }
