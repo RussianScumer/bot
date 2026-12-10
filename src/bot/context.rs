@@ -140,17 +140,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn student_uses_sole_tutor_and_legacy_rows() {
+    async fn student_uses_sole_tutor() {
         let (db, path) = open("ctx-student").await;
         db.bootstrap_owner(TUTOR).await.unwrap();
         db.upsert_user(&User { id: 42, username: None, name: "Маша".to_string() })
             .await
             .unwrap();
-        // Строка без владельца, как писали старые запросы в проде: путь создания
-        // уже ставит единственный кабинет, поэтому пишем её напрямую.
-        db.exec_test_sql("INSERT INTO students (user_id, name) VALUES (42, 'Маша')")
-            .await
-            .unwrap();
+        // Ученик единственного кабинета: люди читаются строго по владельцу, а
+        // строка без владельца до стартовой заливки боту не отдаётся.
+        db.add_student(42, "Маша", None).await.unwrap();
         let base = Arc::new(config());
         let ctx = AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone());
 

@@ -816,7 +816,8 @@ async fn web_login_reply(config: &Config, db: &Db, msg: &Message) -> Option<Stri
 ///
 /// Токен помечается использованным до уведомлений (mark-before-send). Привязка
 /// доступна только постороннему без строк ученика/родителя: даже неактивная строка
-/// блокирует слияние, потому что `user_id` у них уникален.
+/// в любом кабинете блокирует слияние. Уведомление уходит владельцу строки, а не
+/// базовому кабинету: web-аккаунт мог быть создан другим репетитором.
 async fn telegram_link_reply(
     bot: &Bot,
     config: &Config,
@@ -833,30 +834,25 @@ async fn telegram_link_reply(
     };
     let user_id = user.id.0 as i64;
 
-    match Role::of(config, db, user_id).await {
-        Ok(Role::Stranger) => {}
-        Ok(_) => return LINK_ALREADY_USED.to_string(),
+    if config.is_admin(user_id) {
+        return LINK_ALREADY_USED.to_string();
+    }
+    // Единственное глобальное чтение людей: строка может лежать в любом кабинете,
+    // а роль здесь решает только её наличие и активность.
+    let records = match db.identity_records(user_id).await {
+        Ok(records) => records,
         Err(err) => {
             log::error!("Не удалось найти пользователя {user_id}: {err:#}");
             return LINK_FAILED.to_string();
         }
+    };
+    let active = records.student.as_ref().is_some_and(|student| student.active)
+        || records.parent.as_ref().is_some_and(|parent| parent.active);
+    if active {
+        return LINK_ALREADY_USED.to_string();
     }
-    // Role::Stranger не видит неактивную строку ученика/родителя, а она блокирует слияние.
-    match db.student_by_user_id(user_id).await {
-        Ok(None) => {}
-        Ok(Some(_)) => return LINK_ALREADY_LISTED.to_string(),
-        Err(err) => {
-            log::error!("Не удалось найти ученика {user_id}: {err:#}");
-            return LINK_FAILED.to_string();
-        }
-    }
-    match db.parent_by_user_id(user_id).await {
-        Ok(None) => {}
-        Ok(Some(_)) => return LINK_ALREADY_LISTED.to_string(),
-        Err(err) => {
-            log::error!("Не удалось найти родителя {user_id}: {err:#}");
-            return LINK_FAILED.to_string();
-        }
+    if records.student.is_some() || records.parent.is_some() {
+        return LINK_ALREADY_LISTED.to_string();
     }
 
     let now = config.now().with_timezone(&Utc);
@@ -887,11 +883,21 @@ async fn telegram_link_reply(
     }
 
     // Токен уже использован: ответ и уведомление отправляются после фиксации.
-    match Role::of(config, db, user_id).await {
-        Ok(Role::Student(student)) => {
+    let records = match db.identity_records(user_id).await {
+        Ok(records) => records,
+        Err(err) => {
+            log::error!("Не удалось найти роль после привязки {user_id}: {err:#}");
+            return "Готово! Аккаунт привязан к Telegram.".to_string();
+        }
+    };
+    // Уведомление — владельцу строки; базовый кабинет остаётся запасным только
+    // для базы без кабинетов (тесты и прежние записи).
+    let owner = records.owner.unwrap_or(config.id);
+    match Role::from_records(config, user_id, records.student, records.parent) {
+        Role::Student(student) => {
             notify::send(
                 bot,
-                config.id,
+                owner,
                 format!("Ученик {} привязал Telegram к web-аккаунту", student.name),
             )
             .await;
@@ -900,10 +906,10 @@ async fn telegram_link_reply(
                 student.name
             )
         }
-        Ok(Role::Parent(parent)) => {
+        Role::Parent(parent) => {
             notify::send(
                 bot,
-                config.id,
+                owner,
                 format!("Родитель {} привязал Telegram к web-аккаунту", parent.name),
             )
             .await;
@@ -912,12 +918,8 @@ async fn telegram_link_reply(
                 parent.name
             )
         }
-        Ok(_) => {
+        Role::Tutor | Role::Stranger => {
             log::warn!("После привязки у {user_id} не нашлась роль ученика или родителя");
-            "Готово! Аккаунт привязан к Telegram.".to_string()
-        }
-        Err(err) => {
-            log::error!("Не удалось найти роль после привязки {user_id}: {err:#}");
             "Готово! Аккаунт привязан к Telegram.".to_string()
         }
     }
@@ -1680,6 +1682,53 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, 1);
         assert!(sent[0].1.contains("привязал Telegram"));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Уведомление о привязке уходит владельцу строки, а не базовому кабинету:
+    /// web-аккаунт создан вторым репетитором.
+    #[tokio::test]
+    async fn telegram_link_reply_notifies_row_owner() {
+        let (db, path) = open("telegram-link-owner").await;
+        seed_tutor(&db).await;
+        db.exec_test_sql(
+            "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Второй');
+             INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Второй', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .await
+        .unwrap();
+        let config = config();
+        let web = db
+            .scoped(2)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = config.now().with_timezone(&Utc);
+        db.create_telegram_link(
+            "link-token",
+            web.student.user_id,
+            now,
+            web_login::expires_at(now),
+        )
+        .await
+        .unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let text =
+            telegram_link_reply(&bot, &config, &db, &text_message(42, ""), "link-token").await;
+        assert!(text.contains("/my"));
+        assert_eq!(
+            testing::sent(&log),
+            vec![(
+                2,
+                format!("Ученик {} привязал Telegram к web-аккаунту", web.student.name)
+            )]
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);
