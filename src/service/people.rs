@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(fresh.len(), 10);
         assert_ne!(fresh, web.password);
         // В базе теперь хеш нового пароля: старый не подходит.
-        let (_, hash) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
+        let (_, hash, _) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
         assert!(crate::web_account::verify_password(&fresh, &hash));
         assert!(!crate::web_account::verify_password(&web.password, &hash));
         // Деактивированный ученик: сброс недоступен, логин остаётся занятым навсегда.
@@ -1213,7 +1213,7 @@ mod tests {
         assert_eq!(fresh.len(), 10);
         assert_ne!(fresh, web.password);
         // В базе теперь хеш нового пароля: старый не подходит.
-        let (_, hash) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
+        let (_, hash, _) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
         assert!(crate::web_account::verify_password(&fresh, &hash));
         assert!(!crate::web_account::verify_password(&web.password, &hash));
         // Деактивированный родитель: сброс недоступен, логин остаётся занятым навсегда.

@@ -172,7 +172,9 @@ pub async fn password(
             retry_after,
         });
     }
-    let Some((user_id, password_hash)) = state.db.web_account_by_login(&login).await? else {
+    let Some((user_id, password_hash, credential_tutor)) =
+        state.db.web_account_by_login(&login).await?
+    else {
         state.db.throttle_record(&login_key, now).await?;
         return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
     };
@@ -181,7 +183,10 @@ pub async fn password(
         return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
     }
     state.db.throttle_clear(&login_key).await?;
-    let Some(tutor) = state.db.active_tutor(user_id).await? else {
+    // Пароль открывает только кабинет, который его выдал, и только пока
+    // пользователь в нём состоит. Выбора кабинета или отката к другому нет:
+    // прежняя строка без владельца (NULL) не выдаёт сессию.
+    let Some(tutor) = credential_tutor else {
         return Err(ApiError::Forbidden(auth::STRANGER));
     };
     let Some(token) =
@@ -331,7 +336,7 @@ mod tests {
         extract::BAD_REQUEST,
         testing::{self, BOT_USERNAME, TOKEN, TUTOR_ID},
     };
-    use crate::{invite, web_login};
+    use crate::{invite, service::people::SHARED_PASSWORD, web_login};
     use axum::{body::Body, http::Method};
     use serde_json::{Value, json};
     use std::sync::Arc;
@@ -1703,9 +1708,125 @@ mod tests {
         assert_ne!(session_token(&headers), token);
     }
 
-    /// Вход по паролю пишет кабинет ученика из правила 5.
+    /// Пароль, выданный A, не открывает B после появления членства в B и выбора B;
+    /// сброс и смена пароля закрепляют область A.
     #[tokio::test]
-    async fn password_login_picks_active_tutor() {
+    async fn password_credential_never_opens_another_workspace() {
+        let app = testing::app("auth-password-issuing").await;
+        let other = testing::second_tutor(&app).await;
+        let db = &app.state.db;
+        let web = db
+            .scoped(TUTOR_ID)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let user_id = web.student.user_id;
+        let b_student = db
+            .scoped(other)
+            .add_student(user_id, "Маша", None)
+            .await
+            .unwrap();
+        db.set_active_tutor(user_id, other).await.unwrap();
+
+        // Старый пароль A выдаёт сессию A, хотя выбран B.
+        let (status, headers, _) =
+            post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::OK);
+        let a_token = session_token(&headers);
+        assert_eq!(
+            stored_session_tutor(&app, &a_token).await,
+            Some(TUTOR_ID)
+        );
+
+        // B не заменяет пароль A: отказ, хеш и владелец входа на месте.
+        let before = db.web_password_hash(user_id).await.unwrap().unwrap();
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/students/{}/password", b_student.id),
+            Some(other),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, json!({ "error": SHARED_PASSWORD }));
+        assert_eq!(
+            db.web_password_hash(user_id).await.unwrap(),
+            Some(before)
+        );
+        let (_, _, pin) = db
+            .web_account_by_login(&web.login)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin, Some(TUTOR_ID));
+
+        // A сбрасывает пароль: область остаётся A.
+        let sid = web.student.id;
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            &format!("/api/students/{sid}/password"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let reset = body["password"].as_str().unwrap().to_string();
+
+        // Новый пароль всё ещё открывает A при выбранном B.
+        db.set_active_tutor(user_id, other).await.unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &reset).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session_token(&headers);
+        assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
+
+        // Смена пароля из сессии A не очищает и не расширяет область.
+        let (status, headers, _) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/password/change",
+            Some(&format!("session={token}")),
+            Some("application/json"),
+            json!({"current": reset, "new": "совсемновый"})
+                .to_string()
+                .into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let changed = session_token(&headers);
+        let (_, _, pin) = db
+            .web_account_by_login(&web.login)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin, Some(TUTOR_ID));
+        assert_eq!(
+            stored_session_tutor(&app, &changed).await,
+            Some(TUTOR_ID)
+        );
+
+        // Без активного членства в A пароль не откатывается к B.
+        assert!(
+            db.scoped(TUTOR_ID)
+                .deactivate_student(user_id)
+                .await
+                .unwrap()
+        );
+        let (status, headers, body) =
+            post_password(&app.router, &web.login, "совсемновый").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+    }
+
+    /// Вход по паролю пишет кабинет, который выдал пароль.
+    #[tokio::test]
+    async fn password_login_uses_credential_tutor() {
         let app = testing::app("auth-password-picks-tutor").await;
         let web = app
             .state

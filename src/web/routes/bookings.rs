@@ -310,6 +310,16 @@ mod tests {
         assert_eq!(checked["title"], "Чужой");
 
         let lesson = book_for(&app, other, Who::Student(boy.id), start).await;
+        let from = crate::service::now_utc(&app.state.config) - TimeDelta::days(30);
+        let to = crate::service::now_utc(&app.state.config) + TimeDelta::days(60);
+        let snapshot = |lessons: Vec<crate::models::LessonDetails>| {
+            lessons
+                .into_iter()
+                .map(|l| (l.id, l.starts_at, l.student_id, l.group_id))
+                .collect::<Vec<_>>()
+        };
+        let before_a = snapshot(a.lessons_between(from, to).await.unwrap());
+        let before_b = snapshot(b.lessons_between(from, to).await.unwrap());
         let slots = |user: i64| async move {
             testing::call(
                 router,
@@ -341,8 +351,10 @@ mod tests {
         let booked = (StatusCode::NOT_FOUND, json!({"error": "Ученика нет в списке"}));
         assert_eq!(post("/api/bookings", TUTOR_ID, foreign).await, booked);
         assert_eq!(post("/api/bookings", TUTOR_ID, missing).await, booked);
-        // Отказы ничего не записали: в кабинете A уроков чужого ученика нет.
-        let from = crate::service::now_utc(&app.state.config) - TimeDelta::days(30);
+        // Отказы ничего не записали: полный набор уроков обоих кабинетов не
+        // изменился, чужой урок существует только в B.
+        assert_eq!(snapshot(a.lessons_between(from, to).await.unwrap()), before_a);
+        assert_eq!(snapshot(b.lessons_between(from, to).await.unwrap()), before_b);
         assert!(
             a.target_lessons_from(Who::Student(boy.id), from)
                 .await

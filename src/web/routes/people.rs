@@ -1158,7 +1158,7 @@ mod tests {
         assert_ne!(fresh, old);
         assert_eq!(body, json!({ "password": fresh }));
         // В базе хеш нового пароля: старый больше не подходит.
-        let (_, hash) = db
+        let (_, hash, _) = db
             .web_account_by_login("79991234567")
             .await
             .unwrap()
@@ -1210,13 +1210,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn password_reset_refuses_account_shared_with_another_tutor() {
-        let app = testing::app("people-shared-password").await;
+    async fn password_reset_stays_in_issuing_workspace() {
+        let app = testing::app("people-issuing-password").await;
         let other = second_tutor(&app).await;
         let db = &app.state.db;
         let refused = (StatusCode::CONFLICT, err(SHARED_PASSWORD));
 
-        // Web-ученик A состоит и во втором кабинете.
+        // Web-ученик A состоит и во втором кабинете, там выбран кабинет B.
         let (_, body) = send(
             &app,
             Method::POST,
@@ -1231,44 +1231,59 @@ mod tests {
             .add_student(user_id, "Маша", None)
             .await
             .unwrap();
+        db.set_active_tutor(user_id, other).await.unwrap();
+
+        // A сбрасывает свой пароль: успех, владелец входа не меняется.
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &format!("/api/students/{id}/password"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let new = body["password"].as_str().unwrap().to_string();
+        assert_ne!(new, old);
+        let (_, hash, pin) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::web_account::verify_password(&new, &hash));
+        assert!(!crate::web_account::verify_password(&old, &hash));
+        assert_eq!(pin, Some(TUTOR_ID));
+
+        // B не может заменить пароль A: отказ, хеш и владелец на месте.
+        let b_student = db
+            .scoped(other)
+            .student_by_user_id(user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let before = db.web_password_hash(user_id).await.unwrap().unwrap();
         assert_eq!(
-            send(
-                &app,
+            testing::call(
+                &app.router,
                 Method::POST,
-                &format!("/api/students/{id}/password"),
+                &format!("/api/students/{}/password", b_student.id),
+                Some(other),
                 None
             )
             .await,
             refused
         );
-        // Пароль и вход не изменились.
-        let (_, hash) = db
-            .web_account_by_login("79991234567")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(crate::web_account::verify_password(&old, &hash));
-
-        // Неактивная строка второго кабинета тоже блокирует сброс.
-        db.scoped(other).deactivate_student(user_id).await.unwrap();
         assert_eq!(
-            send(
-                &app,
-                Method::POST,
-                &format!("/api/students/{id}/password"),
-                None
-            )
-            .await,
-            refused
+            db.web_password_hash(user_id).await.unwrap(),
+            Some(before)
         );
-        let (_, hash) = db
+        let (_, _, pin) = db
             .web_account_by_login("79991234567")
             .await
             .unwrap()
             .unwrap();
-        assert!(crate::web_account::verify_password(&old, &hash));
+        assert_eq!(pin, Some(TUTOR_ID));
 
-        // Web-родитель A с неактивной строкой во втором кабинете: тоже 409.
+        // Родитель, выданный A, так же не переписывается из B.
         let (_, body) = send(
             &app,
             Method::POST,
@@ -1280,15 +1295,32 @@ mod tests {
         let parent_user = body["user_id"].as_i64().unwrap();
         db.exec_test_sql(&format!(
             "INSERT INTO parents (user_id, name, active, created_at, owner_id)
-             VALUES ({parent_user}, 'Ольга', 0, '2026-12-01T00:00:00Z', {other})"
+             VALUES ({parent_user}, 'Ольга', 1, '2026-12-01T00:00:00Z', {other})"
         ))
         .await
         .unwrap();
+        let b_pid = db
+            .scoped(other)
+            .parent_by_user_id(parent_user)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            &format!("/api/parents/{pid}/password"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(body["password"].as_str().unwrap(), old);
         assert_eq!(
-            send(
-                &app,
+            testing::call(
+                &app.router,
                 Method::POST,
-                &format!("/api/parents/{pid}/password"),
+                &format!("/api/parents/{b_pid}/password"),
+                Some(other),
                 None
             )
             .await,
@@ -1498,7 +1530,7 @@ mod tests {
         assert_ne!(fresh, old);
         assert_eq!(body, json!({ "password": fresh }));
         // В базе хеш нового пароля: старый больше не подходит.
-        let (_, hash) = db
+        let (_, hash, _) = db
             .web_account_by_login("79991234567")
             .await
             .unwrap()

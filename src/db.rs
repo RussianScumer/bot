@@ -108,7 +108,8 @@ pub struct WebParent {
 pub enum PasswordResetError {
     /// У пользователя нет входа по паролю.
     NoAccount,
-    /// Входом пользуется другой кабинет: пароль меняет только сам пользователь.
+    /// Вход выдан другому кабинету (или прежняя строка не привязана и общая):
+    /// пароль меняет только кабинет-владелец.
     Shared,
 }
 
@@ -1758,14 +1759,17 @@ impl Db {
 
         let password = web_account::new_password();
         let password_hash = web_account::hash_password(&password)?;
+        // Вход привязан к кабинету, который его выдал: членство в другом
+        // кабинете не расширяет действие пароля.
         sqlx::query(
-            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
-             VALUES (?, ?, ?, ?)",
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at, tutor_id)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(user_id)
         .bind(&login)
         .bind(&password_hash)
         .bind(Utc::now().trunc_subsecs(0))
+        .bind(owner)
         .execute(&mut *tx)
         .await?;
 
@@ -1817,14 +1821,16 @@ impl Db {
 
         let password = web_account::new_password();
         let password_hash = web_account::hash_password(&password)?;
+        // Как у веб-ученика: вход принадлежит выдавшему его кабинету.
         sqlx::query(
-            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
-             VALUES (?, ?, ?, ?)",
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at, tutor_id)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(user_id)
         .bind(&login)
         .bind(&password_hash)
         .bind(Utc::now().trunc_subsecs(0))
+        .bind(owner)
         .execute(&mut *tx)
         .await?;
 
@@ -1834,12 +1840,13 @@ impl Db {
 
     /// Новый пароль для существующего входа: в базе меняется только хеш.
     /// `NoAccount` — у пользователя нет входа по паролю, ничего не удаляется.
-    /// `Shared` — вход общий с другим кабинетом (в том числе с неактивной строкой,
-    /// которую могут включить снова): репетитор не получает пароль, которым можно
-    /// войти в чужой кабинет. Проверка членств и смена хеша идут одной транзакцией
-    /// `BEGIN IMMEDIATE`; при отказе ничего не меняется. Успешный сброс отзывает
-    /// все сессии и одноразовые ссылки входа пользователя. Новый пароль
-    /// возвращается один раз.
+    /// `Shared` — вход выдан другому кабинету или прежняя строка без владельца
+    /// общая с другим кабинетом: репетитор не получает пароль, которым можно
+    /// войти в чужой кабинет. Владелец входа и проверка членства читаются в той
+    /// же транзакции `BEGIN IMMEDIATE`, что и смена хеша; при отказе ничего не
+    /// меняется. Успешный сброс отзывает сессии и одноразовые ссылки входа
+    /// только выдавшего кабинета (прежние строки без кабинета — по тому же
+    /// правилу, что у деактивации). Новый пароль возвращается один раз.
     pub async fn reset_web_password(
         &self,
         user_id: i64,
@@ -1848,9 +1855,47 @@ impl Db {
         let password = web_account::new_password();
         let password_hash = web_account::hash_password(&password)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if other_tutor_access_on(&mut tx, user_id, owner).await? {
-            return Ok(Err(PasswordResetError::Shared));
-        }
+        // Сначала — есть ли вообще вход: отсутствие входа не должно выглядеть
+        // как «пароль меняет только пользователь» из-за чужого членства.
+        let pinned: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(pinned) = pinned else {
+            return Ok(Err(PasswordResetError::NoAccount)); // откат: входа нет
+        };
+        let scope = match pinned {
+            Some(pinned) => {
+                if Some(pinned) != owner {
+                    return Ok(Err(PasswordResetError::Shared));
+                }
+                // Пароль выдаётся только кабинету, который сейчас обслуживает
+                // пользователя: деактивированная строка не получает новый пароль.
+                if !served_tutor_on(&mut *tx, pinned, user_id).await? {
+                    return Ok(Err(PasswordResetError::Shared));
+                }
+                Some(pinned)
+            }
+            None => {
+                // Прежняя строка без владельца: безопасно менять только если
+                // у пользователя нет доступа в другой кабинет. Уникального
+                // владельца закрепляем этой же транзакцией.
+                if other_tutor_access_on(&mut *tx, user_id, owner).await? {
+                    return Ok(Err(PasswordResetError::Shared));
+                }
+                if let Some(owner) = owner {
+                    sqlx::query(
+                        "UPDATE web_accounts SET tutor_id = ? WHERE user_id = ? AND tutor_id IS NULL",
+                    )
+                    .bind(owner)
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                owner
+            }
+        };
         let updated = sqlx::query("UPDATE web_accounts SET password_hash = ? WHERE user_id = ?")
             .bind(&password_hash)
             .bind(user_id)
@@ -1859,7 +1904,7 @@ impl Db {
         if updated.rows_affected() == 0 {
             return Ok(Err(PasswordResetError::NoAccount)); // откат: входа нет
         }
-        revoke_web_access(&mut *tx, user_id).await?;
+        revoke_workspace_access(&mut *tx, user_id, scope).await?;
         tx.commit().await?;
         Ok(Ok(password))
     }
@@ -1873,9 +1918,13 @@ impl Db {
         Ok(hash)
     }
 
-    /// Смена пароля: новый хеш + отзыв всех сессий + новая сессия, одной BEGIN IMMEDIATE.
-    /// false — у пользователя нет входа по паролю (ничего не меняется).
-    /// Замена пишется в кабинет дескриптора, как в `create_session`.
+    /// Смена пароля: новый хеш + отзыв сессий кабинета + новая сессия, одной
+    /// BEGIN IMMEDIATE. false — входа нет, вход выдан другому кабинету или
+    /// дескриптор не тот, которому он принадлежит: ничего не меняется.
+    /// `web_accounts.tutor_id` не перезаписывается, поэтому смена пароля не
+    /// может очистить или расширить область входа. Новая сессия пишется только
+    /// в кабинет-владелец; сессии другого кабинета (виджет, tma, ссылка бота)
+    /// не отзываются.
     pub async fn change_web_password(
         &self,
         user_id: i64,
@@ -1885,6 +1934,22 @@ impl Db {
         expires_at: DateTime<Utc>,
     ) -> Result<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let pinned: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(pinned) = pinned else {
+            return Ok(false); // откат: у пользователя нет входа по паролю
+        };
+        if let Some(pinned) = pinned {
+            if self.owner != Some(pinned) {
+                return Ok(false); // чужой кабинет не меняет область входа
+            }
+            if !served_tutor_on(&mut *tx, pinned, user_id).await? {
+                return Ok(false);
+            }
+        }
         let updated = sqlx::query("UPDATE web_accounts SET password_hash = ? WHERE user_id = ?")
             .bind(password_hash)
             .bind(user_id)
@@ -1893,17 +1958,15 @@ impl Db {
         if updated.rows_affected() == 0 {
             return Ok(false); // откат: у пользователя нет входа по паролю
         }
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
+        let scope = pinned.or(self.owner);
+        revoke_workspace_access(&mut *tx, user_id, scope).await?;
         sqlx::query(
             "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
              VALUES (?, ?, ?, ?, ?)",
         )
         .bind(token_hash)
         .bind(user_id)
-        .bind(self.owner)
+        .bind(scope)
         .bind(now)
         .bind(expires_at)
         .execute(&mut *tx)
@@ -1912,10 +1975,15 @@ impl Db {
         Ok(true)
     }
 
-    /// `(user_id, password_hash)` по логину; логин уже нормализован вызывающей стороной.
-    pub async fn web_account_by_login(&self, login: &str) -> Result<Option<(i64, String)>> {
-        let row = sqlx::query_as::<_, (i64, String)>(
-            "SELECT user_id, password_hash FROM web_accounts WHERE login = ?",
+    /// `(user_id, password_hash, tutor_id)` по логину; логин уже нормализован
+    /// вызывающей стороной. `tutor_id` — кабинет, выдавший вход; `None` —
+    /// прежняя строка без владельца.
+    pub async fn web_account_by_login(
+        &self,
+        login: &str,
+    ) -> Result<Option<(i64, String, Option<i64>)>> {
+        let row = sqlx::query_as::<_, (i64, String, Option<i64>)>(
+            "SELECT user_id, password_hash, tutor_id FROM web_accounts WHERE login = ?",
         )
         .bind(login)
         .fetch_optional(&self.pool)
@@ -9463,7 +9531,11 @@ mod tests {
         assert_eq!(tg_user.username.as_deref(), Some("masha"));
 
         // Логин и пароль сохранены; сессия и одноразовые ссылки входа — у нового id.
-        let (user_id, hash) = db.web_account_by_login("79991234567").await.unwrap().unwrap();
+        let (user_id, hash, _) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(user_id, 42);
         assert!(web_account::verify_password(&web.password, &hash));
         assert_eq!(db.session_user("hash", now).await.unwrap(), Some(42));
@@ -9498,6 +9570,43 @@ mod tests {
                 .await
                 .unwrap(),
             Err(TelegramLinkError::Used)
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn merge_keeps_credential_owner() {
+        let (db, path) = test_db("telegram-merge-pin").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        let web = db
+            .scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(42, Some("masha"), "Маша TG"), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let (user_id, _, pin) = db
+            .web_account_by_login(&web.login)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user_id, 42);
+        assert_eq!(pin, Some(1));
+        assert_eq!(
+            db.student_by_user_id(42).await.unwrap().unwrap().id,
+            web.student.id
         );
 
         drop(db);
@@ -9968,6 +10077,65 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 11, 3, start, 0, 0).unwrap(),
             Utc.with_ymd_and_hms(2026, 11, 3, end, 0, 0).unwrap(),
         )
+    }
+
+    /// Прежний вход без владельца закрепляется только за однозначным
+    /// кабинетом; спорная строка остаётся NULL и закрыта для входа.
+    #[tokio::test]
+    async fn migration_pins_legacy_web_accounts_to_unique_owner() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-web-accounts-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000006, &pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Первый')",
+            "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Второй')",
+            "INSERT INTO users (id, username, name) VALUES (10, NULL, 'Один')",
+            "INSERT INTO users (id, username, name) VALUES (11, NULL, 'Два')",
+            "INSERT INTO users (id, username, name) VALUES (12, NULL, 'Без строк')",
+            "INSERT INTO tutors (id, name, created_at) VALUES (1, 'Первый', '2026-12-01T00:00:00Z')",
+            "INSERT INTO tutors (id, name, created_at) VALUES (2, 'Второй', '2026-12-01T00:00:00Z')",
+            "INSERT INTO students (user_id, name, owner_id) VALUES (10, 'Один', 1)",
+            "INSERT INTO students (user_id, name, owner_id) VALUES (11, 'Два', 1)",
+            "INSERT INTO students (user_id, name, owner_id) VALUES (11, 'Два', 2)",
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (10, '79990000010', 'hash', '2026-12-01T00:00:00Z')",
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (11, '79990000011', 'hash', '2026-12-01T00:00:00Z')",
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (12, '79990000012', 'hash', '2026-12-01T00:00:00Z')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        for (user_id, expected) in [(10, Some(1)), (11, None), (12, None)] {
+            let pinned: Option<i64> =
+                sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+                    .bind(user_id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(pinned, expected, "user {user_id}");
+        }
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
@@ -17054,7 +17222,7 @@ mod tests {
         assert_eq!(u.username, None);
         assert_eq!(u.name, "Маша");
 
-        let (id, hash) = db
+        let (id, hash, _) = db
             .web_account_by_login("79991234567")
             .await
             .unwrap()
@@ -17302,7 +17470,7 @@ mod tests {
             Err(WebLoginError::NotFound)
         );
 
-        let (_, hash) = db
+        let (_, hash, _) = db
             .web_account_by_login("79991234567")
             .await
             .unwrap()
@@ -17329,14 +17497,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_password_reset_refuses_shared_account() {
-        let (db, path) = test_db("reset-shared").await;
+    async fn web_password_reset_stays_in_issuing_workspace() {
+        let (db, path) = test_db("reset-issuing").await;
         seed_tutor(&db, 1, "Первый", "active").await;
         seed_tutor(&db, 2, "Второй", "active").await;
         let now = Utc::now().trunc_subsecs(0);
         let expires = now + TimeDelta::days(30);
 
-        // Вход web-ученика первого кабинета общий со вторым кабинетом.
+        // Вход web-ученика выдан кабинетом A, затем ученик вошёл в B и выбрал B.
         let web = db
             .scoped(1)
             .create_web_student("Маша", None, "89991234567")
@@ -17344,34 +17512,60 @@ mod tests {
             .unwrap()
             .unwrap();
         let user_id = web.student.user_id;
-        let old_hash = db.scoped(1).web_password_hash(user_id).await.unwrap().unwrap();
-        db.scoped(1).create_session(user_id, "own", now, expires).await.unwrap();
+        let pin: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pin, Some(1));
+        db.scoped(1).create_session(user_id, "a-session", now, expires).await.unwrap();
+        db.scoped(2).create_session(user_id, "b-session", now, expires).await.unwrap();
+        db.scoped(1)
+            .create_web_login("a-link", user_id, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.scoped(2)
+            .create_web_login("b-link", user_id, now, web_login::expires_at(now))
+            .await
+            .unwrap();
         db.scoped(2).add_student(user_id, "Маша", None).await.unwrap();
+        db.set_active_tutor(user_id, 2).await.unwrap();
 
+        // A сбрасывает пароль: его вход остаётся A, B-сессия и B-ссылка не задеты.
+        let new = db.scoped(1).reset_web_password(user_id).await.unwrap().unwrap();
+        assert_ne!(new, web.password);
+        let (_, hash, pin) = db
+            .web_account_by_login(&web.login)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(web_account::verify_password(&new, &hash));
+        assert_eq!(pin, Some(1));
+        assert_eq!(db.session_user("a-session", now).await.unwrap(), None);
+        assert_eq!(db.session_user("b-session", now).await.unwrap(), Some(user_id));
+        assert_eq!(db.web_login_tutor("a-link").await.unwrap(), None);
+        assert_eq!(db.web_login_tutor("b-link").await.unwrap(), Some(Some(2)));
+
+        // B не может переписать пароль A: отказ, хеш и владелец на месте.
+        let before = db.scoped(1).web_password_hash(user_id).await.unwrap().unwrap();
         assert_eq!(
-            db.scoped(1).reset_web_password(user_id).await.unwrap(),
+            db.scoped(2).reset_web_password(user_id).await.unwrap(),
             Err(PasswordResetError::Shared)
         );
-        // Отказ ничего не меняет: хеш и сессия на месте.
         assert_eq!(
             db.scoped(1).web_password_hash(user_id).await.unwrap(),
-            Some(old_hash)
+            Some(before.clone())
         );
-        assert_eq!(db.session_user("own", now).await.unwrap(), Some(user_id));
+        let pin: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pin, Some(1));
 
-        // Неактивная строка другого кабинета тоже блокирует: её могут включить снова.
-        db.scoped(2).deactivate_student(user_id).await.unwrap();
-        let old_hash = db.scoped(1).web_password_hash(user_id).await.unwrap().unwrap();
-        assert_eq!(
-            db.scoped(1).reset_web_password(user_id).await.unwrap(),
-            Err(PasswordResetError::Shared)
-        );
-        assert_eq!(
-            db.scoped(1).web_password_hash(user_id).await.unwrap(),
-            Some(old_hash)
-        );
-
-        // Смену пароля самим пользователем отказ не затрагивает.
+        // Смена пароля самим пользователем в A сохраняет область и не трогает B.
         let new_hash = web_account::hash_password("свойпароль").unwrap();
         assert!(
             db.scoped(1)
@@ -17379,16 +17573,67 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let (_, hash) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
-        assert!(web_account::verify_password("свойпароль", &hash));
+        let pin: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pin, Some(1));
+        assert_eq!(db.session_user("b-session", now).await.unwrap(), Some(user_id));
+        assert_eq!(db.session_user("changed", now).await.unwrap(), Some(user_id));
+        let changed_tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM sessions WHERE token_hash = 'changed'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(changed_tutor, Some(1));
+        // Чужой кабинет не меняет вход, даже зная текущий пароль.
+        assert!(
+            !db.scoped(2)
+                .change_web_password(user_id, &new_hash, "other", now, expires)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.session_user("other", now).await.unwrap(), None);
 
-        // Один кабинет: законный сброс репетитором работает.
+        // Нет входа — NoAccount до всякой проверки чужого членства.
+        db.upsert_user(&user(20, None, "Без входа")).await.unwrap();
+        db.scoped(2).add_student(20, "Без входа", None).await.unwrap();
+        assert_eq!(
+            db.scoped(1).reset_web_password(20).await.unwrap(),
+            Err(PasswordResetError::NoAccount)
+        );
+
+        // Прежняя строка без владельца и чужая строка — Shared, ничего не меняется.
+        db.exec_test_sql(&format!(
+            "UPDATE web_accounts SET tutor_id = NULL WHERE user_id = {user_id}"
+        ))
+        .await
+        .unwrap();
+        let legacy_hash = db.scoped(1).web_password_hash(user_id).await.unwrap().unwrap();
+        assert_eq!(
+            db.scoped(1).reset_web_password(user_id).await.unwrap(),
+            Err(PasswordResetError::Shared)
+        );
+        assert_eq!(
+            db.scoped(1).web_password_hash(user_id).await.unwrap(),
+            Some(legacy_hash)
+        );
+
+        // Один кабинет: законный сброс прежней строки работает и закрепляет владельца.
         let solo = db
             .scoped(1)
             .create_web_student("Петя", None, "89990000001")
             .await
             .unwrap()
             .unwrap();
+        db.exec_test_sql(&format!(
+            "UPDATE web_accounts SET tutor_id = NULL WHERE user_id = {}",
+            solo.student.user_id
+        ))
+        .await
+        .unwrap();
         let fresh = db
             .scoped(1)
             .reset_web_password(solo.student.user_id)
@@ -17396,8 +17641,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_ne!(fresh, solo.password);
+        let pin: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+                .bind(solo.student.user_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pin, Some(1));
 
-        // Родитель с неактивной строкой во втором кабинете тоже не сбрасывается.
+        // Родитель, выданный A, с неактивной строкой в B сбрасывается только A.
         let parent = db
             .scoped(1)
             .create_web_parent("Ольга", "89990000002")
@@ -17411,8 +17663,13 @@ mod tests {
         ))
         .await
         .unwrap();
+        db.scoped(1)
+            .reset_web_password(parent.parent.user_id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            db.scoped(1)
+            db.scoped(2)
                 .reset_web_password(parent.parent.user_id)
                 .await
                 .unwrap(),
@@ -17489,6 +17746,12 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(tutor, Some(1));
+        let pin: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = -1")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pin, Some(1));
         assert_no_fk_violations(&db).await;
 
         drop(db);
@@ -17687,7 +17950,7 @@ mod tests {
         assert_eq!(u.username, None);
         assert_eq!(u.name, "Мама");
 
-        let (id, hash) = db
+        let (id, hash, _) = db
             .web_account_by_login("79991234567")
             .await
             .unwrap()
@@ -17720,7 +17983,7 @@ mod tests {
         // Сброс пароля — общий механизм с веб-учениками.
         let new = db.reset_web_password(-2).await.unwrap().unwrap();
         assert_ne!(new, wp.password);
-        let (_, hash) = db
+        let (_, hash, _) = db
             .web_account_by_login("79991234567")
             .await
             .unwrap()

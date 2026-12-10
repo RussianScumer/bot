@@ -671,8 +671,13 @@ pub async fn target_lessons(
         _ => return Err(ApiError::BadRequest("Неверный запрос".into())),
     };
     // Чужой или отсутствующий id отвечает 404, а не пустым списком: свой
-    // ученик или группа без уроков по-прежнему дают 200 и пустой список.
-    if service::target(&tutor.db, who).await?.is_none() {
+    // ученик или группа без уроков по-прежнему дают 200. Свой неактивный
+    // ученик существует и отдаёт свои прежние уроки.
+    let exists = match who {
+        Who::Student(id) => tutor.db.student_by_id(id).await?.is_some(),
+        Who::Group(id) => tutor.db.group_by_id(id).await?.is_some(),
+    };
+    if !exists {
         return Err(Refusal::NotFound(match who {
             Who::Student(_) => service::people::STUDENT_GONE,
             Who::Group(_) => service::people::GROUP_GONE,
@@ -703,7 +708,10 @@ mod tests {
         web::{
             auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
             dto::local,
-            testing::{self, TUTOR_ID, book, iso, multipart_body, parent, second_tutor, student, tomorrow},
+            testing::{
+                self, TUTOR_ID, book, book_for, iso, multipart_body, parent, second_tutor, student,
+                tomorrow,
+            },
         },
     };
     use axum::http::{Method, StatusCode};
@@ -1718,6 +1726,22 @@ mod tests {
                 testing::call(&router, Method::GET, &uri, Some(TUTOR_ID), None).await
             }
         };
+
+        // Свой неактивный ученик существует: его прежние уроки остаются в списке.
+        let a = app.state.db.scoped(TUTOR_ID);
+        let own = student(&a, 88, "Свой").await;
+        let lesson = book_for(
+            &app,
+            TUTOR_ID,
+            Who::Student(own.id),
+            tomorrow(&app.state.config, 11),
+        )
+        .await;
+        a.deactivate_student(own.user_id).await.unwrap();
+        let (status, body) = get("student", own.id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lessons"][0]["id"], lesson);
+
         for (kind, id, text) in [
             ("student", boy.id, "Ученика нет в списке"),
             ("group", group.id, "Группы нет в списке"),

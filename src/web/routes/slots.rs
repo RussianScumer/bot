@@ -98,9 +98,14 @@ pub async fn free(
         }
     };
     // Явно названный чужой или отсутствующий ученик (группа) не получает чужую
-    // сетку: ответ тот же 404, что и у несуществующего. Без who — прежняя сетка.
+    // сетку: ответ тот же 404, что и у несуществующего. Свой неактивный ученик
+    // существует и получает прежнюю сетку по умолчанию. Без who — тоже она.
     if let Some(who) = who {
-        if service::target(&tutor.db, who).await?.is_none() {
+        let exists = match who {
+            Who::Student(id) => tutor.db.student_by_id(id).await?.is_some(),
+            Who::Group(id) => tutor.db.group_by_id(id).await?.is_some(),
+        };
+        if !exists {
             return Err(Refusal::NotFound(match who {
                 Who::Student(_) => service::people::STUDENT_GONE,
                 Who::Group(_) => service::people::GROUP_GONE,
@@ -284,17 +289,18 @@ mod tests {
         let (status, body) = get(format!("/api/slots?from={day}&days=1")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(starts(&body), expected(20));
-        // Явно названный неизвестный или неактивный ученик — 404, как у чужого.
-        for raw in [
-            r#"{"kind":"student","id":999}"#.to_string(),
-            format!(r#"{{"kind":"student","id":{}}}"#, petr.id),
-        ] {
-            assert_eq!(
-                get(format!("/api/slots?{}&from={day}&days=1", query(&raw))).await,
-                (StatusCode::NOT_FOUND, json!({"error": "Ученика нет в списке"})),
-                "{raw}"
-            );
-        }
+        // Неизвестный ученик — 404, как у чужого.
+        let missing = r#"{"kind":"student","id":999}"#.to_string();
+        assert_eq!(
+            get(format!("/api/slots?{}&from={day}&days=1", query(&missing))).await,
+            (StatusCode::NOT_FOUND, json!({"error": "Ученика нет в списке"})),
+        );
+        // Свой неактивный ученик существует: прежняя сетка по умолчанию.
+        let inactive = format!(r#"{{"kind":"student","id":{}}}"#, petr.id);
+        let (status, body) =
+            get(format!("/api/slots?{}&from={day}&days=1", query(&inactive))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(starts(&body), expected(20));
 
         // Чужой ученик и группа — тот же 404, что у несуществующих.
         let other = second_tutor(&app).await;
