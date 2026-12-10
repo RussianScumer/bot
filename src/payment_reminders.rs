@@ -67,8 +67,8 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
             continue;
         };
         // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
-        // чем слать одно и то же напоминание каждые 15 минут. false — отметку держит
-        // чужая строка (глобальный ключ счёта и окна): отправлять нельзя.
+        // чем слать одно и то же напоминание каждые 15 минут. false — своя отметка
+        // уже стоит; неверную чужую строку вызов исправляет и возвращает true.
         if !db.mark_payment_reminded(payment.id, due).await? {
             continue;
         }
@@ -570,7 +570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_due_skips_a_mark_it_could_not_record() {
+    async fn send_due_repairs_a_wrong_mark_and_sends_once() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
         let config = testing::config().with_behavior(|b| b.payment_reminders = vec![1]);
@@ -600,7 +600,7 @@ mod tests {
             .add_payment(control.id, None, None, 1, 1000, due, now)
             .await
             .unwrap();
-        // Глобальный ключ первого счёта занят невидимой строкой без владельца.
+        // Глобальный ключ первого счёта занят строкой другого владельца.
         db.exec_test_sql(&format!(
             "INSERT INTO payment_reminders_sent (payment_id, days_before, owner_id)
              VALUES ({}, 1, NULL)",
@@ -610,16 +610,26 @@ mod tests {
         .unwrap();
 
         send_due(&bot, &config, &db.scoped(1)).await.unwrap();
-        // Отправлен только контрольный счёт: чужую отметку не переписываем.
+        // Неверная отметка не блокирует напоминание: уходят оба счёта.
         let messages = testing::sent(&log);
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert_eq!(messages[0].0, control.user_id);
-        assert!(messages[0].1.contains("Пора оплатить"), "{}", messages[0].1);
-        // Отметка осталась без владельца: чужую строку не переписали.
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages.iter().any(|(user, text)| {
+                *user == own.user_id && text.contains("Пора оплатить")
+            }),
+            "{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|(user, text)| {
+                *user == control.user_id && text.contains("Пора оплатить")
+            }),
+            "{messages:?}"
+        );
+        // Отметка исправлена на владельца счёта, а не осталась чужой.
         assert_eq!(
             db.scalar_test_sql(&format!(
                 "SELECT COUNT(*) FROM payment_reminders_sent
-                 WHERE payment_id = {} AND owner_id IS NULL AND days_before = 1",
+                 WHERE payment_id = {} AND owner_id = 1 AND days_before = 1",
                 blocked.id
             ))
             .await
@@ -645,6 +655,11 @@ mod tests {
             .unwrap(),
             1
         );
+
+        // Повторный проход ничего не отправляет: исправленная отметка держит.
+        log.lock().unwrap().clear();
+        send_due(&bot, &config, &db.scoped(1)).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

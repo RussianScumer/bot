@@ -52,7 +52,9 @@ async fn main() -> anyhow::Result<()> {
     let stored = db.scoped(config.id).ensure_app_settings(&seed.to_row()).await?;
     config.set_behavior(crate::config::BehaviorSettings::from_row(stored)?);
     // Один кэш настроек на процесс: меню ниже, AppContext и слайсы 4–5.
-    let configs = Arc::new(Configs::new(config.clone()));
+    // Fallback — снимок env до `set_behavior`: настройки прежнего кабинета не
+    // должны становиться умолчанием для кабинета без строки настроек.
+    let configs = Arc::new(Configs::with_fallback(config.clone(), seed));
     let ctx = AppContext::new(config.clone(), configs.clone(), db.clone());
     // Push не критичен для работы: любая ошибка только логируется, бот продолжает без него.
     push::init(config.fcm_service_account.as_deref(), db.clone());

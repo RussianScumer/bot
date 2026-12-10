@@ -4829,7 +4829,10 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<TestSubmission> {
         let owner = self.people_owner().await?;
-        if !owned_row_on(&self.pool, "test_assignments", assignment_id, owner).await? {
+        // Проверка назначения и вставка — под одним write-lock: чужой id,
+        // переиспользованный между проверкой и записью, не получит сдачу.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "test_assignments", assignment_id, owner).await? {
             bail!("назначение вне кабинета: {assignment_id}");
         }
         let submission = sqlx::query_as::<_, TestSubmission>(
@@ -4845,8 +4848,9 @@ impl Db {
         .bind(auto_score)
         .bind(auto_total)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(submission)
     }
 
@@ -4890,7 +4894,10 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<TestUpload> {
         let owner = self.people_owner().await?;
-        if !owned_row_on(&self.pool, "test_assignments", assignment_id, owner).await? {
+        // Как и у сдачи: назначение проверяется и получает файл под одним
+        // write-lock, поэтому переиспользованный id не станет чужим родителем.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "test_assignments", assignment_id, owner).await? {
             bail!("назначение вне кабинета: {assignment_id}");
         }
         let upload = sqlx::query_as::<_, TestUpload>(
@@ -4907,8 +4914,9 @@ impl Db {
         .bind(size)
         .bind(path)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(upload)
     }
 
@@ -5345,24 +5353,54 @@ impl Db {
     }
 
     /// Отмечает, что напоминание за `days_before` дней о счёте отправлено.
-    /// `true` — отметку записал этот вызов, `false` — отметка уже была или
-    /// глобальный ключ `(payment_id, days_before)` держит невидимая строка:
-    /// отправлять в обоих случаях нельзя. Чужой счёт — `счёт вне кабинета`.
+    /// `true` — отметку записал этот вызов, `false` — своя отметка уже была.
+    /// Чужой счёт — `счёт вне кабинета`. Проверка счёта и отметка идут под одним
+    /// write-lock. Строку того же глобального ключа, оставшуюся от другого
+    /// владельца (переиспользованный id счёта), вызов переписывает на владельца
+    /// счёта: неверная отметка не должна навсегда блокировать напоминание.
     pub async fn mark_payment_reminded(&self, payment_id: i64, days_before: u64) -> Result<bool> {
         let owner = self.people_owner().await?;
-        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "payments", payment_id, owner).await? {
             bail!("счёт вне кабинета: {payment_id}");
         }
-        let result = sqlx::query(
-            "INSERT OR IGNORE INTO payment_reminders_sent (payment_id, days_before, owner_id)
-             VALUES (?, ?, ?)",
+        let existing: Option<Option<i64>> = sqlx::query_scalar(
+            "SELECT owner_id FROM payment_reminders_sent
+             WHERE payment_id = ? AND days_before = ?",
         )
         .bind(payment_id)
         .bind(days_before as i64)
-        .bind(owner)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        let recorded = match existing {
+            Some(row_owner) if row_owner == owner => false,
+            Some(_) => {
+                sqlx::query(
+                    "UPDATE payment_reminders_sent SET owner_id = ?
+                     WHERE payment_id = ? AND days_before = ?",
+                )
+                .bind(owner)
+                .bind(payment_id)
+                .bind(days_before as i64)
+                .execute(&mut *tx)
+                .await?;
+                true
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO payment_reminders_sent (payment_id, days_before, owner_id)
+                     VALUES (?, ?, ?)",
+                )
+                .bind(payment_id)
+                .bind(days_before as i64)
+                .bind(owner)
+                .execute(&mut *tx)
+                .await?;
+                true
+            }
+        };
+        tx.commit().await?;
+        Ok(recorded)
     }
 
     /// Реквизиты кабинета для оплаты: своя строка или прежняя строка без
@@ -5640,9 +5678,22 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let owner = self.people_owner().await?;
-        let mut conn = self.pool.acquire().await?;
-        insert_consumption(&mut conn, owner, payment_id, lesson_id, student_id, delta, reason, now)
-            .await
+        // Проверки владельцев и INSERT OR IGNORE — одна write-транзакция:
+        // отдельное соединение без транзакции оставляло гонку с переиспользованием id.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let inserted = insert_consumption(
+            &mut *tx,
+            owner,
+            payment_id,
+            lesson_id,
+            student_id,
+            delta,
+            reason,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(inserted)
     }
 
     /// Ручная правка ±1: reason 'manual', урок NULL. Чужой счёт или ученик
@@ -5656,10 +5707,13 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<Consumption> {
         let owner = self.people_owner().await?;
-        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+        // Счёт, ученик и строка журнала — под одним write-lock, чтобы
+        // переиспользованный id не связал списание с чужим родителем.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "payments", payment_id, owner).await? {
             bail!("счёт вне кабинета: {payment_id}");
         }
-        if !owned_row_on(&self.pool, "students", student_id, owner).await? {
+        if !owned_row_on(&mut *tx, "students", student_id, owner).await? {
             bail!("ученик вне кабинета: {student_id}");
         }
         let consumption = sqlx::query_as::<_, Consumption>(
@@ -5673,8 +5727,9 @@ impl Db {
         .bind(student_id)
         .bind(delta)
         .bind(now.trunc_subsecs(0))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(consumption)
     }
 
@@ -5683,7 +5738,10 @@ impl Db {
     /// чужой целевой счёт — `счёт вне кабинета`.
     pub async fn burn_pending(&self, id: i64, payment_id: i64) -> Result<Option<Consumption>> {
         let owner = self.people_owner().await?;
-        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+        // Целевой счёт проверяется в той же write-транзакции, что переносит
+        // pending-строку: переиспользованный id счёта не станет чужим.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "payments", payment_id, owner).await? {
             bail!("счёт вне кабинета: {payment_id}");
         }
         let sql = format!(
@@ -5697,7 +5755,8 @@ impl Db {
         if let Some(owner) = owner {
             query = query.bind(owner);
         }
-        let consumption = query.fetch_optional(&self.pool).await?;
+        let consumption = query.fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
         Ok(consumption)
     }
 
@@ -5719,12 +5778,20 @@ impl Db {
         Ok(consumption)
     }
 
-    /// Строка журнала по id; `None`, если её нет или она чужая.
+    /// Строка журнала по id; `None`, если её нет или она чужая, а также если
+    /// счёт, ученик или урок строки принадлежат другому кабинету (повреждённая
+    /// строка с валидными внешними ключами не читается).
     pub async fn consumption_by_id(&self, id: i64) -> Result<Option<Consumption>> {
         let owner = self.people_owner().await?;
         let sql = format!(
-            "SELECT id, payment_id, lesson_id, student_id, delta, reason, created_at
-             FROM payment_consumptions WHERE id = ? AND ({})",
+            "SELECT c.id, c.payment_id, c.lesson_id, c.student_id, c.delta, c.reason,
+                    c.created_at
+             FROM payment_consumptions c
+             JOIN payments p ON p.id = c.payment_id AND p.owner_id IS c.owner_id
+             JOIN students s ON s.id = c.student_id AND s.owner_id IS c.owner_id
+             LEFT JOIN lessons l ON l.id = c.lesson_id AND l.owner_id IS c.owner_id
+             WHERE c.id = ? AND (c.{})
+               AND (c.lesson_id IS NULL OR l.id IS NOT NULL)",
             people_filter(owner)
         );
         let mut query = sqlx::query_as::<_, Consumption>(sqlx::AssertSqlSafe(sql)).bind(id);
@@ -5735,7 +5802,8 @@ impl Db {
         Ok(consumption)
     }
 
-    /// Строка журнала по уроку и ученику (UNIQUE — не больше одной); чужая не видна.
+    /// Строка журнала по уроку и ученику (UNIQUE — не больше одной); чужая не
+    /// видна, как и строка, чей счёт, урок или ученик принадлежит другому кабинету.
     pub async fn consumption_for_lesson(
         &self,
         lesson_id: i64,
@@ -5743,8 +5811,13 @@ impl Db {
     ) -> Result<Option<Consumption>> {
         let owner = self.people_owner().await?;
         let sql = format!(
-            "SELECT id, payment_id, lesson_id, student_id, delta, reason, created_at
-             FROM payment_consumptions WHERE lesson_id = ? AND student_id = ? AND ({})",
+            "SELECT c.id, c.payment_id, c.lesson_id, c.student_id, c.delta, c.reason,
+                    c.created_at
+             FROM payment_consumptions c
+             JOIN payments p ON p.id = c.payment_id AND p.owner_id IS c.owner_id
+             JOIN students s ON s.id = c.student_id AND s.owner_id IS c.owner_id
+             JOIN lessons l ON l.id = c.lesson_id AND l.owner_id IS c.owner_id
+             WHERE c.lesson_id = ? AND c.student_id = ? AND (c.{})",
             people_filter(owner)
         );
         let mut query = sqlx::query_as::<_, Consumption>(sqlx::AssertSqlSafe(sql))
@@ -5757,8 +5830,8 @@ impl Db {
         Ok(consumption)
     }
 
-    /// История списаний ученика, новые сверху, с началом урока; чужие строки и
-    /// уроки не видны.
+    /// История списаний ученика, новые сверху, с началом урока; чужие строки,
+    /// уроки и счета не видны, а строка с чужим родителем не читается.
     pub async fn consumptions_for_student(
         &self,
         student_id: i64,
@@ -5768,8 +5841,11 @@ impl Db {
             "SELECT c.id, c.payment_id, c.lesson_id, c.student_id, c.delta, c.reason, c.created_at,
                     l.starts_at AS lesson_start
              FROM payment_consumptions c
+             JOIN students s ON s.id = c.student_id AND s.owner_id IS c.owner_id
+             JOIN payments p ON p.id = c.payment_id AND p.owner_id IS c.owner_id
              LEFT JOIN lessons l ON l.id = c.lesson_id AND l.owner_id IS c.owner_id
              WHERE c.student_id = ? AND (c.{})
+               AND (c.lesson_id IS NULL OR l.id IS NOT NULL)
              ORDER BY c.created_at DESC, c.id DESC",
             people_filter(owner)
         );
@@ -5783,7 +5859,7 @@ impl Db {
     }
 
     /// Очередь pending-строк ученика, новые сверху, с именем и уроком; чужие
-    /// строки и связанные строки не видны.
+    /// строки и связанные строки не видны, включая строку с чужим счётом.
     pub async fn pending_consumptions(&self, student_id: i64) -> Result<Vec<PendingConsumption>> {
         let owner = self.people_owner().await?;
         let sql = format!(
@@ -5792,6 +5868,7 @@ impl Db {
                     COALESCE(ls.name, '👥 ' || g.name) AS lesson_title, c.created_at
              FROM payment_consumptions c
              JOIN students s ON s.id = c.student_id AND s.owner_id IS c.owner_id
+             JOIN payments p ON p.id = c.payment_id AND p.owner_id IS c.owner_id
              JOIN lessons l ON l.id = c.lesson_id AND l.owner_id IS c.owner_id
              LEFT JOIN students ls ON ls.id = l.student_id AND ls.owner_id IS l.owner_id
              LEFT JOIN groups g ON g.id = l.group_id AND g.owner_id IS l.owner_id
@@ -5866,7 +5943,10 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<PaymentReceipt> {
         let owner = self.people_owner().await?;
-        if !owned_row_on(&self.pool, "payments", payment_id, owner).await? {
+        // Счёт и его чек пишутся под одним write-lock: id, переиспользованный
+        // между проверкой и вставкой, не получит чужой чек.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "payments", payment_id, owner).await? {
             bail!("счёт вне кабинета: {payment_id}");
         }
         let receipt = sqlx::query_as::<_, PaymentReceipt>(
@@ -5884,17 +5964,22 @@ impl Db {
         .bind(uploader_role)
         .bind(uploader_id)
         .bind(now.trunc_subsecs(0))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(receipt)
     }
 
-    /// Чеки счёта, новые сверху (id DESC); чужие чеки не видны.
+    /// Чеки счёта, новые сверху (id DESC); чужие чеки не видны, как и чеки,
+    /// чей счёт принадлежит другому кабинету.
     pub async fn receipts_for_payment(&self, payment_id: i64) -> Result<Vec<PaymentReceipt>> {
         let owner = self.people_owner().await?;
         let sql = format!(
-            "SELECT id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at
-             FROM payment_receipts WHERE payment_id = ? AND ({}) ORDER BY id DESC",
+            "SELECT r.id, r.payment_id, r.path, r.filename, r.mime, r.size, r.uploader_role,
+                    r.uploader_id, r.created_at
+             FROM payment_receipts r
+             JOIN payments p ON p.id = r.payment_id AND p.owner_id IS r.owner_id
+             WHERE r.payment_id = ? AND (r.{}) ORDER BY r.id DESC",
             people_filter(owner)
         );
         let mut query =
@@ -5906,12 +5991,15 @@ impl Db {
         Ok(receipts)
     }
 
-    /// Чек по id; None — нет или чужой.
+    /// Чек по id; None — нет, чужой или с чужим счётом.
     pub async fn receipt_by_id(&self, id: i64) -> Result<Option<PaymentReceipt>> {
         let owner = self.people_owner().await?;
         let sql = format!(
-            "SELECT id, payment_id, path, filename, mime, size, uploader_role, uploader_id, created_at
-             FROM payment_receipts WHERE id = ? AND ({})",
+            "SELECT r.id, r.payment_id, r.path, r.filename, r.mime, r.size, r.uploader_role,
+                    r.uploader_id, r.created_at
+             FROM payment_receipts r
+             JOIN payments p ON p.id = r.payment_id AND p.owner_id IS r.owner_id
+             WHERE r.id = ? AND (r.{})",
             people_filter(owner)
         );
         let mut query = sqlx::query_as::<_, PaymentReceipt>(sqlx::AssertSqlSafe(sql)).bind(id);
@@ -5922,11 +6010,13 @@ impl Db {
         Ok(receipt)
     }
 
-    /// Число чеков счёта; 0, если чеков нет или они чужие.
+    /// Число чеков счёта; 0, если чеков нет, они чужие или счёт чужой.
     pub async fn receipt_count(&self, payment_id: i64) -> Result<i64> {
         let owner = self.people_owner().await?;
         let sql = format!(
-            "SELECT COUNT(*) FROM payment_receipts WHERE payment_id = ? AND ({})",
+            "SELECT COUNT(*) FROM payment_receipts r
+             JOIN payments p ON p.id = r.payment_id AND p.owner_id IS r.owner_id
+             WHERE r.payment_id = ? AND (r.{})",
             people_filter(owner)
         );
         let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql)).bind(payment_id);
@@ -7569,13 +7659,18 @@ mod tests {
         db.set_payment_phone(None).await.unwrap();
         assert_eq!(db.payment_settings().await.unwrap().phone, None);
 
-        // Вторая строка без владельца запрещена частичным индексом.
+        // Вторая строка без владельца запрещена частичным индексом. SQLite
+        // называет ключ-колонку как `таблица.колонка`, а частичный индекс по
+        // выражению — как `index 'имя'`; это разные строки, проверяем точную.
         let second = sqlx::query("INSERT INTO payment_settings (id, phone) VALUES (2, 'x')")
             .execute(&db.pool)
             .await
             .unwrap_err()
             .to_string();
-        assert!(second.contains("payment_settings_legacy_single"), "{second}");
+        assert!(
+            second.contains("UNIQUE constraint failed: index 'payment_settings_legacy_single'"),
+            "{second}"
+        );
 
         // Перезапуск: значения сохраняются.
         db.set_payment_phone(Some("+7 999 123-45-67")).await.unwrap();
@@ -7639,7 +7734,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(dup.contains("payment_settings.owner_id"), "{dup}");
+        assert!(
+            dup.contains("UNIQUE constraint failed: payment_settings.owner_id"),
+            "{dup}"
+        );
         sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (3, 'x')")
             .execute(&db.pool)
             .await
@@ -7655,7 +7753,10 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(legacy.contains("payment_settings_legacy_single"), "{legacy}");
+        assert!(
+            legacy.contains("UNIQUE constraint failed: index 'payment_settings_legacy_single'"),
+            "{legacy}"
+        );
         assert_eq!(db.scoped(1).payment_settings().await.unwrap().phone.as_deref(), Some("+1"));
 
         // Без кабинета на базе с несколькими кабинетами — отказ, не чужое чтение.
@@ -20410,6 +20511,456 @@ mod tests {
             "{rows:?}"
         );
         assert!(db.scoped(2).consumption_candidates(scan).await.unwrap().is_empty());
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Запись, берущая чужой id, не должна привязаться к родителю из другого
+    /// кабинета: сдача, файл, чек, отметка напоминания и журнал проверяют
+    /// владельца под тем же write-lock, что и пишут.
+    #[tokio::test]
+    async fn writes_require_owning_parents_in_same_scope() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("write-parents").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let own = db
+            .scoped(1)
+            .create_test("Свой", "{\"v\":1}", "{}", true, now)
+            .await
+            .unwrap();
+        let Booking::Added(own_lessons) = db
+            .scoped(1)
+            .add_lessons(Who::Student(own_student.id), &[at(10, 11), at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2) = (own_lessons[0].id, own_lessons[1].id);
+
+        let a = db
+            .scoped(1)
+            .assign_test(own.id, &[own_student.id], Some(l1), "{}", "{}", now)
+            .await
+            .unwrap()
+            .remove(0);
+        let payment = db
+            .scoped(1)
+            .add_payment(own_student.id, None, None, 4, 6000, due, now)
+            .await
+            .unwrap();
+        assert!(
+            db.scoped(1)
+                .insert_consumption(
+                    payment.id,
+                    Some(l2),
+                    own_student.id,
+                    0,
+                    ConsumptionReason::Pending,
+                    now,
+                )
+                .await
+                .unwrap()
+        );
+        let pending = db
+            .scoped(1)
+            .consumption_for_lesson(l2, own_student.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Назначение, переписанное другому кабинету при валидном FK.
+        db.exec_test_sql(&format!(
+            "UPDATE test_assignments SET owner_id = 2 WHERE id = {}",
+            a.id
+        ))
+        .await
+        .unwrap();
+        for err in [
+            db.scoped(1)
+                .add_submission(a.id, "{}", None, None, now)
+                .await
+                .unwrap_err(),
+            db.scoped(1)
+                .add_upload(a.id, "q", "f.png", "image/png", 1, "rnd", now)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                err.to_string().contains("назначение вне кабинета"),
+                "{err}"
+            );
+        }
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_submissions")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_uploads")
+                .await
+                .unwrap(),
+            0
+        );
+        db.exec_test_sql(&format!(
+            "UPDATE test_assignments SET owner_id = 1 WHERE id = {}",
+            a.id
+        ))
+        .await
+        .unwrap();
+
+        // Счёт, переписанный другому кабинету: ни чек, ни отметка, ни журнал
+        // не должны к нему привязаться.
+        db.exec_test_sql(&format!(
+            "UPDATE payments SET owner_id = 2 WHERE id = {}",
+            payment.id
+        ))
+        .await
+        .unwrap();
+        for err in [
+            db.scoped(1)
+                .add_receipt(
+                    payment.id,
+                    "r",
+                    "c.png",
+                    "image/png",
+                    1,
+                    ReceiptRole::Student,
+                    own_student.user_id,
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            db.scoped(1)
+                .mark_payment_reminded(payment.id, 3)
+                .await
+                .unwrap_err(),
+            db.scoped(1)
+                .add_manual_consumption(payment.id, own_student.id, -1, now)
+                .await
+                .unwrap_err(),
+            db.scoped(1)
+                .insert_consumption(
+                    payment.id,
+                    Some(l1),
+                    own_student.id,
+                    -1,
+                    ConsumptionReason::Attended,
+                    now,
+                )
+                .await
+                .unwrap_err(),
+            db.scoped(1)
+                .burn_pending(pending.id, payment.id)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("счёт вне кабинета"), "{err}");
+        }
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM payment_receipts")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM payment_reminders_sent")
+                .await
+                .unwrap(),
+            0
+        );
+        db.exec_test_sql(&format!(
+            "UPDATE payments SET owner_id = 1 WHERE id = {}",
+            payment.id
+        ))
+        .await
+        .unwrap();
+        let still_pending = db
+            .scoped(1)
+            .consumption_by_id(pending.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_pending.reason, ConsumptionReason::Pending);
+        assert_eq!(still_pending.payment_id, payment.id);
+
+        // Ученик и урок проверяются так же.
+        db.exec_test_sql(&format!(
+            "UPDATE students SET owner_id = 2 WHERE id = {}",
+            own_student.id
+        ))
+        .await
+        .unwrap();
+        for err in [
+            db.scoped(1)
+                .add_manual_consumption(payment.id, own_student.id, -1, now)
+                .await
+                .unwrap_err(),
+            db.scoped(1)
+                .insert_consumption(
+                    payment.id,
+                    Some(l1),
+                    own_student.id,
+                    -1,
+                    ConsumptionReason::Attended,
+                    now,
+                )
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("ученик вне кабинета"), "{err}");
+        }
+        db.exec_test_sql(&format!(
+            "UPDATE students SET owner_id = 1 WHERE id = {}",
+            own_student.id
+        ))
+        .await
+        .unwrap();
+        db.exec_test_sql(&format!(
+            "UPDATE lessons SET owner_id = 2 WHERE id = {l1}"
+        ))
+        .await
+        .unwrap();
+        let err = db
+            .scoped(1)
+            .insert_consumption(
+                payment.id,
+                Some(l1),
+                own_student.id,
+                -1,
+                ConsumptionReason::Attended,
+                now,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("урок вне кабинета"), "{err}");
+        db.exec_test_sql(&format!(
+            "UPDATE lessons SET owner_id = 1 WHERE id = {l1}"
+        ))
+        .await
+        .unwrap();
+
+        // После восстановления владельцев своя запись снова проходит.
+        assert!(
+            db.scoped(1)
+                .add_upload(a.id, "q", "f.png", "image/png", 1, "rnd", now)
+                .await
+                .is_ok()
+        );
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Неверная отметка напоминания (владелец не совпадает со счётом) не должна
+    /// навсегда блокировать напоминание: вызов исправляет её и возвращает true.
+    #[tokio::test]
+    async fn wrong_owner_payment_reminder_mark_does_not_block() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("reminder-mark-repair").await;
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        let student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let payment = db
+            .scoped(1)
+            .add_payment(student.id, None, None, 2, 3000, due, now)
+            .await
+            .unwrap();
+        db.exec_test_sql(&format!(
+            "INSERT INTO payment_reminders_sent (payment_id, days_before, owner_id)
+             VALUES ({}, 3, 2)",
+            payment.id
+        ))
+        .await
+        .unwrap();
+
+        let today = NaiveDate::from_ymd_opt(2026, 11, 13).unwrap();
+        let before = db.scoped(1).unpaid_payments_due(today, 3).await.unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].sent_days, None);
+
+        assert!(db.scoped(1).mark_payment_reminded(payment.id, 3).await.unwrap());
+        assert_eq!(
+            db.scalar_test_sql(&format!(
+                "SELECT owner_id FROM payment_reminders_sent
+                 WHERE payment_id = {} AND days_before = 3",
+                payment.id
+            ))
+            .await
+            .unwrap(),
+            1
+        );
+        assert!(!db.scoped(1).mark_payment_reminded(payment.id, 3).await.unwrap());
+        let after = db.scoped(1).unpaid_payments_due(today, 3).await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].sent_days, Some(3));
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Чтения журнала и чеков по известному id требуют, чтобы все родители
+    /// строки (счёт, ученик, урок) принадлежали тому же кабинету. Повреждённые
+    /// строки с валидными внешними ключами не читаются.
+    #[tokio::test]
+    async fn ledger_and_receipt_reads_require_owning_parents() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("read-parents").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        let student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let Booking::Added(lessons) =
+            db.scoped(1).add_lessons(Who::Student(student.id), &[at(10, 11), at(12, 13)]).await.unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let (l1, l2) = (lessons[0].id, lessons[1].id);
+        let payment = db
+            .scoped(1)
+            .add_payment(student.id, None, None, 4, 6000, due, now)
+            .await
+            .unwrap();
+        let receipt = db
+            .scoped(1)
+            .add_receipt(
+                payment.id,
+                "r",
+                "c.png",
+                "image/png",
+                1,
+                ReceiptRole::Student,
+                student.user_id,
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(
+            db.scoped(1)
+                .insert_consumption(
+                    payment.id,
+                    Some(l1),
+                    student.id,
+                    -1,
+                    ConsumptionReason::Attended,
+                    now,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.scoped(1)
+                .insert_consumption(
+                    payment.id,
+                    Some(l2),
+                    student.id,
+                    0,
+                    ConsumptionReason::Pending,
+                    now,
+                )
+                .await
+                .unwrap()
+        );
+        let attended = db
+            .scoped(1)
+            .consumption_for_lesson(l1, student.id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Исходно всё читается.
+        assert!(db.scoped(1).consumption_by_id(attended.id).await.unwrap().is_some());
+        assert_eq!(db.scoped(1).consumptions_for_student(student.id).await.unwrap().len(), 2);
+        assert_eq!(db.scoped(1).pending_consumptions(student.id).await.unwrap().len(), 1);
+        assert!(db.scoped(1).receipt_by_id(receipt.id).await.unwrap().is_some());
+        assert_eq!(db.scoped(1).receipt_count(payment.id).await.unwrap(), 1);
+
+        // Чужой счёт у всех детей: ни журнал, ни чеки не читаются.
+        db.exec_test_sql(&format!(
+            "UPDATE payments SET owner_id = 2 WHERE id = {}",
+            payment.id
+        ))
+        .await
+        .unwrap();
+        assert!(db.scoped(1).consumption_by_id(attended.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(1)
+                .consumption_for_lesson(l1, student.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(db.scoped(1).consumptions_for_student(student.id).await.unwrap().is_empty());
+        assert!(db.scoped(1).pending_consumptions(student.id).await.unwrap().is_empty());
+        assert!(db.scoped(1).receipt_by_id(receipt.id).await.unwrap().is_none());
+        assert!(db.scoped(1).receipts_for_payment(payment.id).await.unwrap().is_empty());
+        assert_eq!(db.scoped(1).receipt_count(payment.id).await.unwrap(), 0);
+        db.exec_test_sql(&format!(
+            "UPDATE payments SET owner_id = 1 WHERE id = {}",
+            payment.id
+        ))
+        .await
+        .unwrap();
+
+        // Чужой урок скрывает только строки этого урока.
+        db.exec_test_sql(&format!(
+            "UPDATE lessons SET owner_id = 2 WHERE id = {l1}"
+        ))
+        .await
+        .unwrap();
+        assert!(db.scoped(1).consumption_by_id(attended.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(1)
+                .consumption_for_lesson(l1, student.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.scoped(1).consumptions_for_student(student.id).await.unwrap().len(), 1);
+        assert_eq!(db.scoped(1).pending_consumptions(student.id).await.unwrap().len(), 1);
+        db.exec_test_sql(&format!(
+            "UPDATE lessons SET owner_id = 1 WHERE id = {l1}"
+        ))
+        .await
+        .unwrap();
+
+        // Чужой ученик скрывает весь его журнал; чек по-прежнему у своего счёта.
+        db.exec_test_sql(&format!(
+            "UPDATE students SET owner_id = 2 WHERE id = {}",
+            student.id
+        ))
+        .await
+        .unwrap();
+        assert!(db.scoped(1).consumption_by_id(attended.id).await.unwrap().is_none());
+        assert!(db.scoped(1).consumptions_for_student(student.id).await.unwrap().is_empty());
+        assert!(db.scoped(1).pending_consumptions(student.id).await.unwrap().is_empty());
+        assert!(db.scoped(1).receipt_by_id(receipt.id).await.unwrap().is_some());
+        db.exec_test_sql(&format!(
+            "UPDATE students SET owner_id = 1 WHERE id = {}",
+            student.id
+        ))
+        .await
+        .unwrap();
+
+        // После восстановления строки снова видны.
+        assert!(db.scoped(1).consumption_by_id(attended.id).await.unwrap().is_some());
+        assert_eq!(db.scoped(1).consumptions_for_student(student.id).await.unwrap().len(), 2);
+        assert_eq!(db.scoped(1).receipts_for_payment(payment.id).await.unwrap().len(), 1);
 
         assert_no_fk_violations(&db).await;
         drop(db);

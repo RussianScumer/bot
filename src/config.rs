@@ -303,13 +303,18 @@ impl Config {
 /// Кэш конфигов по кабинетам: один `Arc<Config>` на репетитора. Настройки читаются
 /// из базы один раз, `store` — единственная точка их обновления после сохранения:
 /// он публикует уже сохранённый снимок и не перечитывает базу. Чтение не засевает
-/// строку настроек: её создаёт старт, а отсутствие строки даёт общий снимок процесса.
+/// строку настроек: её создаёт старт, а отсутствие строки даёт неизменяемый
+/// снимок env/старта, а не настройки прежнего кабинета.
 ///
 /// Каждая загрузка получает номер старта; запись публикуется, только если её номер
 /// не старше уже опубликованного. Так загрузка, начатая до сохранения настроек,
 /// не может завершиться после `store` и вернуть старый снимок.
 pub struct Configs {
     base: Arc<Config>,
+    /// Снимок env/старта для кабинета без строки настроек. Не меняется вместе с
+    /// `base.behavior`: `set_behavior` на базовом конфиге — это настройки
+    /// прежнего кабинета, а не умолчание для новых.
+    fallback: BehaviorSettings,
     entries: RwLock<HashMap<i64, CachedConfig>>,
     next_version: AtomicU64,
     /// Сериализует сохранение: запись в базу и публикация снимков идут одним
@@ -329,9 +334,19 @@ struct CachedConfig {
 }
 
 impl Configs {
+    /// Кэш с fallback из текущего снимка `base` (env/старт в обычном запуске).
     pub fn new(base: Arc<Config>) -> Configs {
+        let fallback = base.behavior();
+        Configs::with_fallback(base, fallback)
+    }
+
+    /// Кэш с явным неизменяемым fallback: его получает кабинет, у которого ещё
+    /// нет строки настроек. Старт передаёт снимок env до записи настроек
+    /// прежнего кабинета в `base`, поэтому `set_behavior` не подменяет умолчание.
+    pub(crate) fn with_fallback(base: Arc<Config>, fallback: BehaviorSettings) -> Configs {
         Configs {
             base,
+            fallback,
             entries: RwLock::new(HashMap::new()),
             next_version: AtomicU64::new(0),
             save_lock: Mutex::new(()),
@@ -420,7 +435,7 @@ impl Configs {
         // Чтение только: отсутствие строки — снимок общей базы, а не запись seed.
         let behavior = match db.app_settings().await? {
             Some(stored) => BehaviorSettings::from_row(stored)?,
-            None => self.base.behavior(),
+            None => self.fallback.clone(),
         };
         Ok(Config::for_tutor(&self.base, tutor, behavior))
     }
@@ -819,6 +834,44 @@ mod tests {
             60
         );
         assert_eq!(db.scoped(2).app_settings().await.unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Старт записывает настройки прежнего кабинета в `base` через `set_behavior`.
+    /// Холодный кэш второго кабинета обязан получить env/старт, а не их.
+    #[tokio::test]
+    async fn cold_tutor_gets_env_fallback_not_legacy_stored_settings() {
+        let (db, path) = test_db("cache-env-fallback").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.exec_test_sql(
+            "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Второй');
+             INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Второй', 'active', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');",
+        )
+        .await
+        .unwrap();
+        let base = Arc::new(base_config());
+        let env = base.behavior();
+        let configs = Configs::with_fallback(base.clone(), env.clone());
+
+        let mut legacy = stored_behavior();
+        legacy.step_minutes = 45;
+        db.scoped(1).save_app_settings(&legacy.to_row()).await.unwrap();
+        // Как на старте: base получает настройки прежнего кабинета.
+        base.set_behavior(legacy);
+
+        assert_eq!(
+            configs.get(&db.scoped(1)).await.unwrap().behavior().step_minutes,
+            45
+        );
+        // Второй кабинет без строки: env/старт, а не 45 прежнего кабинета.
+        let cold = configs.get(&db.scoped(2)).await.unwrap();
+        assert_eq!(cold.behavior().step_minutes, env.step_minutes);
+        assert_eq!(cold.behavior().step_minutes, 60);
+        // Читатели base по-прежнему видят настройки старого кабинета.
+        assert_eq!(base.behavior().step_minutes, 45);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
