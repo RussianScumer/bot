@@ -222,7 +222,8 @@ pub enum TelegramLinkError {
     NotFound,
     Used,
     Expired,
-    /// У Telegram id уже есть строка ученика, родителя или вход по паролю.
+    /// У Telegram id уже есть строка ученика, родителя, вход по паролю, другая
+    /// роль или кабинет репетитора.
     AlreadyRegistered,
 }
 
@@ -710,36 +711,14 @@ impl Db {
     /// `active_tutor`. Приостановленные кабинеты не возвращаются.
     ///
     /// Переходное правило: пока старые писатели создают строки с `owner_id IS
-    /// NULL`, при единственном активном кабинете такая строка считается его.
-    /// При нескольких кабинетах NULL не угадывается.
+    /// NULL`, такая строка считается кабинетом, только если в базе ровно один
+    /// кабинет и он активен. Несколько кабинетов (в том числе приостановленных)
+    /// или единственный приостановленный — NULL не угадывается.
     pub async fn tutors_of_user(&self, user_id: i64) -> Result<Vec<i64>> {
-        let active: Vec<i64> =
-            sqlx::query_scalar("SELECT id FROM tutors WHERE status = 'active' ORDER BY id")
-                .fetch_all(&self.pool)
-                .await?;
-        let sole = if active.len() == 1 { Some(active[0]) } else { None };
-        let rows: Vec<(Option<i64>, i64, i64)> = sqlx::query_as(
-            "SELECT owner_id, 0 AS kind, id FROM students
-             WHERE user_id = ? AND active = 1
-             UNION ALL
-             SELECT owner_id, 1 AS kind, id FROM parents
-             WHERE user_id = ? AND active = 1
-             ORDER BY 2, 3",
-        )
-        .bind(user_id)
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut tutors: Vec<i64> = Vec::new();
-        for (owner, _, _) in rows {
-            let Some(tutor) = owner.or(sole) else {
-                continue;
-            };
-            if !active.contains(&tutor) || tutors.contains(&tutor) {
-                continue;
-            }
-            tutors.push(tutor);
-        }
+        // Снимок чтения: список кабинетов и членства — по одному состоянию базы.
+        let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
+        let tutors = tutors_of_user_on(&mut *tx, user_id).await?;
+        tx.commit().await?;
         Ok(tutors)
     }
 
@@ -747,39 +726,70 @@ impl Db {
     /// кабинет, затем сохранённый `active_tutor_id`, затем членства. Выбранный
     /// по членствам кабинет записывается в `users.active_tutor_id`; `None` —
     /// посторонний или приостановленный репетитор.
+    ///
+    /// Чтение роли, кабинетов и членств и запись выбора идут в одной транзакции
+    /// `BEGIN IMMEDIATE`: резолвер видит одно состояние базы, а явный выбор
+    /// кабинета (`set_active_tutor`), зафиксированный до неё, читается, не
+    /// затирается; зафиксированный позже — сам перекрывает запись резолвера.
     pub async fn active_tutor(&self, user_id: i64) -> Result<Option<i64>> {
-        if let Some(tutor) = self.tutor_row(user_id).await? {
-            return Ok((tutor.status == TutorStatus::Active).then_some(user_id));
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        // Свой кабинет проверяется первым и целиком в этой же транзакции.
+        let own: Option<TutorStatus> = sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(status) = own {
+            tx.commit().await?;
+            return Ok((status == TutorStatus::Active).then_some(user_id));
         }
-        let Some(role) = self.user_role(user_id).await? else {
+
+        let role: Option<UserRole> = sqlx::query_as(
+            "SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(role) = role else {
+            tx.commit().await?;
             return Ok(None);
         };
         // Старая пара «ученик + родитель»: сохранённый кабинет важнее членств,
         // но приостановленный не обслуживается.
         if role.legacy_ambiguous {
             if let Some(stored) = role.active_tutor_id {
-                if self
-                    .tutor_row(stored)
-                    .await?
-                    .is_some_and(|row| row.status == TutorStatus::Active)
-                {
+                let status: Option<TutorStatus> =
+                    sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
+                        .bind(stored)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if status == Some(TutorStatus::Active) {
+                    tx.commit().await?;
                     return Ok(Some(stored));
                 }
             }
         }
         if role.role == Some(AccountRole::Tutor) {
+            tx.commit().await?;
             return Ok(None);
         }
-        let memberships = self.tutors_of_user(user_id).await?;
+        let memberships = tutors_of_user_on(&mut *tx, user_id).await?;
         if let Some(stored) = role.active_tutor_id {
             if memberships.contains(&stored) {
+                tx.commit().await?;
                 return Ok(Some(stored));
             }
         }
         let Some(tutor) = memberships.first().copied() else {
+            tx.commit().await?;
             return Ok(None);
         };
-        self.set_active_tutor(user_id, tutor).await?;
+        sqlx::query("UPDATE users SET active_tutor_id = ? WHERE id = ?")
+            .bind(tutor)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(Some(tutor))
     }
 
@@ -1127,6 +1137,11 @@ impl Db {
     /// Любая строка ученика/родителя у Telegram id (даже неактивная) — отказ: их
     /// `user_id` уникален, и объединять два аккаунта нельзя.
     ///
+    /// Роль web-аккаунта переносится на Telegram id до переноса членств. Телеграм id
+    /// с другой ролью, старой неоднозначной парой или строкой `tutors` (в том числе
+    /// созданной bootstrap) — отказ `AlreadyRegistered`: привязка не объединяет
+    /// аккаунты и не делает репетитора учеником.
+    ///
     /// Web-аккаунт из ссылки должен ещё существовать: повторная ссылка после успешной
     /// привязки иначе создала бы сиротскую строку `users(tg)` — такой случай тоже
     /// `NotFound`, откат и целый токен.
@@ -1175,6 +1190,56 @@ impl Db {
         .fetch_one(&mut *tx)
         .await?;
 
+        // Роль web-аккаунта. Старая строка без записанной роли выводится из
+        // единственного вида членства; оба вида помечают пару как неоднозначную.
+        let (stored_role, stored_ambiguous, web_active_tutor): (
+            Option<AccountRole>,
+            bool,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = ?",
+        )
+        .bind(link.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let (has_student, has_parent): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM students WHERE user_id = ?),
+                    EXISTS (SELECT 1 FROM parents WHERE user_id = ?)",
+        )
+        .bind(link.user_id)
+        .bind(link.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let source_role = stored_role.or(match (has_student, has_parent) {
+            (true, false) => Some(AccountRole::Student),
+            (false, true) => Some(AccountRole::Parent),
+            _ => None,
+        });
+        let source_ambiguous = stored_ambiguous || (has_student && has_parent);
+
+        // Чужой кабинет или уже занятая роль: объединять аккаунты нельзя.
+        let destination: Option<(Option<AccountRole>, bool)> = sqlx::query_as(
+            "SELECT role, legacy_ambiguous FROM users WHERE id = ?",
+        )
+        .bind(tg.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((role, ambiguous)) = destination {
+            if ambiguous
+                || role == Some(AccountRole::Tutor)
+                || (role.is_some() && role != source_role)
+            {
+                return Ok(Err(TelegramLinkError::AlreadyRegistered));
+            }
+        }
+        let tutor = sqlx::query_scalar::<_, i64>("SELECT id FROM tutors WHERE id = ?")
+            .bind(tg.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if tutor.is_some() {
+            return Ok(Err(TelegramLinkError::AlreadyRegistered));
+        }
+
         let marked =
             sqlx::query("UPDATE telegram_links SET used_at = ? WHERE token = ? AND used_at IS NULL")
                 .bind(now)
@@ -1203,13 +1268,24 @@ impl Db {
         }
 
         // Строка Telegram пользователя должна существовать до переноса внешних ключей.
+        // Роль переезжает вместе с членствами: без неё связанный ученик снова мог бы
+        // получить вторую роль. Чужой выбор кабинета не перезаписываем.
         sqlx::query(
-            "INSERT INTO users (id, username, name) VALUES (?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET username = excluded.username, name = excluded.name",
+            "INSERT INTO users (id, username, name, role, legacy_ambiguous, active_tutor_id)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+                 username = excluded.username,
+                 name = excluded.name,
+                 role = COALESCE(users.role, excluded.role),
+                 legacy_ambiguous = excluded.legacy_ambiguous,
+                 active_tutor_id = COALESCE(users.active_tutor_id, excluded.active_tutor_id)",
         )
         .bind(tg.id)
         .bind(&tg.username)
         .bind(&tg.name)
+        .bind(source_role)
+        .bind(source_ambiguous)
+        .bind(web_active_tutor)
         .execute(&mut *tx)
         .await?;
 
@@ -4268,6 +4344,50 @@ where
     Ok(result.rows_affected() > 0)
 }
 
+/// `tutors_of_user` для произвольного соединения: список кабинетов и членства
+/// читаются одним вызовом в уже открытой транзакции вызывающего.
+async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Vec<i64>> {
+    let tutor_rows: Vec<(i64, TutorStatus)> =
+        sqlx::query_as("SELECT id, status FROM tutors ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await?;
+    let active: Vec<i64> = tutor_rows
+        .iter()
+        .filter(|(_, status)| *status == TutorStatus::Active)
+        .map(|(id, _)| *id)
+        .collect();
+    // Переходное правило: NULL-владелец угадывается, только если кабинет в базе
+    // ровно один и он активен. Приостановленный единственный — тоже не он.
+    let sole = if tutor_rows.len() == 1 && tutor_rows[0].1 == TutorStatus::Active {
+        Some(tutor_rows[0].0)
+    } else {
+        None
+    };
+    let rows: Vec<(Option<i64>, i64, i64)> = sqlx::query_as(
+        "SELECT owner_id, 0 AS kind, id FROM students
+         WHERE user_id = ? AND active = 1
+         UNION ALL
+         SELECT owner_id, 1 AS kind, id FROM parents
+         WHERE user_id = ? AND active = 1
+         ORDER BY 2, 3",
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut tutors: Vec<i64> = Vec::new();
+    for (owner, _, _) in rows {
+        let Some(tutor) = owner.or(sole) else {
+            continue;
+        };
+        if !active.contains(&tutor) || tutors.contains(&tutor) {
+            continue;
+        }
+        tutors.push(tutor);
+    }
+    Ok(tutors)
+}
+
 /// Проверяет и записывает роль `user_id`: первая роль записывается, та же
 /// допускается, другая роль или старая неоднозначная пара — отказ. Вызывается
 /// внутри транзакции пути создания; отказ не является сбоем базы.
@@ -6992,6 +7112,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn link_transfers_role_and_linked_student_cannot_become_parent() {
+        let (db, path) = open_web("telegram-role").await;
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(42, Some("masha"), "Маша TG"), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+
+        // Роль переехала вместе с учеником, а не осталась у удалённой web-строки.
+        assert_eq!(
+            db.user_role(42).await.unwrap().unwrap().role,
+            Some(AccountRole::Student)
+        );
+        assert_eq!(
+            db.student_by_user_id(42).await.unwrap().unwrap().id,
+            web.student.id
+        );
+
+        // Связанный ученик не может стать родителем: приглашение не тратится.
+        let token = crate::invite::new_token();
+        db.create_invite(
+            &token,
+            "Ольга",
+            None,
+            InviteKind::Parent,
+            now,
+            now + TimeDelta::days(7),
+        )
+        .await
+        .unwrap();
+        let err = db.accept_parent_invite(&token, 42, now).await.unwrap_err();
+        assert!(err.to_string().contains("role_conflict"), "{err}");
+        assert!(db.parent_by_user_id(42).await.unwrap().is_none());
+        let used_by: Option<i64> =
+            sqlx::query_scalar("SELECT used_by FROM invites WHERE token = ?")
+                .bind(&token)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(used_by, None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn link_refuses_tutor_and_occupied_roles_without_consuming_token() {
+        let (db, path) = open_web("telegram-occupied").await;
+        let web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+
+        // Кабинет репетитора из bootstrap, чужая роль и старая неоднозначная пара.
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(42, None, "Отец")).await.unwrap();
+        sqlx::query("UPDATE users SET role = 'parent' WHERE id = 42")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.upsert_user(&user(43, None, "Оба")).await.unwrap();
+        sqlx::query("UPDATE users SET legacy_ambiguous = 1 WHERE id = 43")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        db.create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        for id in [1, 42, 43] {
+            assert_eq!(
+                db.accept_telegram_link("link-token", &user(id, None, "Занято"), now)
+                    .await
+                    .unwrap(),
+                Err(TelegramLinkError::AlreadyRegistered),
+                "id {id}"
+            );
+        }
+
+        // Отказы не потратили токен и не тронули web-аккаунт или кабинет.
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_none());
+        assert!(db.user_by_id(-1).await.unwrap().is_some());
+        assert_eq!(
+            db.student_by_user_id(-1).await.unwrap().unwrap().id,
+            web.student.id
+        );
+        assert_eq!(
+            db.user_role(1).await.unwrap().unwrap().role,
+            Some(AccountRole::Tutor)
+        );
+        assert!(db.student_by_user_id(1).await.unwrap().is_none());
+
+        // Освободившийся id принимает ссылку тем же токеном и забирает роль.
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(100, None, "Маша TG"), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            db.student_by_user_id(100).await.unwrap().unwrap().id,
+            web.student.id
+        );
+        assert_eq!(
+            db.user_role(100).await.unwrap().unwrap().role,
+            Some(AccountRole::Student)
+        );
+        assert!(db.user_by_id(-1).await.unwrap().is_none());
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn throttle_window_pruning_and_retry() {
         let (db, path) = open_web("throttle").await;
         let now = Utc::now().trunc_subsecs(0);
@@ -9148,6 +9401,15 @@ mod tests {
         .unwrap();
     }
 
+    /// Проверка внешних ключей после записи: тест не должен оставлять битые ссылки.
+    async fn assert_no_fk_violations(db: &Db) {
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty(), "PRAGMA foreign_key_check: {fk:?}");
+    }
+
     #[tokio::test]
     async fn ensure_role_allows_same_role() {
         let (db, path) = test_db("role-same").await;
@@ -9163,6 +9425,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(role.as_deref(), Some("student"));
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9186,6 +9449,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(role.as_deref(), Some("student"));
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9212,6 +9476,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(role, None);
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9228,6 +9493,7 @@ mod tests {
         assert_eq!(again.id, student.id);
         assert!(again.active);
         assert_eq!(db.user_role(10).await.unwrap().unwrap().role, Some(AccountRole::Student));
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9261,6 +9527,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(used_by, None);
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9273,6 +9540,7 @@ mod tests {
         assert_eq!(db.active_tutor(1).await.unwrap(), Some(1));
         seed_tutor(&db, 2, "Второй", "suspended").await;
         assert_eq!(db.active_tutor(2).await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9295,11 +9563,7 @@ mod tests {
         assert_eq!(db.tutors_of_user(10).await.unwrap(), vec![1]);
         assert_eq!(db.active_tutor(10).await.unwrap(), Some(1));
         assert_eq!(db.user_role(10).await.unwrap().unwrap().active_tutor_id, Some(1));
-        let fk = sqlx::query("PRAGMA foreign_key_check")
-            .fetch_all(&db.pool)
-            .await
-            .unwrap();
-        assert!(fk.is_empty());
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9318,15 +9582,11 @@ mod tests {
         assert_eq!(db.user_role(10).await.unwrap().unwrap().active_tutor_id, Some(1));
         db.set_active_tutor(10, 2).await.unwrap();
         assert_eq!(db.active_tutor(10).await.unwrap(), Some(2));
-        let fk = sqlx::query("PRAGMA foreign_key_check")
-            .fetch_all(&db.pool)
-            .await
-            .unwrap();
-        assert!(fk.is_empty());
 
         // Два активных кабинета: строку без владельца не угадываем.
         seed_student_row(&db, 11, None, true).await;
         assert!(db.tutors_of_user(11).await.unwrap().is_empty());
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9341,6 +9601,53 @@ mod tests {
 
         assert!(db.tutors_of_user(10).await.unwrap().is_empty());
         assert_eq!(db.active_tutor(10).await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn transitional_null_owner_requires_sole_active_tutor() {
+        let (db, path) = test_db("role-null-sole").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "suspended").await;
+        seed_student_row(&db, 10, None, true).await;
+
+        // Активный кабинет один, но всего их два: NULL-владельца не угадываем.
+        assert!(db.tutors_of_user(10).await.unwrap().is_empty());
+        assert_eq!(db.active_tutor(10).await.unwrap(), None);
+
+        // Единственный оставшийся кабинет приостановлен: тоже не он.
+        sqlx::query("DELETE FROM tutors WHERE id = 1")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.tutors_of_user(10).await.unwrap().is_empty());
+        assert_eq!(db.active_tutor(10).await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn active_tutor_does_not_overwrite_explicit_selection() {
+        let (db, path) = test_db("role-explicit").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_parent_row(&db, 10, Some(2), true).await;
+
+        // Явный выбор родительского кабинета новее порядка членств.
+        db.set_active_tutor(10, 2).await.unwrap();
+        assert_eq!(db.active_tutor(10).await.unwrap(), Some(2));
+        assert_eq!(db.active_tutor(10).await.unwrap(), Some(2));
+        assert_eq!(
+            db.user_role(10).await.unwrap().unwrap().active_tutor_id,
+            Some(2)
+        );
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9366,6 +9673,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.active_tutor(10).await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9377,6 +9685,7 @@ mod tests {
         db.upsert_user(&user(50, None, "Посторонний")).await.unwrap();
         assert_eq!(db.active_tutor(50).await.unwrap(), None);
         assert_eq!(db.active_tutor(999).await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);

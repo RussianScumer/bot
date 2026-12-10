@@ -7,7 +7,10 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     str::FromStr,
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use url::Url;
 use crate::db::Db;
@@ -298,33 +301,65 @@ impl Config {
 
 /// Кэш конфигов по кабинетам: один `Arc<Config>` на репетитора. Настройки читаются
 /// из базы один раз, `refresh` — единственная точка их обновления после сохранения.
+///
+/// Каждая загрузка получает номер старта; запись публикуется, только если её номер
+/// не старше уже опубликованного. Так загрузка, начатая до сохранения настроек,
+/// не может завершиться после `refresh` и вернуть старый снимок.
 pub struct Configs {
     base: Arc<Config>,
-    entries: RwLock<HashMap<i64, Arc<Config>>>,
+    entries: RwLock<HashMap<i64, CachedConfig>>,
+    next_version: AtomicU64,
+}
+
+struct CachedConfig {
+    config: Arc<Config>,
+    version: u64,
 }
 
 impl Configs {
     pub fn new(base: Arc<Config>) -> Configs {
-        Configs { base, entries: RwLock::new(HashMap::new()) }
+        Configs {
+            base,
+            entries: RwLock::new(HashMap::new()),
+            next_version: AtomicU64::new(0),
+        }
     }
 
     /// Конфиг кабинета, которому принадлежит `db`; без кабинета — ошибка `tenant()`.
     pub async fn get(&self, db: &Db) -> Result<Arc<Config>> {
         let tutor = db.tenant()?;
-        if let Some(config) = self.read_entries().get(&tutor) {
-            return Ok(config.clone());
+        if let Some(cached) = self.read_entries().get(&tutor) {
+            return Ok(cached.config.clone());
         }
+        let version = self.start_load();
         let config = Arc::new(self.load(db, tutor).await?);
-        self.write_entries().insert(tutor, config.clone());
-        Ok(config)
+        Ok(self.publish(tutor, version, config))
     }
 
     /// Перечитывает настройки кабинета и заменяет запись: вызывается после сохранения.
     pub async fn refresh(&self, db: &Db) -> Result<Arc<Config>> {
         let tutor = db.tenant()?;
+        let version = self.start_load();
         let config = Arc::new(self.load(db, tutor).await?);
-        self.write_entries().insert(tutor, config.clone());
-        Ok(config)
+        Ok(self.publish(tutor, version, config))
+    }
+
+    /// Номер загрузки: больше у той, что начата позже.
+    fn start_load(&self) -> u64 {
+        self.next_version.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Публикует снимок, если он не старше уже лежащего в кэше. Устаревшая
+    /// загрузка возвращает актуальный кэш, а не подменяет его собой.
+    fn publish(&self, tutor: i64, version: u64, config: Arc<Config>) -> Arc<Config> {
+        let mut entries = self.write_entries();
+        if let Some(cached) = entries.get(&tutor) {
+            if cached.version > version {
+                return cached.config.clone();
+            }
+        }
+        entries.insert(tutor, CachedConfig { config: config.clone(), version });
+        config
     }
 
     async fn load(&self, db: &Db, tutor: i64) -> Result<Config> {
@@ -334,11 +369,11 @@ impl Configs {
         Ok(Config::for_tutor(&self.base, tutor, behavior))
     }
 
-    fn read_entries(&self) -> RwLockReadGuard<'_, HashMap<i64, Arc<Config>>> {
+    fn read_entries(&self) -> RwLockReadGuard<'_, HashMap<i64, CachedConfig>> {
         self.entries.read().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn write_entries(&self) -> RwLockWriteGuard<'_, HashMap<i64, Arc<Config>>> {
+    fn write_entries(&self) -> RwLockWriteGuard<'_, HashMap<i64, CachedConfig>> {
         self.entries.write().unwrap_or_else(|err| err.into_inner())
     }
 }
@@ -690,6 +725,45 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Загрузка, начатая раньше `refresh`, не должна перекрывать новый снимок,
+    /// даже если завершилась позже. Порядок задаёт номер старта, а не финиша.
+    #[test]
+    fn configs_ignore_stale_publication() {
+        let base = Arc::new(base_config());
+        let configs = Configs::new(base.clone());
+        let mut newer = stored_behavior();
+        newer.step_minutes = 45;
+        let newer = Arc::new(Config::for_tutor(&base, 1, newer));
+        let mut older = stored_behavior();
+        older.step_minutes = 30;
+        let older = Arc::new(Config::for_tutor(&base, 1, older));
+
+        // Старая загрузка стартовала первой, новая — второй; завершаются наоборот.
+        let stale = configs.start_load();
+        let fresh = configs.start_load();
+        assert!(Arc::ptr_eq(
+            &configs.publish(1, fresh, newer.clone()),
+            &newer
+        ));
+        assert!(Arc::ptr_eq(&configs.publish(1, stale, older), &newer));
+        assert_eq!(configs.read_entries().get(&1).unwrap().version, fresh);
+        assert!(Arc::ptr_eq(
+            &configs.read_entries().get(&1).unwrap().config,
+            &newer
+        ));
+
+        // Более поздняя загрузка по-прежнему заменяет снимок.
+        let mut latest = stored_behavior();
+        latest.step_minutes = 15;
+        let latest = Arc::new(Config::for_tutor(&base, 1, latest));
+        let latest_version = configs.start_load();
+        assert!(Arc::ptr_eq(
+            &configs.publish(1, latest_version, latest.clone()),
+            &latest
+        ));
+        assert_eq!(latest.behavior().step_minutes, 15);
     }
 
     fn sample_row() -> AppSettings {
