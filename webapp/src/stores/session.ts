@@ -83,17 +83,20 @@ export const useSessionStore = defineStore('session', () => {
     needLogin.value = false
   }
 
-  /** Свежий /api/me после смены пароля или привязки Telegram (id мог измениться). */
-  async function refresh(): Promise<void> {
+  /** Свежий /api/me после смены пароля или привязки Telegram (id мог измениться).
+   *  Возвращает ошибку, чтобы вызывающий мог сохранить свой более точный текст отказа. */
+  async function refresh(): Promise<ApiError | null> {
     // Пока идёт первая загрузка, её результат — самый свежий: не публикуем Me раньше времени.
     if (pending) {
       await pending
-      return
+      return null
     }
     try {
       me.value = await withTimezone(await api.me())
+      return null
     } catch (err) {
       fail(err)
+      return err instanceof ApiError ? err : null
     }
   }
 

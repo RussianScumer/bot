@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, errorText } from '../api'
 import {
@@ -18,6 +18,7 @@ const session = useSessionStore()
 
 const week = ref<Week | null>(null)
 const error = ref<string | null>(null)
+const heading = ref<HTMLHeadingElement | null>(null)
 // Выбранный день календаря; при загрузке другой недели выбирается заново.
 const selected = ref<DateStr | null>(null)
 // Вид недели: агенда — по умолчанию, календарь — альтернативный вид той же недели.
@@ -55,6 +56,13 @@ async function load(): Promise<void> {
     // Новая неделя — новый выбор; повторный ответ по той же неделе выбор не сбивает.
     if (selected.value === null || selected.value < w.monday || selected.value > addDays(w.monday, 6)) {
       selected.value = defaultSelection(w)
+    }
+    // После регистрации курсор переходит на заголовок расписания; обычный вход
+    // на «Неделю» фокус не двигает. Метка одноразовая и не остаётся в истории.
+    if (window.history.state?.focusWeekHeading === true) {
+      window.history.replaceState({ ...window.history.state, focusWeekHeading: false }, '')
+      await nextTick()
+      heading.value?.focus()
     }
   } catch (err) {
     if (my === seq) error.value = errorText(err)
@@ -136,7 +144,7 @@ function goToday(): void {
     <RoleNav />
     <template v-if="week">
       <header class="mb-2">
-        <h1 class="h4 mb-2">Неделя {{ date(week.monday) }} – {{ date(addDays(week.monday, 6)) }}</h1>
+        <h1 ref="heading" class="h4 mb-2" tabindex="-1">Неделя {{ date(week.monday) }} – {{ date(addDays(week.monday, 6)) }}</h1>
         <nav class="week-controls d-flex flex-wrap align-items-center gap-2" aria-label="Недели">
           <button
             type="button"

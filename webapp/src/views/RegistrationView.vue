@@ -3,7 +3,7 @@
 // Идентичность доказывает подпись Telegram (её отправляет api); тело несёт только
 // имя и часовой пояс. Роль, кабинет и флаг проверяет сервер — этот экран не решает,
 // кому можно регистрироваться.
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ApiError, api, errorText } from '../api'
 import { useSessionStore } from '../stores/session'
@@ -27,17 +27,46 @@ const name = ref(session.me?.name ?? '')
 const timezone = ref(deviceZone() ?? session.me?.tz ?? '')
 const nameTouched = ref(false)
 const tzTouched = ref(false)
+// 422 от сервера относится к конкретному полю; общий alert остаётся для сети
+// и прочих сбоев, чтобы не выдавать их за ошибку ввода.
+const nameServerError = ref<string | null>(null)
+const tzServerError = ref<string | null>(null)
 const error = ref<string | null>(null)
 const busy = ref(false)
 const nameInput = ref<HTMLInputElement | null>(null)
 const tzInput = ref<HTMLInputElement | null>(null)
 
-const nameInvalid = computed(() => nameTouched.value && name.value.trim() === '')
-const tzInvalid = computed(() => tzTouched.value && timezone.value.trim() === '')
+const nameEmpty = computed(() => nameTouched.value && name.value.trim() === '')
+const tzEmpty = computed(() => tzTouched.value && timezone.value.trim() === '')
+const nameInvalid = computed(() => nameServerError.value !== null || nameEmpty.value)
+const tzInvalid = computed(() => tzServerError.value !== null || tzEmpty.value)
+const nameErrorText = computed(() =>
+  nameServerError.value ?? 'Введите имя и фамилию, чтобы ученики знали, как к вам обращаться.',
+)
+const tzErrorText = computed(() =>
+  tzServerError.value ?? 'Укажите часовой пояс, например Europe/Moscow',
+)
+// Скрытую ошибку не описываем: aria-describedby ведёт только к видимому тексту.
+const nameDescribedBy = computed(() =>
+  nameInvalid.value ? 'signup-name-help signup-name-error' : 'signup-name-help',
+)
+const tzDescribedBy = computed(() =>
+  tzInvalid.value ? 'signup-timezone-help signup-timezone-error' : 'signup-timezone-help',
+)
 
-function validate(): boolean {
+// 422-тексты сервера (`src/models.rs`) начинаются с названия поля.
+function serverErrorField(message: string): 'name' | 'timezone' | null {
+  if (message.startsWith('Название кабинета')) return 'name'
+  if (message.startsWith('Часовой пояс')) return 'timezone'
+  return null
+}
+
+async function validate(): Promise<boolean> {
   nameTouched.value = true
   tzTouched.value = true
+  // Сначала отрисовать скрытые ошибки: focus() до обновления DOM не даёт
+  // экранному диктору прочитать новый aria-describedby.
+  await nextTick()
   if (nameInvalid.value) nameInput.value?.focus()
   else if (tzInvalid.value) tzInput.value?.focus()
   return !nameInvalid.value && !tzInvalid.value
@@ -46,8 +75,12 @@ function validate(): boolean {
 async function submit(): Promise<void> {
   if (busy.value) return
   error.value = null
-  if (!validate()) return
+  nameServerError.value = null
+  tzServerError.value = null
+  if (!(await validate())) return
   busy.value = true
+  // Поле с серверной 422: фокус после снятия aria-busy, иначе диктор не прочитает ошибку.
+  let focusAfter: HTMLInputElement | null = null
   try {
     await api.createWorkspace({ name: name.value.trim(), timezone: timezone.value.trim() })
     haptic('success')
@@ -56,20 +89,41 @@ async function submit(): Promise<void> {
     // Роль всё ещё свободна — кабинета нет: форму не покидаем, App.vue сам
     // покажет фатальную ошибку, если обновление сессии не удалось.
     if (session.me && session.me.role !== 'unregistered') {
-      await router.replace({ name: session.me.role === 'tutor' ? 'week' : 'home' })
+      await router.replace(session.me.role === 'tutor'
+        ? { name: 'week', state: { focusWeekHeading: true } }
+        : { name: 'home' })
     }
   } catch (err) {
-    error.value = errorText(err)
     haptic('error')
+    if (err instanceof ApiError && err.status === 422) {
+      const field = serverErrorField(err.message)
+      if (field === 'name') {
+        nameTouched.value = true
+        nameServerError.value = err.message
+        focusAfter = nameInput.value
+      } else if (field === 'timezone') {
+        tzTouched.value = true
+        tzServerError.value = err.message
+        focusAfter = tzInput.value
+      } else {
+        error.value = errorText(err)
+      }
+    } else {
+      error.value = errorText(err)
+    }
     // Одна роль: если роль уже есть (гонка с приглашением), свежий /api/me уводит
-    // в свои экраны; при закрытом флаге он же покажет общий экран ошибки.
+    // в свои экраны. Если он тоже ответил 403, оставляем именно отказ регистрации,
+    // а не общий текст проверки сессии.
     if (err instanceof ApiError && err.status === 403) {
-      await session.refresh()
+      const refreshError = await session.refresh()
+      if (refreshError?.status === 403) session.fail(err)
       if (session.me && session.me.role !== 'unregistered') await router.replace({ name: 'home' })
     }
   } finally {
     busy.value = false
   }
+  await nextTick()
+  focusAfter?.focus()
 }
 </script>
 
@@ -94,12 +148,13 @@ async function submit(): Promise<void> {
           maxlength="80"
           required
           :aria-invalid="nameInvalid"
-          aria-describedby="signup-name-help signup-name-error"
+          :aria-describedby="nameDescribedBy"
           @blur="nameTouched = true"
+          @input="nameServerError = null"
         >
         <p id="signup-name-help" class="text-body-secondary small mb-0">Предзаполнено из профиля — можно изменить.</p>
         <p id="signup-name-error" class="text-danger-emphasis small mb-0" :hidden="!nameInvalid">
-          Введите имя и фамилию, чтобы ученики знали, как к вам обращаться.
+          {{ nameErrorText }}
         </p>
       </div>
       <div>
@@ -116,21 +171,23 @@ async function submit(): Promise<void> {
           autocomplete="off"
           required
           :aria-invalid="tzInvalid"
-          aria-describedby="signup-timezone-help signup-timezone-error"
+          :aria-describedby="tzDescribedBy"
           @blur="tzTouched = true"
+          @input="tzServerError = null"
         >
         <p id="signup-timezone-help" class="text-body-secondary small mb-0">
           Название пояса IANA, например Europe/Moscow. Время занятий будет показано в этом поясе.
         </p>
         <p id="signup-timezone-error" class="text-danger-emphasis small mb-0" :hidden="!tzInvalid">
-          Укажите часовой пояс, например Europe/Moscow
+          {{ tzErrorText }}
         </p>
       </div>
       <p v-if="error" class="alert alert-danger mb-0" role="alert">{{ error }}</p>
-      <p class="text-body-secondary small mb-0" role="status" aria-live="polite">{{ busy ? 'Сохраняем профиль…' : '' }}</p>
       <div>
         <button type="submit" class="btn btn-primary" :disabled="busy">Продолжить</button>
       </div>
     </form>
+    <!-- Живой регион вне aria-busy: обновления внутри занятой формы не объявляются. -->
+    <p class="text-body-secondary small mt-2 mb-0" role="status" aria-live="polite">{{ busy ? 'Сохраняем профиль…' : '' }}</p>
   </main>
 </template>
