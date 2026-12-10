@@ -79,7 +79,26 @@ pub async fn board_screen(
     if count > 0 {
         lines.push(format!("На доске: {count}"));
     }
-    Ok(back_to_lesson(&lines.join("\n"), lesson_id))
+    let keyboard = InlineKeyboardMarkup::new([vec![button(
+        "« К уроку",
+        Action::CancelBoardHomework { lesson_id },
+    )]]);
+    Ok(Screen::new(lines.join("\n"), keyboard))
+}
+
+/// «К уроку» из экрана описания на доске: закрывает только черновик доски этого
+/// урока, чужой или устаревший не трогает. Карточку чужого урока не открывает.
+pub(super) async fn leave_board_prompt(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+) -> Result<Screen> {
+    db.end_draft_if(config.id, lesson_id, DraftKind::Board, now_utc(config))
+        .await?;
+    if !db.can_manage_lesson(lesson_id).await? {
+        return Ok(lesson_gone());
+    }
+    lesson_screen(config, db, lesson_id).await
 }
 
 /// Сохраняет одно описание задания на доске из живого черновика `Board`: задание и
@@ -773,7 +792,7 @@ mod tests {
         );
         assert_eq!(
             buttons(&screen),
-            [("« К уроку".to_string(), format!("ls:{id}"))]
+            [("« К уроку".to_string(), format!("bc:{id}"))]
         );
         assert_eq!(
             db.draft(config.id, now_utc(&config)).await.unwrap(),
@@ -898,6 +917,49 @@ mod tests {
             .unwrap();
         assert_eq!(db.board_homework_count(board_lesson).await.unwrap(), 2);
         assert_eq!(testing::sent(&log).len(), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_back_closes_only_matching_prompt() {
+        let (db, path) = open("board-back").await;
+        let config = config();
+        let ivan = student(&db, 2, "Иван").await;
+        let petr = student(&db, 3, "Пётр").await;
+        let board_lesson = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let other_lesson = lesson_of(&db, &petr, tomorrow(12)).await;
+
+        // Старая кнопка «К уроку» с экрана доски не закрывает чужой живой
+        // черновик и открывает карточку своего урока.
+        board_screen(&config, &db, board_lesson, None).await.unwrap();
+        attach_screen(&config, &db, other_lesson, None).await.unwrap();
+        let screen = leave_board_prompt(&config, &db, board_lesson)
+            .await
+            .unwrap();
+        assert!(screen.text.starts_with("Иван\n"));
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((other_lesson, DraftKind::Homework))
+        );
+        assert_eq!(db.board_homework_count(board_lesson).await.unwrap(), 0);
+
+        // Свой черновик доски закрывается: следующее сообщение уже не станет
+        // заданием, а карточка урока показывается.
+        board_screen(&config, &db, board_lesson, None).await.unwrap();
+        let screen = leave_board_prompt(&config, &db, board_lesson)
+            .await
+            .unwrap();
+        assert!(screen.text.starts_with("Иван\n"));
+        assert_eq!(db.draft(config.id, now_utc(&config)).await.unwrap(), None);
+        assert_eq!(db.board_homework_count(board_lesson).await.unwrap(), 0);
+
+        // Чужой кабинет по такой кнопке урок не открывает.
+        db.bootstrap_owner(config.id).await.unwrap();
+        let screen = leave_board_prompt(&config, &db.scoped(99), board_lesson)
+            .await
+            .unwrap();
+        assert_eq!(screen.text, "Урок не найден");
 
         let _ = std::fs::remove_file(&path);
     }

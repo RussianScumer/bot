@@ -2011,7 +2011,8 @@ impl Db {
     /// остаётся разовым с `NULL`.
     ///
     /// Проверка и вставка идут в одной транзакции: экран подтверждения мог висеть
-    /// долго, и за это время время могли занять.
+    /// долго, и за это время время могли занять. Кабинет пишет урок только своему
+    /// ученику или группе: чужой владелец — ошибка, вставки нет.
     pub async fn add_lessons(&self, who: Who, lessons: &[UtcInterval]) -> Result<Booking> {
         // IMMEDIATE сразу берёт блокировку на запись, поэтому между проверкой
         // и вставкой никто другой урок не запишет.
@@ -2055,6 +2056,16 @@ impl Db {
             }
         }
         .flatten();
+        // Кабинет записывает урок только своему ученику или группе: устаревшая или
+        // подделанная кнопка не должна создавать урок в чужом кабинете. Общий
+        // дескриптор (фон, системные записи) сохраняет прежнее поведение.
+        if let (Some(cabinet), Some(target)) = (self.owner, target_owner)
+            && cabinet != target
+        {
+            bail!(
+                "кабинет {cabinet} не может записать урок ученику или группе другого кабинета ({target})"
+            );
+        }
         let owner = target_owner.or(self.owner);
         let mut added = Vec::with_capacity(lessons.len());
         for lesson in lessons {
@@ -3390,6 +3401,28 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Удаляет живой черновик, только если он принадлежит этому уроку и виду;
+    /// `true` — черновик закрыт сейчас. Старая кнопка не закрывает чужой черновик.
+    pub async fn end_draft_if(
+        &self,
+        user_id: i64,
+        lesson_id: i64,
+        kind: DraftKind,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM material_drafts
+             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?",
+        )
+        .bind(user_id)
+        .bind(lesson_id)
+        .bind(kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Находит группу по имени без учёта регистра или создаёт её. Имя обрезается по краям.
@@ -13728,6 +13761,81 @@ mod tests {
         assert!(!db.scoped(2).can_manage_lesson(owned_id).await.unwrap());
         assert!(db.scoped(1).can_manage_lesson(target_id).await.unwrap());
         assert!(!db.scoped(2).can_manage_lesson(target_id).await.unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn scoped_booking_rejects_foreign_target() {
+        let (db, path) = test_db("foreign-booking").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let own: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let foreign: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let foreign_group: i64 =
+            sqlx::query_scalar("INSERT INTO groups (name, owner_id) VALUES ('Чужая', 2) RETURNING id")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+
+        // Свой ученик по-прежнему записывается, урок получает владельца кабинета.
+        let Booking::Added(lessons) = db
+            .scoped(1)
+            .add_lessons(Who::Student(own), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM lessons WHERE id = ?")
+            .bind(lessons[0].id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(1));
+
+        // Чужой ученик и чужая группа отвергаются до вставки.
+        let lessons_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lessons")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        for who in [Who::Student(foreign), Who::Group(foreign_group)] {
+            let err = db
+                .scoped(1)
+                .add_lessons(who, &[at(12, 13)])
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("другого кабинета"), "{err}");
+        }
+        let lessons_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lessons")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(lessons_after, lessons_before);
+
+        // Общий дескриптор (фон) сохраняет владельца цели.
+        let Booking::Added(system) = db
+            .add_lessons(Who::Student(foreign), &[at(14, 15)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM lessons WHERE id = ?")
+            .bind(system[0].id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(2));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

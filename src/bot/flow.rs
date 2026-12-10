@@ -321,6 +321,9 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::AttachBoardHomework { lesson_id } => {
             homework::board_screen(config, db, lesson_id, None).await
         }
+        Action::CancelBoardHomework { lesson_id } => {
+            homework::leave_board_prompt(config, db, lesson_id).await
+        }
         Action::HomeworkDone { lesson_id } => homework::done(bot, config, db, lesson_id).await,
         Action::ClearHomework { lesson_id } => homework::clear(config, db, lesson_id).await,
         // Обрабатываются в `on_callback` без смены экрана.

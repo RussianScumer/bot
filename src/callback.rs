@@ -128,6 +128,8 @@ pub enum Action {
     AttachHomework { lesson_id: i64 },
     /// ДЗ на доске: следующие сообщения репетитора становятся описанием задания.
     AttachBoardHomework { lesson_id: i64 },
+    /// ДЗ на доске: закрыть черновик этого урока и вернуться к карточке урока.
+    CancelBoardHomework { lesson_id: i64 },
     /// ДЗ: закончить черновик задания, разослать ученикам, вернуться к карточке урока.
     HomeworkDone { lesson_id: i64 },
     /// ДЗ: удалить задание урока.
@@ -327,6 +329,7 @@ impl fmt::Display for Action {
             Action::ShowMaterials { lesson_id } => write!(f, "mw:{lesson_id}"),
             Action::AttachHomework { lesson_id } => write!(f, "hw:{lesson_id}"),
             Action::AttachBoardHomework { lesson_id } => write!(f, "bw:{lesson_id}"),
+            Action::CancelBoardHomework { lesson_id } => write!(f, "bc:{lesson_id}"),
             Action::HomeworkDone { lesson_id } => write!(f, "hf:{lesson_id}"),
             Action::ClearHomework { lesson_id } => write!(f, "hz:{lesson_id}"),
             Action::ShowHomework { lesson_id } => write!(f, "ho:{lesson_id}"),
@@ -474,6 +477,9 @@ impl FromStr for Action {
             ["bw", id] => Action::AttachBoardHomework {
                 lesson_id: number(id)?,
             },
+            ["bc", id] => Action::CancelBoardHomework {
+                lesson_id: number(id)?,
+            },
             ["hf", id] => Action::HomeworkDone {
                 lesson_id: number(id)?,
             },
@@ -548,10 +554,10 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 42] = [
+const PREFIXES: [&str; 43] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "sc", "sw",
     "un", "wk", "nc", "am", "mf", "mz", "mw", "hw", "hf", "hz", "ho", "hb", "hd", "hr", "sl", "sx",
-    "gm", "tg", "x", "at", "hu", "ud", "ut", "ux", "du", "ds",
+    "gm", "tg", "x", "at", "hu", "ud", "ut", "ux", "du", "ds", "bc",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -732,6 +738,7 @@ mod tests {
             },
             Action::AttachHomework { lesson_id: 7 },
             Action::AttachBoardHomework { lesson_id: 7 },
+            Action::CancelBoardHomework { lesson_id: 7 },
             Action::HomeworkDone { lesson_id: 7 },
             Action::ClearHomework { lesson_id: 7 },
             Action::ShowHomework { lesson_id: 7 },
