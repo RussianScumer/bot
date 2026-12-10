@@ -434,22 +434,24 @@ interface Downloaded {
 
 /** Имя из Content-Disposition: сначала RFC 5987 (filename*), затем quoted filename.
  *  Пустой параметр именем не считается, и в quoted-строке понимаем экранирование
- *  кавычки и обратной косой черты по RFC 6266: иначе имя обрезается на \". */
+ *  кавычки и обратной косой черты по RFC 6266: иначе имя обрезается на \". Пробелы
+ *  по краям непустого имени — часть имени, их не срезаем: trim только отличает
+ *  пустой параметр от имени. */
 function dispositionFilename(header: string | null): string | null {
   if (header === null) return null
   const utf8 = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header)
   if (utf8 !== null) {
     try {
-      const name = decodeURIComponent(utf8[1].trim()).trim()
-      if (name) return name
+      const name = decodeURIComponent(utf8[1].trim())
+      if (name.trim()) return name
     } catch {
       // битое процентное кодирование — пробуем обычный filename
     }
   }
   const quoted = /filename\s*=\s*"((?:[^"\\]|\\.)*)"/i.exec(header)
   if (quoted === null) return null
-  const name = quoted[1].replace(/\\(.)/g, '$1').trim()
-  return name || null
+  const name = quoted[1].replace(/\\(.)/g, '$1')
+  return name.trim() ? name : null
 }
 
 /** Хвост после последней точки — уже расширение, в том числе длинное или не-ASCII:
@@ -458,14 +460,17 @@ function hasExtension(name: string): boolean {
   return /\.[^\s./\\]+$/u.test(name)
 }
 
-/** PDF без расширения в имени получает .pdf: строки Telegram часто без типа файла. */
+/** PDF без расширения в имени получает .pdf: строки Telegram часто без типа файла.
+ *  Расширение ищем в имени без крайних пробелов, но само имя не трогаем: «отчёт.pdf »
+ *  уже с расширением и второго .pdf не получает. */
 function pdfExtension(name: string, type: string): string {
   const mime = type.split(';')[0].trim().toLowerCase()
   if (mime !== 'application/pdf') return name
-  return hasExtension(name) ? name : `${name}.pdf`
+  return hasExtension(name.trim()) ? name : `${name}.pdf`
 }
 
-/** Скачивание файла по пути /api с подписью: имя берём из заголовка, затем запасное. */
+/** Скачивание файла по пути /api с подписью: имя берём из заголовка, затем запасное.
+ *  Запасное имя из строки без крайних пробелов непустое — отдаём его как есть. */
 async function downloadPath(path: string, fallback?: string | null): Promise<Downloaded> {
   let res: Response
   try {
@@ -476,7 +481,7 @@ async function downloadPath(path: string, fallback?: string | null): Promise<Dow
   if (!res.ok) throw await responseError(res)
   const blob = await res.blob()
   const name = dispositionFilename(res.headers.get('Content-Disposition'))
-    ?? (fallback?.trim() || 'файл')
+    ?? (fallback?.trim() ? fallback : 'файл')
   return { blob, filename: pdfExtension(name, blob.type) }
 }
 
