@@ -17,13 +17,37 @@ use crate::config::{Config, Configs};
 use crate::db::Db;
 use crate::models::TutorStatus;
 use anyhow::Result;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{Arc, Mutex};
 
-static CLOSED_LOGGED: AtomicBool = AtomicBool::new(false);
-static SUSPENDED_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Состояние гейта, о котором уже была строка в логе. Отказ по числу кабинетов
+/// и отказ по приостановке — разные состояния: возврат к двум кабинетам после
+/// приостановки должен снова попасть в лог.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateState {
+    Open,
+    Closed,
+    Suspended,
+}
+
+static GATE_STATE: Mutex<Option<GateState>> = Mutex::new(None);
+
+/// true, если `next` отличается от последнего наблюдённого состояния; тогда
+/// вызывающий пишет строку лога и запоминает состояние. Повтор того же
+/// состояния молчит.
+fn transition(last: &mut Option<GateState>, next: GateState) -> bool {
+    if *last == Some(next) {
+        return false;
+    }
+    *last = Some(next);
+    true
+}
+
+fn observe(next: GateState) -> bool {
+    let mut last = GATE_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    transition(&mut last, next)
+}
 
 /// Кабинет, который тик может обслужить: его id, его настройки и его дескриптор базы.
 pub(crate) struct Scope {
@@ -41,7 +65,7 @@ pub(crate) struct Scope {
 pub(crate) async fn scopes(configs: &Configs, db: &Db) -> Result<Vec<Scope>> {
     let tutors = db.tutors().await?;
     let [tutor] = tutors.as_slice() else {
-        if !CLOSED_LOGGED.swap(true, Ordering::Relaxed) {
+        if observe(GateState::Closed) {
             log::error!(
                 "Фоновые задачи остановлены: в базе {} кабинетов, а их чтения ещё не \
                  разделены по кабинетам; нужен ровно один кабинет (слайсы 6–7)",
@@ -51,7 +75,7 @@ pub(crate) async fn scopes(configs: &Configs, db: &Db) -> Result<Vec<Scope>> {
         return Ok(Vec::new());
     };
     if tutor.status != TutorStatus::Active {
-        if !SUSPENDED_LOGGED.swap(true, Ordering::Relaxed) {
+        if observe(GateState::Suspended) {
             log::warn!(
                 "Кабинет {} приостановлен: фоновые задачи не выполняются",
                 tutor.id
@@ -69,8 +93,7 @@ pub(crate) async fn scopes(configs: &Configs, db: &Db) -> Result<Vec<Scope>> {
     };
     // Гейт снова открыт: следующее закрытие (второй кабинет или приостановка)
     // должно попасть в лог заново.
-    CLOSED_LOGGED.store(false, Ordering::Relaxed);
-    SUSPENDED_LOGGED.store(false, Ordering::Relaxed);
+    observe(GateState::Open);
     Ok(vec![Scope { tutor: tutor.id, config, db: scoped }])
 }
 
@@ -101,6 +124,21 @@ mod tests {
 
     fn configs() -> Configs {
         Configs::new(Arc::new(testing::config()))
+    }
+
+    /// Два кабинета → единственный приостановленный → снова два: второй отказ по
+    /// числу кабинетов следует за состоянием и не остаётся без строки в логе.
+    #[test]
+    fn refusal_is_logged_again_after_a_state_change() {
+        let mut last = None;
+        assert!(transition(&mut last, GateState::Closed));
+        assert!(!transition(&mut last, GateState::Closed));
+        assert!(transition(&mut last, GateState::Suspended));
+        assert!(!transition(&mut last, GateState::Suspended));
+        assert!(transition(&mut last, GateState::Closed));
+        assert!(transition(&mut last, GateState::Open));
+        assert!(!transition(&mut last, GateState::Open));
+        assert!(transition(&mut last, GateState::Closed));
     }
 
     #[tokio::test]
