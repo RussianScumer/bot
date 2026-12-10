@@ -79,11 +79,15 @@ async function load(): Promise<void> {
     }
     // После регистрации курсор переходит на заголовок расписания; обычный вход
     // на «Неделю» фокус не двигает. Ответ относится к тому же маршруту, а метка
-    // снимается до await, поэтому фокус не достанется следующей загрузке.
+    // снимается только после await и повторной проверки: смена маршрута, недели
+    // или ответ новой загрузки за время nextTick отменяет фокус, а
+    // размонтированный заголовок не фокусится.
     if (pendingFocusPath === target) {
-      pendingFocusPath = null
       await nextTick()
-      heading.value?.focus()
+      if (my === seq && route.fullPath === target && pendingFocusPath === target) {
+        pendingFocusPath = null
+        heading.value?.focus()
+      }
     }
   } catch (err) {
     if (my === seq) error.value = errorText(err)
