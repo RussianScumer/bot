@@ -3328,14 +3328,10 @@ impl Db {
         // Условия владельца — в самой вставке: урок, задание и получатель
         // проверяются тем же снимком, что и запись, и чужой id в связке не
         // открывает сдачу. `NOT EXISTS` остаётся без области: пара (урок,
-        // ученик) — глобальный ключ строки сдачи.
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
-             SELECT ?, ?, ?, ?
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM homework_submissions WHERE lesson_id = ? AND student_id = ?
-             )
-             AND EXISTS (
+        // ученик) — глобальный ключ строки сдачи. То же условие сдачи ниже
+        // проверяет, что нулевая вставка — конфликт ключа, а не обычный отказ.
+        let eligible = format!(
+            "EXISTS (
                  SELECT 1 FROM lessons
                  WHERE id = ? AND status <> 'cancelled' AND ({filter})
              )
@@ -3361,6 +3357,14 @@ impl Db {
                  WHERE l.id = ? AND s.id = ? AND s.active = 1
                    AND (l.{filter}) AND (s.{filter})
              )"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
+             SELECT ?, ?, ?, ?
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM homework_submissions WHERE lesson_id = ? AND student_id = ?
+             )
+             AND {eligible}"
         )))
         .bind(lesson_id)
         .bind(student_id)
@@ -3380,24 +3384,38 @@ impl Db {
         if let Some(owner) = owner {
             query = query.bind(owner).bind(owner);
         }
-        let result = query.execute(&self.pool).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = query.execute(&mut *tx).await?;
         if result.rows_affected() == 0 {
             // Строка с глобальным ключом (урок, ученик) могла остаться от прежнего
-            // владельца. Это конфликт данных, а не повторная сдача этого кабинета.
-            let existing: Option<Option<i64>> = sqlx::query_scalar(
-                "SELECT owner_id FROM homework_submissions
-                 WHERE lesson_id = ? AND student_id = ?",
-            )
+            // владельца. Но только когда сдача иначе проходит: отменённый урок,
+            // урок без доски и не-получатель — обычный `false`, не конфликт.
+            let mut existing = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
+                "SELECT hs.owner_id FROM homework_submissions hs
+                 WHERE hs.lesson_id = ? AND hs.student_id = ? AND {eligible}"
+            )))
             .bind(lesson_id)
             .bind(student_id)
-            .fetch_optional(&self.pool)
-            .await?;
+            .bind(lesson_id);
+            if let Some(owner) = owner {
+                existing = existing.bind(owner);
+            }
+            existing = existing.bind(lesson_id);
+            if let Some(owner) = owner {
+                existing = existing.bind(owner);
+            }
+            existing = existing.bind(lesson_id).bind(student_id);
+            if let Some(owner) = owner {
+                existing = existing.bind(owner).bind(owner);
+            }
+            let existing: Option<Option<i64>> = existing.fetch_optional(&mut *tx).await?;
             if existing.is_some_and(|existing| existing != owner) {
                 bail!(
                     "сдача принадлежит другому кабинету: урок {lesson_id}, ученик {student_id}"
                 );
             }
         }
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -17827,6 +17845,169 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 1);
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Строка сдачи прежнего владельца становится конфликтом только когда сдача
+    /// иначе проходит. Отменённый урок, урок без задания на доске и ученик не из
+    /// получателей дают обычный `false`, а чужой урок — обычный отказ.
+    #[tokio::test]
+    async fn board_submission_ineligible_does_not_collide_with_stale_row() {
+        let (db, path) = test_db("board-stale-ineligible").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        seed_student_row(&db, 12, Some(1), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s2: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s3: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 12")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let now = at(10, 11).start;
+
+        // Отменённый урок: задание на доске и получатель совпадают, но сдача закрыта.
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+             VALUES (1000, ?, ?, ?, 'active', 1)",
+        )
+        .bind(s1)
+        .bind(now)
+        .bind(at(10, 11).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.scoped(1)
+            .add_homework(1000, MaterialKind::Board, None, Some("Доска"), now)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
+             VALUES (1000, ?, ?, NULL)",
+        )
+        .bind(s1)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.scoped(1).cancel_lesson(1000).await.unwrap();
+
+        // Урок без задания на доске: получатель есть, назначения на доске нет.
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+             VALUES (2000, ?, ?, ?, 'active', 1)",
+        )
+        .bind(s1)
+        .bind(now)
+        .bind(at(10, 11).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.scoped(1)
+            .add_homework(2000, MaterialKind::Text, None, Some("Читать"), now)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
+             VALUES (2000, ?, ?, NULL)",
+        )
+        .bind(s1)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Ученик кабинета, но не получатель этого урока: доска и урок свои.
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+             VALUES (3000, ?, ?, ?, 'active', 1)",
+        )
+        .bind(s1)
+        .bind(now)
+        .bind(at(10, 11).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.scoped(1)
+            .add_homework(3000, MaterialKind::Board, None, Some("Доска"), now)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
+             VALUES (3000, ?, ?, NULL)",
+        )
+        .bind(s3)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Чужой урок: отказ по владельцу, а не конфликт строки сдачи.
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+             VALUES (4000, ?, ?, ?, 'active', 2)",
+        )
+        .bind(s2)
+        .bind(now)
+        .bind(at(10, 11).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.scoped(2)
+            .add_homework(4000, MaterialKind::Board, None, Some("Доска"), now)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
+             VALUES (4000, ?, ?, NULL)",
+        )
+        .bind(s2)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        assert!(
+            !db.scoped(1)
+                .mark_submitted_once(1000, s1, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.scoped(1)
+                .mark_submitted_once(2000, s1, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.scoped(1)
+                .mark_submitted_once(3000, s3, now)
+                .await
+                .unwrap()
+        );
+        let err = db
+            .scoped(1)
+            .mark_submitted_once(4000, s2, now)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("урок вне кабинета"), "{err}");
+
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM homework_submissions")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 4);
 
         assert_no_fk_violations(&db).await;
         drop(db);

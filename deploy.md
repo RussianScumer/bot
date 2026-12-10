@@ -212,14 +212,25 @@ sqlite3 data/bot.db ".backup data/bot.db.before-<new-sha>"
 To roll back across a release that changed keys, stop the container and restore that pre-upgrade backup, keeping the `uploads/` folder:
 
 ```sh
-# stop on a failed restore; do not start the old image over a half-restored database
+# stop on a failed restore; do not start any image over a half-restored database
 set -e
 cd ~/bot
 docker compose stop bot
 cp "data/bot.db.before-<new-sha>" data/bot.db
 # stale WAL files of the upgraded database must not be replayed
 rm -f data/bot.db-wal data/bot.db-shm
-# set the previous SHA in docker-compose.yml
+```
+
+The container is still stopped: the restored database has the old schema, so the current image must not start against it. Set `image:` in `~/bot/docker-compose.yml` to the previous build's commit SHA (`<previous-sha>`), then verify the resolved image with:
+
+```sh
+docker compose config | grep 'image:'
+# must print ...:<previous-sha>; stop if it names <new-sha> or latest
+```
+
+Start the previous image only after that check, as a separate step:
+
+```sh
 docker compose up -d
 ```
 
