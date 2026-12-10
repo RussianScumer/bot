@@ -361,10 +361,11 @@ impl Configs {
         self.publish(tutor, version, config)
     }
 
-    /// Сохраняет настройки кабинета и публикует их: запись в базу, общий снимок
-    /// и кэш кабинета. Всё идёт под одним мьютексом — параллельное сохранение
-    /// не может закоммититься, пока предыдущее не опубликовало свой снимок,
-    /// поэтому база и память не расходятся. После коммита нет `await`:
+    /// Сохраняет настройки кабинета и публикует их: запись в базу и кэш этого
+    /// кабинета — один критический участок. Базовый снимок процесса не
+    /// трогается: это fallback env/старта и путь без кабинета. Параллельное
+    /// сохранение не может закоммититься, пока предыдущее не опубликовало свой
+    /// снимок, поэтому база и память не расходятся. После коммита нет `await`:
     /// вызывающий запускает `save` отдельной задачей, чтобы отмена запроса не
     /// оставила в памяти снимок от проигравшей записи.
     pub async fn save(
@@ -381,7 +382,6 @@ impl Configs {
         #[cfg(test)]
         self.save_waiters.fetch_sub(1, Ordering::SeqCst);
         db.save_app_settings(row).await?;
-        self.base.set_behavior(behavior.clone());
         Ok(self.store(tutor, behavior))
     }
 
@@ -389,6 +389,13 @@ impl Configs {
     #[cfg(test)]
     pub(crate) fn save_waiters(&self) -> usize {
         self.save_waiters.load(Ordering::SeqCst)
+    }
+
+    /// Тестовый зонд: держит кэш кабинетов, чтобы `save` остановился после
+    /// коммита перед публикацией снимка. Вне тестов не вызывать.
+    #[cfg(test)]
+    pub(crate) fn lock_entries(&self) -> impl Drop + '_ {
+        self.write_entries()
     }
 
     /// Номер загрузки: больше у той, что начата позже.
@@ -772,6 +779,46 @@ mod tests {
         assert_eq!(after.behavior().step_minutes, 45);
         assert_eq!(after.id, 1);
         assert!(Arc::ptr_eq(&after, &configs.get(&scoped).await.unwrap()));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Сохранение меняет кэш только своего кабинета: базовый снимок и чужой
+    /// кэш остаются прежними, чужая строка не появляется.
+    #[tokio::test]
+    async fn settings_save_changes_one_tutor_only() {
+        let (db, path) = test_db("save-one").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let base = Arc::new(base_config());
+        let configs = Configs::new(base.clone());
+
+        // Второй кабинет уже в кэше: чужая строка ему не нужна, `Configs::load`
+        // отдаёт базовый снимок.
+        assert_eq!(
+            configs.get(&db.scoped(2)).await.unwrap().behavior().step_minutes,
+            60
+        );
+
+        let mut behavior = stored_behavior();
+        behavior.step_minutes = 45;
+        let saved = configs
+            .save(&db.scoped(1), 1, &behavior.to_row(), behavior)
+            .await
+            .unwrap();
+        assert_eq!(saved.behavior().step_minutes, 45);
+        // Базовый снимок — env/старт, а не кабинет.
+        assert_eq!(base.behavior().step_minutes, 60);
+        // Кэш сохранённого кабинета обновился, чужой — нет.
+        assert_eq!(
+            configs.get(&db.scoped(1)).await.unwrap().behavior().step_minutes,
+            45
+        );
+        assert_eq!(
+            configs.get(&db.scoped(2)).await.unwrap().behavior().step_minutes,
+            60
+        );
+        assert_eq!(db.scoped(2).app_settings().await.unwrap(), None);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

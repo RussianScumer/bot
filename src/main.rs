@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
     db.bootstrap_owner(config.id).await?;
     // Настройки расписания живут в базе: env — только seed первого старта.
     let seed = config.behavior();
-    let stored = db.ensure_app_settings(&seed.to_row()).await?;
+    let stored = db.scoped(config.id).ensure_app_settings(&seed.to_row()).await?;
     config.set_behavior(crate::config::BehaviorSettings::from_row(stored)?);
     // Один кэш настроек на процесс: меню ниже, AppContext и слайсы 4–5.
     let configs = Arc::new(Configs::new(config.clone()));

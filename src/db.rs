@@ -306,10 +306,13 @@ const TENANT_TABLES: [&str; 29] = [
 // `test_submissions`, `test_uploads`, `payments`, `payment_receipts`,
 // `payment_consumptions`, `payment_reminders_sent`, `lesson_warnings`,
 // `payment_settings`) охвачены так же со слайса 7 задачи 1. Остальные таблицы
-// TENANT_TABLES — `invites`, `app_settings`, `digests_sent`, `releases_sent` —
-// пока без фильтра; их область появится в слайсе 7 задаче 2. Гейт jobs до
-// слайса 11 обслуживает не больше одного кабинета, потому что книги отправок и
-// настройки ещё общие.
+// TENANT_TABLES со слайса 7 задачи 2 тоже начинаются с `people_owner()` и
+// фильтруют `owner_id`: `app_settings`, `digests_sent`, `releases_sent`.
+// `invites` — исключение: создание записывает `owner_id`, а поиск по токену и
+// принятие обслуживают владельца строки (NULL — только когда кабинет
+// единственный активный), потому что токен глобально уникален. Гейт jobs до
+// слайса 11 обслуживает не больше одного кабинета, потому что не все чтения
+// jobs разделены по кабинетам, а не потому что книги отправок общие.
 // Намеренно без области: `can_register`, `tutors_of_user`/`tutors_of_user_on`,
 // `active_tutor`/`active_tutor_on`, `invite_scope`, `active_tutors`, `tutors`,
 // `accept_telegram_link`, `identity_records` и чтения роли/сессии, принимающие
@@ -918,7 +921,9 @@ impl Db {
         Ok(student)
     }
 
-    /// Сохраняет приглашение с готовым токеном.
+    /// Сохраняет приглашение с готовым токеном; строка запоминает кабинет,
+    /// выписавший ссылку. Токен по-прежнему глобально уникален, а принятие
+    /// читает владельца из строки.
     pub async fn create_invite(
         &self,
         token: &str,
@@ -928,9 +933,10 @@ impl Db {
         created_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<Invite> {
+        let owner = self.people_owner().await?;
         let invite = sqlx::query_as::<_, Invite>(
-            "INSERT INTO invites (token, name, note, kind, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?)
+            "INSERT INTO invites (token, name, note, kind, created_at, expires_at, owner_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
              RETURNING id, token, name, note, kind, created_at, expires_at, used_by",
         )
         .bind(token)
@@ -939,6 +945,7 @@ impl Db {
         .bind(kind)
         .bind(created_at)
         .bind(expires_at)
+        .bind(owner)
         .fetch_one(&self.pool)
         .await?;
         Ok(invite)
@@ -2805,18 +2812,24 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Отмечает, что сводка за `day` отправлена. `false`, если уже была отмечена.
+    /// Отмечает, что сводка за `day` отправлена этим кабинетом. `false`, если
+    /// уже была отмечена (своя строка; чужой день не помечает).
     pub async fn mark_digest(&self, day: NaiveDate) -> Result<bool> {
-        let result = sqlx::query("INSERT OR IGNORE INTO digests_sent (day) VALUES (?)")
+        let owner = self.people_owner().await?;
+        let result = sqlx::query("INSERT OR IGNORE INTO digests_sent (owner_id, day) VALUES (?, ?)")
+            .bind(owner)
             .bind(day)
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Отмечает, что новости версии `id` разосланы. `false`, если уже были отмечены.
+    /// Отмечает, что новости версии `id` разосланы этим кабинетом. `false`,
+    /// если уже были отмечены (своя строка; чужой выпуск не помечает).
     pub async fn mark_release(&self, id: &str) -> Result<bool> {
-        let result = sqlx::query("INSERT OR IGNORE INTO releases_sent (id) VALUES (?)")
+        let owner = self.people_owner().await?;
+        let result = sqlx::query("INSERT OR IGNORE INTO releases_sent (owner_id, id) VALUES (?, ?)")
+            .bind(owner)
             .bind(id)
             .execute(&self.pool)
             .await?;
@@ -5429,30 +5442,39 @@ impl Db {
         Ok(())
     }
 
-    /// Настройки расписания: единственная строка `id = 1`. Пустая база — `None`,
-    /// чтение строку не создаёт.
+    /// Настройки расписания этого кабинета: одна строка на репетитора плюс
+    /// безвладельная строка режима без кабинетов. Пустая база — `None`, чтение
+    /// строку не создаёт; чужая строка выглядит отсутствующей, а безвладельный
+    /// дескриптор при нескольких кабинетах отказывает.
     pub async fn app_settings(&self) -> Result<Option<AppSettings>> {
-        let settings = sqlx::query_as::<_, AppSettings>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, AppSettings>(sqlx::AssertSqlSafe(format!(
             "SELECT digest_time, timezone, work_start, work_end, step_minutes,
                     lesson_minutes, reminder_minutes, payment_reminder_days,
                     homework_reminder_hours
-             FROM app_settings WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM app_settings WHERE ({filter})"
+        )));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let settings = query.fetch_optional(&self.pool).await?;
         Ok(settings)
     }
 
-    /// Засевает строку настроек, если её ещё нет, и возвращает актуальную.
-    /// Существующую строку не трогает: env — только seed первого старта.
+    /// Засевает строку настроек этого кабинета, если её ещё нет, и возвращает
+    /// актуальную. Существующую строку не трогает: env — только seed первого
+    /// старта.
     pub async fn ensure_app_settings(&self, seed: &AppSettings) -> Result<AppSettings> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+            "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
                  step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
                  homework_reminder_hours)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO NOTHING",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO NOTHING",
         )
+        .bind(owner)
         .bind(&seed.digest_time)
         .bind(&seed.timezone)
         .bind(&seed.work_start)
@@ -5465,26 +5487,30 @@ impl Db {
         .execute(&self.pool)
         .await?;
         // После INSERT строка обязана быть; fetch_one вернёт ошибку, если её нет.
-        let stored = sqlx::query_as::<_, AppSettings>(
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, AppSettings>(sqlx::AssertSqlSafe(format!(
             "SELECT digest_time, timezone, work_start, work_end, step_minutes,
                     lesson_minutes, reminder_minutes, payment_reminder_days,
                     homework_reminder_hours
-             FROM app_settings WHERE id = 1",
-        )
-        .fetch_one(&self.pool)
-        .await?;
+             FROM app_settings WHERE ({filter})"
+        )));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let stored = query.fetch_one(&self.pool).await?;
         Ok(stored)
     }
 
-    /// Полностью заменяет строку настроек (все девять колонок); строка
-    /// создаётся, если её нет.
+    /// Полностью заменяет строку настроек этого кабинета (все девять колонок);
+    /// строка создаётся, если её нет. Чужую строку не видит и не меняет.
     pub async fn save_app_settings(&self, settings: &AppSettings) -> Result<()> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+            "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
                  step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
                  homework_reminder_hours)
-             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET
                  digest_time = excluded.digest_time,
                  timezone = excluded.timezone,
                  work_start = excluded.work_start,
@@ -5495,6 +5521,7 @@ impl Db {
                  payment_reminder_days = excluded.payment_reminder_days,
                  homework_reminder_hours = excluded.homework_reminder_hours",
         )
+        .bind(owner)
         .bind(&settings.digest_time)
         .bind(&settings.timezone)
         .bind(&settings.work_start)
@@ -7671,6 +7698,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 1);
+        let rows: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT id, owner_id FROM app_settings")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(1, None)]);
 
         // Повторный ensure с другим seed не перезаписывает существующую строку.
         let other = AppSettings {
@@ -7696,8 +7729,9 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
 
-        // CHECK id: вторая строка запрещена (остальные поля валидны, чтобы
-        // сработал именно CHECK (id = 1), а не NOT NULL).
+        // Без кабинетов остаётся одна безвладельная строка: второй NULL-владелец
+        // отвергается частичным индексом (остальные поля валидны, чтобы сработал
+        // именно он, а не NOT NULL).
         let second = sqlx::query(
             "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
                  step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
@@ -7705,10 +7739,79 @@ mod tests {
              VALUES (2, NULL, 'UTC', '09:00', '21:00', 60, 60, '5', '1', '3')",
         )
         .execute(&db.pool)
-        .await;
-        assert!(second.is_err());
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(second.contains("index 'app_settings_legacy_single'"), "{second}");
         assert_eq!(db.app_settings().await.unwrap().as_ref(), Some(&other));
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn app_settings_are_per_tutor() {
+        let (db, path) = test_db("app-settings-owners").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+
+        let first = AppSettings {
+            digest_time: Some("21:00".to_string()),
+            timezone: "Europe/Moscow".to_string(),
+            work_start: "09:00".to_string(),
+            work_end: "21:00".to_string(),
+            step_minutes: 30,
+            lesson_minutes: 60,
+            reminder_minutes: "5,30".to_string(),
+            payment_reminder_days: "1,3".to_string(),
+            homework_reminder_hours: "3,24".to_string(),
+        };
+        let second = AppSettings {
+            digest_time: None,
+            timezone: "UTC".to_string(),
+            work_start: "10:00".to_string(),
+            work_end: "18:00".to_string(),
+            step_minutes: 45,
+            lesson_minutes: 45,
+            reminder_minutes: "10,60".to_string(),
+            payment_reminder_days: "2,7".to_string(),
+            homework_reminder_hours: "12".to_string(),
+        };
+
+        // У каждого кабинета своя строка; повторный ensure её не перезаписывает.
+        assert_eq!(db.scoped(1).ensure_app_settings(&first).await.unwrap(), first);
+        assert_eq!(db.scoped(2).ensure_app_settings(&second).await.unwrap(), second);
+        assert_eq!(db.scoped(1).ensure_app_settings(&second).await.unwrap(), first);
+        assert_eq!(db.scoped(1).app_settings().await.unwrap().as_ref(), Some(&first));
+        assert_eq!(db.scoped(2).app_settings().await.unwrap().as_ref(), Some(&second));
+
+        // save первого кабинета не трогает второй.
+        let mut saved = first.clone();
+        saved.step_minutes = 90;
+        db.scoped(1).save_app_settings(&saved).await.unwrap();
+        assert_eq!(db.scoped(1).app_settings().await.unwrap().as_ref(), Some(&saved));
+        assert_eq!(db.scoped(2).app_settings().await.unwrap().as_ref(), Some(&second));
+
+        // Вторая строка того же владельца отвергается ключом owner_id.
+        let dup = sqlx::query(
+            "INSERT INTO app_settings (owner_id, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (1, 'UTC', '09:00', '21:00', 60, 60, '5', '1', '3')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(dup.contains("UNIQUE constraint failed: app_settings.owner_id"), "{dup}");
+
+        // Безвладельный дескриптор при двух кабинетах отказывает: не угадывает.
+        let err = db.app_settings().await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+        let err = db.save_app_settings(&first).await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -10925,6 +11028,9 @@ mod tests {
             "lessons_owner_starts_at",
             "payments_owner",
             "payment_settings_legacy_single",
+            "app_settings_legacy_single",
+            "digests_sent_legacy_day",
+            "releases_sent_legacy_id",
             "invites_owner",
             "tests_owner",
             "materials_owner",
@@ -11089,13 +11195,19 @@ mod tests {
                 "groups",
                 &["name TEXT NOT NULL COLLATE NOCASE", "UNIQUE (owner_id, name)"][..],
             ),
-            ("app_settings", &["CHECK (id = 1)"][..]),
+            (
+                "app_settings",
+                &[
+                    "id INTEGER PRIMARY KEY NOT NULL",
+                    "owner_id INTEGER UNIQUE REFERENCES tutors (id)",
+                ][..],
+            ),
             (
                 "payment_settings",
                 &["owner_id INTEGER UNIQUE REFERENCES tutors (id)"][..],
             ),
-            ("digests_sent", &["day TEXT PRIMARY KEY NOT NULL"][..]),
-            ("releases_sent", &["id TEXT PRIMARY KEY NOT NULL"][..]),
+            ("digests_sent", &["day TEXT NOT NULL", "PRIMARY KEY (owner_id, day)"][..]),
+            ("releases_sent", &["id TEXT NOT NULL", "PRIMARY KEY (owner_id, id)"][..]),
         ] {
             let ddl: String = sqlx::query_scalar(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -11143,7 +11255,8 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 11, 3, 10, 0, 0).unwrap();
         let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
 
-        // Старые ключи по-прежнему отвергают дубли.
+        // Старые ключи по-прежнему отвергают дубли: теперь их держат частичные
+        // индексы безвладельного режима.
         for sql in [
             "INSERT INTO students (user_id, name) VALUES (2, 'X')",
             "INSERT INTO parents (user_id, name, created_at)
@@ -11597,8 +11710,8 @@ mod tests {
             assert_eq!(count, 0, "{table}");
         }
 
-        // Настоящий порядок старта: после bootstrap_owner ensure_app_settings
-        // засевает строку без владельца — её забирает следующий старт.
+        // Настоящий порядок старта: ensure_app_settings на безвладельном
+        // дескрипторе сразу пишет строку единственного активного кабинета.
         let seed = AppSettings {
             digest_time: Some("21:00".to_string()),
             timezone: "Europe/Moscow".to_string(),
@@ -11616,8 +11729,9 @@ mod tests {
                 .fetch_all(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(settings, [(1, None)]);
+        assert_eq!(settings, [(1, Some(7))]);
 
+        // Второй bootstrap — пустой повтор, а не присвоение этой строки.
         let tutors_before = tutor_rows(&db).await;
         let identity_before = identity_rows(&db).await;
         db.bootstrap_owner(7).await.unwrap();
@@ -11720,9 +11834,8 @@ mod tests {
         db.bootstrap_owner(1).await.unwrap();
 
         // Запись людей уже знает кабинет: единственный активный репетитор
-        // получает строку сразу. Черновик следует за разрешённым кабинетом;
-        // отметка дайджеста пока пишется без владельца: её путь переедет в
-        // слайс 7.
+        // получает строку сразу. Черновик и отметка дайджеста следуют за тем
+        // же разрешённым кабинетом.
         db.upsert_user(&user(4, None, "Пётр")).await.unwrap();
         let late = db.add_student(4, "Пётр", None).await.unwrap();
         assert_eq!(late.id, 11);
@@ -11755,7 +11868,7 @@ mod tests {
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(owner, None);
+        assert_eq!(owner, Some(1));
 
         // Другой ADMIN_ID отвергается до обслуживания: чужой кабинет не начинается,
         // владельцы и роли не меняются.
@@ -14629,7 +14742,8 @@ mod tests {
         let expires = now + TimeDelta::days(7);
 
         // Строку приглашения читает токен, а не дескриптор: владелец — 9.
-        db.create_invite("owned", "Маша", None, InviteKind::Student, now, expires)
+        db.scoped(1)
+            .create_invite("owned", "Маша", None, InviteKind::Student, now, expires)
             .await
             .unwrap();
         sqlx::query("UPDATE invites SET owner_id = 9 WHERE token = 'owned'")
@@ -14643,7 +14757,8 @@ mod tests {
 
         // Приостановленный кабинет не обслуживается: приглашение как не найденное.
         seed_tutor(&db, 8, "Третий", "suspended").await;
-        db.create_invite("suspended", "Пётр", None, InviteKind::Parent, now, expires)
+        db.scoped(1)
+            .create_invite("suspended", "Пётр", None, InviteKind::Parent, now, expires)
             .await
             .unwrap();
         sqlx::query("UPDATE invites SET owner_id = 8 WHERE token = 'suspended'")
@@ -14663,9 +14778,17 @@ mod tests {
         let (db, path) = test_db("invite-scope-legacy").await;
         db.bootstrap_owner(1).await.unwrap();
         let now = Utc::now().trunc_subsecs(0);
-        db.create_invite("legacy", "Маша", None, InviteKind::Student, now, now + TimeDelta::days(7))
-            .await
-            .unwrap();
+        // Безвладельную строку пишем напрямую: scoped `create_invite` записал бы
+        // владельца и уничтожил смысл проверки.
+        sqlx::query(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at)
+             VALUES ('legacy', 'Маша', 'student', ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
         // Единственный кабинет и он активен: старую строку обслуживаем.
         assert_eq!(
@@ -14685,6 +14808,253 @@ mod tests {
         assert_no_fk_violations(&db).await;
 
         drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn create_invite_binds_the_calling_tutor() {
+        let (db, path) = test_db("invite-owner").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        db.scoped(2)
+            .create_invite(
+                "owned",
+                "Маша",
+                None,
+                InviteKind::Student,
+                now,
+                now + TimeDelta::days(7),
+            )
+            .await
+            .unwrap();
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM invites WHERE token = 'owned'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, Some(2));
+        assert_eq!(
+            db.invite_scope("owned").await.unwrap(),
+            Some((InviteKind::Student, 2, None))
+        );
+
+        // Выписанный кабинет принимает ссылку, чужой — как не найденную.
+        assert!(matches!(
+            db.scoped(1).accept_invite("owned", 42, now).await.unwrap(),
+            Err(InviteError::NotFound)
+        ));
+
+        // Токен остаётся глобально уникальным: вторая строка — ошибка.
+        let dup = sqlx::query(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at)
+             VALUES ('owned', 'Пётр', 'student', ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&db.pool)
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(dup.contains("UNIQUE constraint failed: invites.token"), "{dup}");
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn migration_settings_keys_are_per_tutor() {
+        let (db, path) = test_db("settings-keys").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let day = "2026-12-03";
+
+        let settings_sql =
+            "INSERT INTO app_settings (owner_id, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (?, 'UTC', '09:00', '21:00', 60, 60, '5', '1', '3')";
+        for owner in [1_i64, 2] {
+            sqlx::query(settings_sql)
+                .bind(owner)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let dup = sqlx::query(settings_sql)
+            .bind(1_i64)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dup.contains("UNIQUE constraint failed: app_settings.owner_id"), "{dup}");
+
+        // Одна безвладельная строка — режим без кабинетов; вторая запрещена.
+        sqlx::query(settings_sql)
+            .bind(None::<i64>)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy = sqlx::query(settings_sql)
+            .bind(None::<i64>)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            legacy.contains("UNIQUE constraint failed: index 'app_settings_legacy_single'"),
+            "{legacy}"
+        );
+
+        // Отметки: (кабинет, день) и (кабинет, выпуск) — ключи каждого кабинета.
+        for owner in [1_i64, 2] {
+            sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (?, ?)")
+                .bind(owner)
+                .bind(day)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let dup = sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (1, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: digests_sent.owner_id, digests_sent.day"),
+            "{dup}"
+        );
+        sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (NULL, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy = sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (NULL, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(legacy.contains("UNIQUE constraint failed: digests_sent.day"), "{legacy}");
+
+        for owner in [1_i64, 2] {
+            sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (?, '2026-10-28')")
+                .bind(owner)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+        let dup = sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (1, '2026-10-28')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: releases_sent.owner_id, releases_sent.id"),
+            "{dup}"
+        );
+        sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (NULL, '2026-10-28')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy =
+            sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (NULL, '2026-10-28')")
+                .execute(&db.pool)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(legacy.contains("UNIQUE constraint failed: releases_sent.id"), "{legacy}");
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn settings_migration_rolls_back_to_old_keys() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-settings-rollback-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема прямо перед пересборкой настроек и книг отправок.
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000005, &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app_settings (id, digest_time, timezone, work_start, work_end,
+                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+                 homework_reminder_hours)
+             VALUES (1, '21:00', 'Europe/Moscow', '09:00', '21:00', 60, 60, '5', '1', '3')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO digests_sent (day) VALUES ('2026-12-03')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO releases_sent (id) VALUES ('2026-10-28')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // DDL в SQLite транзакционен: откат возвращает старые ключи и строки.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261210000006_settings_invites_per_tutor.sql"
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+
+        let normalize = |ddl: &str| ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (table, needle) in [
+            ("app_settings", "CHECK (id = 1)"),
+            ("digests_sent", "day TEXT PRIMARY KEY NOT NULL"),
+            ("releases_sent", "id TEXT PRIMARY KEY NOT NULL"),
+        ] {
+            let ddl: String = sqlx::query_scalar(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(normalize(&ddl).contains(needle), "{table}: {needle}: {ddl}");
+        }
+        let settings: (i64, String) =
+            sqlx::query_as("SELECT id, timezone FROM app_settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(settings, (1, "Europe/Moscow".to_string()));
+        let day: String = sqlx::query_scalar("SELECT day FROM digests_sent")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(day, "2026-12-03");
+        let release: String = sqlx::query_scalar("SELECT id FROM releases_sent")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(release, "2026-10-28");
+
+        pool.close().await;
         let _ = std::fs::remove_file(&path);
     }
 
@@ -15965,6 +16335,55 @@ mod tests {
         // После перезапуска отметка сохраняется.
         let db = Db::connect(&url).await.unwrap();
         assert!(!db.mark_release("2026-10-28").await.unwrap());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sent_books_are_per_tutor() {
+        let (db, path) = test_db("sent-books-owners").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+
+        // Один и тот же день и выпуск помечаются каждым кабинетом отдельно.
+        assert!(db.scoped(1).mark_digest(day).await.unwrap());
+        assert!(!db.scoped(1).mark_digest(day).await.unwrap());
+        assert!(db.scoped(2).mark_digest(day).await.unwrap());
+        assert!(!db.scoped(2).mark_digest(day).await.unwrap());
+        assert!(db.scoped(1).mark_release("2026-10-28").await.unwrap());
+        assert!(!db.scoped(1).mark_release("2026-10-28").await.unwrap());
+        assert!(db.scoped(2).mark_release("2026-10-28").await.unwrap());
+        assert!(!db.scoped(2).mark_release("2026-10-28").await.unwrap());
+
+        // Ключи отметок — пара (владелец, день) и (владелец, выпуск).
+        let dup = sqlx::query("INSERT INTO digests_sent (owner_id, day) VALUES (1, ?)")
+            .bind(day)
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: digests_sent.owner_id, digests_sent.day"),
+            "{dup}"
+        );
+        let dup = sqlx::query("INSERT INTO releases_sent (owner_id, id) VALUES (1, '2026-10-28')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            dup.contains("UNIQUE constraint failed: releases_sent.owner_id, releases_sent.id"),
+            "{dup}"
+        );
+
+        // Безвладельный дескриптор при двух кабинетах не пишет общую отметку.
+        let err = db.mark_digest(day).await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+        let err = db.mark_release("2026-11-01").await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
