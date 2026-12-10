@@ -1,13 +1,14 @@
 //! Тесты: библиотека и назначения репетитора, сдачи и файлы ученика.
 use crate::{
     bot::role::Role,
-    db::ViewerId,
+    config::Config,
+    db::{Db, ViewerId},
     models::{AssignmentInfo, Student, SubmissionStatus, Test, TestSubmission, TestUpload, Who},
     service::{self, Refusal, now_utc},
     storage,
     web::{
         AppState,
-        auth::{self, Caller, StudentCaller, Tutor},
+        auth::{self, Caller, StudentCaller, Tenant, Tutor},
         dto::{local, LessonDto, ViewerTz, WhoDto},
         error::ApiError,
         extract::{ApiJson, ApiPath, ApiQuery},
@@ -261,33 +262,29 @@ pub struct WhoQuery {
     id: i64,
 }
 
-pub async fn list(
-    State(state): State<AppState>,
-    _tutor: Tutor,
-) -> Result<Json<Vec<TestListItem>>, ApiError> {
+pub async fn list(tutor: Tutor) -> Result<Json<Vec<TestListItem>>, ApiError> {
     let mut out = Vec::new();
-    for test in state.db.tests().await? {
+    for test in tutor.db.tests().await? {
         let json: Value = serde_json::from_str(&test.json)?;
         out.push(TestListItem {
             id: test.id,
             title: test.title,
             questions: service::tests::question_count(&json),
-            assignments: state.db.test_assignment_count(test.id).await?,
+            assignments: tutor.db.test_assignment_count(test.id).await?,
             allow_retakes: test.allow_retakes,
-            created_at: state.config.local(test.created_at),
+            created_at: tutor.config.local(test.created_at),
         });
     }
     Ok(Json(out))
 }
 
 pub async fn create(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<TestBody>,
 ) -> Result<(StatusCode, Json<TestFull>), ApiError> {
     let test = service::tests::create(
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         &body.title,
         &body.json,
         &body.answers,
@@ -296,29 +293,27 @@ pub async fn create(
     .await??;
     Ok((
         StatusCode::CREATED,
-        Json(TestFull::new(&state.config, &test)?),
+        Json(TestFull::new(&tutor.config, &test)?),
     ))
 }
 
 pub async fn get(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<TestFull>, ApiError> {
-    let Some(test) = state.db.test_by_id(id).await? else {
+    let Some(test) = tutor.db.test_by_id(id).await? else {
         return Err(Refusal::NotFound("Тест не найден").into());
     };
-    Ok(Json(TestFull::new(&state.config, &test)?))
+    Ok(Json(TestFull::new(&tutor.config, &test)?))
 }
 
 pub async fn update(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<TestBody>,
 ) -> Result<StatusCode, ApiError> {
     service::tests::update(
-        &state.db,
+        &tutor.db,
         id,
         &body.title,
         &body.json,
@@ -330,24 +325,23 @@ pub async fn update(
 }
 
 pub async fn delete(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::tests::delete(&state.db, id).await??;
+    service::tests::delete(&tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn assign(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<AssignBody>,
 ) -> Result<Json<AssignResult>, ApiError> {
     let assigned = service::tests::assign(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         body.who.into(),
         body.lesson_id,
@@ -361,19 +355,18 @@ pub async fn assign(
 }
 
 pub async fn results(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Results>, ApiError> {
-    let Some(test) = state.db.test_by_id(id).await? else {
+    let Some(test) = tutor.db.test_by_id(id).await? else {
         return Err(Refusal::NotFound("Тест не найден").into());
     };
-    let infos = state.db.assignments_for_test(id).await?;
+    let infos = tutor.db.assignments_for_test(id).await?;
     Ok(Json(Results {
         title: test.title,
         assignments: infos
             .iter()
-            .map(|info| AssignmentDto::new(&state.config, info))
+            .map(|info| AssignmentDto::new(&tutor.config, info))
             .collect(),
     }))
 }
@@ -381,14 +374,14 @@ pub async fn results(
 /// Effective zone of a caller: a student or parent uses the stored zone of their
 /// role record, the tutor keeps the configured one. The tutor never reads the
 /// zone column, so shared routes do a single conversion with the tutor fallback.
-async fn viewer_zone(state: &AppState, role: &Role) -> Result<Tz, ApiError> {
-    let fallback = state.config.behavior().timezone;
+async fn viewer_zone(config: &Config, db: &Db, role: &Role) -> Result<Tz, ApiError> {
+    let fallback = config.behavior().timezone;
     Ok(match role {
         Role::Student(student) => {
-            ViewerTz::load(&state.db, fallback, ViewerId::Student(student.id)).await?.tz
+            ViewerTz::load(db, fallback, ViewerId::Student(student.id)).await?.tz
         }
         Role::Parent(parent) => {
-            ViewerTz::load(&state.db, fallback, ViewerId::Parent(parent.id)).await?.tz
+            ViewerTz::load(db, fallback, ViewerId::Parent(parent.id)).await?.tz
         }
         // A stranger gets 403 before reaching a route that needs the zone.
         Role::Tutor | Role::Stranger => fallback,
@@ -398,7 +391,6 @@ async fn viewer_zone(state: &AppState, role: &Role) -> Result<Tz, ApiError> {
 /// Детали назначения: репетитору с правильными ответами; ученику и родителю
 /// только назначения своих детей, без ключа; пояснения скрыты до сдачи.
 pub async fn assignment(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<AssignmentDetail>, ApiError> {
@@ -406,7 +398,7 @@ pub async fn assignment(
     let allowed: Vec<i64> = match &caller.role {
         Role::Tutor => Vec::new(),
         Role::Student(student) => vec![student.id],
-        Role::Parent(parent) => state
+        Role::Parent(parent) => caller
             .db
             .children_of_parent(parent.id)
             .await?
@@ -415,20 +407,20 @@ pub async fn assignment(
             .collect(),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
-    let Some(assignment) = state.db.assignment(id).await? else {
+    let Some(assignment) = caller.db.assignment(id).await? else {
         return Err(Refusal::NotFound("Тест не найден").into());
     };
     if !tutor && !allowed.contains(&assignment.student_id) {
         return Err(Refusal::NotFound("Тест не найден").into());
     }
-    let zone = viewer_zone(&state, &caller.role).await?;
-    let infos = state.db.assignments_for_test(assignment.test_id).await?;
+    let zone = viewer_zone(&caller.config, &caller.db, &caller.role).await?;
+    let infos = caller.db.assignments_for_test(assignment.test_id).await?;
     let info = infos
         .iter()
         .find(|info| info.id == id)
         .expect("назначение есть в списке своего теста");
-    let submission = state.db.latest_submission(id).await?;
-    let uploads = state.db.uploads_for_assignment(id).await?;
+    let submission = caller.db.latest_submission(id).await?;
+    let uploads = caller.db.uploads_for_assignment(id).await?;
     let mut json: Value = serde_json::from_str(&assignment.json)?;
     // До сдачи ученик и родитель не видят пояснения; после любой сдачи и репетитору — полный JSON.
     if !tutor && submission.is_none() {
@@ -458,42 +450,41 @@ pub async fn assignment(
 
 pub async fn review(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<ReviewBody>,
 ) -> Result<Json<SubmissionDto>, ApiError> {
     let submission = service::tests::review(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         &body.grade,
         body.comment.as_deref(),
     )
     .await??;
-    Ok(Json(SubmissionDto::new(&state.config, &submission)?))
+    Ok(Json(SubmissionDto::new(&tutor.config, &submission)?))
 }
 
 pub async fn unassign(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::tests::unassign(&state.config, &state.db, id).await??;
+    service::tests::unassign(&tutor.config, &tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn my_tests(
-    State(state): State<AppState>,
+    tenant: Tenant,
     StudentCaller(student): StudentCaller,
 ) -> Result<Json<MyTests>, ApiError> {
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
+        &tenant.db,
+        tenant.config.behavior().timezone,
         ViewerId::Student(student.id),
     )
     .await?;
-    let infos = state.db.assignments_for_student(student.id).await?;
+    let infos = tenant.db.assignments_for_student(student.id).await?;
     Ok(Json(MyTests {
         tests: infos
             .iter()
@@ -504,6 +495,7 @@ pub async fn my_tests(
 
 pub async fn submit(
     State(state): State<AppState>,
+    tenant: Tenant,
     StudentCaller(student): StudentCaller,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<SubmitBody>,
@@ -512,20 +504,20 @@ pub async fn submit(
     // fallible read after it, a failed read never leaves a stored submission
     // unrendered, and 409/422 keep their status.
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
+        &tenant.db,
+        tenant.config.behavior().timezone,
         ViewerId::Student(student.id),
     )
     .await?;
     let submission =
-        service::tests::submit(&state.bot, &state.config, &state.db, &student, id, body.answers)
+        service::tests::submit(&state.bot, &tenant.config, &tenant.db, &student, id, body.answers)
             .await??;
     Ok(Json(SubmissionDto::new_in(viewer.tz, &submission)?))
 }
 
 /// Загрузка файла ответа: multipart с полями `question` и `file`.
 pub async fn upload(
-    State(state): State<AppState>,
+    tenant: Tenant,
     StudentCaller(student): StudentCaller,
     ApiPath(id): ApiPath<i64>,
     mut multipart: Multipart,
@@ -551,8 +543,8 @@ pub async fn upload(
         return Err(bad());
     };
     let upload = service::tests::upload(
-        &state.config,
-        &state.db,
+        &tenant.config,
+        &tenant.db,
         &student,
         id,
         &question,
@@ -570,23 +562,22 @@ pub async fn upload(
 /// Отдача файла: репетитору, ученику-владельцу или родителю ребёнка-владельца,
 /// потоком с диска.
 pub async fn download(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Response, ApiError> {
-    let Some(upload) = state.db.upload(id).await? else {
+    let Some(upload) = caller.db.upload(id).await? else {
         return Err(Refusal::NotFound("Файл не найден").into());
     };
     let allowed = match &caller.role {
         Role::Tutor => true,
-        Role::Student(student) => state
+        Role::Student(student) => caller
             .db
             .assignment(upload.assignment_id)
             .await?
             .is_some_and(|a| a.student_id == student.id),
         Role::Parent(parent) => {
-            let children = state.db.children_of_parent(parent.id).await?;
-            state
+            let children = caller.db.children_of_parent(parent.id).await?;
+            caller
                 .db
                 .assignment(upload.assignment_id)
                 .await?
@@ -597,7 +588,7 @@ pub async fn download(
     if !allowed {
         return Err(Refusal::NotFound("Файл не найден").into());
     }
-    let path = storage::path(&state.config.uploads_dir, &upload.path);
+    let path = storage::path(&caller.config.uploads_dir, &upload.path);
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| Refusal::NotFound("Файл не найден"))?;
@@ -618,19 +609,18 @@ pub async fn download(
 /// Тесты урока: репетитору все назначения, ученику только свои,
 /// родителю — назначения всех его детей, получателей урока.
 pub async fn lesson_tests(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<LessonTests>, ApiError> {
-    let Some(lesson) = state.db.lesson(id).await? else {
+    let Some(lesson) = caller.db.lesson(id).await? else {
         return Err(Refusal::NotFound("Урок не найден").into());
     };
     let infos = match &caller.role {
-        Role::Tutor => state.db.assignments_for_lesson(id, None).await?,
-        Role::Student(student) => state.db.assignments_for_lesson(id, Some(student.id)).await?,
+        Role::Tutor => caller.db.assignments_for_lesson(id, None).await?,
+        Role::Student(student) => caller.db.assignments_for_lesson(id, Some(student.id)).await?,
         Role::Parent(parent) => {
-            let recipients = state.db.lesson_recipients(id).await?;
-            let children: Vec<Student> = state
+            let recipients = caller.db.lesson_recipients(id).await?;
+            let children: Vec<Student> = caller
                 .db
                 .children_of_parent(parent.id)
                 .await?
@@ -641,13 +631,13 @@ pub async fn lesson_tests(
                 return Err(Refusal::NotFound("Урок не найден").into());
             }
             let ids: Vec<i64> = children.iter().map(|c| c.id).collect();
-            let mut infos = state.db.assignments_for_lesson(id, None).await?;
+            let mut infos = caller.db.assignments_for_lesson(id, None).await?;
             infos.retain(|info| ids.contains(&info.student_id));
             infos
         }
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
-    let zone = viewer_zone(&state, &caller.role).await?;
+    let zone = viewer_zone(&caller.config, &caller.db, &caller.role).await?;
     Ok(Json(LessonTests {
         title: lesson.title,
         start: local(zone, lesson.starts_at),
@@ -661,8 +651,7 @@ pub async fn lesson_tests(
 /// Уроки ученика или группы для выбора при назначении теста:
 /// активные, начиная с 30 дней назад.
 pub async fn target_lessons(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiQuery(query): ApiQuery<WhoQuery>,
 ) -> Result<Json<TargetLessons>, ApiError> {
     let who = match query.kind.as_str() {
@@ -670,9 +659,9 @@ pub async fn target_lessons(
         "group" => Who::Group(query.id),
         _ => return Err(ApiError::BadRequest("Неверный запрос".into())),
     };
-    let from = now_utc(&state.config) - chrono::TimeDelta::days(30);
-    let lessons = state.db.target_lessons_from(who, from).await?;
-    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons, None).await?;
+    let from = now_utc(&tutor.config) - chrono::TimeDelta::days(30);
+    let lessons = tutor.db.target_lessons_from(who, from).await?;
+    let lessons = LessonDto::load_all(&tutor.config, &tutor.db, &lessons, None).await?;
     Ok(Json(TargetLessons { lessons }))
 }
 
@@ -694,7 +683,7 @@ mod tests {
         web::{
             auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
             dto::local,
-            testing::{self, TUTOR_ID, book, iso, multipart_body, parent, student, tomorrow},
+            testing::{self, TUTOR_ID, book, iso, multipart_body, parent, second_tutor, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -2241,5 +2230,62 @@ mod tests {
                 (55, "🧪 Иван — тест «Контрольная» проверен: 4".to_string()),
             ]
         );
+    }
+
+    /// Чужой id отвечает как несуществующий: тот же статус и то же тело.
+    async fn foreign_is_absent(
+        app: &testing::TestApp,
+        method: Method,
+        foreign: &str,
+        absent: &str,
+    ) {
+        let foreign =
+            testing::call(&app.router, method.clone(), foreign, Some(TUTOR_ID), None).await;
+        let absent = testing::call(&app.router, method, absent, Some(TUTOR_ID), None).await;
+        assert_eq!(foreign.0, StatusCode::NOT_FOUND, "{foreign:?}");
+        assert_eq!(foreign, absent);
+    }
+
+    #[tokio::test]
+    async fn two_tutors_test_library_is_404() {
+        let app = testing::app("tests-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let router = &app.router;
+
+        // Библиотека B: тест создаёт сам B.
+        let (status, body) =
+            testing::call(router, Method::POST, "/api/tests", Some(other), Some(test_body()))
+                .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = body["id"].as_i64().unwrap();
+
+        // Список A не содержит теста B.
+        let (status, list) =
+            testing::call(router, Method::GET, "/api/tests", Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            list.as_array().unwrap().iter().all(|test| test["id"] != id),
+            "{list}"
+        );
+
+        // Чтение, удаление и результаты чужого теста — тот же 404, что у несуществующего.
+        foreign_is_absent(&app, Method::GET, &format!("/api/tests/{id}"), "/api/tests/999999")
+            .await;
+        foreign_is_absent(&app, Method::DELETE, &format!("/api/tests/{id}"), "/api/tests/999999")
+            .await;
+        foreign_is_absent(
+            &app,
+            Method::GET,
+            &format!("/api/tests/{id}/results"),
+            "/api/tests/999999/results",
+        )
+        .await;
+
+        // Свой тест B видит.
+        let (status, body) =
+            testing::call(router, Method::GET, &format!("/api/tests/{id}"), Some(other), None)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], id);
     }
 }
