@@ -250,6 +250,18 @@ pub enum TelegramLinkError {
     Shared,
 }
 
+/// Почему ссылку привязки Telegram нельзя выдать.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TelegramLinkIssue {
+    /// Сессия, которой действовал запрос, больше не принадлежит исходной
+    /// личности или кабинету: её отозвали, удалили или освободившийся
+    /// синтетический id занял другой аккаунт.
+    SessionInvalid,
+    /// Источник состоит более чем в одном кабинете: слияние перенесло бы
+    /// членства другого.
+    Shared,
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
@@ -1314,12 +1326,16 @@ impl Db {
     /// или кабинет между запросами. `None` — сессия неизвестна, истекла или её
     /// пользователь уже удалён.
     ///
-    /// Сессия с `tutor_id IS NULL` резолвится правилом 5 в том же снимке. Сессия
-    /// с сохранённым кабинетом обслуживается, только если он активен и
-    /// пользователь в нём состоит (свой кабинет — по строке `tutors`); иначе
-    /// `tutor = None` и откат к другому кабинету запрещён. Записи роли читаются
-    /// только в обслуживаемом кабинете, поэтому ученик одного кабинета не даёт
-    /// роли ученика в другом.
+    /// Сессия с `tutor_id IS NULL` резолвится правилом 5 в том же снимке, но
+    /// только для неразделённой личности: общая (строки более чем в одном
+    /// кабинете, в том числе появившиеся уже после миграции) сессия без
+    /// сохранённого кабинета не угадывает владельца и получает `tutor = None`.
+    /// Свой кабинет репетитора и прежний единственный кабинет резолвятся как
+    /// раньше. Сессия с сохранённым кабинетом обслуживается, только если он
+    /// активен и пользователь в нём состоит (свой кабинет — по строке `tutors`);
+    /// иначе `tutor = None` и откат к другому кабинету запрещён. Записи роли
+    /// читаются только в обслуживаемом кабинете, поэтому ученик одного кабинета
+    /// не даёт роли ученика в другом.
     pub async fn session_viewer(
         &self,
         token_hash: &str,
@@ -1349,7 +1365,7 @@ impl Db {
                     .await?
                     .then_some(tutor)
             }
-            None => active_tutor_on(&mut *tx, user.id).await?,
+            None => unbound_tutor_on(&mut *tx, user.id).await?,
         };
         // Роль читается только в обслуживаемом кабинете: иначе ученик одного
         // кабинета дал бы права родителю другого. Без кабинета роли нет.
@@ -1474,22 +1490,59 @@ impl Db {
     }
 
     /// Выдаёт ссылку привязки только в кабинете дескриптора и только если
-    /// источник состоит ровно в нём одном. Проверка членства, проверка
-    /// кабинета выдачи и запись строки идут в одной транзакции
-    /// `BEGIN IMMEDIATE`, поэтому членство, появившееся после проверки входа
-    /// (например, пока ждали ответ Bot API), не проскочит. `false` — ссылка не
-    /// создана; отказ не пишет строку.
+    /// источник состоит ровно в нём одном. Проверки сессии, входа по паролю,
+    /// членства и кабинета выдачи идут в одной транзакции `BEGIN IMMEDIATE` с
+    /// записью строки, поэтому ни членство, ни замена личности не проскочат,
+    /// пока ждали ответ Bot API.
+    ///
+    /// `session_hash` — токен браузерной сессии, которая авторизовала запрос.
+    /// Экстрактор разрешил личность и кабинет до ожидания; синтетический
+    /// отрицательный `users.id` за это время может быть освобождён и занят
+    /// другим аккаунтом. Строка сессии перечитывается здесь: она должна
+    /// существовать, не истечь, принадлежать исходному `user_id` и обслуживать
+    /// тот же кабинет. Иначе `SessionInvalid` и строка ссылки не пишется.
     pub async fn create_telegram_link_for_member(
         &self,
         token: &str,
         user_id: i64,
+        session_hash: &str,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
-    ) -> Result<bool> {
+    ) -> Result<Result<(), TelegramLinkIssue>> {
         let tutor = self.tenant()?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let session: Option<(i64, Option<i64>)> = sqlx::query_as(
+            "SELECT user_id, tutor_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
+        )
+        .bind(session_hash)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((session_user, stored_tutor)) = session else {
+            return Ok(Err(TelegramLinkIssue::SessionInvalid));
+        };
+        if session_user != user_id {
+            return Ok(Err(TelegramLinkIssue::SessionInvalid));
+        }
+        let scope_ok = match stored_tutor {
+            Some(stored) => stored == tutor,
+            None => unbound_tutor_on(&mut *tx, user_id).await? == Some(tutor),
+        };
+        if !scope_ok {
+            return Ok(Err(TelegramLinkIssue::SessionInvalid));
+        }
+        // Ссылка нужна только аккаунту с паролем; проверяем это в той же
+        // транзакции, что и запись.
+        let account: Option<i64> =
+            sqlx::query_scalar("SELECT user_id FROM web_accounts WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if account != Some(user_id) {
+            return Ok(Err(TelegramLinkIssue::SessionInvalid));
+        }
         if unique_membership_tutor(&mut *tx, user_id).await? != Some(tutor) {
-            return Ok(false);
+            return Ok(Err(TelegramLinkIssue::Shared));
         }
         sqlx::query(
             "INSERT INTO telegram_links (token, user_id, tutor_id, created_at, expires_at)
@@ -1503,7 +1556,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Ok(()))
     }
 
     /// Принимает ссылку привязки и переносит web-аккаунт на Telegram id в одной
@@ -6694,6 +6747,35 @@ async fn active_tutor_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Op
     Ok(memberships.first().copied())
 }
 
+/// Правило 5 для сессии без сохранённого кабинета. Общая личность (строки
+/// ученика/родителя более чем в одном кабинете, любая активность — как в
+/// миграции 9 и привязке Telegram) не имеет доказанного выбора в сессии:
+/// прежняя строка без кабинета не должна переезжать к случайному владельцу,
+/// в том числе если членство появилось уже после миграции. Свой кабинет
+/// репетитора детерминирован и сохраняется; единственный прежний кабинет
+/// резолвится как раньше.
+async fn unbound_tutor_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Option<i64>> {
+    let tutor = active_tutor_on(&mut *conn, user_id).await?;
+    if tutor == Some(user_id) {
+        return Ok(tutor);
+    }
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT owner_id) FROM (
+             SELECT owner_id FROM students WHERE user_id = ?
+             UNION ALL
+             SELECT owner_id FROM parents WHERE user_id = ?
+         )",
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if owners > 1 {
+        return Ok(None);
+    }
+    Ok(tutor)
+}
+
 /// `tutors_of_user` для произвольного соединения: список кабинетов и членства
 /// читаются одним вызовом в уже открытой транзакции вызывающего.
 async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Vec<i64>> {
@@ -9293,6 +9375,53 @@ mod tests {
         assert_eq!(viewer.tutor, None);
         assert_no_fk_violations(&db).await;
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Прежняя сессия без кабинета не угадывает владельца у общей личности:
+    /// Telegram-only аккаунт, чьи членства оказались в двух кабинетах (в том
+    /// числе после миграции), остаётся без кабинета. Связанные проверенные
+    /// сессии каждого кабинета и единственный прежний кабинет работают как раньше.
+    #[tokio::test]
+    async fn unbound_shared_session_does_not_drift_to_a_workspace() {
+        let (db, path) = test_db("session-unbound-shared").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(42, None, "Общая")).await.unwrap();
+        db.scoped(1).add_student(42, "Общая", None).await.unwrap();
+
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        // Пока членство одно, прежняя строка резолвится правилом 5.
+        db.create_session(42, "legacy", now, expires).await.unwrap();
+        db.scoped(1).create_session(42, "bound-a", now, expires).await.unwrap();
+        let legacy = db.session_viewer("legacy", now).await.unwrap().unwrap();
+        assert_eq!(legacy.stored_tutor, None);
+        assert_eq!(legacy.tutor, Some(1));
+        let bound = db.session_viewer("bound-a", now).await.unwrap().unwrap();
+        assert_eq!(bound.stored_tutor, Some(1));
+        assert_eq!(bound.tutor, Some(1));
+
+        // Членство появилось после миграции: прежняя строка не переезжает ни в
+        // один кабинет и не получает роль.
+        db.scoped(2).add_student(42, "Общая", None).await.unwrap();
+        db.scoped(2).create_session(42, "bound-b", now, expires).await.unwrap();
+        let legacy = db.session_viewer("legacy", now).await.unwrap().unwrap();
+        assert_eq!(legacy.stored_tutor, None);
+        assert_eq!(legacy.tutor, None);
+        assert!(legacy.student.is_none());
+        assert!(legacy.parent.is_none());
+
+        // Связанные с кабинетом проверенные сессии остаются в своих кабинетах.
+        for (token, tutor) in [("bound-a", 1), ("bound-b", 2)] {
+            let viewer = db.session_viewer(token, now).await.unwrap().unwrap();
+            assert_eq!(viewer.stored_tutor, Some(tutor));
+            assert_eq!(viewer.tutor, Some(tutor));
+            assert_eq!(viewer.student.as_ref().map(|row| row.user_id), Some(42));
+        }
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

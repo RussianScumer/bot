@@ -269,6 +269,16 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
+/// Стабильное доказательство браузерной сессии заявки: хеш токена, по которому
+/// её можно перепроверить. Синтетический отрицательный `users.id` освобождается
+/// после привязки Telegram и может достаться другому аккаунту, поэтому маршруты,
+/// которые пишут от имени сессии после внешнего ожидания, обязаны заново сверить
+/// эту строку в своей транзакции, а не доверять снимку экстрактора.
+#[derive(Clone)]
+pub struct SessionProof {
+    pub token_hash: String,
+}
+
 /// Прошедший проверку вызывающий и кабинет, который его обслуживает. Живёт в
 /// `parts.extensions`: второй экстрактор той же заявки берёт готовое значение.
 /// Публичный, потому что `routes::me` принимает его параметром обработчика.
@@ -369,10 +379,14 @@ pub(crate) async fn viewer_of(parts: &mut Parts, state: &AppState) -> Result<Vie
             Viewer { user, tutor: Some(tutor), config, db, role, signed_init_data: true }
         }
         Credential::Session(token) => {
+            let token_hash = session_hash(&token);
             let now = Utc::now().trunc_subsecs(0);
-            let Some(snapshot) = state.db.session_viewer(&session_hash(&token), now).await? else {
+            let Some(snapshot) = state.db.session_viewer(&token_hash, now).await? else {
                 return Err(ApiError::Unauthorized(NO_SESSION));
             };
+            // Доказательство живёт рядом с разрешённым кабинетом: запись от имени
+            // сессии перепроверит его в своей транзакции.
+            parts.extensions.insert(SessionProof { token_hash });
             let user = InitUser {
                 id: snapshot.user.id,
                 first_name: snapshot.user.name,
@@ -456,6 +470,9 @@ pub struct Caller {
     pub tutor: i64,
     pub config: Arc<Config>,
     pub db: Db,
+    /// `Some` — заявка пришла с браузерной сессией, и запись может потребовать
+    /// перепроверить её строку; `None` — доказана подписью Telegram.
+    pub session: Option<SessionProof>,
 }
 
 impl FromRequestParts<AppState> for Caller {
@@ -474,6 +491,7 @@ impl FromRequestParts<AppState> for Caller {
             tutor: tenant.tutor,
             config: tenant.config,
             db: tenant.db,
+            session: parts.extensions.get::<SessionProof>().cloned(),
         })
     }
 }
@@ -1152,6 +1170,40 @@ mod tests {
             panic!("the legacy session must be a student");
         };
         assert_eq!(found.id, student.id);
+    }
+
+    /// Прежняя сессия общей Telegram-only личности не выбирает кабинет:
+    /// правило 5 закрывается, а не угадывает владельца.
+    #[tokio::test]
+    async fn shared_legacy_session_has_no_workspace() {
+        let app = testing::app("auth-shared-legacy").await;
+        let state = &app.state;
+        testing::student(&state.db, 42, "Маша").await;
+        let other = testing::second_tutor(&app).await;
+        state
+            .db
+            .scoped(other)
+            .add_student(42, "Маша", None)
+            .await
+            .unwrap();
+        let now = crate::service::now_utc(&state.config);
+        let token = issue_session(&state.db, 42, now).await.unwrap();
+
+        let viewer = state
+            .db
+            .session_viewer(&session_hash(&token), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, None);
+        assert!(viewer.student.is_none());
+
+        let mut parts = cookie_parts(&token);
+        assert!(matches!(
+            tenant_of(&mut parts, state).await,
+            Err(ApiError::Forbidden(STRANGER))
+        ));
     }
 
     /// Сохранённый кабинет сессии, который больше не обслуживает пользователя,

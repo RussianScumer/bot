@@ -2,6 +2,7 @@
 use super::NOT_FOUND;
 use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
 use crate::{
+    db::TelegramLinkIssue,
     invite,
     login_throttle,
     models::{TutorStatus, User},
@@ -293,6 +294,11 @@ pub async fn telegram_link(
     if caller.user.id >= 0 {
         return Err(Refusal::Locked(ALREADY_LINKED).into());
     }
+    // Привязка — запись от имени браузерной сессии; подпись Telegram для неё
+    // не доказательство (и положительный id уже отклонён выше).
+    let Some(session) = caller.session else {
+        return Err(ApiError::Unauthorized(auth::NO_SESSION));
+    };
     if state.db.login_by_user_id(caller.user.id).await?.is_none() {
         return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
     }
@@ -305,19 +311,32 @@ pub async fn telegram_link(
     };
     // Слияние переносит все членства аккаунта в Telegram. Сессия (пароль)
     // одного кабинета не должна решать за другой: источник обязан состоять
-    // ровно в кабинете, который его обслуживает. Проверка идёт после ответа
-    // Bot API и в одной транзакции с записью ссылки, иначе членство,
-    // появившееся за время ожидания, проскочило бы. При принятии ссылки
-    // членство проверяется ещё раз: за её жизнь оно могло появиться снова.
+    // ровно в кабинете, который его обслуживает. После ответа Bot API та же
+    // транзакция с записью ссылки заново читает строку сессии: пока ждали,
+    // её могли отозвать, а синтетический id — отдать другому аккаунту.
+    // При принятии ссылки членство проверяется ещё раз: за её жизнь оно
+    // могло появиться снова.
     let now = service::now_utc(&state.config);
     let token = invite::new_token();
     let issued = state
         .db
         .scoped(caller.tutor)
-        .create_telegram_link_for_member(&token, caller.user.id, now, web_login::expires_at(now))
+        .create_telegram_link_for_member(
+            &token,
+            caller.user.id,
+            &session.token_hash,
+            now,
+            web_login::expires_at(now),
+        )
         .await?;
-    if !issued {
-        return Err(Refusal::Locked(SHARED_IDENTITY).into());
+    match issued {
+        Ok(()) => {}
+        Err(TelegramLinkIssue::SessionInvalid) => {
+            return Err(ApiError::Unauthorized(auth::NO_SESSION));
+        }
+        Err(TelegramLinkIssue::Shared) => {
+            return Err(Refusal::Locked(SHARED_IDENTITY).into());
+        }
     }
     Ok(axum::Json(serde_json::json!({
         "token": token,
@@ -1771,6 +1790,143 @@ mod tests {
             app.state
                 .db
                 .scalar_test_sql("SELECT COUNT(*) FROM telegram_links")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// Пока маршрут ждёт ответ Bot API, исходную сессию отзывает привязка к
+    /// Telegram, а освободившийся синтетический id -1 занимает другой ученик
+    /// того же кабинета. Маршрут не выдаёт ссылку новому аккаунту: строка
+    /// сессии перечитывается в транзакции записи и уже принадлежит 42.
+    #[tokio::test]
+    async fn telegram_link_refuses_recycled_session_identity() {
+        use tokio::sync::Notify;
+
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hit = reached.clone();
+        let go = release.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stub = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let hit = hit.clone();
+            let go = go.clone();
+            async move {
+                if uri.path().to_ascii_lowercase().ends_with("/getme") {
+                    hit.notify_one();
+                    go.notified().await;
+                    axum::Json(json!({"ok": true, "result": {
+                        "id": 999,
+                        "is_bot": true,
+                        "first_name": "Бот",
+                        "username": BOT_USERNAME,
+                        "can_join_groups": false,
+                        "can_read_all_group_messages": false,
+                        "supports_inline_queries": false,
+                    }}))
+                    .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, "stub").into_response()
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+        let api = url::Url::parse(&format!("http://{addr}/")).unwrap();
+
+        let app = testing::app_with_api("auth-tg-link-recycled", api).await;
+        let web = app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session_token(&headers);
+        let cookie = format!("session={token}");
+        let session_hash = auth::session_hash(&token);
+
+        let router = app.router.clone();
+        let request = tokio::spawn(async move {
+            testing::call_cookie(
+                &router,
+                Method::POST,
+                "/api/auth/telegram/link",
+                Some(&cookie),
+                None,
+                Vec::new(),
+            )
+            .await
+        });
+        reached.notified().await;
+
+        // Служебная привязка -1 к Telegram 42 переносит сессию на 42; новый
+        // ученик того же кабинета получает освободившийся id -1.
+        let now = crate::service::now_utc(&app.state.config);
+        app.state
+            .db
+            .scoped(TUTOR_ID)
+            .create_telegram_link(
+                "sim-link",
+                web.student.user_id,
+                now,
+                web_login::expires_at(now),
+            )
+            .await
+            .unwrap();
+        let tg = User { id: 42, username: None, name: "Маша TG".into() };
+        assert_eq!(
+            app.state
+                .db
+                .accept_telegram_link("sim-link", &tg, now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let other = app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_student("Петя", None, "89991234568")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(other.student.user_id, web.student.user_id);
+        assert_ne!(other.student.id, web.student.id);
+        assert_eq!(
+            app.state
+                .db
+                .session_user(&session_hash, crate::service::now_utc(&app.state.config))
+                .await
+                .unwrap(),
+            Some(42)
+        );
+
+        release.notify_one();
+        let (status, _, bytes) = request.await.unwrap();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NO_SESSION })
+        );
+        // Единственная строка — использованная служебная ссылка; маршрут не
+        // записал ссылку ни исходному, ни новому аккаунту.
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM telegram_links")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM telegram_links WHERE used_at IS NULL")
                 .await
                 .unwrap(),
             0

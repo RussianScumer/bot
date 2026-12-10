@@ -591,6 +591,7 @@ mod tests {
                 tutor: TUTOR_ID,
                 config: app.state.config.clone(),
                 db: app.state.db.scoped(TUTOR_ID),
+                session: None,
             },
             ApiJson(TzBody {
                 tz: "Europe/Moscow".into(),
