@@ -5178,32 +5178,41 @@ impl Db {
         Ok(())
     }
 
-    /// Реквизиты репетитора для оплаты. Отсутствие строки читается как все поля
-    /// `None` (строка не создаётся).
+    /// Реквизиты кабинета для оплаты: своя строка или прежняя строка без
+    /// владельца в базе без кабинетов. Отсутствие строки читается как все поля
+    /// `None` (строка не создаётся); чужая строка не видна.
     pub async fn payment_settings(&self) -> Result<PaymentSettings> {
-        let settings = sqlx::query_as::<_, PaymentSettings>(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "SELECT phone, qr_path, qr_filename, qr_mime, qr_size
-             FROM payment_settings WHERE id = 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(settings.unwrap_or_default())
+             FROM payment_settings WHERE ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query_as::<_, PaymentSettings>(sqlx::AssertSqlSafe(sql));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        Ok(query.fetch_optional(&self.pool).await?.unwrap_or_default())
     }
 
     /// Телефон хранится как передан: trim и пустая строка — на сервисе.
-    /// `None` стирает телефон. Строка создаётся лениво.
+    /// `None` стирает телефон. Своя строка создаётся лениво; безликое
+    /// бесхозное состояние базы без кабинетов сохраняет прежнюю строку.
     pub async fn set_payment_phone(&self, phone: Option<&str>) -> Result<()> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO payment_settings (id, phone) VALUES (1, ?)
-             ON CONFLICT(id) DO UPDATE SET phone = excluded.phone",
+            "INSERT INTO payment_settings (owner_id, phone) VALUES (?, ?)
+             ON CONFLICT DO UPDATE SET phone = excluded.phone",
         )
+        .bind(owner)
         .bind(phone)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
-    /// Заменяет QR целиком; строка создаётся лениво. Телефон не трогает.
+    /// Заменяет QR целиком; своя строка создаётся лениво. Телефон не трогает,
+    /// чужую строку тоже.
     pub async fn set_payment_qr(
         &self,
         path: &str,
@@ -5211,13 +5220,15 @@ impl Db {
         mime: &str,
         size: i64,
     ) -> Result<()> {
+        let owner = self.people_owner().await?;
         sqlx::query(
-            "INSERT INTO payment_settings (id, qr_path, qr_filename, qr_mime, qr_size)
-             VALUES (1, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET qr_path = excluded.qr_path,
+            "INSERT INTO payment_settings (owner_id, qr_path, qr_filename, qr_mime, qr_size)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT DO UPDATE SET qr_path = excluded.qr_path,
                 qr_filename = excluded.qr_filename, qr_mime = excluded.qr_mime,
                 qr_size = excluded.qr_size",
         )
+        .bind(owner)
         .bind(path)
         .bind(filename)
         .bind(mime)
@@ -5227,14 +5238,20 @@ impl Db {
         Ok(())
     }
 
-    /// Обнуляет все четыре QR-поля; телефон не трогает. Без строки — ничего не делает.
+    /// Обнуляет все четыре QR-поля своей строки; телефон не трогает. Без строки
+    /// — ничего не делает.
     pub async fn clear_payment_qr(&self) -> Result<()> {
-        sqlx::query(
+        let owner = self.people_owner().await?;
+        let sql = format!(
             "UPDATE payment_settings SET qr_path = NULL, qr_filename = NULL, qr_mime = NULL,
-                qr_size = NULL WHERE id = 1",
-        )
-        .execute(&self.pool)
-        .await?;
+                qr_size = NULL WHERE ({})",
+            people_filter(owner)
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query.execute(&self.pool).await?;
         Ok(())
     }
 
@@ -7122,9 +7139,10 @@ mod tests {
         assert_eq!(count, 1);
 
         // CHECK: частичный QR запрещён.
-        let partial = sqlx::query("UPDATE payment_settings SET qr_mime = NULL WHERE id = 1")
-            .execute(&db.pool)
-            .await;
+        let partial =
+            sqlx::query("UPDATE payment_settings SET qr_mime = NULL WHERE owner_id IS NULL")
+                .execute(&db.pool)
+                .await;
         assert!(partial.is_err());
 
         // Очистка QR не трогает телефон.
@@ -7140,11 +7158,13 @@ mod tests {
         db.set_payment_phone(None).await.unwrap();
         assert_eq!(db.payment_settings().await.unwrap().phone, None);
 
-        // CHECK id: вторая строка запрещена.
+        // Вторая строка без владельца запрещена частичным индексом.
         let second = sqlx::query("INSERT INTO payment_settings (id, phone) VALUES (2, 'x')")
             .execute(&db.pool)
-            .await;
-        assert!(second.is_err());
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(second.contains("payment_settings_legacy_single"), "{second}");
 
         // Перезапуск: значения сохраняются.
         db.set_payment_phone(Some("+7 999 123-45-67")).await.unwrap();
@@ -7168,6 +7188,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_settings_are_per_tutor() {
+        let (db, path) = test_db("pay-settings-owners").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_tutor(&db, 3, "Третий", "active").await;
+
+        // У каждого кабинета свои телефон и QR; чужие значения не видны.
+        db.scoped(1).set_payment_phone(Some("+1")).await.unwrap();
+        db.scoped(2).set_payment_phone(Some("+2")).await.unwrap();
+        db.scoped(1).set_payment_qr("q1", "a.png", "image/png", 10).await.unwrap();
+        let first = db.scoped(1).payment_settings().await.unwrap();
+        assert_eq!(first.phone.as_deref(), Some("+1"));
+        assert_eq!(first.qr_path.as_deref(), Some("q1"));
+        assert_eq!(first.qr_filename.as_deref(), Some("a.png"));
+        assert_eq!(first.qr_mime.as_deref(), Some("image/png"));
+        assert_eq!(first.qr_size, Some(10));
+        let second = db.scoped(2).payment_settings().await.unwrap();
+        assert_eq!(second.phone.as_deref(), Some("+2"));
+        assert_eq!(second.qr_path, None);
+        assert_eq!(second.qr_size, None);
+        assert_eq!(db.scoped(3).payment_settings().await.unwrap(), PaymentSettings::default());
+
+        // Очистка QR одного кабинета не трогает ни свой телефон, ни чужую строку.
+        db.scoped(1).clear_payment_qr().await.unwrap();
+        let first = db.scoped(1).payment_settings().await.unwrap();
+        assert_eq!(first.phone.as_deref(), Some("+1"));
+        assert_eq!(first.qr_path, None);
+        assert_eq!(db.scoped(2).payment_settings().await.unwrap().phone.as_deref(), Some("+2"));
+
+        // Ключ телефона — на кабинет, а не один счётчик строк.
+        let dup = sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (1, 'x')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(dup.contains("payment_settings.owner_id"), "{dup}");
+        sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (3, 'x')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        // Безвладельная строка остаётся одна; кабинет её не видит и не меняет.
+        sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (NULL, 'legacy')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let legacy = sqlx::query("INSERT INTO payment_settings (owner_id, phone) VALUES (NULL, 'legacy')")
+            .execute(&db.pool)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(legacy.contains("payment_settings_legacy_single"), "{legacy}");
+        assert_eq!(db.scoped(1).payment_settings().await.unwrap().phone.as_deref(), Some("+1"));
+
+        // Без кабинета на базе с несколькими кабинетами — отказ, не чужое чтение.
+        let err = db.payment_settings().await.unwrap_err().to_string();
+        assert!(err.contains("несколько кабинетов"), "{err}");
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -9654,6 +9738,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn payment_settings_migration_preserves_legacy_row() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-payment-settings-legacy-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема прямо перед переносом реквизитов на кабинет.
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000004, &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO payment_settings (id, phone, qr_path, qr_filename, qr_mime, qr_size)
+             VALUES (1, '+70000000000', 'rand', 'qr.png', 'image/png', 2048)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        // Строка переживает пересборку: id, телефон, QR и владелец (пока NULL).
+        let row: (i64, Option<i64>, Option<String>, Option<String>, Option<String>,
+            Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT id, owner_id, phone, qr_path, qr_filename, qr_mime, qr_size
+             FROM payment_settings",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (
+                1,
+                None,
+                Some("+70000000000".to_string()),
+                Some("rand".to_string()),
+                Some("qr.png".to_string()),
+                Some("image/png".to_string()),
+                Some(2048),
+            )
+        );
+        let normalize = |ddl: &str| ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(
+            normalize(&ddl).contains("owner_id INTEGER UNIQUE REFERENCES tutors (id)"),
+            "{ddl}"
+        );
+        assert!(!normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'payment_settings_legacy_single'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+        let settings = db.payment_settings().await.unwrap();
+        assert_eq!(settings.phone.as_deref(), Some("+70000000000"));
+        assert_eq!(settings.qr_path.as_deref(), Some("rand"));
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn payment_settings_migration_rollback_keeps_legacy() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-payment-settings-rollback-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000004, &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO payment_settings (id, phone, qr_path, qr_filename, qr_mime, qr_size)
+             VALUES (1, '+70000000000', 'rand', 'qr.png', 'image/png', 2048)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Миграция целиком в транзакции: откат возвращает старую таблицу.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(include_str!(
+            "../migrations/20261210000005_payment_settings_per_tutor.sql"
+        ).to_string()))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+
+        let normalize = |ddl: &str| ddl.split_whitespace().collect::<Vec<_>>().join(" ");
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
+        let row: (i64, Option<String>) =
+            sqlx::query_as("SELECT id, phone FROM payment_settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (1, Some("+70000000000".to_string())));
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'payment_settings_legacy_single'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 0);
+
+        // Настоящий мигратор применяет файл и переносит строку.
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
+        let row: (i64, Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT id, owner_id, phone FROM payment_settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (1, None, Some("+70000000000".to_string())));
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'payment_settings_legacy_single'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn migration_keeps_homework_and_adds_board_kind() {
         let path = std::env::temp_dir().join(format!(
             "bot-test-migration-board-homework-{}.db",
@@ -10286,6 +10540,7 @@ mod tests {
             "material_drafts_legacy_user",
             "lessons_owner_starts_at",
             "payments_owner",
+            "payment_settings_legacy_single",
             "invites_owner",
             "tests_owner",
             "materials_owner",
@@ -10381,6 +10636,14 @@ mod tests {
             db.payment_settings().await.unwrap().phone.as_deref(),
             Some("+70000000000")
         );
+        // Прежние строки денег и тестов остаются доступны в режиме без кабинетов.
+        assert!(db.payment_by_id(700).await.unwrap().is_some());
+        assert!(db.receipt_by_id(800).await.unwrap().is_some());
+        assert!(db.consumption_by_id(900).await.unwrap().is_some());
+        assert!(db.assignment(400).await.unwrap().is_some());
+        assert!(db.latest_submission(400).await.unwrap().is_some());
+        assert!(db.upload(600).await.unwrap().is_some());
+        assert!(db.lesson_warning(200, 10).await.unwrap().is_some());
 
         // Миграция ничего не записала: все владельцы и роли пусты.
         for table in TENANT_TABLES {
@@ -10443,7 +10706,10 @@ mod tests {
                 &["name TEXT NOT NULL COLLATE NOCASE", "UNIQUE (owner_id, name)"][..],
             ),
             ("app_settings", &["CHECK (id = 1)"][..]),
-            ("payment_settings", &["CHECK (id = 1)"][..]),
+            (
+                "payment_settings",
+                &["owner_id INTEGER UNIQUE REFERENCES tutors (id)"][..],
+            ),
             ("digests_sent", &["day TEXT PRIMARY KEY NOT NULL"][..]),
             ("releases_sent", &["id TEXT PRIMARY KEY NOT NULL"][..]),
         ] {
@@ -10458,6 +10724,14 @@ mod tests {
                 assert!(normalize(&ddl).contains(needle), "{table}: {needle}: {ddl}");
             }
         }
+        // Пересобранная таблица больше не ограничивает число строк одним id.
+        let ddl: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payment_settings'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(!normalize(&ddl).contains("CHECK (id = 1)"), "{ddl}");
         let rebuilt: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master
              WHERE type = 'table' AND (name GLOB '*_old' OR name GLOB '*_new')",
@@ -10494,7 +10768,6 @@ mod tests {
             "INSERT INTO app_settings (id, timezone, work_start, work_end, step_minutes,
                  lesson_minutes, reminder_minutes, payment_reminder_days, homework_reminder_hours)
              VALUES (2, 'UTC', '09:00', '21:00', 30, 60, '5', '1', '3')",
-            "INSERT INTO payment_settings (id) VALUES (2)",
             "INSERT INTO digests_sent (day) VALUES ('2026-12-01')",
             "INSERT INTO releases_sent (id) VALUES ('2026-10-28')",
         ] {
@@ -11457,6 +11730,19 @@ mod tests {
             .unwrap();
             assert_eq!(owned, 0, "{table}");
         }
+        // Пересобранная строка реквизитов тоже не усыновлена: транзакция откатилась
+        // целиком, хотя payment_settings обрабатывается раньше releases_sent.
+        let payment: (Option<i64>, Option<String>) =
+            sqlx::query_as("SELECT owner_id, phone FROM payment_settings")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(payment, (None, Some("+70000000000".to_string())));
+        let payment_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_settings")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(payment_rows, 1);
         assert_eq!(
             identity_rows(&db).await,
             [
