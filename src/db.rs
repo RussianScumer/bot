@@ -103,6 +103,15 @@ pub struct WebParent {
     pub password: String,
 }
 
+/// Почему сброс пароля репетитором не выполнен.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordResetError {
+    /// У пользователя нет входа по паролю.
+    NoAccount,
+    /// Входом пользуется другой кабинет: пароль меняет только сам пользователь.
+    Shared,
+}
+
 /// Итог принятия приглашения: запись и признак повтора. `replay` выставлен,
 /// если ссылку уже принял этот же пользователь до транзакции принятия.
 #[derive(Debug)]
@@ -1824,24 +1833,35 @@ impl Db {
     }
 
     /// Новый пароль для существующего входа: в базе меняется только хеш.
-    /// `None` — у пользователя нет входа по паролю, ничего не удаляется. Сброс одной
-    /// транзакцией `BEGIN IMMEDIATE` отзывает все сессии и одноразовые ссылки входа.
-    /// Новый пароль возвращается один раз.
-    pub async fn reset_web_password(&self, user_id: i64) -> Result<Option<String>> {
+    /// `NoAccount` — у пользователя нет входа по паролю, ничего не удаляется.
+    /// `Shared` — вход общий с другим кабинетом (в том числе с неактивной строкой,
+    /// которую могут включить снова): репетитор не получает пароль, которым можно
+    /// войти в чужой кабинет. Проверка членств и смена хеша идут одной транзакцией
+    /// `BEGIN IMMEDIATE`; при отказе ничего не меняется. Успешный сброс отзывает
+    /// все сессии и одноразовые ссылки входа пользователя. Новый пароль
+    /// возвращается один раз.
+    pub async fn reset_web_password(
+        &self,
+        user_id: i64,
+    ) -> Result<Result<String, PasswordResetError>> {
+        let owner = self.people_owner().await?;
         let password = web_account::new_password();
         let password_hash = web_account::hash_password(&password)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if other_tutor_access_on(&mut tx, user_id, owner).await? {
+            return Ok(Err(PasswordResetError::Shared));
+        }
         let updated = sqlx::query("UPDATE web_accounts SET password_hash = ? WHERE user_id = ?")
             .bind(&password_hash)
             .bind(user_id)
             .execute(&mut *tx)
             .await?;
         if updated.rows_affected() == 0 {
-            return Ok(None); // откат: у пользователя нет входа по паролю
+            return Ok(Err(PasswordResetError::NoAccount)); // откат: входа нет
         }
         revoke_web_access(&mut *tx, user_id).await?;
         tx.commit().await?;
-        Ok(Some(password))
+        Ok(Ok(password))
     }
 
     /// Argon2-хеш входа по паролю; None — входа нет.
@@ -1930,9 +1950,10 @@ impl Db {
 
     /// Мягкое удаление: строка остаётся, чтобы на неё могли ссылаться уроки.
     /// Ищет по Telegram id пользователя, как и `add_student`. Одной транзакцией
-    /// `BEGIN IMMEDIATE` отзывает сессии и одноразовые ссылки входа пользователя.
-    /// Возвращает `false`, если такого активного ученика нет; повторный вызов
-    /// ничего не удаляет.
+    /// `BEGIN IMMEDIATE` отзывает сессии и одноразовые ссылки входа только этого
+    /// кабинета; прежние строки без кабинета — только если у пользователя нет
+    /// другого кабинета. Возвращает `false`, если такого активного ученика нет;
+    /// повторный вызов ничего не удаляет.
     pub async fn deactivate_student(&self, user_id: i64) -> Result<bool> {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
@@ -1948,7 +1969,7 @@ impl Db {
         if result.rows_affected() == 0 {
             return Ok(false); // откат: ничего не удаляем при повторном вызове
         }
-        revoke_web_access(&mut *tx, user_id).await?;
+        revoke_workspace_access(&mut *tx, user_id, owner).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -2194,9 +2215,10 @@ impl Db {
 
     /// Мягкое удаление: строка остаётся, чтобы на неё могли ссылаться связки.
     /// Ищет по Telegram id пользователя, как `deactivate_student`. Одной транзакцией
-    /// `BEGIN IMMEDIATE` отзывает сессии и одноразовые ссылки входа пользователя.
-    /// Возвращает `false`, если такого активного родителя нет; повторный вызов
-    /// ничего не удаляет.
+    /// `BEGIN IMMEDIATE` отзывает сессии и одноразовые ссылки входа только этого
+    /// кабинета; прежние строки без кабинета — только если у пользователя нет
+    /// другого кабинета. Возвращает `false`, если такого активного родителя нет;
+    /// повторный вызов ничего не удаляет.
     pub async fn deactivate_parent(&self, user_id: i64) -> Result<bool> {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
@@ -2212,7 +2234,7 @@ impl Db {
         if result.rows_affected() == 0 {
             return Ok(false); // откат: ничего не удаляем при повторном вызове
         }
-        revoke_web_access(&mut *tx, user_id).await?;
+        revoke_workspace_access(&mut *tx, user_id, owner).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -6071,6 +6093,74 @@ where
         .execute(&mut *executor)
         .await?;
     Ok(())
+}
+
+/// Отзыв доступа одного кабинета. Сессии и ссылки входа, выданные этому кабинету,
+/// удаляются всегда. Прежние строки без кабинета (`tutor_id IS NULL`) удаляются,
+/// только если после деактивации тот же резолвер, что у сессии, не ведёт их в
+/// другой кабинет: иначе отзыв задел бы соседний кабинет. База без кабинетов
+/// остаётся в прежнем режиме: все строки принадлежат ей.
+async fn revoke_workspace_access(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    owner: Option<i64>,
+) -> Result<()> {
+    let Some(owner) = owner else {
+        return revoke_web_access(conn, user_id).await;
+    };
+    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND tutor_id = ?")
+        .bind(user_id)
+        .bind(owner)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM web_logins WHERE user_id = ? AND tutor_id = ?")
+        .bind(user_id)
+        .bind(owner)
+        .execute(&mut *conn)
+        .await?;
+    let other = active_tutor_on(conn, user_id).await?;
+    if other.is_none() || other == Some(owner) {
+        sqlx::query("DELETE FROM sessions WHERE user_id = ? AND tutor_id IS NULL")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM web_logins WHERE user_id = ? AND tutor_id IS NULL")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Есть ли у пользователя доступ к кабинету, отличному от `owner`: строка ученика
+/// или родителя в любом состоянии (неактивную могут включить снова) либо
+/// собственный кабинет. `None` — база без кабинетов, другого доступа нет.
+async fn other_tutor_access_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    owner: Option<i64>,
+) -> Result<bool> {
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    let other: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM students WHERE user_id = ? AND owner_id IS NOT ?
+            UNION ALL
+            SELECT 1 FROM parents WHERE user_id = ? AND owner_id IS NOT ?
+            UNION ALL
+            SELECT 1 FROM tutors WHERE id = ? AND id <> ?
+        )",
+    )
+    .bind(user_id)
+    .bind(owner)
+    .bind(user_id)
+    .bind(owner)
+    .bind(user_id)
+    .bind(owner)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(other != 0)
 }
 
 /// `Db::update_payment` для любого executor: и пула, и открытой транзакции.
@@ -17115,6 +17205,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deactivation_revokes_only_own_workspace_access() {
+        let (db, path) = test_db("deactivate-workspace").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Общий")).await.unwrap();
+        db.upsert_user(&user(11, None, "Только первый")).await.unwrap();
+        db.scoped(1).add_student(10, "Общий", None).await.unwrap();
+        db.scoped(2).add_student(10, "Общий", None).await.unwrap();
+        db.scoped(1)
+            .add_student(11, "Только первый", None)
+            .await
+            .unwrap();
+
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        // Строки, привязанные к A, к B, и прежние строки без кабинета.
+        db.scoped(1).create_session(10, "a-shared", now, expires).await.unwrap();
+        db.scoped(2).create_session(10, "b-shared", now, expires).await.unwrap();
+        db.create_session(10, "legacy-shared", now, expires).await.unwrap();
+        db.scoped(1)
+            .create_web_login("a-login", 10, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.scoped(2)
+            .create_web_login("b-login", 10, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_web_login("legacy-login", 10, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        // Те же три формы для пользователя только первого кабинета.
+        db.scoped(1).create_session(11, "a-only", now, expires).await.unwrap();
+        db.create_session(11, "legacy-only", now, expires).await.unwrap();
+        db.scoped(1)
+            .create_web_login("a-only-login", 11, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_web_login("legacy-only-login", 11, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        assert!(db.scoped(1).deactivate_student(10).await.unwrap());
+        assert!(db.scoped(1).deactivate_student(11).await.unwrap());
+
+        // Строки кабинета A отозваны у обоих.
+        assert_eq!(db.session_user("a-shared", now).await.unwrap(), None);
+        assert_eq!(db.session_user("a-only", now).await.unwrap(), None);
+        assert_eq!(db.web_login_tutor("a-login").await.unwrap(), None);
+        assert_eq!(db.web_login_tutor("a-only-login").await.unwrap(), None);
+        // У общего пользователя живы строки B, и прежняя строка не отозвана:
+        // она обслуживает B, а не удалённый кабинет A.
+        assert_eq!(db.session_user("b-shared", now).await.unwrap(), Some(10));
+        assert_eq!(db.session_user("legacy-shared", now).await.unwrap(), Some(10));
+        assert_eq!(db.web_login_tutor("b-login").await.unwrap(), Some(Some(2)));
+        assert_eq!(db.web_login_tutor("legacy-login").await.unwrap(), Some(None));
+        // У пользователя без другого кабинета прежняя строка отозвана.
+        assert_eq!(db.session_user("legacy-only", now).await.unwrap(), None);
+        assert_eq!(db.web_login_tutor("legacy-only-login").await.unwrap(), None);
+
+        // Последний кабинет: его строки и прежняя строка пользователя уходят.
+        assert!(db.scoped(2).deactivate_student(10).await.unwrap());
+        assert_eq!(db.session_user("b-shared", now).await.unwrap(), None);
+        assert_eq!(db.session_user("legacy-shared", now).await.unwrap(), None);
+        assert_eq!(db.web_login_tutor("b-login").await.unwrap(), None);
+        assert_eq!(db.web_login_tutor("legacy-login").await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn web_password_reset_replaces_hash() {
         let (db, path) = open_web("reset").await;
         let now = Utc::now().trunc_subsecs(0);
@@ -17149,12 +17311,114 @@ mod tests {
         assert!(!web_account::verify_password(&old, &hash));
 
         // Нет входа по паролю: ни у несуществующего пользователя, ни у Telegram-ученика.
-        assert_eq!(db.reset_web_password(999).await.unwrap(), None);
+        assert_eq!(
+            db.reset_web_password(999).await.unwrap(),
+            Err(PasswordResetError::NoAccount)
+        );
         db.upsert_user(&user(1, None, "Иван")).await.unwrap();
         db.add_student(1, "Иван", None).await.unwrap();
         db.create_session(1, "h-tg", now, expires).await.unwrap();
-        assert_eq!(db.reset_web_password(1).await.unwrap(), None);
+        assert_eq!(
+            db.reset_web_password(1).await.unwrap(),
+            Err(PasswordResetError::NoAccount)
+        );
         assert_eq!(db.session_user("h-tg", now).await.unwrap(), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_password_reset_refuses_shared_account() {
+        let (db, path) = test_db("reset-shared").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+
+        // Вход web-ученика первого кабинета общий со вторым кабинетом.
+        let web = db
+            .scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let user_id = web.student.user_id;
+        let old_hash = db.scoped(1).web_password_hash(user_id).await.unwrap().unwrap();
+        db.scoped(1).create_session(user_id, "own", now, expires).await.unwrap();
+        db.scoped(2).add_student(user_id, "Маша", None).await.unwrap();
+
+        assert_eq!(
+            db.scoped(1).reset_web_password(user_id).await.unwrap(),
+            Err(PasswordResetError::Shared)
+        );
+        // Отказ ничего не меняет: хеш и сессия на месте.
+        assert_eq!(
+            db.scoped(1).web_password_hash(user_id).await.unwrap(),
+            Some(old_hash)
+        );
+        assert_eq!(db.session_user("own", now).await.unwrap(), Some(user_id));
+
+        // Неактивная строка другого кабинета тоже блокирует: её могут включить снова.
+        db.scoped(2).deactivate_student(user_id).await.unwrap();
+        let old_hash = db.scoped(1).web_password_hash(user_id).await.unwrap().unwrap();
+        assert_eq!(
+            db.scoped(1).reset_web_password(user_id).await.unwrap(),
+            Err(PasswordResetError::Shared)
+        );
+        assert_eq!(
+            db.scoped(1).web_password_hash(user_id).await.unwrap(),
+            Some(old_hash)
+        );
+
+        // Смену пароля самим пользователем отказ не затрагивает.
+        let new_hash = web_account::hash_password("свойпароль").unwrap();
+        assert!(
+            db.scoped(1)
+                .change_web_password(user_id, &new_hash, "changed", now, expires)
+                .await
+                .unwrap()
+        );
+        let (_, hash) = db.web_account_by_login(&web.login).await.unwrap().unwrap();
+        assert!(web_account::verify_password("свойпароль", &hash));
+
+        // Один кабинет: законный сброс репетитором работает.
+        let solo = db
+            .scoped(1)
+            .create_web_student("Петя", None, "89990000001")
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = db
+            .scoped(1)
+            .reset_web_password(solo.student.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(fresh, solo.password);
+
+        // Родитель с неактивной строкой во втором кабинете тоже не сбрасывается.
+        let parent = db
+            .scoped(1)
+            .create_web_parent("Ольга", "89990000002")
+            .await
+            .unwrap()
+            .unwrap();
+        db.exec_test_sql(&format!(
+            "INSERT INTO parents (user_id, name, active, created_at, owner_id)
+             VALUES ({}, 'Ольга', 0, '2026-12-01T00:00:00Z', 2)",
+            parent.parent.user_id
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            db.scoped(1)
+                .reset_web_password(parent.parent.user_id)
+                .await
+                .unwrap(),
+            Err(PasswordResetError::Shared)
+        );
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);

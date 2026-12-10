@@ -453,14 +453,14 @@ mod tests {
     use super::NO_GROUP_NAME;
     use crate::service::people::{
         BAD_PHONE, GROUP_GONE, NO_PARENT_WEB_ACCOUNT, NO_WEB_ACCOUNT, PARENT_GONE, PHONE_TAKEN,
-        STUDENT_GONE,
+        SHARED_PASSWORD, STUDENT_GONE,
     };
     use crate::{
         models::User,
         service::BAD_MINUTES,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, BOT_USERNAME, TUTOR_ID, parent, student},
+            testing::{self, BOT_USERNAME, TUTOR_ID, parent, second_tutor, student},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -1206,6 +1206,93 @@ mod tests {
             )
             .await,
             (StatusCode::UNPROCESSABLE_ENTITY, err(PHONE_TAKEN))
+        );
+    }
+
+    #[tokio::test]
+    async fn password_reset_refuses_account_shared_with_another_tutor() {
+        let app = testing::app("people-shared-password").await;
+        let other = second_tutor(&app).await;
+        let db = &app.state.db;
+        let refused = (StatusCode::CONFLICT, err(SHARED_PASSWORD));
+
+        // Web-ученик A состоит и во втором кабинете.
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            "/api/web-students",
+            Some(json!({"name": "Маша", "phone": "+7 999 123-45-67"})),
+        )
+        .await;
+        let id = body["id"].as_i64().unwrap();
+        let user_id = body["user_id"].as_i64().unwrap();
+        let old = body["password"].as_str().unwrap().to_string();
+        db.scoped(other)
+            .add_student(user_id, "Маша", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                &format!("/api/students/{id}/password"),
+                None
+            )
+            .await,
+            refused
+        );
+        // Пароль и вход не изменились.
+        let (_, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::web_account::verify_password(&old, &hash));
+
+        // Неактивная строка второго кабинета тоже блокирует сброс.
+        db.scoped(other).deactivate_student(user_id).await.unwrap();
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                &format!("/api/students/{id}/password"),
+                None
+            )
+            .await,
+            refused
+        );
+        let (_, hash) = db
+            .web_account_by_login("79991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::web_account::verify_password(&old, &hash));
+
+        // Web-родитель A с неактивной строкой во втором кабинете: тоже 409.
+        let (_, body) = send(
+            &app,
+            Method::POST,
+            "/api/parents",
+            Some(json!({"name": "Ольга", "phone": "+7 999 765-43-21"})),
+        )
+        .await;
+        let pid = body["id"].as_i64().unwrap();
+        let parent_user = body["user_id"].as_i64().unwrap();
+        db.exec_test_sql(&format!(
+            "INSERT INTO parents (user_id, name, active, created_at, owner_id)
+             VALUES ({parent_user}, 'Ольга', 0, '2026-12-01T00:00:00Z', {other})"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            send(
+                &app,
+                Method::POST,
+                &format!("/api/parents/{pid}/password"),
+                None
+            )
+            .await,
+            refused
         );
     }
 

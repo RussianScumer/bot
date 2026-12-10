@@ -661,9 +661,11 @@ mod tests {
             },
         },
     };
-    use axum::http::{Method, StatusCode};
+    use axum::http::{header, Method, StatusCode};
     use chrono::TimeDelta;
+    use futures_lite::AsyncReadExt as _;
     use serde_json::{Value, json};
+    use tokio::io::AsyncReadExt as _;
 
     const BAD: &str = "Неверный запрос";
     const NO_DRAFT: &str = "Черновик не начат или устарел";
@@ -2421,5 +2423,28 @@ mod tests {
                 .iter()
                 .any(|item| item["id"] == mid)
         );
+
+        // Архив владельца содержит его файл, а не пустой список.
+        let (status, headers, bytes) = testing::call_raw(
+            &app.router,
+            Method::GET,
+            &format!("/api/lessons/{lesson}/files/materials/zip"),
+            Some(other),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
+        let mut zip = async_zip::base::read1::seek::ZipArchiveReader::open(
+            futures_lite::io::Cursor::new(bytes),
+        )
+        .await
+        .unwrap();
+        assert_eq!(zip.cdrs().len(), 1);
+        let mut entry = zip.file(0).await.unwrap();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"png-data");
     }
 }

@@ -1,7 +1,8 @@
 //! Репетитор: свободное время для записи и для переноса урока.
 use crate::{
     config::Config,
-    service,
+    models::Who,
+    service::{self, Refusal},
     web::{
         auth::Tutor,
         dto::WhoDto,
@@ -96,6 +97,17 @@ pub async fn free(
             Some(who.into())
         }
     };
+    // Явно названный чужой или отсутствующий ученик (группа) не получает чужую
+    // сетку: ответ тот же 404, что и у несуществующего. Без who — прежняя сетка.
+    if let Some(who) = who {
+        if service::target(&tutor.db, who).await?.is_none() {
+            return Err(Refusal::NotFound(match who {
+                Who::Student(_) => service::people::STUDENT_GONE,
+                Who::Group(_) => service::people::GROUP_GONE,
+            })
+            .into());
+        }
+    }
     let list = service::booking::free_days(&tutor.config, &tutor.db, who, from, days).await?;
     Ok(Json(slots(list)))
 }
@@ -148,7 +160,7 @@ mod tests {
         models::Who,
         web::{
             auth::{NO_AUTH, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, book, iso, student, tomorrow},
+            testing::{self, TUTOR_ID, book, iso, second_tutor, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -268,17 +280,37 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(starts(&body), expected(18));
 
-        // Без who, неизвестный и неактивный — прежняя сетка до 20:00.
+        // Без who — прежняя сетка до 20:00.
         let (status, body) = get(format!("/api/slots?from={day}&days=1")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(starts(&body), expected(20));
+        // Явно названный неизвестный или неактивный ученик — 404, как у чужого.
         for raw in [
             r#"{"kind":"student","id":999}"#.to_string(),
             format!(r#"{{"kind":"student","id":{}}}"#, petr.id),
         ] {
-            let (status, body) = get(format!("/api/slots?{}&from={day}&days=1", query(&raw))).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(starts(&body), expected(20));
+            assert_eq!(
+                get(format!("/api/slots?{}&from={day}&days=1", query(&raw))).await,
+                (StatusCode::NOT_FOUND, json!({"error": "Ученика нет в списке"})),
+                "{raw}"
+            );
+        }
+
+        // Чужой ученик и группа — тот же 404, что у несуществующих.
+        let other = second_tutor(&app).await;
+        let b = state.db.scoped(other);
+        let foreign_student = student(&b, 77, "Чужой").await;
+        let foreign_group = b.upsert_group("Чужая").await.unwrap();
+        for (kind, id, text) in [
+            ("student", foreign_student.id, "Ученика нет в списке"),
+            ("group", foreign_group.id, "Группы нет в списке"),
+        ] {
+            let raw = format!(r#"{{"kind":"{kind}","id":{id}}}"#);
+            assert_eq!(
+                get(format!("/api/slots?{}&from={day}&days=1", query(&raw))).await,
+                (StatusCode::NOT_FOUND, json!({"error": text})),
+                "{kind}"
+            );
         }
 
         // Битый who — 400, не 500.

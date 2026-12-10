@@ -3,7 +3,7 @@
 
 use super::{BAD_MINUTES, Refusal, now_utc};
 use crate::config::Config;
-use crate::db::{Db, WebParent, WebStudent};
+use crate::db::{Db, PasswordResetError, WebParent, WebStudent};
 use crate::models::{Group, InviteKind, Parent, Student, StudentComment, User, Who};
 use crate::{invite, notify, text, web_account::WebAccountError};
 use anyhow::{Context, Result};
@@ -30,6 +30,8 @@ pub const NO_WEB_ACCOUNT: &str = "У ученика нет входа по па�
 pub const PARENT_GONE: &str = "Родителя нет в списке";
 /// У родителя нет входа по паролю. HTTP 404.
 pub const NO_PARENT_WEB_ACCOUNT: &str = "У родителя нет входа по паролю";
+/// Вход общий с другим кабинетом: пароль меняет только сам пользователь. HTTP 409.
+pub const SHARED_PASSWORD: &str = "Пароль меняет только сам пользователь";
 const NO_PARENT_NAME: &str = "Укажите имя родителя";
 /// Текст заметки пуст после обрезки. HTTP 422.
 const NO_COMMENT_TEXT: &str = "Укажите текст комментария";
@@ -264,8 +266,9 @@ pub async fn reset_password(db: &Db, student_id: i64) -> Result<Result<String, R
         return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
     };
     match db.reset_web_password(student.user_id).await? {
-        Some(password) => Ok(Ok(password)),
-        None => Ok(Err(Refusal::NotFound(NO_WEB_ACCOUNT))),
+        Ok(password) => Ok(Ok(password)),
+        Err(PasswordResetError::NoAccount) => Ok(Err(Refusal::NotFound(NO_WEB_ACCOUNT))),
+        Err(PasswordResetError::Shared) => Ok(Err(Refusal::Locked(SHARED_PASSWORD))),
     }
 }
 
@@ -275,8 +278,9 @@ pub async fn reset_parent_password(db: &Db, parent_id: i64) -> Result<Result<Str
         return Ok(Err(Refusal::NotFound(PARENT_GONE)));
     };
     match db.reset_web_password(parent.user_id).await? {
-        Some(password) => Ok(Ok(password)),
-        None => Ok(Err(Refusal::NotFound(NO_PARENT_WEB_ACCOUNT))),
+        Ok(password) => Ok(Ok(password)),
+        Err(PasswordResetError::NoAccount) => Ok(Err(Refusal::NotFound(NO_PARENT_WEB_ACCOUNT))),
+        Err(PasswordResetError::Shared) => Ok(Err(Refusal::Locked(SHARED_PASSWORD))),
     }
 }
 

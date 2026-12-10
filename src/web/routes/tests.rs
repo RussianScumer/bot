@@ -620,7 +620,15 @@ pub async fn lesson_tests(
     };
     let infos = match &caller.role {
         Role::Tutor => caller.db.assignments_for_lesson(id, None).await?,
-        Role::Student(student) => caller.db.assignments_for_lesson(id, Some(student.id)).await?,
+        Role::Student(student) => {
+            // Метаданные урока не отдаются ученику, которому урок не адресован:
+            // чужой урок неотличим от несуществующего.
+            let recipients = caller.db.lesson_recipients(id).await?;
+            if !recipients.contains(&student.user_id) {
+                return Err(Refusal::NotFound("Урок не найден").into());
+            }
+            caller.db.assignments_for_lesson(id, Some(student.id)).await?
+        }
         Role::Parent(parent) => {
             let recipients = caller.db.lesson_recipients(id).await?;
             let children: Vec<Student> = caller
@@ -662,6 +670,15 @@ pub async fn target_lessons(
         "group" => Who::Group(query.id),
         _ => return Err(ApiError::BadRequest("Неверный запрос".into())),
     };
+    // Чужой или отсутствующий id отвечает 404, а не пустым списком: свой
+    // ученик или группа без уроков по-прежнему дают 200 и пустой список.
+    if service::target(&tutor.db, who).await?.is_none() {
+        return Err(Refusal::NotFound(match who {
+            Who::Student(_) => service::people::STUDENT_GONE,
+            Who::Group(_) => service::people::GROUP_GONE,
+        })
+        .into());
+    }
     let from = now_utc(&tutor.config) - chrono::TimeDelta::days(30);
     let lessons = tutor.db.target_lessons_from(who, from).await?;
     let lessons = LessonDto::load_all(&tutor.config, &tutor.db, &lessons, None).await?;
@@ -1622,6 +1639,28 @@ mod tests {
         assert_eq!(body["tests"].as_array().unwrap().len(), 1);
         assert_eq!(body["tests"][0]["student_name"], "Иван");
 
+        // Посторонний ученик не получает метаданные урока: ответ равен
+        // несуществующему уроку.
+        let outsider = student(&state.db, 44, "Сторож").await;
+        let unrelated = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/lessons/{lesson}/tests"),
+            Some(outsider.user_id),
+            None,
+        )
+        .await;
+        let missing = testing::call(
+            router,
+            Method::GET,
+            "/api/lessons/999999/tests",
+            Some(outsider.user_id),
+            None,
+        )
+        .await;
+        assert_eq!(unrelated, missing);
+        assert_eq!(unrelated.0, StatusCode::NOT_FOUND);
+
         // Уроки цели для назначения: у группы есть урок, у Ивана лично нет.
         let (status, body) = testing::call(
             router,
@@ -1642,6 +1681,18 @@ mod tests {
         )
         .await;
         assert_eq!(body["lessons"].as_array().unwrap().len(), 0);
+        // Неизвестная цель — 404, а не пустой список.
+        for (kind, text) in [("student", "Ученика нет в списке"), ("group", "Группы нет в списке")] {
+            let (status, body) = testing::call(
+                router,
+                Method::GET,
+                &format!("/api/lessons?kind={kind}&id=999999"),
+                Some(TUTOR_ID),
+                None,
+            )
+            .await;
+            assert_eq!((status, body), (StatusCode::NOT_FOUND, json!({"error": text})), "{kind}");
+        }
         let (status, _) = testing::call(
             router,
             Method::GET,
@@ -1651,6 +1702,35 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn target_lessons_foreign_target_is_404() {
+        let app = testing::app("tests-target-foreign").await;
+        let other = second_tutor(&app).await;
+        let b = app.state.db.scoped(other);
+        let boy = student(&b, 77, "Чужой").await;
+        let group = b.upsert_group("Чужая").await.unwrap();
+        let get = |kind: &str, id: i64| {
+            let router = app.router.clone();
+            let uri = format!("/api/lessons?kind={kind}&id={id}");
+            async move {
+                testing::call(&router, Method::GET, &uri, Some(TUTOR_ID), None).await
+            }
+        };
+        for (kind, id, text) in [
+            ("student", boy.id, "Ученика нет в списке"),
+            ("group", group.id, "Группы нет в списке"),
+        ] {
+            let foreign = get(kind, id).await;
+            let missing = get(kind, 999_999).await;
+            assert_eq!(
+                foreign,
+                (StatusCode::NOT_FOUND, json!({"error": text})),
+                "{kind}"
+            );
+            assert_eq!(foreign, missing, "{kind}");
+        }
     }
 
     #[tokio::test]

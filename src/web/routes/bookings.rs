@@ -341,6 +341,14 @@ mod tests {
         let booked = (StatusCode::NOT_FOUND, json!({"error": "Ученика нет в списке"}));
         assert_eq!(post("/api/bookings", TUTOR_ID, foreign).await, booked);
         assert_eq!(post("/api/bookings", TUTOR_ID, missing).await, booked);
+        // Отказы ничего не записали: в кабинете A уроков чужого ученика нет.
+        let from = crate::service::now_utc(&app.state.config) - TimeDelta::days(30);
+        assert!(
+            a.target_lessons_from(Who::Student(boy.id), from)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(a.lesson(lesson).await.unwrap().is_none());
         assert!(b.lesson(lesson).await.unwrap().is_some());
     }

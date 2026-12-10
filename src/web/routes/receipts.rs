@@ -854,6 +854,17 @@ mod tests {
             get(&app, &uri, Some(TUTOR_ID)).await,
             get(&app, "/api/payments/999999/receipts", Some(TUTOR_ID)).await
         );
+        // Владелец счёта видит чек в своём списке.
+        let (status, list) = get(&app, &uri, Some(other)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            list["receipts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == rid),
+            "{list}"
+        );
 
         // Чужой чек для репетитора A, ученика A и родителя A — тот же 404,
         // что у несуществующего файла; родитель B читает байты.
