@@ -1,3 +1,4 @@
+use super::context::AppContext;
 use super::role::Role;
 use super::{flow, homework, keyboards, lessons};
 use crate::callback::Action;
@@ -11,7 +12,6 @@ use crate::service::people::{self, StudentRef, parse_student_ref};
 use crate::web::auth::STRANGER;
 use crate::web_login;
 use chrono::{NaiveDate, Utc};
-use std::sync::Arc;
 use teloxide::{
     prelude::*,
     types::{BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo},
@@ -253,8 +253,7 @@ pub async fn answer(
     bot: Bot,
     msg: Message,
     cmd: Command,
-    config: Arc<Config>,
-    db: Db,
+    ctx: AppContext,
 ) -> ResponseResult<()> {
     // Сохраняем каждого, кто пишет боту. Ошибка базы не должна мешать ответу.
     if let Some(user) = &msg.from {
@@ -263,16 +262,26 @@ pub async fn answer(
             username: user.username.clone(),
             name: user.full_name(),
         };
-        if let Err(err) = db.upsert_user(&user).await {
+        if let Err(err) = ctx.db.upsert_user(&user).await {
             log::warn!("Не удалось сохранить пользователя {}: {err:#}", user.id);
         }
     }
 
-    let is_admin = msg
-        .from
-        .as_ref()
-        .is_some_and(|user| config.is_admin(user.id.0 as i64));
-    if cmd.is_tutor_only() && !is_admin {
+    let current = match ctx.resolve(msg.from.as_ref()).await {
+        Ok(current) => current,
+        Err(err) => {
+            let user_id = msg.from.as_ref().map(|user| user.id.0).unwrap_or_default();
+            log::error!("Не удалось определить кабинет {user_id}: {err:#}");
+            bot.send_message(msg.chat.id, "Что-то пошло не так, попробуйте ещё раз").await?;
+            return Ok(());
+        }
+    };
+    let config = current.config;
+    let db = current.db;
+    let role = current.role;
+
+    let is_tutor = matches!(role, Role::Tutor);
+    if cmd.is_tutor_only() && !is_tutor {
         bot.send_message(msg.chat.id, "Эта команда только для репетитора")
             .await?;
         return Ok(());
@@ -297,15 +306,6 @@ pub async fn answer(
             bot.send_message(msg.chat.id, text).await?;
         }
         Command::Start(_) => {
-            let role = match &msg.from {
-                Some(user) => Role::of(&config, &db, user.id.0 as i64)
-                    .await
-                    .unwrap_or_else(|err| {
-                        log::error!("Не удалось найти ученика {}: {err:#}", user.id);
-                        Role::Stranger
-                    }),
-                None => Role::Stranger,
-            };
             // Кнопка приложения — только в личке и только тем, кому есть что в нём открыть.
             let webapp = config
                 .webapp_url
@@ -320,7 +320,7 @@ pub async fn answer(
                 .await?;
         }
         Command::Help => {
-            let commands = if is_admin {
+            let commands = if is_tutor {
                 Command::bot_commands()
             } else if is_parent(&config, &db, &msg).await {
                 Command::parent_commands()
@@ -1049,15 +1049,15 @@ fn users_text(users: &[User]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::BehaviorSettings;
+    use crate::config::{BehaviorSettings, Configs};
     use crate::web::testing;
     use teloxide::types::InlineKeyboardButtonKind;
     use crate::db::{Booking, UtcInterval};
-    use crate::models::{MaterialKind, PaymentMode, ReminderRecipient};
+    use crate::models::{AppSettings, MaterialKind, PaymentMode, ReminderRecipient};
     use crate::service::now_utc;
     use crate::text;
     use chrono::TimeDelta;
-    use std::sync::{Mutex, RwLock};
+    use std::sync::{Arc, Mutex, RwLock};
 
     fn buttons(screen: &flow::Screen) -> Vec<(String, String)> {
         screen
@@ -1333,6 +1333,7 @@ mod tests {
     #[tokio::test]
     async fn homework_answer_overview_and_guard() {
         let (db, path) = open("homework-answer").await;
+        seed_tutor(&db).await;
         let config = Arc::new(config());
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
@@ -1342,8 +1343,7 @@ mod tests {
             bot.clone(),
             text_message(1, "/homework"),
             Command::Homework,
-            config.clone(),
-            db.clone(),
+            ctx(&config, &db),
         )
         .await
         .unwrap();
@@ -1388,8 +1388,7 @@ mod tests {
             bot.clone(),
             text_message(1, "/homework"),
             Command::Homework,
-            config.clone(),
-            db.clone(),
+            ctx(&config, &db),
         )
         .await
         .unwrap();
@@ -1415,8 +1414,7 @@ mod tests {
                 bot.clone(),
                 text_message(user_id, "/homework"),
                 Command::Homework,
-                config.clone(),
-                db.clone(),
+                ctx(&config, &db),
             )
             .await
             .unwrap();
@@ -1430,9 +1428,48 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[tokio::test]
+    async fn command_resolution_error_answers_with_error_text() {
+        let (db, path) = open("command-resolution-error").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        // Битая строка настроек: конфиг кабинета не собирается.
+        db.save_app_settings(&AppSettings {
+            reminder_minutes: String::new(),
+            ..base.behavior().to_row()
+        })
+        .await
+        .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        answer(
+            bot,
+            text_message(1, "/start"),
+            Command::parse("/start", "").unwrap(),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+
+        // Ровно один ответ с общим текстом ошибки, а не подсказка постороннего.
+        assert_eq!(
+            testing::sent(&log),
+            vec![(1, "Что-то пошло не так, попробуйте ещё раз".to_string())]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn config() -> Config {
         Config {
-            behavior: RwLock::new(BehaviorSettings::test_default()),
+            behavior: RwLock::new(BehaviorSettings {
+                reminders: vec![1440],
+                payment_reminders: vec![3],
+                homework_reminders: vec![24],
+                ..BehaviorSettings::test_default()
+            }),
             id: 1,
             database_url: String::new(),
             webapp_url: None,
@@ -1443,6 +1480,16 @@ mod tests {
             lesson_file_max_mb: 50,
             fcm_service_account: None,
         }
+    }
+
+    /// Контекст диспетчера для теста: общий конфиг, свой кэш и база без кабинета.
+    fn ctx(base: &Arc<Config>, db: &Db) -> AppContext {
+        AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone())
+    }
+
+    /// Кабинет 1, как на старте: `tutors` и строку `users` создаёт bootstrap.
+    async fn seed_tutor(db: &Db) {
+        db.bootstrap_owner(testing::TUTOR_ID).await.unwrap();
     }
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {

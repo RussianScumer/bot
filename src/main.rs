@@ -1,5 +1,6 @@
 use bot::commands::Command;
-use config::Config;
+use bot::context::AppContext;
+use config::{Config, Configs};
 use db::Db;
 use log;
 use pretty_env_logger;
@@ -49,6 +50,12 @@ async fn main() -> anyhow::Result<()> {
     let seed = config.behavior();
     let stored = db.ensure_app_settings(&seed.to_row()).await?;
     config.set_behavior(crate::config::BehaviorSettings::from_row(stored)?);
+    // Один кэш настроек на процесс: его же получат веб-сервер и jobs в следующих слайсах.
+    let ctx = AppContext::new(
+        config.clone(),
+        Arc::new(Configs::new(config.clone())),
+        db.clone(),
+    );
     // Push не критичен для работы: любая ошибка только логируется, бот продолжает без него.
     push::init(config.fcm_service_account.as_deref(), db.clone());
     // Свой адрес Bot API (TELOXIDE_API_URL): локальная разработка без Telegram
@@ -84,7 +91,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Dispatcher::builder(bot, bot::schema())
-        .dependencies(dptree::deps![config, db])
+        .dependencies(dptree::deps![ctx])
         .enable_ctrlc_handler()
         .build()
         .dispatch()

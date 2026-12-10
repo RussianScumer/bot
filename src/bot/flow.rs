@@ -4,6 +4,7 @@
 //! поэтому кнопки старого сообщения работают и после перезапуска.
 
 use super::commands::PARENT_HINT;
+use super::context::AppContext;
 use super::duration;
 use super::groups;
 use super::homework;
@@ -21,7 +22,6 @@ use crate::service::{Refusal, Target, booking, group_title, target};
 use crate::text;
 use anyhow::Result;
 use chrono::{NaiveDate, NaiveDateTime};
-use std::sync::Arc;
 use teloxide::{
     ApiError, RequestError,
     prelude::*,
@@ -58,8 +58,7 @@ impl Screen {
 pub async fn on_callback(
     bot: Bot,
     q: CallbackQuery,
-    config: Arc<Config>,
-    db: Db,
+    ctx: AppContext,
 ) -> ResponseResult<()> {
     let action = match q.data.as_deref().unwrap_or("").parse::<Action>() {
         Ok(action) => action,
@@ -69,14 +68,17 @@ pub async fn on_callback(
             return Ok(());
         }
     };
-    let role = match Role::of(&config, &db, q.from.id.0 as i64).await {
-        Ok(role) => role,
+    let current = match ctx.resolve(Some(&q.from)).await {
+        Ok(current) => current,
         Err(err) => {
-            log::error!("Не удалось узнать, кто нажал {action}: {err:#}");
+            log::error!("Не удалось определить кабинет {}: {err:#}", q.from.id);
             answer(&bot, &q, Some("Что-то пошло не так, попробуйте ещё раз")).await;
             return Ok(());
         }
     };
+    let config = current.config;
+    let db = current.db;
+    let role = current.role;
 
     // Все права здесь: репетитор может всё, ученик — «не смогу прийти», материалы
     // и ДЗ своих уроков (что урок его, проверяют `cant_come`, `materials::show`
@@ -586,14 +588,15 @@ fn refused(who: Who, start: NaiveDateTime, refusal: Refusal) -> Screen {
 mod tests {
     use super::*;
     use crate::db::Booking;
-    use crate::models::{Attendance, DraftKind, MaterialKind, Student, User};
+    use crate::config::Configs;
+    use crate::models::{AppSettings, Attendance, DraftKind, MaterialKind, Student, User};
     use crate::schedule::Interval;
     use crate::service::now_utc;
     use crate::web::testing;
     use axum::response::IntoResponse;
     use chrono::{NaiveTime, TimeDelta};
     use serde_json::{Value, json};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use teloxide::types::{CallbackQuery, InlineKeyboardButtonKind};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
@@ -615,6 +618,25 @@ mod tests {
         .await
         .unwrap();
         db.add_student(id, name, None).await.unwrap()
+    }
+
+    /// Общий конфиг процесса: разбираемые списки напоминаний нужны кэшу кабинета.
+    fn config() -> Config {
+        testing::config().with_behavior(|behavior| {
+            behavior.reminders = vec![1440];
+            behavior.payment_reminders = vec![3];
+            behavior.homework_reminders = vec![24];
+        })
+    }
+
+    /// Контекст диспетчера для теста: общий конфиг, свой кэш и база без кабинета.
+    fn ctx(base: &Arc<Config>, db: &Db) -> AppContext {
+        AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone())
+    }
+
+    /// Кабинет 1, как на старте: `tutors` и строку `users` создаёт bootstrap.
+    async fn seed_tutor(db: &Db) {
+        db.bootstrap_owner(testing::TUTOR_ID).await.unwrap();
     }
 
     #[tokio::test]
@@ -793,7 +815,8 @@ mod tests {
     #[tokio::test]
     async fn parent_press_gets_hint_and_no_action() {
         let (db, path) = open("parent-press").await;
-        let config = testing::config();
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
         let ivan = student(&db, 2, "Иван").await;
         let id = past_lesson(&db, &ivan).await;
         testing::parent(&db, 55, "Ольга").await;
@@ -802,8 +825,7 @@ mod tests {
         on_callback(
             bot,
             query(55, &format!("at:{id}:attended"), false),
-            Arc::new(config),
-            db.clone(),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
@@ -818,7 +840,8 @@ mod tests {
     #[tokio::test]
     async fn student_and_stranger_press_is_refused() {
         let (db, path) = open("foreign-press").await;
-        let config = Arc::new(testing::config());
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
         let ivan = student(&db, 2, "Иван").await;
         let id = past_lesson(&db, &ivan).await;
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -828,8 +851,7 @@ mod tests {
             on_callback(
                 bot.clone(),
                 query(user_id, &format!("at:{id}:attended"), false),
-                config.clone(),
-                db.clone(),
+                ctx(&base, &db),
             )
             .await
             .unwrap();
@@ -846,7 +868,8 @@ mod tests {
     #[tokio::test]
     async fn tutor_press_marks_and_redraws_card() {
         let (db, path) = open("tutor-press").await;
-        let config = Arc::new(testing::config());
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
         let ivan = student(&db, 2, "Иван").await;
         let id = past_lesson(&db, &ivan).await;
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -855,9 +878,8 @@ mod tests {
         // «✅ Был»: отметка в базе, карточка перерисована.
         on_callback(
             bot.clone(),
-            query(config.id, &format!("at:{id}:attended"), true),
-            config.clone(),
-            db.clone(),
+            query(base.id, &format!("at:{id}:attended"), true),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
@@ -882,9 +904,8 @@ mod tests {
         // «✖ Снять»: отметка снята, снова обе кнопки.
         on_callback(
             bot,
-            query(config.id, &format!("at:{id}:"), true),
-            config,
-            db.clone(),
+            query(base.id, &format!("at:{id}:"), true),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
@@ -900,9 +921,10 @@ mod tests {
     #[tokio::test]
     async fn tutor_press_opens_duration_input() {
         let (db, path) = open("duration-press").await;
-        let config = Arc::new(testing::config());
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
         let ivan = student(&db, 2, "Иван").await;
-        let start = now_utc(&config) + TimeDelta::days(1);
+        let start = now_utc(&base) + TimeDelta::days(1);
         let Booking::Added(lessons) = db
             .add_lessons(
                 Who::Student(ivan.id),
@@ -919,14 +941,13 @@ mod tests {
 
         on_callback(
             bot,
-            query(config.id, &format!("du:{id}"), true),
-            config.clone(),
-            db.clone(),
+            query(base.id, &format!("du:{id}"), true),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
         assert_eq!(
-            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            db.draft(base.id, now_utc(&base)).await.unwrap(),
             Some((id, DraftKind::Duration))
         );
         let log = log.lock().unwrap();
@@ -945,7 +966,8 @@ mod tests {
     #[tokio::test]
     async fn tutor_press_sets_due_and_clears_it() {
         let (db, path) = open("tutor-due").await;
-        let config = Arc::new(testing::config());
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
         let ivan = student(&db, 2, "Иван").await;
         let id = past_lesson(&db, &ivan).await;
         db.add_homework(
@@ -953,20 +975,19 @@ mod tests {
             MaterialKind::Text,
             None,
             Some("Читать гл. 1"),
-            now_utc(&config),
+            now_utc(&base),
         )
         .await
         .unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
-        let day = testing::tomorrow(&config, 12).date();
+        let day = testing::tomorrow(&base, 12).date();
 
         // «⏰ Срок»: выбор дня.
         on_callback(
             bot.clone(),
-            query(config.id, &format!("hu:{id}"), true),
-            config.clone(),
-            db.clone(),
+            query(base.id, &format!("hu:{id}"), true),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
@@ -986,9 +1007,8 @@ mod tests {
         // День: выбор времени, есть «23:59».
         on_callback(
             bot.clone(),
-            query(config.id, &format!("ud:{id}:{}", day.format("%Y%m%d")), true),
-            config.clone(),
-            db.clone(),
+            query(base.id, &format!("ud:{id}:{}", day.format("%Y%m%d")), true),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
@@ -1006,9 +1026,8 @@ mod tests {
         // Время: срок в базе, карточка со сроком и «Убрать срок».
         on_callback(
             bot.clone(),
-            query(config.id, &format!("ut:{id}:{}2359", day.format("%Y%m%d")), true),
-            config.clone(),
-            db.clone(),
+            query(base.id, &format!("ut:{id}:{}2359", day.format("%Y%m%d")), true),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
@@ -1027,9 +1046,8 @@ mod tests {
         // «Убрать срок»: срок снят, карточка «не задан».
         on_callback(
             bot,
-            query(config.id, &format!("ux:{id}"), true),
-            config,
-            db.clone(),
+            query(base.id, &format!("ux:{id}"), true),
+            ctx(&base, &db),
         )
         .await
         .unwrap();
@@ -1043,7 +1061,8 @@ mod tests {
     #[tokio::test]
     async fn due_press_is_tutor_only() {
         let (db, path) = open("due-foreign").await;
-        let config = Arc::new(testing::config());
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
         let ivan = student(&db, 2, "Иван").await;
         let id = past_lesson(&db, &ivan).await;
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1053,8 +1072,7 @@ mod tests {
             on_callback(
                 bot.clone(),
                 query(user_id, &format!("hu:{id}"), false),
-                config.clone(),
-                db.clone(),
+                ctx(&base, &db),
             )
             .await
             .unwrap();
@@ -1066,6 +1084,37 @@ mod tests {
             assert_eq!(body["text"], "Эта кнопка не для вас");
         }
         assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn callback_resolution_error_answers_and_stops() {
+        let (db, path) = open("callback-resolution-error").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        // Битая строка настроек: конфиг кабинета не собирается.
+        db.save_app_settings(&AppSettings {
+            reminder_minutes: String::new(),
+            ..base.behavior().to_row()
+        })
+        .await
+        .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        on_callback(bot, query(1, "x", true), ctx(&base, &db))
+            .await
+            .unwrap();
+
+        {
+            let log = log.lock().unwrap();
+            // Часики остановлены и сообщение не тронуто.
+            assert_eq!(log.len(), 1);
+            assert_eq!(log[0].0, "answer");
+            assert_eq!(log[0].1["text"], "Что-то пошло не так, попробуйте ещё раз");
+        }
+
+        drop(db);
         let _ = std::fs::remove_file(&path);
     }
 }

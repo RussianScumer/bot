@@ -6,6 +6,7 @@
 //! (`material_drafts`): текст и файлы в `callback_data` не помещаются.
 
 use super::commands::{PARENT_HINT, STRANGER_HINT, STUDENT_HINT};
+use super::context::AppContext;
 use super::flow::Screen;
 use super::keyboards::button;
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
@@ -18,7 +19,6 @@ use crate::models::{DraftKind, MaterialKind, Student};
 use crate::service::{Refusal, lessons, locked, now_utc};
 use crate::text;
 use anyhow::Result;
-use std::sync::Arc;
 use teloxide::{prelude::*, types::InlineKeyboardMarkup};
 
 /// Экран прикрепления: следующие сообщения репетитора пойдут к этому уроку.
@@ -91,7 +91,7 @@ pub async fn show(
 /// Сообщение без команды. Если репетитор прикрепляет материалы или задание,
 /// сохраняет его к уроку; если ученик сдаёт работу — сохраняет работу.
 /// Иначе в личном чате подсказывает, куда смотреть, чтобы сообщение не пропало молча.
-pub async fn on_message(bot: Bot, msg: Message, config: Arc<Config>, db: Db) -> ResponseResult<()> {
+pub async fn on_message(bot: Bot, msg: Message, ctx: AppContext) -> ResponseResult<()> {
     let Some(from) = &msg.from else {
         return Ok(());
     };
@@ -100,7 +100,18 @@ pub async fn on_message(bot: Bot, msg: Message, config: Arc<Config>, db: Db) -> 
         return Ok(());
     }
     let user_id = from.id.0 as i64;
-    if config.is_admin(user_id) {
+    let current = match ctx.resolve(Some(from)).await {
+        Ok(current) => current,
+        Err(err) => {
+            log::error!("Не удалось определить кабинет {user_id}: {err:#}");
+            return Ok(());
+        }
+    };
+    let config = current.config;
+    let db = current.db;
+    let role = current.role;
+    // Репетитор прикрепляет материалы или задание; роль уже решена кабинетом.
+    if matches!(role, Role::Tutor) {
         let reply = attach(&config, &db, &msg).await.unwrap_or_else(|err| {
             log::error!("Не удалось сохранить материал: {err:#}");
             Some(Screen::new(
@@ -118,13 +129,6 @@ pub async fn on_message(bot: Bot, msg: Message, config: Arc<Config>, db: Db) -> 
     if !msg.chat.is_private() {
         return Ok(());
     }
-    let role = match Role::of(&config, &db, user_id).await {
-        Ok(role) => role,
-        Err(err) => {
-            log::error!("Не удалось найти ученика {}: {err:#}", from.id);
-            return Ok(());
-        }
-    };
     // Ученик с живым черновиком сдачи присылает работы к уроку.
     if let Role::Student(student) = &role {
         let reply = super::homework::attach_submission(&config, &db, student, &msg)
@@ -299,7 +303,44 @@ fn keyboard(lesson_id: i64, count: i64) -> InlineKeyboardMarkup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Parent, PaymentMode, ReminderRecipient};
+    use crate::config::Configs;
+    use crate::db::{Booking, UtcInterval};
+    use crate::models::{Parent, PaymentMode, ReminderRecipient, Who};
+    use crate::web::testing;
+    use chrono::TimeDelta;
+    use std::sync::{Arc, Mutex};
+
+    /// Общий конфиг процесса: разбираемые списки напоминаний нужны кэшу кабинета.
+    fn config() -> Config {
+        testing::config().with_behavior(|behavior| {
+            behavior.reminders = vec![1440];
+            behavior.payment_reminders = vec![3];
+            behavior.homework_reminders = vec![24];
+        })
+    }
+
+    /// Контекст диспетчера для теста: общий конфиг, свой кэш и база без кабинета.
+    fn ctx(base: &Arc<Config>, db: &Db) -> AppContext {
+        AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone())
+    }
+
+    /// Кабинет 1, как на старте: `tutors` и строку `users` создаёт bootstrap.
+    async fn seed_tutor(db: &Db) {
+        db.bootstrap_owner(testing::TUTOR_ID).await.unwrap();
+    }
+
+    /// База на временном файле, как в остальных модулях бота.
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-materials-{name}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
 
     /// Сообщение с одним полем — для проверки `material_of`.
     fn message(fields: serde_json::Value) -> Message {
@@ -313,6 +354,18 @@ mod tests {
             base[key] = value.clone();
         }
         serde_json::from_value(base).unwrap()
+    }
+
+    /// Документ в личном чате отправителя: вложение, которое умеет прикрепить бот.
+    fn document_message(user_id: i64) -> Message {
+        message(serde_json::json!({
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": user_id, "type": "private", "first_name": "Тест"},
+            "document": {
+                "file_id": "D", "file_unique_id": "U", "file_name": "a.pdf",
+                "mime_type": "application/pdf", "file_size": 1234,
+            },
+        }))
     }
 
     #[test]
@@ -406,5 +459,69 @@ mod tests {
             hint(&Role::Stranger),
             "Чтобы записаться к репетитору, попросите у него ссылку-приглашение"
         );
+    }
+
+    #[tokio::test]
+    async fn stranger_file_gets_hint_and_no_attachment() {
+        let (db, path) = open("stranger-file").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        on_message(bot, document_message(777), ctx(&base, &db))
+            .await
+            .unwrap();
+
+        assert_eq!(testing::sent(&log), vec![(777, STRANGER_HINT.to_string())]);
+        // Посторонний не прикрепляет файл: черновика у него нет и не появилось.
+        assert!(db.draft(777, chrono::Utc::now()).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tutor_file_attaches_to_resolved_draft() {
+        let (db, path) = open("tutor-file").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let masha = testing::student(&db, 42, "Маша").await;
+        let start = testing::tomorrow(&base, 11).and_utc();
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(masha.id),
+                &[UtcInterval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        // Черновик принадлежит кабинету 1: файл должен уйти в его урок.
+        db.start_draft(
+            testing::TUTOR_ID,
+            id,
+            DraftKind::Materials,
+            now_utc(&base) + TimeDelta::minutes(30),
+        )
+        .await
+        .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        on_message(bot, document_message(testing::TUTOR_ID), ctx(&base, &db))
+            .await
+            .unwrap();
+
+        assert_eq!(db.material_count(id).await.unwrap(), 1);
+        let sent = testing::sent(&log);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, testing::TUTOR_ID);
+        assert!(sent[0].1.starts_with("📎 Добавлено к уроку"), "{}", sent[0].1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }
