@@ -206,6 +206,11 @@ pub async fn password(
 pub const NO_WEB_LOGIN: &str = "У вас нет входа по паролю";
 /// Аккаунт уже привязан к Telegram: привязка доступна только синтетическим id.
 pub const ALREADY_LINKED: &str = "Этот аккаунт уже привязан к Telegram";
+/// Глобальное слияние с Telegram недоступно аккаунту, который состоит более
+/// чем в одном кабинете: сессия одного кабинета не должна переносить членства
+/// другого.
+pub const SHARED_IDENTITY: &str =
+    "Аккаунт есть в нескольких кабинетах: привязка к Telegram недоступна";
 /// Текущий пароль не совпал с хешем (422, не 401: иначе webapp выкинет на экран входа).
 pub const BAD_CURRENT: &str = "Текущий пароль неверен";
 /// Новый пароль вне 8..=128 символов.
@@ -291,6 +296,16 @@ pub async fn telegram_link(
     if state.db.login_by_user_id(caller.user.id).await?.is_none() {
         return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
     }
+    // Слияние переносит все членства аккаунта в Telegram. Сессия (пароль)
+    // одного кабинета не должна решать за другой: источник обязан состоять
+    // ровно в кабинете, который его обслуживает. Проверка повторяется при
+    // принятии ссылки: за её жизнь членство могло появиться снова.
+    let Some(owner) = state.db.unique_membership_tutor(caller.user.id).await? else {
+        return Err(Refusal::Locked(SHARED_IDENTITY).into());
+    };
+    if owner != caller.tutor {
+        return Err(Refusal::Locked(SHARED_IDENTITY).into());
+    }
     let me = match state.bot.get_me().await {
         Ok(me) => me,
         Err(err) => {
@@ -302,6 +317,7 @@ pub async fn telegram_link(
     let token = invite::new_token();
     state
         .db
+        .scoped(caller.tutor)
         .create_telegram_link(&token, caller.user.id, now, web_login::expires_at(now))
         .await?;
     Ok(axum::Json(serde_json::json!({
@@ -1556,6 +1572,125 @@ mod tests {
         assert!(app.state.db.student_by_user_id(42).await.unwrap().is_some());
     }
 
+    /// Сессия пароля одного кабинета не выдаёт глобальную привязку, если
+    /// аккаунт уже состоит в другом кабинете.
+    #[tokio::test]
+    async fn telegram_link_refuses_shared_identity() {
+        let app =
+            testing::app_with_api("auth-tg-link-shared", testing::telegram_stub().await).await;
+        let other = testing::second_tutor(&app).await;
+        let web = app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        app.state
+            .db
+            .scoped(other)
+            .add_student(web.student.user_id, "Маша", None)
+            .await
+            .unwrap();
+
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = format!("session={}", session_token(&headers));
+
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram/link",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": SHARED_IDENTITY })
+        );
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM telegram_links")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// Ссылка выдана при одном членстве, второе появилось до принятия: слияние
+    /// отказывает в транзакции принятия, токен не тратится.
+    #[tokio::test]
+    async fn telegram_link_refuses_membership_added_after_issue() {
+        let app = testing::app_with_api("auth-tg-link-late", testing::telegram_stub().await).await;
+        let other = testing::second_tutor(&app).await;
+        let web = app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = format!("session={}", session_token(&headers));
+
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram/link",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let token = body["token"].as_str().unwrap();
+        let link_pin = app.state.db.telegram_link_tutor(token).await.unwrap();
+        assert_eq!(link_pin, Some(Some(TUTOR_ID)));
+
+        app.state
+            .db
+            .scoped(other)
+            .add_student(web.student.user_id, "Маша", None)
+            .await
+            .unwrap();
+
+        let now = crate::service::now_utc(&app.state.config);
+        let tg = User { id: 42, username: None, name: "Маша TG".into() };
+        assert_eq!(
+            app.state
+                .db
+                .accept_telegram_link(token, &tg, now)
+                .await
+                .unwrap(),
+            Err(crate::db::TelegramLinkError::Shared)
+        );
+        assert!(app.state.db.user_by_id(42).await.unwrap().is_none());
+        assert!(app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .student_by_user_id(-1)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM telegram_links WHERE used_at IS NOT NULL")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     #[tokio::test]
     async fn telegram_link_rejections() {
         let app = testing::app("auth-tg-link-reject").await;
@@ -1841,6 +1976,105 @@ mod tests {
             stored_session_tutor(&app, &session_token(&headers)).await,
             Some(TUTOR_ID)
         );
+    }
+
+    /// Настоящая база схемы до кабинетов: миграции владельцев и привязки
+    /// пароля проходят до того, как bootstrap создаст первый кабинет.
+    async fn pre_workspace_db(name: &str) -> (crate::db::Db, std::path::PathBuf) {
+        use chrono::SubsecRound;
+        use std::str::FromStr;
+
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-pre-workspace-{name}-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261207000001, &pool)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now().trunc_subsecs(0);
+        let hash = crate::web_account::hash_password("secret123").unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Тренер')",
+            "INSERT INTO users (id, username, name) VALUES (-4, NULL, 'Веб')",
+            "INSERT INTO students (id, user_id, name) VALUES (10, -4, 'Веб')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (-4, '79990000020', ?, ?)",
+        )
+        .bind(hash)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = crate::db::Db::connect(&url).await.unwrap();
+        (db, path)
+    }
+
+    /// Прямая пересборка старой базы: пароль без привязки получает кабинет
+    /// после bootstrap и открывает его; без этого шага вход остался бы закрыт.
+    #[tokio::test]
+    async fn password_login_after_pre_workspace_upgrade() {
+        let (db, path) = pre_workspace_db("auth-pre-workspace").await;
+
+        // Миграция привязки пароля уже прошла, но кабинета ещё не было.
+        let (_, _, pin) = db
+            .web_account_by_login("79990000020")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin, None);
+
+        db.bootstrap_owner(TUTOR_ID).await.unwrap();
+        let (_, _, pin) = db
+            .web_account_by_login("79990000020")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin, Some(TUTOR_ID));
+
+        let app = testing::app_on_db(
+            db,
+            path,
+            testing::config(),
+            false,
+            url::Url::parse("http://127.0.0.1:9/").unwrap(),
+        );
+        let (status, headers, _) = post_password(&app.router, "79990000020", "secret123").await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session_token(&headers);
+        assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
+
+        let cookie = format!("session={token}");
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&cookie),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(body["role"], "student");
+        assert_eq!(body["login"], "79990000020");
     }
 
     /// Пароль не выдаёт cookie в кабинет, который выбрала только старая

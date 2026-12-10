@@ -115,6 +115,18 @@ async fn app_with_config(
     // внешнего ключа. Существующая строка пользователя не меняется; при её
     // отсутствии вставляется «Мой кабинет».
     db.bootstrap_owner(config.id).await.unwrap();
+    app_on_db(db, db_path, config, registration_open, api)
+}
+
+/// Приложение на уже подготовленной базе: нужно тестам прямой пересборки,
+/// где миграции и bootstrap должны пройти до открытия роутера.
+pub fn app_on_db(
+    db: Db,
+    db_path: PathBuf,
+    config: Config,
+    registration_open: bool,
+    api: url::Url,
+) -> TestApp {
     let bot = Bot::new(TOKEN).set_api_url(api);
     let config = Arc::new(config);
     let state = AppState {
@@ -125,11 +137,7 @@ async fn app_with_config(
         registration_open,
     };
     let router = super::router(state.clone());
-    TestApp {
-        state,
-        router,
-        db_path,
-    }
+    TestApp { state, router, db_path }
 }
 
 /// Поля в URL-кодировке плюс `hash`, посчитанный так же, как проверяет `auth::validate`.

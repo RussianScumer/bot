@@ -245,6 +245,9 @@ pub enum TelegramLinkError {
     /// У Telegram id уже есть строка ученика, родителя, вход по паролю, другая
     /// роль или кабинет репетитора.
     AlreadyRegistered,
+    /// Ссылка выдана в одном кабинете, а web-аккаунт уже не принадлежит ровно
+    /// ему одному: слияние перенесло бы членства другого кабинета.
+    Shared,
 }
 
 #[derive(Clone)]
@@ -392,8 +395,12 @@ impl Db {
 
     /// Первый кабинет и владелец прежних строк: создаёт репетитора `admin_id`,
     /// если `tutors` пуста, назначает NULL-владельцев единственному репетитору и
-    /// записывает роли пользователей. Повторный вызов идемпотентен; вызывается
-    /// на каждом старте, пока старые запросы ещё пишут `owner_id IS NULL`.
+    /// записывает роли пользователей. Здесь же получают кабинет прежние
+    /// web-аккаунты без привязки (миграция паролей идёт раньше bootstrap и на
+    /// прямой пересборке не видит ещё не созданного кабинета) и отзываются
+    /// прежние сессии без кабинета у пользователей с членством в нескольких
+    /// кабинетах. Повторный вызов идемпотентен; вызывается на каждом старте,
+    /// пока старые запросы ещё пишут `owner_id IS NULL`.
     pub async fn bootstrap_owner(&self, admin_id: i64) -> Result<()> {
         let now = Utc::now().trunc_subsecs(0);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -591,6 +598,73 @@ impl Db {
         .execute(&mut *tx)
         .await?;
 
+        // Прежние web-аккаунты без кабинета: миграция
+        // `web_account_credentials_per_tutor` выполняется до bootstrap, поэтому
+        // на прямой пересборке старой базы кабинетов ещё нет и все пароли
+        // остаются без владельца. Здесь владельцы уже назначены: пароль
+        // привязывается к единственному членству (в любой активности строки —
+        // это источник происхождения), а в базе с одним кабинетом — к нему,
+        // даже если строк членства нет.
+        let pinned_by_membership = sqlx::query(
+            "UPDATE web_accounts
+             SET tutor_id = (
+                 SELECT owner_id FROM (
+                     SELECT owner_id FROM students
+                     WHERE user_id = web_accounts.user_id AND owner_id IS NOT NULL
+                     UNION
+                     SELECT owner_id FROM parents
+                     WHERE user_id = web_accounts.user_id AND owner_id IS NOT NULL
+                 )
+                 ORDER BY owner_id
+                 LIMIT 1
+             )
+             WHERE tutor_id IS NULL
+               AND (
+                   SELECT COUNT(DISTINCT owner_id) FROM (
+                       SELECT owner_id FROM students
+                       WHERE user_id = web_accounts.user_id AND owner_id IS NOT NULL
+                       UNION
+                       SELECT owner_id FROM parents
+                       WHERE user_id = web_accounts.user_id AND owner_id IS NOT NULL
+                   )
+               ) = 1",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let pinned_sole = sqlx::query(
+            "UPDATE web_accounts
+             SET tutor_id = (SELECT id FROM tutors ORDER BY id LIMIT 1)
+             WHERE tutor_id IS NULL
+               AND (SELECT COUNT(*) FROM tutors) = 1",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        // Прежние сессии без кабинета: пока пользователь состоит ровно в одном
+        // кабинете, правило 5 разрешает их однозначно. Членство в двух и более
+        // кабинетах делает такую сессию кросс-кабинетной: она переключается
+        // вместе с выбранным кабинетом. Отзываем только их; в базе с одним
+        // кабинетом и у пользователей с одним членством прежние сессии остаются.
+        let revoked_sessions = sqlx::query(
+            "DELETE FROM sessions
+             WHERE tutor_id IS NULL
+               AND (SELECT COUNT(*) FROM tutors) > 1
+               AND user_id IN (
+                   SELECT user_id FROM (
+                       SELECT user_id, owner_id FROM students WHERE owner_id IS NOT NULL
+                       UNION
+                       SELECT user_id, owner_id FROM parents WHERE owner_id IS NOT NULL
+                   )
+                   GROUP BY user_id
+                   HAVING COUNT(DISTINCT owner_id) > 1
+               )",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
         let fk = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(&mut *tx)
             .await?;
@@ -601,6 +675,22 @@ impl Db {
             );
         }
         tx.commit().await?;
+
+        if pinned_by_membership + pinned_sole > 0 {
+            log::info!(
+                "owner bootstrap: web_accounts: {} паролей привязано к кабинету \
+                 ({} по членству, {} единственному кабинету)",
+                pinned_by_membership + pinned_sole,
+                pinned_by_membership,
+                pinned_sole
+            );
+        }
+        if revoked_sessions > 0 {
+            log::warn!(
+                "owner bootstrap: отозвано {revoked_sessions} прежних сессий \
+                 пользователей с членством в нескольких кабинетах"
+            );
+        }
 
         if let Some(name) = created {
             log::info!("Создан кабинет {admin_id} «{name}»");
@@ -913,6 +1003,28 @@ impl Db {
         Ok(())
     }
 
+    /// Кабинет, в котором пользователь состоит ровно один раз; `None` — членств
+    /// нет, они не имеют владельца (база без кабинетов) или их больше одного.
+    /// Любая активность строки учитывается: неактивная строка остаётся
+    /// происхождением пароля и после деактивации. Нужен глобальному слиянию
+    /// web-аккаунта с Telegram, чтобы сессия одного кабинета не переносила
+    /// членства другого.
+    pub async fn unique_membership_tutor(&self, user_id: i64) -> Result<Option<i64>> {
+        let owner = sqlx::query_scalar(
+            "SELECT CASE WHEN COUNT(DISTINCT owner_id) = 1 THEN MIN(owner_id) END
+             FROM (
+                 SELECT owner_id FROM students WHERE user_id = ?
+                 UNION
+                 SELECT owner_id FROM parents WHERE user_id = ?
+             )",
+        )
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(owner)
+    }
+
     /// Делает пользователя учеником (upsert). Если он уже есть в списке,
     /// запись снова становится активной с тем же id и новым именем;
     /// заметка меняется, только если передана новая. Отказ, если у id уже другая
@@ -1223,6 +1335,18 @@ impl Db {
             .await?)
     }
 
+    /// Кабинет ссылки привязки Telegram для тестов: `Some(Some(t))` — выдан
+    /// кабинетом `t`, `Some(None)` — прежняя строка без привязки, `None` — нет
+    /// такой ссылки.
+    #[cfg(test)]
+    pub(crate) async fn telegram_link_tutor(&self, token: &str) -> Result<Option<Option<i64>>> {
+        let pin = sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token = ?")
+            .bind(token)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(pin)
+    }
+
     /// Пользователь сессии, пока она не истекла; `None` — неизвестна или истекла.
     pub async fn session_user(&self, token_hash: &str, now: DateTime<Utc>) -> Result<Option<i64>> {
         let user_id = sqlx::query_scalar(
@@ -1375,6 +1499,10 @@ impl Db {
     }
 
     /// Сохраняет одноразовую ссылку привязки Telegram с готовым токеном.
+    /// Кабинет пишется из дескриптора, как в `create_web_login`: без кабинета
+    /// (тесты и старые вызовы) `tutor_id` остаётся NULL. Принятие такой ссылки
+    /// разрешено только в базе без кабинетов или с единственным кабинетом, и
+    /// он активен; иначе она не имеет происхождения и отказывает.
     pub async fn create_telegram_link(
         &self,
         token: &str,
@@ -1383,10 +1511,12 @@ impl Db {
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO telegram_links (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO telegram_links (token, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(token)
         .bind(user_id)
+        .bind(self.owner)
         .bind(now)
         .bind(expires_at)
         .execute(&self.pool)
@@ -1413,6 +1543,14 @@ impl Db {
     /// Web-аккаунт из ссылки должен ещё существовать: повторная ссылка после успешной
     /// привязки иначе создала бы сиротскую строку `users(tg)` — такой случай тоже
     /// `NotFound`, откат и целый токен.
+    ///
+    /// Слияние не должно переносить членство другого кабинета: ссылка обязана
+    /// быть выдана в том единственном кабинете, в котором сейчас состоит
+    /// web-аккаунт (любая активность строк). Проверка идёт в этой же
+    /// `BEGIN IMMEDIATE` транзакции: второе членство, появившееся после выдачи
+    /// ссылки, даёт `Shared`, токен не тратится. Прежняя ссылка без кабинета
+    /// принимается только в базе без кабинетов или с единственным кабинетом,
+    /// и он активен.
     pub async fn accept_telegram_link(
         &self,
         token: &str,
@@ -1447,6 +1585,57 @@ impl Db {
             .await?;
         if web_user.is_none() {
             return Ok(Err(TelegramLinkError::NotFound));
+        }
+
+        // Слияние глобально: оно переносит все членства web-аккаунта на
+        // Telegram id. Ссылка обязана прийти из кабинета, который обслуживает
+        // ровно это одно членство; проверка повторяется здесь, а не только при
+        // выдаче, потому что второе членство могло появиться за время жизни
+        // ссылки. Прежняя ссылка без кабинета допустима только в базе без
+        // кабинетов или с единственным активным кабинетом — там кросс-кабинетного
+        // слияния быть не может.
+        let link_tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token = ?")
+                .bind(token)
+                .fetch_one(&mut *tx)
+                .await?;
+        let tutors: Vec<(i64, TutorStatus)> =
+            sqlx::query_as("SELECT id, status FROM tutors ORDER BY id")
+                .fetch_all(&mut *tx)
+                .await?;
+        let (rows, owners, owner): (i64, i64, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), COUNT(DISTINCT owner_id), MIN(owner_id) FROM (
+                 SELECT owner_id FROM students WHERE user_id = ?
+                 UNION ALL
+                 SELECT owner_id FROM parents WHERE user_id = ?
+             )",
+        )
+        .bind(link.user_id)
+        .bind(link.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let scope_ok = if tutors.is_empty() {
+            // База без кабинетов: строки без владельца — один прежний мир.
+            owners == 0
+        } else {
+            let sole = sole_active_tutor(&tutors);
+            let pin = match link_tutor {
+                Some(tutor) => Some(tutor),
+                None => sole,
+            };
+            pin.is_some_and(|tutor| {
+                tutors
+                    .iter()
+                    .any(|(id, status)| *id == tutor && *status == TutorStatus::Active)
+                    && ((rows > 0 && owners == 1 && owner == Some(tutor))
+                        // Единственный кабинет: прежняя строка без владельца
+                        // принадлежит ему по переходному правилу, другого
+                        // кабинета для переноса нет.
+                        || (owners == 0 && sole == Some(tutor)))
+            })
+        };
+        if !scope_ok {
+            return Ok(Err(TelegramLinkError::Shared));
         }
 
         // Часовой пояс web-аккаунта: переносим его на Telegram id ниже, пока
@@ -9613,6 +9802,115 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Второе членство появилось после выдачи ссылки: глобальное слияние
+    /// отказывает, токен остаётся целым, аккаунт не переезжает.
+    #[tokio::test]
+    async fn merge_refuses_second_membership_after_issue() {
+        let (db, path) = test_db("telegram-merge-late-member").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let web = db
+            .scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        db.scoped(1)
+            .create_telegram_link("link-token", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        let link_pin: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token = 'link-token'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(link_pin, Some(1));
+
+        // Неактивное членство во втором кабинете тоже источник происхождения:
+        // переносить его глобальным слиянием нельзя.
+        db.scoped(2)
+            .add_student(web.student.user_id, "Маша", None)
+            .await
+            .unwrap();
+        db.scoped(2)
+            .deactivate_student(web.student.user_id)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(42, Some("masha"), "Маша TG"), now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::Shared)
+        );
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert!(used_at.is_none());
+        assert!(db.user_by_id(42).await.unwrap().is_none());
+        assert!(db
+            .scoped(1)
+            .student_by_user_id(-1)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.login_by_user_id(-1).await.unwrap().as_deref(),
+            Some("79991234567")
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Ссылка выдана не тем кабинетом, в котором состоит аккаунт, и прежняя
+    /// ссылка без привязки в базе с несколькими кабинетами: обе отказывают, не
+    /// тратя токен.
+    #[tokio::test]
+    async fn merge_refuses_link_without_matching_pin() {
+        let (db, path) = test_db("telegram-merge-wrong-pin").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+
+        db.scoped(2)
+            .create_telegram_link("wrong-pin", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_telegram_link("no-pin", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        for token in ["wrong-pin", "no-pin"] {
+            assert_eq!(
+                db.accept_telegram_link(token, &user(42, Some("masha"), "Маша TG"), now)
+                    .await
+                    .unwrap(),
+                Err(TelegramLinkError::Shared),
+                "{token}"
+            );
+            let used_at: Option<DateTime<Utc>> =
+                sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = ?")
+                    .bind(token)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert!(used_at.is_none(), "{token}");
+        }
+        assert!(db.user_by_id(42).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn merge_keeps_tg_timezone_when_set() {
         let (db, path) = open_web("telegram-merge-tz").await;
@@ -11853,6 +12151,15 @@ mod tests {
     async fn bootstrap_owner_sets_admin_and_keeps_counts() {
         let (db, path, before) = legacy_db("bootstrap").await;
 
+        // Прямая пересборка старой базы: миграция владельца пароля выполнилась
+        // до bootstrap, когда кабинетов ещё не было, поэтому привязки нет.
+        let pin: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = -4")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pin, None);
+
         db.bootstrap_owner(1).await.unwrap();
 
         // Один кабинет: id администратора, его имя, сразу активирован.
@@ -11999,6 +12306,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(sessions, [(1, None)]);
+        // Прежний пароль без владельца и без строк членства достаётся
+        // единственному кабинету: другого кабинета в базе нет.
+        let pins: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT user_id, tutor_id FROM web_accounts ORDER BY user_id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pins, [(-4, Some(1))]);
         let logins: Vec<(Option<i64>, Option<String>)> =
             sqlx::query_as("SELECT tutor_id, used_at FROM web_logins")
                 .fetch_all(&db.pool)
@@ -12022,6 +12337,168 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(triggers, 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Прямая пересборка базы, где несколько кабинетов появились уже после
+    /// миграции паролей: привязка берётся из единственного членства (включая
+    /// неактивную строку), а не из ADMIN_ID.
+    #[tokio::test]
+    async fn bootstrap_adopts_legacy_web_accounts_by_membership_owner() {
+        let (db, path, _) = legacy_db("adopt-web").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        // Сразу после миграций, до bootstrap: привязок нет.
+        let pins: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT user_id, tutor_id FROM web_accounts ORDER BY user_id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pins, [(-4, None)]);
+
+        // Второй кабинет и `owner_id` у прежних строк: без этого bootstrap с
+        // несколькими кабинетами откажется угадывать владельца.
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (9, NULL, 'Второй')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (1, 'Первый', 'active', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (9, 'Второй', 'active', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        for table in TENANT_TABLES {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET owner_id = 1"
+            )))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        // Web-аккаунт -4 состоит (неактивным учеником) во втором кабинете, а
+        // -5 — неактивным родителем в первом. Оба должны получить свой кабинет.
+        sqlx::query(
+            "INSERT INTO students (user_id, name, active, owner_id)
+             VALUES (-4, 'Веб', 0, 9)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (-5, NULL, 'Родитель')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO parents (user_id, name, active, created_at, owner_id)
+             VALUES (-5, 'Родитель', 0, ?, 1)",
+        )
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (-5, '79990000005', 'hash', ?)",
+        )
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // -6 состоит в обоих кабинетах: владельца не угадываем, привязка
+        // остаётся NULL и вход по паролю закрыт.
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (-6, NULL, 'Общий')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO students (user_id, name, active, owner_id)
+             VALUES (-6, 'Общий', 1, 1)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO parents (user_id, name, active, created_at, owner_id)
+             VALUES (-6, 'Общий', 1, ?, 9)",
+        )
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at)
+             VALUES (-6, '79990000006', 'hash', ?)",
+        )
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        db.bootstrap_owner(1).await.unwrap();
+
+        let pins: Vec<(i64, Option<i64>)> =
+            sqlx::query_as("SELECT user_id, tutor_id FROM web_accounts ORDER BY user_id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(pins, [(-6, None), (-5, Some(1)), (-4, Some(9))]);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Прежняя сессия без кабинета у пользователя с членством в двух кабинетах
+    /// кросс-кабинетна и отзывается при старте; единственное членство,
+    /// посторонний и привязанная сессия остаются.
+    #[tokio::test]
+    async fn bootstrap_revokes_legacy_cross_workspace_sessions() {
+        let (db, path) = test_db("legacy-cross-session").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_parent_row(&db, 10, Some(2), true).await;
+        seed_student_row(&db, 11, Some(1), true).await;
+        db.upsert_user(&user(12, None, "Гость")).await.unwrap();
+
+        for (user_id, token) in [(10, "cross"), (11, "single"), (12, "stranger"), (2, "tutor")] {
+            db.create_session(user_id, token, now, expires).await.unwrap();
+        }
+        // Привязанная к кабинету сессия того же пользователя не отзывается.
+        db.scoped(1)
+            .create_session(10, "pinned", now, expires)
+            .await
+            .unwrap();
+
+        db.bootstrap_owner(1).await.unwrap();
+
+        let tokens: Vec<String> =
+            sqlx::query_scalar("SELECT token_hash FROM sessions ORDER BY token_hash")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tokens, ["pinned", "single", "stranger", "tutor"]);
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);

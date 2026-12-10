@@ -1,0 +1,14 @@
+-- Record the workspace in which a Telegram link was issued.
+--
+-- A password session pinned to one workspace could still issue a global
+-- identity merge: the merge moves every membership of the web account to the
+-- Telegram id, including a membership the issuing workspace does not serve.
+-- The link now carries its issuing pin; accepting it revalidates in the same
+-- transaction that the source still belongs to exactly that workspace.
+--
+-- Old links have no provenance. They are not backfilled: the application
+-- accepts an unpinned link only while the database has a single workspace and
+-- that workspace is active, where no cross-workspace merge is possible, and
+-- refuses it otherwise. Links live ten minutes, so the fail-closed window is
+-- short.
+ALTER TABLE telegram_links ADD COLUMN tutor_id INTEGER REFERENCES tutors (id);

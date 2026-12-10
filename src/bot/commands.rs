@@ -828,6 +828,7 @@ async fn telegram_link_reply(
     const LINK_FAILED: &str = "Не удалось привязать Telegram, попробуйте ещё раз позже";
     const LINK_ALREADY_USED: &str = "Этот Telegram уже используется в боте. Привязка доступна только аккаунтам без Telegram.";
     const LINK_ALREADY_LISTED: &str = "Этот Telegram уже был в списках учеников или родителей. Попросите репетитора восстановить запись: привязка не объединяет аккаунты.";
+    const LINK_SHARED: &str = "Аккаунт есть в нескольких кабинетах: привязка к Telegram недоступна. Обратитесь к репетитору.";
 
     let Some(user) = &msg.from else {
         return LINK_FAILED.to_string();
@@ -875,6 +876,11 @@ async fn telegram_link_reply(
         // Гонка: пока шла проверка, этот Telegram id успели записать.
         Ok(Err(TelegramLinkError::AlreadyRegistered)) => {
             return LINK_ALREADY_LISTED.to_string();
+        }
+        // Ссылка выдана в одном кабинете, а аккаунт уже состоит в нескольких:
+        // глобальное слияние перенесло бы членство другого кабинета.
+        Ok(Err(TelegramLinkError::Shared)) => {
+            return LINK_SHARED.to_string();
         }
         Err(err) => {
             log::error!("Не удалось принять ссылку привязки для {user_id}: {err:#}");
@@ -1718,14 +1724,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let now = config.now().with_timezone(&Utc);
-        db.create_telegram_link(
-            "link-token",
-            web.student.user_id,
-            now,
-            web_login::expires_at(now),
-        )
-        .await
-        .unwrap();
+        db.scoped(2)
+            .create_telegram_link(
+                "link-token",
+                web.student.user_id,
+                now,
+                web_login::expires_at(now),
+            )
+            .await
+            .unwrap();
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
@@ -1764,23 +1771,25 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Неактивный ученик в первом кабинете не должен перетягивать адресата.
+        // Неактивный ученик в том же кабинете не перетягивает адресата с
+        // активного родителя; чужой кабинет в источниках слияния запрещён.
         db.exec_test_sql(&format!(
             "INSERT INTO students (user_id, name, active, owner_id)
-             VALUES ({}, 'Маша', 0, 1)",
+             VALUES ({}, 'Маша', 0, 2)",
             web.parent.user_id
         ))
         .await
         .unwrap();
         let now = config.now().with_timezone(&Utc);
-        db.create_telegram_link(
-            "link-token",
-            web.parent.user_id,
-            now,
-            web_login::expires_at(now),
-        )
-        .await
-        .unwrap();
+        db.scoped(2)
+            .create_telegram_link(
+                "link-token",
+                web.parent.user_id,
+                now,
+                web_login::expires_at(now),
+            )
+            .await
+            .unwrap();
 
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
