@@ -418,9 +418,10 @@ impl Db {
             }
         }
 
-        // Роли: репетитор важнее любых членств; дальше — ученик или родитель,
-        // и только когда роль ещё не выбрана. Обе строки — только флаг
-        // неоднозначности: уже выбранную позже роль повторный старт не сбрасывает.
+        // Роли: репетитор важнее любых членств. При первом обнаружении пары
+        // «ученик + родитель» роль — вывод прошлого старта, её нужно снять;
+        // у уже помеченного пользователя поддержка могла выбрать роль сама,
+        // поэтому повторный старт её не трогает. Роль репетитора не снимается.
         sqlx::query(
             "UPDATE users SET role = 'tutor', legacy_ambiguous = 0
              WHERE id IN (SELECT id FROM tutors)",
@@ -428,16 +429,24 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE users SET legacy_ambiguous = 1
+            "UPDATE users SET
+                 role = CASE
+                     WHEN legacy_ambiguous = 0 AND role <> 'tutor' THEN NULL
+                     ELSE role
+                 END,
+                 legacy_ambiguous = 1
              WHERE id NOT IN (SELECT id FROM tutors)
                AND EXISTS (SELECT 1 FROM students s WHERE s.user_id = users.id)
                AND EXISTS (SELECT 1 FROM parents p WHERE p.user_id = users.id)",
         )
         .execute(&mut *tx)
         .await?;
+        // Один вид членства заполняет роль, только пока пользователь не помечен:
+        // исчезнувшая вторая строка не должна решать за поддержку.
         sqlx::query(
             "UPDATE users SET role = 'student'
-             WHERE role IS NULL AND id NOT IN (SELECT id FROM tutors)
+             WHERE role IS NULL AND legacy_ambiguous = 0
+               AND id NOT IN (SELECT id FROM tutors)
                AND EXISTS (SELECT 1 FROM students s WHERE s.user_id = users.id)
                AND NOT EXISTS (SELECT 1 FROM parents p WHERE p.user_id = users.id)",
         )
@@ -445,7 +454,8 @@ impl Db {
         .await?;
         sqlx::query(
             "UPDATE users SET role = 'parent'
-             WHERE role IS NULL AND id NOT IN (SELECT id FROM tutors)
+             WHERE role IS NULL AND legacy_ambiguous = 0
+               AND id NOT IN (SELECT id FROM tutors)
                AND EXISTS (SELECT 1 FROM parents p WHERE p.user_id = users.id)
                AND NOT EXISTS (SELECT 1 FROM students s WHERE s.user_id = users.id)",
         )
@@ -8481,6 +8491,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bootstrap_owner_clears_inferred_role_when_overlap_detected() {
+        let (db, path, _) = legacy_db("late-overlap").await;
+
+        // Первый старт вывел роль из единственной строки ученика.
+        db.bootstrap_owner(1).await.unwrap();
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = 2")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(role.as_deref(), Some("student"));
+
+        // Позже у того же пользователя появилась строка родителя: student —
+        // вывод прошлого старта, а не выбор поддержки, поэтому роль снимается.
+        sqlx::query(
+            "INSERT INTO parents (id, user_id, name, created_at) VALUES (21, 2, 'Иван', ?)",
+        )
+        .bind(Utc::now().trunc_subsecs(0))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.bootstrap_owner(1).await.unwrap();
+        let row: (Option<String>, i64, Option<i64>) =
+            sqlx::query_as("SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = 2")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (None, 1, Some(1)));
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM parents WHERE id = 21")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_keeps_ambiguity_when_one_membership_removed() {
+        let (db, path, _) = legacy_db("removed-overlap").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        sqlx::query("INSERT INTO users (id, username, name) VALUES (5, 'both', 'Оба')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO students (id, user_id, name) VALUES (11, 5, 'Оба')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO parents (id, user_id, name, created_at) VALUES (21, 5, 'Оба', ?)")
+            .bind(now)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        // Первый старт помечает пользователя с обеими строками.
+        db.bootstrap_owner(1).await.unwrap();
+        let row: (Option<String>, i64, Option<i64>) =
+            sqlx::query_as("SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = 5")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (None, 1, Some(1)));
+
+        // Вторая строка исчезла: вывод роли из одной оставшейся строки не должен
+        // ни снять флаг, ни назначить роль без поддержки.
+        sqlx::query("DELETE FROM parents WHERE user_id = 5")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.bootstrap_owner(1).await.unwrap();
+        let row: (Option<String>, i64, Option<i64>) =
+            sqlx::query_as("SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = 5")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (None, 1, Some(1)));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn bootstrap_owner_refuses_ambiguous_owner() {
         let (db, path, _) = legacy_db("multi").await;
         db.bootstrap_owner(1).await.unwrap();
@@ -8595,6 +8689,99 @@ mod tests {
                 (3, None, 0, None),
             ]
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_rolls_back_when_foreign_key_check_fails() {
+        let (db, path, _) = legacy_db("fk-rollback").await;
+
+        // Повреждённые данные могли получить висячую ссылку в обход проверки:
+        // вставляем её с выключенным внешним ключом, как это сделал бы такой писатель.
+        let mut conn = db.pool.acquire().await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE lessons SET owner_id = 999 WHERE id = 200")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+
+        // Усыновление и роли проходят, но финальная проверка находит висячую
+        // ссылку и отменяет всю транзакцию.
+        let err = db.bootstrap_owner(1).await.unwrap_err().to_string();
+        assert!(err.contains("PRAGMA foreign_key_check"), "{err}");
+
+        // Откат: кабинет и роли не созданы, усыновление отменено, а исходная
+        // висячая ссылка осталась нетронутой.
+        let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(tutors, 0);
+        for table in TENANT_TABLES {
+            let owned: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(owner_id) FROM {table}"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            let expected = i64::from(table == "lessons");
+            assert_eq!(owned, expected, "{table}");
+        }
+        let invalid: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM lessons WHERE id = 200")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(invalid, Some(999));
+        assert_eq!(
+            identity_rows(&db).await,
+            [
+                (-4, None, 0, None),
+                (1, None, 0, None),
+                (2, None, 0, None),
+                (3, None, 0, None),
+            ]
+        );
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(fk.len(), 1);
+        assert_eq!(fk[0].get::<String, _>("table"), "lessons");
+
+        // Ремонт ссылки и повторный старт: всё усыновляется и роли записаны.
+        sqlx::query("UPDATE lessons SET owner_id = NULL WHERE id = 200")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.bootstrap_owner(1).await.unwrap();
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(tutors.len(), 1);
+        assert_eq!(tutors[0].0, 1);
+        assert!(tables_not_owned_by(&db, 1).await.is_empty());
+        assert_eq!(
+            identity_rows(&db).await,
+            [
+                (-4, None, 0, None),
+                (1, Some("tutor".to_string()), 0, None),
+                (2, Some("student".to_string()), 0, Some(1)),
+                (3, Some("parent".to_string()), 0, Some(1)),
+            ]
+        );
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
