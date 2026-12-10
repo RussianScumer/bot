@@ -70,16 +70,35 @@ mod tests {
         assert!(matches!(Role::of(config, db, config.id).await.unwrap(), Role::Tutor));
         assert!(matches!(Role::of(config, db, 777).await.unwrap(), Role::Stranger));
         // Активный ученик и активный родитель.
-        testing::student(db, 42, "Иван").await;
+        let student = testing::student(db, 42, "Иван").await;
         testing::parent(db, 55, "Ольга").await;
         assert!(matches!(Role::of(config, db, 42).await.unwrap(), Role::Student(_)));
         assert!(matches!(Role::of(config, db, 55).await.unwrap(), Role::Parent(_)));
-        // Один человек — одна роль: ученик приоритетнее родителя.
-        testing::parent(db, 42, "Ольга").await;
-        assert!(matches!(Role::of(config, db, 42).await.unwrap(), Role::Student(_)));
-        // Неактивный ученик уступает активному родителю.
+        // Старое пересечение решается как раньше: ученик приоритетнее родителя.
+        let parent = Parent { id: 1, user_id: 42, name: "Ольга".into(), active: true };
+        assert!(matches!(
+            Role::from_records(config, 42, Some(student.clone()), Some(parent)),
+            Role::Student(_)
+        ));
+        // Новую пару «ученик + родитель» создать уже нельзя.
+        let now = chrono::Utc::now();
+        let token = crate::invite::new_token();
+        db.create_invite(
+            &token,
+            "Ольга",
+            None,
+            crate::models::InviteKind::Parent,
+            now,
+            now + chrono::TimeDelta::days(7),
+        )
+        .await
+        .unwrap();
+        let err = db.accept_parent_invite(&token, 42, now).await.unwrap_err();
+        assert!(err.to_string().contains("role_conflict"), "{err}");
+        // Убранный ученик остаётся без роли; родителем он уже не станет.
         db.deactivate_student(42).await.unwrap();
-        assert!(matches!(Role::of(config, db, 42).await.unwrap(), Role::Parent(_)));
+        assert!(matches!(Role::of(config, db, 42).await.unwrap(), Role::Stranger));
+        assert!(matches!(Role::of(config, db, 55).await.unwrap(), Role::Parent(_)));
     }
 
     #[tokio::test]

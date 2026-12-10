@@ -620,3 +620,28 @@ pub struct UserRole {
     pub legacy_ambiguous: bool,
     pub active_tutor_id: Option<i64>,
 }
+
+/// Отказ выдать роль: у id уже другая роль или старая неоднозначная пара.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoleConflict {
+    /// У пользователя уже другая роль.
+    Existing(AccountRole),
+    /// Старая пара «ученик + родитель»: роль назначает поддержка.
+    LegacyAmbiguous,
+}
+
+impl std::fmt::Display for RoleConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RoleConflict::Existing(role) => {
+                write!(f, "role_conflict: у пользователя уже роль {role:?}")
+            }
+            RoleConflict::LegacyAmbiguous => write!(
+                f,
+                "role_conflict: у пользователя есть и ученик, и родитель — решает поддержка"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RoleConflict {}
