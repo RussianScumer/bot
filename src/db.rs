@@ -4702,8 +4702,7 @@ where
          ON CONFLICT(user_id) DO UPDATE
              SET name = excluded.name,
                  note = COALESCE(excluded.note, students.note),
-                 active = 1,
-                 owner_id = COALESCE(students.owner_id, excluded.owner_id)
+                 active = 1
          RETURNING id, user_id, name, note, active, price, lesson_minutes,
                    payment_mode_individual, payment_mode_group, payment_reminder_recipient",
     )
@@ -11301,6 +11300,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owner, Some(1));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Владелец пишется только при вставке: повторное добавление существующей
+    /// строки без владельца не усыновляет её кабинетом вызывающего.
+    #[tokio::test]
+    async fn readd_keeps_ownerless_student_ownerless() {
+        let (db, path) = test_db("board-readd-ownerless").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_student_row(&db, 10, None, false).await;
+
+        let back = db
+            .scoped(1)
+            .add_student(10, "Иван", Some("9 класс"))
+            .await
+            .unwrap();
+        assert_eq!(back.user_id, 10);
+        // Прочие поля повторной записи прежние: имя, заметка и реактивация.
+        assert_eq!(back.name, "Иван");
+        assert_eq!(back.note.as_deref(), Some("9 класс"));
+        assert!(back.active);
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM students WHERE user_id = ?")
+                .bind(10)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, None);
         let _ = std::fs::remove_file(&path);
     }
 
