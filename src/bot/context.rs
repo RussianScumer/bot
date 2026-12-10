@@ -43,13 +43,21 @@ impl AppContext {
         let Some(tutor) = self.db.active_tutor(user_id).await? else {
             return Ok(self.stranger());
         };
+        let current = self.for_tutor(tutor, user_id).await?;
+        // Кабинет без роли прав не даёт: та же ветка, что и без кабинета.
+        if matches!(current.role, Role::Stranger) {
+            return Ok(self.stranger());
+        }
+        Ok(current)
+    }
+
+    /// `Current` для кабинета, который выбрала не роль отправителя, а строка
+    /// приглашения. Роль в этом кабинете считает `Role::of`; `Stranger` не
+    /// схлопывается — вызывающий решает, что делать с посторонним.
+    pub async fn for_tutor(&self, tutor: i64, user_id: i64) -> Result<Current> {
         let db = self.db.scoped(tutor);
         let config = self.configs.get(&db).await?;
         let role = Role::of(&config, &db, user_id).await?;
-        // Кабинет без роли прав не даёт: та же ветка, что и без кабинета.
-        if matches!(role, Role::Stranger) {
-            return Ok(self.stranger());
-        }
         Ok(Current { config, db, role })
     }
 
@@ -164,6 +172,25 @@ mod tests {
         assert!(matches!(current.role, Role::Stranger));
         assert!(Arc::ptr_eq(&current.config, &base));
         assert_eq!(current.db.tenant().unwrap_err().to_string(), NO_SCOPE);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn for_tutor_scopes_given_tutor() {
+        let (db, path) = open("ctx-for-tutor").await;
+        db.bootstrap_owner(TUTOR).await.unwrap();
+        let base = Arc::new(config());
+        let ctx = AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone());
+
+        // Кабинет из приглашения — настоящий кабинет и для постороннего.
+        let current = ctx.for_tutor(TUTOR, 42).await.unwrap();
+        assert!(matches!(current.role, Role::Stranger));
+        assert_eq!(current.config.id, TUTOR);
+        assert_eq!(current.db.tenant().unwrap(), TUTOR);
+        // Конфиг кабинета из кэша, а не общий конфиг процесса.
+        assert!(!Arc::ptr_eq(&current.config, &base));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

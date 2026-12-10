@@ -50,12 +50,9 @@ async fn main() -> anyhow::Result<()> {
     let seed = config.behavior();
     let stored = db.ensure_app_settings(&seed.to_row()).await?;
     config.set_behavior(crate::config::BehaviorSettings::from_row(stored)?);
-    // Один кэш настроек на процесс: его же получат веб-сервер и jobs в следующих слайсах.
-    let ctx = AppContext::new(
-        config.clone(),
-        Arc::new(Configs::new(config.clone())),
-        db.clone(),
-    );
+    // Один кэш настроек на процесс: меню ниже, AppContext и слайсы 4–5.
+    let configs = Arc::new(Configs::new(config.clone()));
+    let ctx = AppContext::new(config.clone(), configs.clone(), db.clone());
     // Push не критичен для работы: любая ошибка только логируется, бот продолжает без него.
     push::init(config.fcm_service_account.as_deref(), db.clone());
     // Свой адрес Bot API (TELOXIDE_API_URL): локальная разработка без Telegram
@@ -68,10 +65,24 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => Bot::from_env(),
     };
 
-    // Меню команд не критично для работы, поэтому ошибку только логируем.
+    // Меню команд не критичны для работы, поэтому ошибку только логируем.
     // Например, "chat not found", если репетитор ещё не писал боту.
-    if let Err(err) = set_command_menus(&bot, &config).await {
-        log::warn!("Не удалось обновить меню команд: {err}");
+    match db.active_tutors().await {
+        Ok(tutors) => {
+            for tutor in tutors {
+                let menu_config = match configs.get(&db.scoped(tutor)).await {
+                    Ok(menu_config) => menu_config,
+                    Err(err) => {
+                        log::warn!("Не удалось прочитать настройки кабинета {tutor}: {err:#}");
+                        continue;
+                    }
+                };
+                if let Err(err) = set_command_menus(&bot, &menu_config).await {
+                    log::warn!("Не удалось обновить меню команд кабинета {tutor}: {err}");
+                }
+            }
+        }
+        Err(err) => log::warn!("Не удалось получить список кабинетов: {err:#}"),
     }
 
     tokio::spawn(reminders::run(bot.clone(), config.clone(), db.clone()));

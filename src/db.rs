@@ -282,6 +282,8 @@ const TENANT_TABLES: [&str; 29] = [
 // throttle_check, throttle_record, throttle_clear.
 // `tutors_of_user`, `tutor_row`, `user_role`, `active_tutor`, `set_active_tutor` —
 // резолверы: читают членства только чтобы вернуть id кабинета, строк кабинета не отдают.
+// `invite_scope` и `active_tutors` — маршрутизация приглашения и список кабинетов:
+// тоже без строк кабинета.
 // Всё остальное, что читает или пишет таблицу из TENANT_TABLES, со слайса 6 начинается
 // с `let owner = self.tenant()?;` и связывает `owner_id = ?`. В этом слайсе таких
 // фильтров ещё нет: `scoped` пока не меняет ни одного результата.
@@ -312,8 +314,9 @@ impl Db {
         Db { pool: self.pool.clone(), owner: Some(owner) }
     }
 
-    /// Владелец дескриптора. Единственное чтение `owner`: запрос без кабинета
-    /// получает отказ, а не строки чужого репетитора.
+    /// Владелец дескриптора. Читается в двух местах: здесь отказ получает
+    /// запрос без кабинета, а `create_web_login` записывает кабинет в строку
+    /// ссылки входа.
     pub(crate) fn tenant(&self) -> Result<i64> {
         match self.owner {
             Some(owner) => Ok(owner),
@@ -722,6 +725,57 @@ impl Db {
         Ok(tutors)
     }
 
+    /// Кабинет приглашения для `/start`: вид приглашения и кабинет, в котором его
+    /// принимают. `None` — токена нет или обслуживать его кабинет нельзя.
+    ///
+    /// `invites.owner_id` — авторитет, а не кабинет отправителя. Переходное правило
+    /// для старых строк без владельца — как в `tutors_of_user`: кабинет угадывается,
+    /// только если он в базе ровно один и активен. Приостановленный кабинет не
+    /// обслуживается, поэтому его приглашение не принимается.
+    pub async fn invite_scope(&self, token: &str) -> Result<Option<(InviteKind, i64)>> {
+        let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
+        let row: Option<(InviteKind, Option<i64>, Option<TutorStatus>)> = sqlx::query_as(
+            "SELECT i.kind, i.owner_id, t.status
+             FROM invites i LEFT JOIN tutors t ON t.id = i.owner_id
+             WHERE i.token = ?",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((kind, stored_owner, status)) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let owner = match stored_owner {
+            Some(owner) => owner,
+            None => {
+                let tutors: Vec<(i64, TutorStatus)> =
+                    sqlx::query_as("SELECT id, status FROM tutors ORDER BY id")
+                        .fetch_all(&mut *tx)
+                        .await?;
+                let Some(sole) = sole_active_tutor(&tutors) else {
+                    tx.commit().await?;
+                    return Ok(None);
+                };
+                sole
+            }
+        };
+        // У строки без владельца единственный кабинет уже проверен как активный.
+        let served = stored_owner.is_none() || status == Some(TutorStatus::Active);
+        tx.commit().await?;
+        Ok(served.then_some((kind, owner)))
+    }
+
+    /// Активные кабинеты в порядке id: меню на старте и циклы jobs (слайс 5).
+    /// Общий запрос: строк кабинета не отдаёт.
+    pub async fn active_tutors(&self) -> Result<Vec<i64>> {
+        let tutors =
+            sqlx::query_scalar("SELECT id FROM tutors WHERE status = 'active' ORDER BY id")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(tutors)
+    }
+
     /// Кабинет, который обслуживает пользователя по правилу 5: свой активный
     /// кабинет, затем сохранённый `active_tutor_id`, затем членства. Выбранный
     /// по членствам кабинет записывается в `users.active_tutor_id`; `None` —
@@ -877,8 +931,10 @@ impl Db {
     /// из приглашения и помечает приглашение использованным.
     ///
     /// Внешний `Result` — сбой базы, внутренний — причина отказа. Ученик добавляется
-    /// и приглашение помечается в одной транзакции: либо оба, либо ничего. Отказ роли
-    /// (`role_conflict`) откатывает и отметку, приглашение остаётся неиспользованным.
+    /// и приглашение помечается в одной транзакции: либо оба, либо ничего. Вторым по
+    /// той же ссылке нельзя, а принявший её может повторить до истечения срока:
+    /// запись реактивируется с тем же id. Отказ роли (`role_conflict`) откатывает и
+    /// отметку, приглашение остаётся неиспользованным.
     pub async fn accept_invite(
         &self,
         token: &str,
@@ -901,17 +957,20 @@ impl Db {
         if invite.kind != InviteKind::Student {
             return Ok(Err(InviteError::NotFound));
         }
-        if let Err(err) = invite::check(&invite, now) {
+        if let Err(err) = invite::check_accepting(&invite, user_id, now) {
             return Ok(Err(err));
         }
 
-        // Как при переносе: условие `used_by IS NULL` и `rows_affected` не дают
-        // принять одно приглашение дважды, даже если проверку выше кто-то обошёл.
-        let marked = sqlx::query("UPDATE invites SET used_by = ? WHERE id = ? AND used_by IS NULL")
-            .bind(user_id)
-            .bind(invite.id)
-            .execute(&mut *tx)
-            .await?;
+        // Как при переносе: условие `used_by` и `rows_affected` не дают принять
+        // приглашение чужому или второй раз, даже если проверку выше кто-то обошёл.
+        let marked = sqlx::query(
+            "UPDATE invites SET used_by = ? WHERE id = ? AND (used_by IS NULL OR used_by = ?)",
+        )
+        .bind(user_id)
+        .bind(invite.id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
         if marked.rows_affected() == 0 {
             return Ok(Err(InviteError::Used));
         }
@@ -926,10 +985,11 @@ impl Db {
     /// из приглашения и помечает приглашение использованным.
     ///
     /// Внешний `Result` — сбой базы, внутренний — причина отказа. Как `accept_invite`:
-    /// `BEGIN IMMEDIATE`, условие `used_by IS NULL` и `rows_affected` не дают принять
-    /// одно приглашение дважды. Повторное принятие тем же пользователем реактивирует
-    /// запись с тем же id и новым именем (как `add_student`). Отказ роли
-    /// (`role_conflict`) откатывает и отметку, приглашение остаётся неиспользованным.
+    /// `BEGIN IMMEDIATE`, условие `used_by` и `rows_affected` не дают принять
+    /// приглашение чужому или второй раз. Принявший его может повторить до
+    /// истечения срока: запись реактивируется с тем же id и новым именем (как
+    /// `add_student`). Отказ роли (`role_conflict`) откатывает и отметку,
+    /// приглашение остаётся неиспользованным.
     pub async fn accept_parent_invite(
         &self,
         token: &str,
@@ -952,15 +1012,18 @@ impl Db {
         if invite.kind != InviteKind::Parent {
             return Ok(Err(InviteError::NotFound));
         }
-        if let Err(err) = invite::check(&invite, now) {
+        if let Err(err) = invite::check_accepting(&invite, user_id, now) {
             return Ok(Err(err));
         }
 
-        let marked = sqlx::query("UPDATE invites SET used_by = ? WHERE id = ? AND used_by IS NULL")
-            .bind(user_id)
-            .bind(invite.id)
-            .execute(&mut *tx)
-            .await?;
+        let marked = sqlx::query(
+            "UPDATE invites SET used_by = ? WHERE id = ? AND (used_by IS NULL OR used_by = ?)",
+        )
+        .bind(user_id)
+        .bind(invite.id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
         if marked.rows_affected() == 0 {
             return Ok(Err(InviteError::Used));
         }
@@ -1087,7 +1150,9 @@ impl Db {
         Ok(())
     }
 
-    /// Сохраняет одноразовую ссылку входа с готовым токеном (как create_invite).
+    /// Сохраняет одноразовую ссылку входа с готовым токеном (как create_invite) и
+    /// кабинет дескриптора: сессию по ней выберет резолвер (слайс 4). Без кабинета
+    /// (тесты, старые вызовы) `tutor_id` остаётся NULL — прежняя форма строки.
     pub async fn create_web_login(
         &self,
         token: &str,
@@ -1096,10 +1161,12 @@ impl Db {
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO web_logins (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO web_logins (token, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(token)
         .bind(user_id)
+        .bind(self.owner)
         .bind(now)
         .bind(expires_at)
         .execute(&self.pool)
@@ -4344,6 +4411,15 @@ where
     Ok(result.rows_affected() > 0)
 }
 
+/// Переходное правило для строк без владельца: кабинет угадывается, только если
+/// в базе ровно один кабинет и он активен. Приостановленный единственный — не он.
+fn sole_active_tutor(tutors: &[(i64, TutorStatus)]) -> Option<i64> {
+    match tutors {
+        [(id, status)] if *status == TutorStatus::Active => Some(*id),
+        _ => None,
+    }
+}
+
 /// `tutors_of_user` для произвольного соединения: список кабинетов и членства
 /// читаются одним вызовом в уже открытой транзакции вызывающего.
 async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Vec<i64>> {
@@ -4356,13 +4432,7 @@ async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<
         .filter(|(_, status)| *status == TutorStatus::Active)
         .map(|(id, _)| *id)
         .collect();
-    // Переходное правило: NULL-владелец угадывается, только если кабинет в базе
-    // ровно один и он активен. Приостановленный единственный — тоже не он.
-    let sole = if tutor_rows.len() == 1 && tutor_rows[0].1 == TutorStatus::Active {
-        Some(tutor_rows[0].0)
-    } else {
-        None
-    };
+    let sole = sole_active_tutor(&tutor_rows);
     let rows: Vec<(Option<i64>, i64, i64)> = sqlx::query_as(
         "SELECT owner_id, 0 AS kind, id FROM students
          WHERE user_id = ? AND active = 1
@@ -6733,6 +6803,42 @@ mod tests {
 
         // Токен — первичный ключ: дубликат не вставляется.
         assert!(db.create_web_login("tok1", 43, now, expires).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_login_records_tutor() {
+        let (db, path) = test_db("web-login-tutor").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = web_login::expires_at(now);
+
+        // Общий дескриптор пишет прежнюю форму строки: кабинета нет.
+        db.create_web_login("plain", 42, now, expires).await.unwrap();
+        let tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token = 'plain'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tutor, None);
+
+        // Дескриптор кабинета записывает свой кабинет.
+        db.scoped(1)
+            .create_web_login("scoped", 42, now, expires)
+            .await
+            .unwrap();
+        let tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token = 'scoped'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tutor, Some(1));
+        // Обмен ссылки не изменился.
+        assert_eq!(db.take_web_login("scoped", now).await.unwrap(), Ok(42));
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -9632,6 +9738,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_tutors_lists_active_only() {
+        let (db, path) = test_db("active-tutors").await;
+        db.bootstrap_owner(1).await.unwrap();
+        seed_tutor(&db, 9, "Второй", "active").await;
+        seed_tutor(&db, 8, "Третий", "suspended").await;
+
+        assert_eq!(db.active_tutors().await.unwrap(), vec![1, 9]);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn active_tutor_does_not_overwrite_explicit_selection() {
         let (db, path) = test_db("role-explicit").await;
         seed_tutor(&db, 1, "Первый", "active").await;
@@ -10656,6 +10776,111 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(used_by, None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invite_scope_uses_row_owner() {
+        let (db, path) = test_db("invite-scope").await;
+        db.bootstrap_owner(1).await.unwrap();
+        seed_tutor(&db, 9, "Второй", "active").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(7);
+
+        // Строку приглашения читает токен, а не дескриптор: владелец — 9.
+        db.create_invite("owned", "Маша", None, InviteKind::Student, now, expires)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE invites SET owner_id = 9 WHERE token = 'owned'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.invite_scope("owned").await.unwrap(),
+            Some((InviteKind::Student, 9))
+        );
+
+        // Приостановленный кабинет не обслуживается: приглашение как не найденное.
+        seed_tutor(&db, 8, "Третий", "suspended").await;
+        db.create_invite("suspended", "Пётр", None, InviteKind::Parent, now, expires)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE invites SET owner_id = 8 WHERE token = 'suspended'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(db.invite_scope("suspended").await.unwrap(), None);
+        assert_eq!(db.invite_scope("nope").await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invite_scope_legacy_null_uses_sole_tutor() {
+        let (db, path) = test_db("invite-scope-legacy").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        db.create_invite("legacy", "Маша", None, InviteKind::Student, now, now + TimeDelta::days(7))
+            .await
+            .unwrap();
+
+        // Единственный кабинет и он активен: старую строку обслуживаем.
+        assert_eq!(
+            db.invite_scope("legacy").await.unwrap(),
+            Some((InviteKind::Student, 1))
+        );
+
+        // Второй кабинет, приостановленный: активный уже не единственный.
+        seed_tutor(&db, 9, "Второй", "suspended").await;
+        assert_eq!(db.invite_scope("legacy").await.unwrap(), None);
+        // И второй активный: NULL-владелец между кабинетами не угадывается.
+        sqlx::query("UPDATE tutors SET status = 'active' WHERE id = 9")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(db.invite_scope("legacy").await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invites_retry_by_same_user_reactivates() {
+        let (db, path) = test_db("invite-retry").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        db.upsert_user(&user(43, None, "Пётр")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(7);
+        db.create_invite("retry", "Маша", None, InviteKind::Student, now, expires)
+            .await
+            .unwrap();
+
+        let first = db.accept_invite("retry", 42, now).await.unwrap().unwrap();
+        assert!(first.active);
+        // Убранный ученик возвращается по той же ссылке с тем же id.
+        db.deactivate_student(42).await.unwrap();
+        let again = db.accept_invite("retry", 42, now).await.unwrap().unwrap();
+        assert_eq!(again.id, first.id);
+        assert!(again.active);
+
+        // Другому — по-прежнему «использовано», строки не появляется.
+        assert_eq!(
+            db.accept_invite("retry", 43, now).await.unwrap().unwrap_err(),
+            InviteError::Used
+        );
+        assert!(db.student_by_user_id(43).await.unwrap().is_none());
+        // Просроченную не принимает и тот, кто её принял.
+        assert_eq!(
+            db.accept_invite("retry", 42, expires).await.unwrap().unwrap_err(),
+            InviteError::Expired
+        );
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);

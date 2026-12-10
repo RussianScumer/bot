@@ -41,6 +41,29 @@ pub fn check(invite: &Invite, now: DateTime<Utc>) -> Result<(), InviteError> {
     Ok(())
 }
 
+/// Можно ли принять приглашение `user_id` в момент `now`; `true` — повторное
+/// принятие тем же пользователем.
+///
+/// Первое принятие — как `check`. Повтор разрешён, пока приглашение не истекло:
+/// ссылка идемпотентна для того, кто её уже принял, и реактивирует его запись
+/// (так же, как `add_student`). Чужое принятие — `Used`, просроченное — `Expired`,
+/// в том числе при повторе.
+pub fn check_accepting(
+    invite: &Invite,
+    user_id: i64,
+    now: DateTime<Utc>,
+) -> Result<bool, InviteError> {
+    if invite.used_by == Some(user_id) {
+        return if now >= invite.expires_at {
+            Err(InviteError::Expired)
+        } else {
+            Ok(true)
+        };
+    }
+    check(invite, now)?;
+    Ok(false)
+}
+
 pub fn link(bot_username: &str, token: &str) -> String {
     format!("https://t.me/{bot_username}?start={token}")
 }
@@ -102,6 +125,28 @@ mod tests {
         let used = invite(Some(42));
         assert_eq!(check(&used, used.created_at), Err(InviteError::Used));
         assert_eq!(check(&used, used.expires_at), Err(InviteError::Used));
+    }
+
+    #[test]
+    fn accepting_allows_retry_until_expiry() {
+        let fresh = invite(None);
+        let used = invite(Some(42));
+        // Тот же пользователь: повтор разрешён до истечения и не после.
+        assert_eq!(check_accepting(&used, 42, used.created_at), Ok(true));
+        assert_eq!(
+            check_accepting(&used, 42, used.expires_at),
+            Err(InviteError::Expired)
+        );
+        // Чужой и свежее приглашение — как `check`.
+        assert_eq!(
+            check_accepting(&used, 43, used.created_at),
+            Err(InviteError::Used)
+        );
+        assert_eq!(check_accepting(&fresh, 42, fresh.created_at), Ok(false));
+        assert_eq!(
+            check_accepting(&fresh, 42, fresh.expires_at),
+            Err(InviteError::Expired)
+        );
     }
 
     #[test]

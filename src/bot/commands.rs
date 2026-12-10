@@ -296,12 +296,12 @@ pub async fn answer(
                 match web_login_reply(&config, &db, &msg).await {
                     Some(text) => text,
                     // SITE_URL не задан: вход по ссылке выключен, это неизвестное приглашение.
-                    None => join(&bot, &config, &db, &msg, token).await,
+                    None => join(&bot, &ctx, role, &msg, token).await,
                 }
             } else if let Some(link_token) = token.strip_prefix("link_") {
                 telegram_link_reply(&bot, &config, &db, &msg, link_token).await
             } else {
-                join(&bot, &config, &db, &msg, token).await
+                join(&bot, &ctx, role, &msg, token).await
             };
             bot.send_message(msg.chat.id, text).await?;
         }
@@ -677,9 +677,21 @@ fn invite_refusal(reason: InviteError, ask_new: &str) -> String {
     format!("{reason} {ask_new}")
 }
 
+/// Текст тому, кто сам репетитор этого кабинета: ссылка не для него.
+fn invite_for_other(kind: InviteKind) -> String {
+    match kind {
+        InviteKind::Student => "Это ссылка для ученика: перешлите её ему. \
+            Сами вы по ней в ученики не попадёте"
+            .to_string(),
+        InviteKind::Parent => "Это ссылка для родителя: перешлите её ему. \
+            Сами вы по ней в родители не попадёте"
+            .to_string(),
+    }
+}
+
 /// Принимает приглашение из `/start <токен>`, уведомляет репетитора
 /// и возвращает текст ответа открывшему ссылку.
-async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -> String {
+async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &str) -> String {
     const FAILED: &str = "Не удалось принять приглашение, попробуйте ещё раз позже";
     const ASK_NEW: &str = "Попросите репетитора прислать новую ссылку";
 
@@ -688,40 +700,46 @@ async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -
     };
     let user_id = user.id.0 as i64;
 
-    // Kind определяет, кем станет принявший; неизвестный токен обрабатывается как
-    // ученический (accept_invite вернёт «не найдено»).
-    let kind = match db.invite_by_token(token).await {
-        Ok(Some(invite)) => invite.kind,
-        Ok(None) => InviteKind::Student,
+    // Кабинет выбирает строка приглашения, а не отправитель: ссылку мог прислать
+    // репетитор другого кабинета. Токен ищем без кабинета: он и есть вход.
+    let scope = match ctx.db.invite_scope(token).await {
+        Ok(scope) => scope,
         Err(err) => {
             log::error!("Не удалось найти приглашение {token}: {err:#}");
             return FAILED.to_string();
         }
     };
+    // Такого приглашения нет (или его кабинет не обслуживается): принять нельзя,
+    // а текст, как и раньше, зависит от роли отправителя.
+    let Some((kind, owner)) = scope else {
+        return match sender {
+            Role::Tutor => invite_for_other(InviteKind::Student),
+            Role::Student(_) => "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
+            Role::Parent(_) => format!("Вы уже в списке родителей. {PARENT_HINT}"),
+            Role::Stranger => invite_refusal(InviteError::NotFound, ASK_NEW),
+        };
+    };
 
-    // Приглашение тратится только на нового человека.
-    match Role::of(config, db, user_id).await {
-        Ok(Role::Tutor) => {
-            return match kind {
-                InviteKind::Student => "Это ссылка для ученика: перешлите её ему. \
-                    Сами вы по ней в ученики не попадёте"
-                    .to_string(),
-                InviteKind::Parent => "Это ссылка для родителя: перешлите её ему. \
-                    Сами вы по ней в родители не попадёте"
-                    .to_string(),
-            };
-        }
-        Ok(Role::Student(_)) => return "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
-        Ok(Role::Parent(_)) => return format!("Вы уже в списке родителей. {PARENT_HINT}"),
-        Ok(Role::Stranger) => {}
+    // Конфиг, база и роль принявшего — в кабинете приглашения.
+    let current = match ctx.for_tutor(owner, user_id).await {
+        Ok(current) => current,
         Err(err) => {
-            log::error!("Не удалось найти ученика {user_id}: {err:#}");
+            log::error!("Не удалось открыть кабинет {owner}: {err:#}");
             return FAILED.to_string();
         }
+    };
+    let config = current.config;
+    let db = current.db;
+    // Свой репетитор и уже добавленные получают отказ; приглашение не тратится.
+    match current.role {
+        Role::Tutor => return invite_for_other(kind),
+        Role::Student(_) => return "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
+        Role::Parent(_) => return format!("Вы уже в списке родителей. {PARENT_HINT}"),
+        Role::Stranger => {}
     }
 
     let now = config.now().with_timezone(&Utc);
-    match kind {
+    let text = match kind {
         InviteKind::Parent => {
             let parent = match db.accept_parent_invite(token, user_id, now).await {
                 Ok(Ok(parent)) => parent,
@@ -760,19 +778,21 @@ async fn join(bot: &Bot, config: &Config, db: &Db, msg: &Message, token: &str) -
                 Some(username) => format!("{} (@{username})", student.name),
                 None => student.name.clone(),
             };
-            notify::send(
-                bot,
-                config.id,
-                format!("Новый ученик по приглашению: {who}"),
-            )
-            .await;
+            notify::send(bot, config.id, format!("Новый ученик по приглашению: {who}")).await;
             format!(
                 "Готово, {}, вы в списке учеников. Здесь будут приходить напоминания \
                  об уроках, а ваши уроки всегда можно посмотреть командой /my",
                 student.name
             )
         }
+    };
+    // Членство записано; выбранный кабинет — тот, что дальше обслуживает человека.
+    // Ошибка не отменяет запись: повтор той же ссылки выберет кабинет снова.
+    if let Err(err) = ctx.db.set_active_tutor(user_id, owner).await {
+        log::error!("Не удалось выбрать кабинет {owner} для {user_id}: {err:#}");
+        return FAILED.to_string();
     }
+    text
 }
 
 /// `/start weblogin`: одноразовая ссылка для входа в браузере.
@@ -784,14 +804,8 @@ async fn web_login_reply(config: &Config, db: &Db, msg: &Message) -> Option<Stri
         return Some(FAILED.to_string());
     };
     let user_id = user.id.0 as i64;
-    let role = match Role::of(config, db, user_id).await {
-        Ok(role) => role,
-        Err(err) => {
-            log::error!("Не удалось найти ученика {user_id}: {err:#}");
-            return Some(FAILED.to_string());
-        }
-    };
-    if matches!(role, Role::Stranger) {
+    // Без кабинета ссылку не выдаём: обменять её будет не на что.
+    if db.tenant().is_err() {
         return Some(STRANGER.to_string());
     }
     let now = config.now().with_timezone(&Utc);
@@ -1541,6 +1555,7 @@ mod tests {
     #[tokio::test]
     async fn weblogin_reply_creates_token() {
         let (db, path) = open("weblogin").await;
+        seed_tutor(&db).await;
         let config = config();
         db.upsert_user(&User {
             id: 42,
@@ -1551,8 +1566,10 @@ mod tests {
         .unwrap();
         db.add_student(42, "Маша", None).await.unwrap();
 
+        // Ссылку выдаёт кабинет отправителя, а не общий дескриптор.
+        let scoped = db.scoped(testing::TUTOR_ID);
         let msg = text_message(42, "/start weblogin");
-        let text = web_login_reply(&config, &db, &msg).await.unwrap();
+        let text = web_login_reply(&config, &scoped, &msg).await.unwrap();
         assert!(text.contains("https://site.example.ru/#/login/"));
         assert!(text.contains("10 минут"));
         let token = token_of(&text);
@@ -1564,8 +1581,29 @@ mod tests {
 
         // Репетитору ссылка тоже выдаётся.
         let msg = text_message(1, "/start weblogin");
-        let text = web_login_reply(&config, &db, &msg).await.unwrap();
+        let text = web_login_reply(&config, &scoped, &msg).await.unwrap();
         assert_eq!(db.take_web_login(&token_of(&text), now).await.unwrap(), Ok(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn weblogin_records_resolved_tutor() {
+        let (db, path) = open("weblogin-tutor").await;
+        seed_tutor(&db).await;
+        let config = config();
+
+        // Дескриптор кабинета выдаёт ссылку входа; строку `tutor_id` проверяет
+        // db-тест: пул бота тестам не виден.
+        let msg = text_message(1, "/start weblogin");
+        let text = web_login_reply(&config, &db.scoped(testing::TUTOR_ID), &msg)
+            .await
+            .unwrap();
+        assert!(text.contains("https://site.example.ru/#/login/"));
+        let token = token_of(&text);
+        assert_eq!(token.len(), 20);
+        assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -2210,13 +2248,14 @@ mod tests {
     #[tokio::test]
     async fn join_rejects_parent() {
         let (db, path) = open("join-parent").await;
-        let config = config();
-        testing::parent(&db, 55, "Ольга").await;
-        // Отказ по роли случается до приглашения и до сети: токен любой, Bot не ходит в API.
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let parent = testing::parent(&db, 55, "Ольга").await;
+        // Отказ по роли не требует сети: токен любой, Bot не ходит в API.
         let bot = Bot::new("123456:test-token");
         let msg = text_message(55, "/start any-token");
         assert_eq!(
-            join(&bot, &config, &db, &msg, "any-token").await,
+            join(&bot, &ctx, Role::Parent(parent), &msg, "any-token").await,
             "Вы уже в списке родителей. Дети: /children"
         );
         drop(db);
@@ -2226,9 +2265,12 @@ mod tests {
     #[tokio::test]
     async fn join_parent_invite() {
         let (db, path) = open("join-parent-invite").await;
-        let config = config();
-        let bot = Bot::new(testing::TOKEN).set_api_url(testing::telegram_stub().await);
-        let now = config.now().with_timezone(&Utc);
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = base.now().with_timezone(&Utc);
 
         let token = invite::new_token();
         db.create_invite(
@@ -2242,9 +2284,9 @@ mod tests {
         .await
         .unwrap();
 
-        // Stranger принимает родительское приглашение.
+        // Stranger принимает родительское приглашение в кабинет строки приглашения.
         user(&db, 777, "Ольга").await;
-        let text = join(&bot, &config, &db, &text_message(777, "/start"), &token).await;
+        let text = join(&bot, &ctx, Role::Stranger, &text_message(777, "/start"), &token).await;
         assert_eq!(
             text,
             "Готово, Ольга, вы в списке родителей. Здесь будут приходить уведомления о детях, \
@@ -2253,13 +2295,20 @@ mod tests {
         let parent = db.parent_by_user_id(777).await.unwrap().unwrap();
         assert_eq!(parent.name, "Ольга");
         assert!(parent.active);
+        assert_eq!(db.active_tutor(777).await.unwrap(), Some(1));
+        // Репетитору кабинета ушло одно уведомление.
+        assert_eq!(
+            testing::sent(&log),
+            vec![(1, "Новый родитель по приглашению: Ольга".to_string())]
+        );
 
         // Тот же токен второму Stranger — уже использовано.
         user(&db, 778, "Дубль").await;
         assert_eq!(
-            join(&bot, &config, &db, &text_message(778, "/start"), &token).await,
+            join(&bot, &ctx, Role::Stranger, &text_message(778, "/start"), &token).await,
             "Это приглашение уже использовано. Попросите репетитора прислать новую ссылку"
         );
+        assert!(db.parent_by_user_id(778).await.unwrap().is_none());
 
         // Отказы по роли случаются до траты приглашения.
         let token = invite::new_token();
@@ -2275,22 +2324,22 @@ mod tests {
         .unwrap();
         // Репетитор (config.id == 1).
         assert_eq!(
-            join(&bot, &config, &db, &text_message(1, "/start"), &token).await,
+            join(&bot, &ctx, Role::Tutor, &text_message(1, "/start"), &token).await,
             "Это ссылка для родителя: перешлите её ему. Сами вы по ней в родители не попадёте"
         );
-        testing::student(&db, 42, "Маша").await;
+        let student = testing::student(&db, 42, "Маша").await;
         assert_eq!(
-            join(&bot, &config, &db, &text_message(42, "/start"), &token).await,
+            join(&bot, &ctx, Role::Student(student), &text_message(42, "/start"), &token).await,
             "Вы уже в списке учеников. Ваши уроки: /my"
         );
-        testing::parent(&db, 55, "Ольга").await;
+        let parent = testing::parent(&db, 55, "Ольга").await;
         assert_eq!(
-            join(&bot, &config, &db, &text_message(55, "/start"), &token).await,
+            join(&bot, &ctx, Role::Parent(parent), &text_message(55, "/start"), &token).await,
             "Вы уже в списке родителей. Дети: /children"
         );
         // Приглашение не потрачено: другой Stranger всё ещё может принять.
         user(&db, 779, "Пётр").await;
-        let text = join(&bot, &config, &db, &text_message(779, "/start"), &token).await;
+        let text = join(&bot, &ctx, Role::Stranger, &text_message(779, "/start"), &token).await;
         assert!(text.starts_with("Готово, Пётр, вы в списке родителей"));
 
         // Регресс: ученическое приглашение по-прежнему создаёт ученика с прежним текстом.
@@ -2306,13 +2355,83 @@ mod tests {
         .await
         .unwrap();
         user(&db, 888, "Маша").await;
-        let text = join(&bot, &config, &db, &text_message(888, "/start"), &token).await;
+        let text = join(&bot, &ctx, Role::Stranger, &text_message(888, "/start"), &token).await;
         assert_eq!(
             text,
             "Готово, Маша, вы в списке учеников. Здесь будут приходить напоминания \
              об уроках, а ваши уроки всегда можно посмотреть командой /my"
         );
         assert!(db.student_by_user_id(888).await.unwrap().unwrap().active);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_retry_by_same_user_after_deactivation() {
+        let (db, path) = open("join-retry").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::telegram_stub().await);
+        let now = base.now().with_timezone(&Utc);
+
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Ольга",
+            None,
+            InviteKind::Parent,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+
+        user(&db, 777, "Ольга").await;
+        let text = join(&bot, &ctx, Role::Stranger, &text_message(777, "/start"), &token).await;
+        assert!(text.starts_with("Готово, Ольга, вы в списке родителей"));
+        let first = db.parent_by_user_id(777).await.unwrap().unwrap();
+
+        // Убранный родитель возвращается по той же ссылке с тем же id.
+        db.deactivate_parent(777).await.unwrap();
+        let text = join(&bot, &ctx, Role::Stranger, &text_message(777, "/start"), &token).await;
+        assert!(text.starts_with("Готово, Ольга, вы в списке родителей"));
+        let again = db.parent_by_user_id(777).await.unwrap().unwrap();
+        assert_eq!(again.id, first.id);
+        assert!(again.active);
+        assert_eq!(db.active_tutor(777).await.unwrap(), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_unknown_token_keeps_sender_texts() {
+        let (db, path) = open("join-unknown").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let bot = Bot::new("123456:test-token");
+
+        // Токена нет: текст, как до слайса, зависит от роли отправителя.
+        assert_eq!(
+            join(&bot, &ctx, Role::Stranger, &text_message(777, "/start"), "missing").await,
+            "Приглашение не найдено. Попросите репетитора прислать новую ссылку"
+        );
+        let student = testing::student(&db, 42, "Маша").await;
+        assert_eq!(
+            join(&bot, &ctx, Role::Student(student), &text_message(42, "/start"), "missing").await,
+            "Вы уже в списке учеников. Ваши уроки: /my"
+        );
+        assert_eq!(
+            join(&bot, &ctx, Role::Tutor, &text_message(1, "/start"), "missing").await,
+            "Это ссылка для ученика: перешлите её ему. Сами вы по ней в ученики не попадёте"
+        );
+        // Ни приглашения, ни членства обработчик не создал и не потратил.
+        assert!(db.invite_by_token("missing").await.unwrap().is_none());
+        assert!(db.student_by_user_id(777).await.unwrap().is_none());
+        assert!(db.parent_by_user_id(777).await.unwrap().is_none());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
