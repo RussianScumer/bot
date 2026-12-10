@@ -2,13 +2,13 @@
 //! добавления, списки, очистка и отдача файлов (с диска потоком, из Telegram прокси).
 use crate::{
     bot::role::Role,
-    db::{AttachmentSource, ReplacementFile},
+    db::{AttachmentSource, Db, ReplacementFile},
     models::{Material, MaterialKind, Student, Work},
     service::{self, Refusal},
     storage,
     web::{
         AppState,
-        auth::{self, Caller, StudentCaller, Tutor},
+        auth::{self, Caller, StudentCaller, Tenant, Tutor},
         error::ApiError,
         extract::{ApiJson, ApiPath},
     },
@@ -190,16 +190,15 @@ async fn parse_lesson_upload(
 
 /// Загрузка файла материала: черновик материалов этого урока у репетитора.
 pub async fn upload_material(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let (filename, mime, mut stored, caption) =
-        parse_lesson_upload(&state.config, multipart).await?;
+        parse_lesson_upload(&tutor.config, multipart).await?;
     let id = service::lessons::add_material_file(
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         &filename,
         &mime,
@@ -218,13 +217,12 @@ pub async fn upload_material(
 
 /// Замена недоступного Telegram-файла с сохранением строки и подписи.
 pub async fn replace_attachment(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath((source, id)): ApiPath<(String, i64)>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let source_kind = attachment_source(&source)?;
-    let (owner_id, material) = find_attachment(&state, source_kind, id).await?;
+    let (owner_id, material) = find_attachment(&caller.db, source_kind, id).await?;
     let allowed = match (&caller.role, source_kind) {
         (Role::Tutor, AttachmentSource::Materials | AttachmentSource::Homework) => true,
         (Role::Student(student), AttachmentSource::Works) => student.id == owner_id,
@@ -243,7 +241,7 @@ pub async fn replace_attachment(
         );
     };
     let (filename, mime, mut stored, caption) =
-        parse_lesson_upload(&state.config, multipart).await?;
+        parse_lesson_upload(&caller.config, multipart).await?;
     let replacement = ReplacementFile {
         kind: service::kind_from_mime(&mime),
         filename: service::upload_filename(&filename),
@@ -252,7 +250,7 @@ pub async fn replace_attachment(
         path: &stored.name,
         text: caption.as_deref(),
     };
-    if !state
+    if !caller
         .db
         .replace_attachment(source_kind, id, file_id, replacement)
         .await?
@@ -271,16 +269,15 @@ pub async fn replace_attachment(
 
 /// Загрузка файла задания: черновик задания этого урока у репетитора.
 pub async fn upload_homework(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let (filename, mime, mut stored, caption) =
-        parse_lesson_upload(&state.config, multipart).await?;
+        parse_lesson_upload(&tutor.config, multipart).await?;
     let id = service::homework::add_homework_file(
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         &filename,
         &mime,
@@ -299,16 +296,16 @@ pub async fn upload_homework(
 
 /// Загрузка файла работы: черновик сдачи этого урока у ученика.
 pub async fn upload_work(
-    State(state): State<AppState>,
+    tenant: Tenant,
     StudentCaller(student): StudentCaller,
     ApiPath(id): ApiPath<i64>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let (filename, mime, mut stored, caption) =
-        parse_lesson_upload(&state.config, multipart).await?;
+        parse_lesson_upload(&tenant.config, multipart).await?;
     let id = service::homework::add_work_file(
-        &state.config,
-        &state.db,
+        &tenant.config,
+        &tenant.db,
         &student,
         id,
         &filename,
@@ -328,8 +325,7 @@ pub async fn upload_work(
 
 /// Текстовый материал из браузера.
 pub async fn text_material(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<TextBody>,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
@@ -337,14 +333,13 @@ pub async fn text_material(
     if text.is_empty() {
         return Err(ApiError::BadRequest("Неверный запрос".into()));
     }
-    let id = service::lessons::add_material_text(&state.config, &state.db, id, text).await??;
+    let id = service::lessons::add_material_text(&tutor.config, &tutor.db, id, text).await??;
     Ok((StatusCode::CREATED, Json(Added { id, url: None })))
 }
 
 /// Текстовое задание из браузера.
 pub async fn text_homework(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<TextBody>,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
@@ -352,13 +347,13 @@ pub async fn text_homework(
     if text.is_empty() {
         return Err(ApiError::BadRequest("Неверный запрос".into()));
     }
-    let id = service::homework::add_homework_text(&state.config, &state.db, id, text).await??;
+    let id = service::homework::add_homework_text(&tutor.config, &tutor.db, id, text).await??;
     Ok((StatusCode::CREATED, Json(Added { id, url: None })))
 }
 
 /// Текстовая работа из браузера.
 pub async fn text_work(
-    State(state): State<AppState>,
+    tenant: Tenant,
     StudentCaller(student): StudentCaller,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<TextBody>,
@@ -368,37 +363,35 @@ pub async fn text_work(
         return Err(ApiError::BadRequest("Неверный запрос".into()));
     }
     let id =
-        service::homework::add_work_text(&state.config, &state.db, &student, id, text).await??;
+        service::homework::add_work_text(&tenant.config, &tenant.db, &student, id, text).await??;
     Ok((StatusCode::CREATED, Json(Added { id, url: None })))
 }
 
 /// «Готово» репетитора: черновик материалов заканчивается, без уведомления.
 pub async fn finish_materials(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::lessons::finish_materials(&state.config, &state.db, id).await??;
+    service::lessons::finish_materials(&tutor.config, &tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Удаляет материалы урока вместе с файлами на диске.
 pub async fn clear_materials(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::lessons::clear_materials(&state.config, &state.db, id).await??;
+    service::lessons::clear_materials(&tutor.config, &tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Удаляет работы ученика у урока вместе с файлами на диске.
 pub async fn clear_works(
-    State(state): State<AppState>,
+    tenant: Tenant,
     StudentCaller(student): StudentCaller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::homework::clear_student_works(&state.config, &state.db, &student, id).await??;
+    service::homework::clear_student_works(&tenant.config, &tenant.db, &student, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -411,14 +404,14 @@ pub struct WorkCommentBody {
 /// Комментарий репетитора к работе: обрезка, пустое или null стирает.
 pub async fn set_work_comment(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<WorkCommentBody>,
 ) -> Result<StatusCode, ApiError> {
     service::homework::set_work_comment(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         body.comment.as_deref(),
     )
@@ -436,25 +429,21 @@ pub(super) enum ListView {
 
 /// Доступ к спискам урока: урок существует; ученику — только его урок,
 /// родителю — урок хотя бы одного его ребёнка. Чужой урок выглядит как 404.
-pub(super) async fn list_access(
-    state: &AppState,
-    caller: Caller,
-    id: i64,
-) -> Result<ListView, ApiError> {
-    if state.db.lesson(id).await?.is_none() {
+pub(super) async fn list_access(caller: &Caller, id: i64) -> Result<ListView, ApiError> {
+    if caller.db.lesson(id).await?.is_none() {
         return Err(Refusal::NotFound("Урок не найден").into());
     }
-    match caller.role {
+    match &caller.role {
         Role::Tutor => Ok(ListView::Tutor),
         Role::Student(student) => {
-            if !state.db.lesson_recipients(id).await?.contains(&student.user_id) {
+            if !caller.db.lesson_recipients(id).await?.contains(&student.user_id) {
                 return Err(Refusal::NotFound("Урок не найден").into());
             }
-            Ok(ListView::Student(student))
+            Ok(ListView::Student(student.clone()))
         }
         Role::Parent(parent) => {
-            let recipients = state.db.lesson_recipients(id).await?;
-            let children: Vec<Student> = state
+            let recipients = caller.db.lesson_recipients(id).await?;
+            let children: Vec<Student> = caller
                 .db
                 .children_of_parent(parent.id)
                 .await?
@@ -472,12 +461,11 @@ pub(super) async fn list_access(
 
 /// Материалы урока: репетитору и ученикам урока.
 pub async fn list_materials(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Materials>, ApiError> {
-    list_access(&state, caller, id).await?;
-    let materials = state.db.materials(id).await?;
+    list_access(&caller, id).await?;
+    let materials = caller.db.materials(id).await?;
     Ok(Json(Materials {
         materials: materials
             .iter()
@@ -488,12 +476,11 @@ pub async fn list_materials(
 
 /// Задание урока: репетитору и ученикам урока.
 pub async fn list_homework(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Homework>, ApiError> {
-    list_access(&state, caller, id).await?;
-    let homework = state.db.homework(id).await?;
+    list_access(&caller, id).await?;
+    let homework = caller.db.homework(id).await?;
     Ok(Json(Homework {
         homework: homework.iter().map(|m| FileItem::new("homework", m)).collect(),
     }))
@@ -502,17 +489,16 @@ pub async fn list_homework(
 /// Работы урока: репетитору все с именами и комментариями, ученику только свои,
 /// родителю — работы всех его детей в этом уроке.
 pub async fn list_works(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Works>, ApiError> {
-    let works = match list_access(&state, caller, id).await? {
-        ListView::Tutor => state.db.works(id).await?,
-        ListView::Student(student) => state.db.student_work_details(id, student.id).await?,
+    let works = match list_access(&caller, id).await? {
+        ListView::Tutor => caller.db.works(id).await?,
+        ListView::Student(student) => caller.db.student_work_details(id, student.id).await?,
         ListView::Parent(children) => {
             let mut works = Vec::new();
             for child in &children {
-                works.extend(state.db.student_work_details(id, child.id).await?);
+                works.extend(caller.db.student_work_details(id, child.id).await?);
             }
             works
         }
@@ -534,14 +520,14 @@ fn attachment_source(source: &str) -> Result<AttachmentSource, ApiError> {
 }
 
 async fn find_attachment(
-    state: &AppState,
+    db: &Db,
     source: AttachmentSource,
     id: i64,
 ) -> Result<(i64, Material), ApiError> {
     let row = match source {
-        AttachmentSource::Materials => state.db.material_file(id).await?,
-        AttachmentSource::Homework => state.db.homework_file(id).await?,
-        AttachmentSource::Works => state.db.work_file(id).await?,
+        AttachmentSource::Materials => db.material_file(id).await?,
+        AttachmentSource::Homework => db.homework_file(id).await?,
+        AttachmentSource::Works => db.work_file(id).await?,
     };
     row.ok_or_else(|| Refusal::NotFound("Файл не найден").into())
 }
@@ -555,20 +541,20 @@ pub async fn download(
     ApiPath((source, id)): ApiPath<(String, i64)>,
 ) -> Result<Response, ApiError> {
     let source_kind = attachment_source(&source)?;
-    let (owner_id, material) = find_attachment(&state, source_kind, id).await?;
+    let (owner_id, material) = find_attachment(&caller.db, source_kind, id).await?;
     let allowed = match &caller.role {
         Role::Tutor => true,
         Role::Student(student) => match source.as_str() {
             "works" => owner_id == student.id,
-            _ => state.db.lesson_recipients(owner_id).await?.contains(&student.user_id),
+            _ => caller.db.lesson_recipients(owner_id).await?.contains(&student.user_id),
         },
         Role::Parent(parent) => {
-            let children = state.db.children_of_parent(parent.id).await?;
+            let children = caller.db.children_of_parent(parent.id).await?;
             match source.as_str() {
                 // У работы owner_id — id ученика, у материала/ДЗ — id урока.
                 "works" => children.iter().any(|c| c.id == owner_id),
                 _ => {
-                    let recipients = state.db.lesson_recipients(owner_id).await?;
+                    let recipients = caller.db.lesson_recipients(owner_id).await?;
                     children.iter().any(|c| recipients.contains(&c.user_id))
                 }
             }
@@ -580,7 +566,7 @@ pub async fn download(
     }
     if let Some(name) = &material.path {
         // Файл на диске: поток с заголовками из базы, как у файлов ответов тестов.
-        let path = storage::path(&state.config.uploads_dir, name);
+        let path = storage::path(&caller.config.uploads_dir, name);
         let file = tokio::fs::File::open(&path)
             .await
             .map_err(|_| Refusal::NotFound("Файл не найден"))?;
@@ -615,7 +601,7 @@ pub async fn download(
     let file = match state.bot.get_file(file_id.as_str()).await {
         Ok(file) => file,
         Err(err) if storage::telegram_file_too_big(&err) => {
-            state
+            caller
                 .db
                 .mark_oversized_attachment(
                     source_kind,
@@ -633,7 +619,7 @@ pub async fn download(
         }
     };
     if file.size != u32::MAX && storage::exceeds_telegram_download_limit(i64::from(file.size)) {
-        state
+        caller
             .db
             .mark_oversized_attachment(source_kind, id, file_id, i64::from(file.size))
             .await?;
@@ -665,7 +651,10 @@ mod tests {
         storage,
         web::{
             auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, book, parent, student, tomorrow, upload_body},
+            testing::{
+                self, TUTOR_ID, book, book_for, parent, second_tutor, student, tomorrow,
+                upload_body,
+            },
         },
     };
     use axum::http::{Method, StatusCode};
@@ -2332,6 +2321,101 @@ mod tests {
         assert_eq!(
             post_json(&app, "/api/works/abc/comment", Some(TUTOR_ID), valid).await,
             (StatusCode::BAD_REQUEST, err(BAD))
+        );
+    }
+
+    #[tokio::test]
+    async fn two_tutors_files_are_404() {
+        let app = testing::app("files-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let b = app.state.db.scoped(other);
+        let boy = student(&b, 77, "Чужой").await;
+        let lesson = book_for(
+            &app,
+            other,
+            Who::Student(boy.id),
+            tomorrow(&app.state.config, 10),
+        )
+        .await;
+
+        // Чужой кабинет загружает материал в свой урок.
+        assert_eq!(
+            post(&app, &format!("/api/lessons/{lesson}/materials/start"), Some(other)).await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        let (status, body) = upload(
+            &app,
+            &format!("/api/lessons/{lesson}/materials/upload"),
+            Some(other),
+            png(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mid = body["id"].as_i64().unwrap();
+
+        // Для репетитора A чужой файл, урок и архив выглядят как несуществующие.
+        let check = |uri: String, missing: String| {
+            let router = app.router.clone();
+            async move {
+                let (status, _, body) = testing::call_raw(
+                    &router,
+                    Method::GET,
+                    &uri,
+                    Some(TUTOR_ID),
+                    None,
+                    Vec::new(),
+                )
+                .await;
+                let (missing_status, _, missing_body) = testing::call_raw(
+                    &router,
+                    Method::GET,
+                    &missing,
+                    Some(TUTOR_ID),
+                    None,
+                    Vec::new(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+                assert_eq!((status, body), (missing_status, missing_body), "{uri}");
+            }
+        };
+        check(
+            format!("/api/files/materials/{mid}"),
+            "/api/files/materials/999999".into(),
+        )
+        .await;
+        check(
+            format!("/api/lessons/{lesson}/materials"),
+            "/api/lessons/999999/materials".into(),
+        )
+        .await;
+        check(
+            format!("/api/lessons/{lesson}/files/materials/zip"),
+            "/api/lessons/999999/files/materials/zip".into(),
+        )
+        .await;
+
+        // Владелец кабинета видит и скачивает свой материал.
+        let (status, _, bytes) = testing::call_raw(
+            &app.router,
+            Method::GET,
+            &format!("/api/files/materials/{mid}"),
+            Some(other),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&bytes[..], b"png-data");
+        let (status, body) =
+            get(&app, &format!("/api/lessons/{lesson}/materials"), Some(other)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["id"] == mid)
         );
     }
 }

@@ -4,7 +4,8 @@
 //! в памяти держится только текущий кусок.
 use super::files;
 use crate::{
-    db::AttachmentSource,
+    config::Config,
+    db::{AttachmentSource, Db},
     models::Material,
     storage,
     web::{
@@ -41,19 +42,19 @@ pub async fn archive(
 ) -> Result<Response, ApiError> {
     let source = AttachmentSource::from_route(&source)
         .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.into()))?;
-    let view = files::list_access(&state, caller, id).await?;
+    let view = files::list_access(&caller, id).await?;
     let rows = match source {
-        AttachmentSource::Materials => state.db.materials(id).await?,
-        AttachmentSource::Homework => state.db.homework(id).await?,
+        AttachmentSource::Materials => caller.db.materials(id).await?,
+        AttachmentSource::Homework => caller.db.homework(id).await?,
         AttachmentSource::Works => match view {
-            files::ListView::Tutor => state.db.works(id).await?,
+            files::ListView::Tutor => caller.db.works(id).await?,
             files::ListView::Student(student) => {
-                state.db.student_work_details(id, student.id).await?
+                caller.db.student_work_details(id, student.id).await?
             }
             files::ListView::Parent(children) => {
                 let mut works = Vec::new();
                 for child in &children {
-                    works.extend(state.db.student_work_details(id, child.id).await?);
+                    works.extend(caller.db.student_work_details(id, child.id).await?);
                 }
                 works
             }
@@ -62,7 +63,7 @@ pub async fn archive(
         .map(Material::from)
         .collect(),
     };
-    let planned = plan_files(&state, source, rows).await?;
+    let planned = plan_files(&caller.db, &caller.config, &state.bot, source, rows).await?;
 
     let (sender, mut receiver) = tokio::sync::mpsc::channel(4);
     let error_sender = sender.clone();
@@ -116,7 +117,9 @@ enum FileSource {
 /// и известные слишком большие Telegram-файлы пропускаются. Любая другая
 /// ошибка Bot API валит запрос целиком, а не теряется молча.
 async fn plan_files(
-    state: &AppState,
+    db: &Db,
+    config: &Config,
+    bot: &teloxide::Bot,
     attachment_source: AttachmentSource,
     rows: Vec<Material>,
 ) -> Result<Vec<Planned>, ApiError> {
@@ -131,7 +134,7 @@ async fn plan_files(
             ..
         } = row;
         if let Some(name) = path {
-            let path = storage::path(&state.config.uploads_dir, &name);
+            let path = storage::path(&config.uploads_dir, &name);
             tokio::fs::metadata(&path).await.map_err(|err| {
                 ApiError::Internal(
                     anyhow::Error::new(err)
@@ -149,33 +152,29 @@ async fn plan_files(
         if size.is_some_and(storage::exceeds_telegram_download_limit) {
             continue;
         }
-        match state.bot.get_file(file_id.as_str()).await {
+        match bot.get_file(file_id.as_str()).await {
             Ok(file) if file.size == u32::MAX => {
                 files.push((filename, FileSource::Telegram(file.path)));
             }
             Ok(file) if storage::exceeds_telegram_download_limit(i64::from(file.size)) => {
-                state
-                    .db
-                    .mark_oversized_attachment(
-                        attachment_source,
-                        id,
-                        &file_id,
-                        i64::from(file.size),
-                    )
-                    .await?;
+                db.mark_oversized_attachment(
+                    attachment_source,
+                    id,
+                    &file_id,
+                    i64::from(file.size),
+                )
+                .await?;
             }
             Ok(file) => files.push((filename, FileSource::Telegram(file.path))),
             Err(err) if storage::telegram_file_too_big(&err) => {
                 // Старая строка без размера: Bot API сам сказал, что файл велик.
-                state
-                    .db
-                    .mark_oversized_attachment(
-                        attachment_source,
-                        id,
-                        &file_id,
-                        storage::TELEGRAM_OVERSIZE_UNKNOWN,
-                    )
-                    .await?;
+                db.mark_oversized_attachment(
+                    attachment_source,
+                    id,
+                    &file_id,
+                    storage::TELEGRAM_OVERSIZE_UNKNOWN,
+                )
+                .await?;
             }
             Err(_) => {
                 return Err(ApiError::Internal(anyhow::anyhow!(
@@ -378,9 +377,15 @@ mod tests {
                 size: None,
             },
         ];
-        let planned = plan_files(&app.state, AttachmentSource::Materials, rows)
-            .await
-            .unwrap();
+        let planned = plan_files(
+            &app.state.db,
+            &app.state.config,
+            &app.state.bot,
+            AttachmentSource::Materials,
+            rows,
+        )
+        .await
+        .unwrap();
         assert!(planned.is_empty());
     }
 
