@@ -130,6 +130,12 @@ export const api = {
   /** Ученик: конец сдачи, репетитор получит уведомление. */
   finishHomework: (lessonId: number) =>
     request<Message>('POST', `/lessons/${lessonId}/homework/finish`),
+  /** Репетитор: задание на доске с обязательным описанием; ученики получают уведомление. */
+  addBoardHomework: (lessonId: number, text: string) =>
+    request<void>('POST', `/lessons/${lessonId}/homework/board`, { text }),
+  /** Ученик: отметить сдачу на доске; повтор ответит «Уже отмечено». */
+  submitBoard: (lessonId: number) =>
+    request<Message>('POST', `/lessons/${lessonId}/homework/board/submit`),
   /** Репетитор: конец черновика задания; тот же путь, но ответ 204 без сообщения. */
   finishHomeworkTutor: (lessonId: number) =>
     request<void>('POST', `/lessons/${lessonId}/homework/finish`),

@@ -683,7 +683,7 @@ export interface WidgetUser {
 
 export type FileSource = 'materials' | 'homework' | 'works'
 
-export type MaterialKind = 'text' | 'photo' | 'document' | 'video' | 'audio' | 'voice'
+export type MaterialKind = 'text' | 'photo' | 'document' | 'video' | 'audio' | 'voice' | 'board'
 
 /** Текст или вложение урока. У доступного файла есть ссылка на скачивание. */
 export interface FileItem {

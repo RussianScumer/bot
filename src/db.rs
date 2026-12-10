@@ -2566,6 +2566,17 @@ impl Db {
         Ok(count)
     }
 
+    /// Сколько у урока заданий на доске.
+    pub async fn board_homework_count(&self, lesson_id: i64) -> Result<i64> {
+        let count = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM homework WHERE lesson_id = ? AND kind = 'board'",
+        )
+        .bind(lesson_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
+    }
+
     /// Удаляет все задания урока, сбрасывает срок ДЗ и отметки напоминаний/просрочки.
     /// Возвращает, сколько заданий удалено.
     pub async fn clear_homework(&self, lesson_id: i64) -> Result<u64> {
@@ -2624,6 +2635,26 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Факт сдачи без перезаписи: первая отметка побеждает. `true`, если строка
+    /// записана сейчас, `false` — сдача уже была.
+    pub async fn mark_submitted_once(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO homework_submissions (lesson_id, student_id, submitted_at)
+             VALUES (?, ?, ?)",
+        )
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Убирает факт сдачи: ученик сдаёт заново после очистки его работ.
@@ -8085,6 +8116,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migration_keeps_homework_and_adds_board_kind() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-board-homework-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        // Схема прямо перед «ДЗ на доске»: owner_id у задания уже есть, вида board — нет.
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000001, &pool)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Иван')",
+            "INSERT INTO tutors (id, name, created_at) VALUES (1, 'Иван', '2026-11-01T00:00:00Z')",
+            "INSERT INTO students (id, user_id, name) VALUES (3, 1, 'Иван')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status)
+             VALUES (7, 3, ?, ?, 'active')",
+        )
+        .bind(at(10, 11).start)
+        .bind(at(10, 11).end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, kind, file_id, text) in [
+            (1, "text", None, Some("Читать гл. 1")),
+            (2, "document", Some("FILE"), Some("ДЗ")),
+        ] {
+            sqlx::query(
+                "INSERT INTO homework (id, lesson_id, kind, file_id, text, created_at, owner_id)
+                 VALUES (?, 7, ?, ?, ?, ?, 1)",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(file_id)
+            .bind(text)
+            .bind(at(10, 11).start)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at, owner_id)
+             VALUES (2, 7, 'boardlink', ?, 1)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        // Оба задания пережили пересборку таблицы вместе с owner_id.
+        let kept: Vec<(i64, String, Option<String>, Option<i64>)> =
+            sqlx::query_as("SELECT id, kind, file_id, owner_id FROM homework ORDER BY id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            kept,
+            vec![
+                (1, "text".to_string(), None, Some(1)),
+                (
+                    2,
+                    "document".to_string(),
+                    Some("FILE".to_string()),
+                    Some(1)
+                ),
+            ]
+        );
+        // Индексы задания восстановлены после переименования.
+        let indexes: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'index'
+             AND name IN ('homework_lesson', 'homework_owner') ORDER BY name",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(indexes, ["homework_lesson", "homework_owner"]);
+        // Задание на доске без файла сохраняется и читается как Board.
+        db.add_homework(
+            7,
+            MaterialKind::Board,
+            None,
+            Some("Сделать на доске"),
+            at(10, 11).start,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.homework(7).await.unwrap().last().unwrap().kind,
+            MaterialKind::Board
+        );
+        assert_eq!(db.board_homework_count(7).await.unwrap(), 1);
+        // Пустое описание и файл у «на доске» запрещены CHECK.
+        let blank = sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, text, created_at)
+             VALUES (7, 'board', '   ', ?)",
+        )
+        .bind(at(10, 11).start)
+        .execute(&db.pool)
+        .await;
+        assert!(blank.is_err());
+        let with_file = sqlx::query(
+            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at)
+             VALUES (7, 'board', 'FILE', 'Доска', ?)",
+        )
+        .bind(at(10, 11).start)
+        .execute(&db.pool)
+        .await;
+        assert!(with_file.is_err());
+        // Черновик boardlink пережил пересборку, board — новый вид.
+        assert_eq!(
+            db.draft(2, at(10, 11).start).await.unwrap(),
+            Some((7, DraftKind::BoardLink))
+        );
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (5, 7, 'board', ?)",
+        )
+        .bind(at(20, 21).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            db.draft(5, at(10, 11).start).await.unwrap(),
+            Some((7, DraftKind::Board))
+        );
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn migration_parent_accounts_on_existing_db() {
         use chrono::{TimeDelta, TimeZone};
 
@@ -13257,6 +13438,64 @@ mod tests {
         // Внешние ключи: несуществующие ученик и урок не принимаются.
         assert!(db.mark_submitted(lesson_id, 999, now).await.is_err());
         assert!(db.mark_submitted(999, ivan.id, now).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_submission_is_insert_only() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("board-submission").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        // Счётчик «на доске» видит только задание на доске, общий — и его.
+        assert_eq!(db.board_homework_count(lesson_id).await.unwrap(), 0);
+        db.add_homework(
+            lesson_id,
+            MaterialKind::Board,
+            None,
+            Some("Сделать на доске"),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.board_homework_count(lesson_id).await.unwrap(), 1);
+        assert_eq!(db.homework_count(lesson_id).await.unwrap(), 1);
+        db.add_homework(lesson_id, MaterialKind::Text, None, Some("Читать"), now)
+            .await
+            .unwrap();
+        assert_eq!(db.board_homework_count(lesson_id).await.unwrap(), 1);
+        assert_eq!(db.homework_count(lesson_id).await.unwrap(), 2);
+
+        // Первая отметка пишется, повторная — нет, время не меняется.
+        assert!(
+            db.mark_submitted_once(lesson_id, ivan.id, now)
+                .await
+                .unwrap()
+        );
+        let later = now + TimeDelta::minutes(5);
+        assert!(
+            !db.mark_submitted_once(lesson_id, ivan.id, later)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), Some(now));
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM homework_submissions")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

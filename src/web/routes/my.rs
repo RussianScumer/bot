@@ -162,6 +162,25 @@ pub async fn submit_homework(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Ученик отмечает сдачу задания на доске; повтор отвечает «Уже отмечено».
+pub async fn submit_board(
+    State(state): State<AppState>,
+    StudentCaller(student): StudentCaller,
+    ApiPath(lesson_id): ApiPath<i64>,
+) -> Result<Json<Message>, ApiError> {
+    let reply = service::homework::submit_on_board(
+        &state.bot,
+        &state.config,
+        &state.db,
+        &student,
+        lesson_id,
+    )
+    .await??;
+    Ok(Json(Message {
+        message: reply.message,
+    }))
+}
+
 /// «Готово» по роли: репетитор заканчивает черновик задания (204),
 /// ученик сдаёт работы (200 с сообщением, как раньше).
 pub async fn finish_homework(
@@ -705,6 +724,98 @@ mod tests {
         let cancelled = (StatusCode::CONFLICT, json!({"error": "Урок отменён"}));
         assert_eq!(post(submit(own), Some(42)).await, cancelled);
         assert_eq!(post(finish(own), Some(42)).await, cancelled);
+    }
+
+    #[tokio::test]
+    async fn board_submit_route() {
+        let app = testing::app("my-board-submit").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let petr = student(&state.db, 43, "Пётр").await;
+        let own = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let foreign = book(state, Who::Student(petr.id), tomorrow(config, 12)).await;
+        let plain = book(state, Who::Student(ivan.id), tomorrow(config, 14)).await;
+        state
+            .db
+            .add_homework(
+                own,
+                MaterialKind::Board,
+                None,
+                Some("Сделать на доске"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .add_homework(
+                plain,
+                MaterialKind::Text,
+                None,
+                Some("Читать"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let router = &app.router;
+        let post = |id: i64, user: Option<i64>| async move {
+            testing::call(
+                router,
+                Method::POST,
+                &format!("/api/lessons/{id}/homework/board/submit"),
+                user,
+                None,
+            )
+            .await
+        };
+
+        // Первая сдача отмечается, повтор отвечает «Уже отмечено».
+        assert_eq!(
+            post(own, Some(42)).await,
+            (
+                StatusCode::OK,
+                json!({"message": "Отмечено: ДЗ сдано"})
+            )
+        );
+        assert!(state.db.submission(own, ivan.id).await.unwrap().is_some());
+        assert_eq!(
+            post(own, Some(42)).await,
+            (StatusCode::OK, json!({"message": "Уже отмечено"}))
+        );
+        assert_eq!(
+            post(foreign, Some(42)).await,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
+        );
+        assert_eq!(
+            post(plain, Some(42)).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "Задание на доске не задано"})
+            )
+        );
+        assert_eq!(
+            post(own, Some(TUTOR_ID)).await,
+            (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}))
+        );
+        assert_eq!(
+            post(own, None).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+        assert_eq!(
+            post(own + 1000, Some(42)).await,
+            (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}))
+        );
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                "/api/lessons/abc/homework/board/submit",
+                Some(42),
+                None
+            )
+            .await,
+            (StatusCode::BAD_REQUEST, json!({"error": "Неверный запрос"}))
+        );
     }
 
     #[tokio::test]

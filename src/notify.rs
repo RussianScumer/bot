@@ -183,7 +183,9 @@ async fn send_material(
         }
     };
     match material.kind {
-        MaterialKind::Text | MaterialKind::Document => {
+        // Board — текст без файла: до match доходит только текст, ветка нужна
+        // для полноты.
+        MaterialKind::Text | MaterialKind::Document | MaterialKind::Board => {
             bot.send_document(chat, file).caption(text).await?;
         }
         MaterialKind::Photo => {

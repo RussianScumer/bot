@@ -54,6 +54,24 @@ pub async fn start_homework(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub struct BoardBody {
+    text: String,
+}
+
+/// Задание на доске: описание обязательно. Ученики получают уведомление сразу,
+/// а черновик репетитора не заканчивается — он может принадлежать другому экрану.
+pub async fn add_board_homework(
+    State(state): State<AppState>,
+    _tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<BoardBody>,
+) -> Result<StatusCode, ApiError> {
+    service::homework::add_board_homework(&state.config, &state.db, id, &body.text).await??;
+    service::homework::assign_notice(&state.bot, &state.config, &state.db, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Удаляет задание неотменённого урока вместе с файлами на диске; прошедший урок разрешён.
 pub async fn clear_homework(
     State(state): State<AppState>,
@@ -1715,6 +1733,73 @@ mod tests {
         state.db.cancel_lesson(id).await.unwrap();
         assert_eq!(
             start(id.to_string(), Some(TUTOR_ID)).await,
+            (StatusCode::CONFLICT, err("Урок отменён"))
+        );
+    }
+
+    #[tokio::test]
+    async fn board_homework_route() {
+        let app = testing::app("lessons-board-homework").await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = student(&state.db, 42, "Иван").await;
+        let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
+        let router = &app.router;
+        let add = |id: String, user: Option<i64>, body: Option<Value>| async move {
+            testing::call(
+                router,
+                Method::POST,
+                &format!("/api/lessons/{id}/homework/board"),
+                user,
+                body,
+            )
+            .await
+        };
+
+        // Описание обрезается и сохраняется обычным заданием на доске.
+        assert_eq!(
+            add(
+                id.to_string(),
+                Some(TUTOR_ID),
+                Some(json!({"text": "  Сделать на доске  "}))
+            )
+            .await,
+            (StatusCode::NO_CONTENT, Value::Null)
+        );
+        let board = state.db.homework(id).await.unwrap().pop().unwrap();
+        assert_eq!(board.kind, MaterialKind::Board);
+        assert_eq!(board.text.as_deref(), Some("Сделать на доске"));
+
+        assert_eq!(
+            add(id.to_string(), Some(TUTOR_ID), Some(json!({"text": "   "}))).await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                err("Опишите задание: что сделать на доске")
+            )
+        );
+        assert_eq!(
+            add(
+                (id + 100).to_string(),
+                Some(TUTOR_ID),
+                Some(json!({"text": "Доска"}))
+            )
+            .await,
+            (StatusCode::NOT_FOUND, err("Урок не найден"))
+        );
+        assert_eq!(
+            add("abc".into(), Some(TUTOR_ID), Some(json!({"text": "Доска"}))).await,
+            (StatusCode::BAD_REQUEST, err(BAD))
+        );
+        assert_eq!(
+            add(id.to_string(), Some(42), Some(json!({"text": "Доска"}))).await,
+            (StatusCode::FORBIDDEN, json!({"error": TUTOR_ONLY}))
+        );
+        assert_eq!(
+            add(id.to_string(), None, Some(json!({"text": "Доска"}))).await,
+            (StatusCode::UNAUTHORIZED, json!({"error": NO_AUTH}))
+        );
+        state.db.cancel_lesson(id).await.unwrap();
+        assert_eq!(
+            add(id.to_string(), Some(TUTOR_ID), Some(json!({"text": "Доска"}))).await,
             (StatusCode::CONFLICT, err("Урок отменён"))
         );
     }

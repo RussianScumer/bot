@@ -10,7 +10,7 @@ use crate::db::Db;
 use crate::models::{DraftKind, LessonDetails, LessonStatus, Material, MaterialKind, Student};
 use crate::{notify, storage, text};
 use anyhow::Result;
-use chrono::{NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use teloxide::{
     prelude::*,
     types::{InlineKeyboardButton, InlineKeyboardMarkup},
@@ -46,6 +46,59 @@ pub async fn start_homework(
     )
     .await?;
     Ok(Ok(lesson))
+}
+
+/// Начинает черновик задания на доске: следующие сообщения репетитора пойдут к этому уроку.
+pub async fn start_board_homework(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+) -> Result<Result<LessonDetails, Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Board,
+        draft_expires(config),
+    )
+    .await?;
+    Ok(Ok(lesson))
+}
+
+/// Добавляет задание на доске: описание обязательно, черновик не трогается и
+/// уведомления нет — их решает «Готово» или маршрут браузера.
+pub async fn add_board_homework(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    text: &str,
+) -> Result<Result<(), Refusal>> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(Err(Refusal::Invalid(
+            "Опишите задание: что сделать на доске".to_string(),
+        )));
+    }
+    db.add_homework(
+        lesson_id,
+        MaterialKind::Board,
+        None,
+        Some(text),
+        now_utc(config),
+    )
+    .await?;
+    Ok(Ok(()))
 }
 
 /// Загрузка файла задания из браузера: живой черновик задания этого урока,
@@ -180,10 +233,18 @@ pub async fn assign_notice(bot: &Bot, config: &Config, db: &Db, lesson_id: i64) 
     let moment = text::moment(config.local(lesson.starts_at));
     let text = format!("К уроку {moment} задано домашнее задание");
     // Та же кнопка, что у бота (keyboards::button); она часть уведомления.
-    let keyboard = InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback(
+    let mut rows = vec![vec![InlineKeyboardButton::callback(
         "📝 ДЗ",
         Action::ShowHomework { lesson_id }.to_string(),
-    )]]);
+    )]];
+    // Задание на доске: ссылка на неё той же кнопкой, что в карточке урока.
+    if db.board_homework_count(lesson_id).await? > 0
+        && let Some(url) = lesson.board_url.as_deref()
+        && let Some(url) = super::people::parse_link(url)
+    {
+        rows.push(vec![InlineKeyboardButton::url("🖼 Доска", url)]);
+    }
+    let keyboard = InlineKeyboardMarkup::new(rows);
     let mut delivered = true;
     for user_id in db.lesson_recipients(lesson_id).await? {
         delivered &= notify::send_with(bot, user_id, &text, keyboard.clone()).await;
@@ -441,14 +502,34 @@ pub async fn finish_submission(
     }
     let now = now_utc(config);
     db.mark_submitted(lesson_id, student.id, now).await?;
+    let delivered = notify_submission(bot, config, db, student, &lesson, now, false).await?;
+    Ok(Ok(Reply {
+        message: "Работы отправлены репетитору",
+        delivered,
+    }))
+}
+
+/// Уведомление о сдаче ДЗ: репетитору — текст с кнопкой карточки урока, родителям —
+/// тот же текст с emoji, без кнопки. `on_board` меняет только «сдал ДЗ на доске».
+/// Сдача после срока помечается. Возвращает доставку репетитору.
+async fn notify_submission(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    lesson: &LessonDetails,
+    now: DateTime<Utc>,
+    on_board: bool,
+) -> Result<bool> {
     let moment = text::moment(config.local(lesson.starts_at));
+    let board = if on_board { " на доске" } else { "" };
     let mut text = if lesson.group_id.is_some() {
         format!(
-            "{} ({}) сдал ДЗ к уроку {moment}",
+            "{} ({}) сдал ДЗ{board} к уроку {moment}",
             student.name, lesson.title
         )
     } else {
-        format!("{} сдал ДЗ к уроку {moment}", student.name)
+        format!("{} сдал ДЗ{board} к уроку {moment}", student.name)
     };
     // Сдача после срока: отметка в тексте репетитору и родителям.
     if lesson.homework_due.is_some_and(|due| now > due) {
@@ -457,14 +538,57 @@ pub async fn finish_submission(
     // Та же кнопка, что у бота (keyboards::button); она часть уведомления.
     let keyboard = InlineKeyboardMarkup::new([vec![InlineKeyboardButton::callback(
         "Открыть урок",
-        Action::OpenLesson { lesson_id }.to_string(),
+        Action::OpenLesson {
+            lesson_id: lesson.id,
+        }
+        .to_string(),
     )]]);
     // Родителям — тот же текст с emoji, без кнопки; недошедшее только логируется.
     let parent_text = format!("📝 {text}");
     let delivered = notify::send_with(bot, config.id, text, keyboard).await;
     notify::send_all(bot, &db.parents_of_student(student.id).await?, &parent_text).await;
+    Ok(delivered)
+}
+
+/// Ученик отмечает сдачу задания на доске: одна вставка факта сдачи без перезаписи.
+/// Повтор возвращает «Уже отмечено» и ничего не отправляет. Черновик не трогается:
+/// открытая сдача файлов может принадлежать другому экрану.
+pub async fn submit_on_board(
+    bot: &Bot,
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    lesson_id: i64,
+) -> Result<Result<Reply, Refusal>> {
+    // Чужой урок для ученика выглядит так же, как несуществующий.
+    if !db
+        .lesson_recipients(lesson_id)
+        .await?
+        .contains(&student.user_id)
+    {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    };
+    if let Some(reason) = homework_locked(config, &lesson) {
+        return Ok(Err(Refusal::Locked(reason)));
+    }
+    if db.board_homework_count(lesson_id).await? == 0 {
+        return Ok(Err(Refusal::Invalid(
+            "Задание на доске не задано".to_string(),
+        )));
+    }
+    let now = now_utc(config);
+    if !db.mark_submitted_once(lesson_id, student.id, now).await? {
+        return Ok(Ok(Reply {
+            message: "Уже отмечено",
+            delivered: true,
+        }));
+    }
+    let delivered = notify_submission(bot, config, db, student, &lesson, now, true).await?;
     Ok(Ok(Reply {
-        message: "Работы отправлены репетитору",
+        message: "Отмечено: ДЗ сдано",
         delivered,
     }))
 }
@@ -1759,5 +1883,193 @@ mod tests {
         let items = overview(&config, &db).await.unwrap();
         assert_eq!(items.len(), 30);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_homework_and_submission() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let app =
+            testing::app_with_api("board-homework", testing::send_stub(log.clone()).await).await;
+        let (state, config) = (&app.state, &app.state.config);
+        let ivan = testing::student(&state.db, 42, "Иван").await;
+        let olga = testing::parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+        let id = lesson_of(&state.db, &ivan, tomorrow(11)).await;
+        let moment = text::moment(
+            config.local(
+                state
+                    .db
+                    .lesson(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .starts_at,
+            ),
+        );
+
+        // Урока нет — 404; пустое описание — 422.
+        let missing = add_board_homework(config, &state.db, id + 100, "Доска")
+            .await
+            .unwrap();
+        assert_eq!(missing.err(), Some(Refusal::NotFound("Урок не найден")));
+        let blank = add_board_homework(config, &state.db, id, "   ")
+            .await
+            .unwrap();
+        assert_eq!(
+            blank.err(),
+            Some(Refusal::Invalid(
+                "Опишите задание: что сделать на доске".to_string()
+            ))
+        );
+
+        // Описание обрезается и хранится обычным заданием на доске.
+        add_board_homework(config, &state.db, id, "  Сделать на доске  ")
+            .await
+            .unwrap()
+            .unwrap();
+        let board = state.db.homework(id).await.unwrap().pop().unwrap();
+        assert_eq!(board.kind, MaterialKind::Board);
+        assert_eq!(board.text.as_deref(), Some("Сделать на доске"));
+
+        // Отменённый урок — 409, задание не добавляется.
+        let cancelled = lesson_of(&state.db, &ivan, tomorrow(13)).await;
+        cancel(&state.bot, config, &state.db, cancelled, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let refused = add_board_homework(config, &state.db, cancelled, "Доска")
+            .await
+            .unwrap();
+        assert_eq!(refused.err(), Some(Refusal::Locked("Урок отменён")));
+        assert_eq!(state.db.homework_count(cancelled).await.unwrap(), 0);
+
+        // Урок с одним заданием на доске попадает в обзор, сроки и напоминания.
+        let now = now_utc(config);
+        state
+            .db
+            .set_homework_due(id, Some(now + TimeDelta::hours(2)))
+            .await
+            .unwrap();
+        assert!(
+            overview(config, &state.db)
+                .await
+                .unwrap()
+                .iter()
+                .any(|item| item.lesson_id == id)
+        );
+        let due_between = state
+            .db
+            .homework_due_between(now, now + TimeDelta::hours(24), now)
+            .await
+            .unwrap();
+        assert!(due_between.iter().any(|row| row.lesson_id == id));
+        let reminders = state.db.homework_reminders_due(now, 3).await.unwrap();
+        assert!(
+            reminders
+                .iter()
+                .any(|row| row.lesson_id == id && row.student_id == ivan.id)
+        );
+
+        // Чужой урок для ученика — 404; урок без задания на доске — 422.
+        let other = testing::student(&state.db, 43, "Пётр").await;
+        let foreign = submit_on_board(&state.bot, config, &state.db, &other, id)
+            .await
+            .unwrap();
+        assert_eq!(foreign.err(), Some(Refusal::NotFound("Урок не найден")));
+        let plain = lesson_of(&state.db, &ivan, tomorrow(15)).await;
+        state
+            .db
+            .add_homework(
+                plain,
+                MaterialKind::Text,
+                None,
+                Some("Читать"),
+                now_utc(config),
+            )
+            .await
+            .unwrap();
+        let no_board = submit_on_board(&state.bot, config, &state.db, &ivan, plain)
+            .await
+            .unwrap();
+        assert_eq!(
+            no_board.err(),
+            Some(Refusal::Invalid("Задание на доске не задано".to_string()))
+        );
+        assert_eq!(state.db.submission(plain, ivan.id).await.unwrap(), None);
+
+        // Сдача файлом уже была: доска не перезаписывает время и молчит.
+        // Отменённый урок выше уже разослал уведомления — очищаем журнал.
+        log.lock().unwrap().clear();
+        let earlier = now_utc(config) - TimeDelta::hours(1);
+        state.db.mark_submitted(id, ivan.id, earlier).await.unwrap();
+        let repeat = submit_on_board(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeat.message, "Уже отмечено");
+        assert!(testing::sent(&log).is_empty());
+        assert_eq!(state.db.submission(id, ivan.id).await.unwrap(), Some(earlier));
+        // После сдачи урок уходит из напоминаний.
+        let reminders = state.db.homework_reminders_due(now, 3).await.unwrap();
+        assert!(!reminders.iter().any(|row| row.lesson_id == id));
+
+        // Черновик сдачи не закрывается: первая сдача на доске уведомляет и оставляет его.
+        state.db.clear_submission(id, ivan.id).await.unwrap();
+        start_submission(config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .db
+            .set_homework_due(id, Some(now_utc(config) - TimeDelta::hours(1)))
+            .await
+            .unwrap();
+        let reply = submit_on_board(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.message, "Отмечено: ДЗ сдано");
+        assert_eq!(
+            testing::sent(&log),
+            vec![
+                (
+                    testing::TUTOR_ID,
+                    format!("Иван сдал ДЗ на доске к уроку {moment} ⚠️ после срока")
+                ),
+                (55, format!("📝 Иван сдал ДЗ на доске к уроку {moment} ⚠️ после срока")),
+            ]
+        );
+        assert_eq!(
+            state
+                .db
+                .draft(ivan.user_id, now_utc(config))
+                .await
+                .unwrap(),
+            Some((id, DraftKind::Submission))
+        );
+        let first = state.db.submission(id, ivan.id).await.unwrap().unwrap();
+
+        // Повтор молчит и время не меняет.
+        log.lock().unwrap().clear();
+        let repeat = submit_on_board(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repeat.message, "Уже отмечено");
+        assert!(testing::sent(&log).is_empty());
+        assert_eq!(state.db.submission(id, ivan.id).await.unwrap(), Some(first));
+
+        // Отменённый урок — 409, сдача остаётся прежней.
+        cancel(&state.bot, config, &state.db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let cancelled_submit = submit_on_board(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap();
+        assert_eq!(cancelled_submit.err(), Some(Refusal::Locked("Урок отменён")));
+        assert_eq!(state.db.submission(id, ivan.id).await.unwrap(), Some(first));
     }
 }

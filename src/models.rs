@@ -178,7 +178,8 @@ pub struct WebLogin {
     pub used_at: Option<DateTime<Utc>>,
 }
 
-/// Что за материал: текст или файл одного из типов Telegram.
+/// Что за материал: текст или файл одного из типов Telegram. `Board` бывает только
+/// у задания: описание того, что сделать на доске, без файла.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type, serde::Serialize)]
 #[sqlx(rename_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
@@ -189,6 +190,7 @@ pub enum MaterialKind {
     Video,
     Audio,
     Voice,
+    Board,
 }
 
 /// Материал к уроку: комментарий репетитора или файл с подписью.
@@ -241,7 +243,7 @@ impl From<&Work> for Material {
 }
 
 /// Чем станет следующее сообщение: материал, ссылка на трансляцию или доску, задание ДЗ,
-/// работа ученика или длительность урока.
+/// задание на доске, работа ученика или длительность урока.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]
 pub enum DraftKind {
@@ -249,6 +251,7 @@ pub enum DraftKind {
     Link,
     BoardLink,
     Homework,
+    Board,
     Submission,
     Duration,
 }

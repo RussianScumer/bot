@@ -283,7 +283,7 @@ async function save(source: FileSource, item: FileItem | WorkItem): Promise<void
               <h3 class="h6 mt-2 mb-1"><i class="bi bi-pencil-square" aria-hidden="true"></i> Задано</h3>
               <ul class="list-group">
                 <li v-for="f in item.homework" :key="f.id" class="list-group-item">
-                  <p v-if="f.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ f.text }}</p>
+                  <p v-if="f.kind === 'text' || f.kind === 'board'" class="mb-0 text-break" style="white-space: pre-wrap">{{ f.text }}<span v-if="f.kind === 'board'" class="badge text-bg-secondary ms-2">На доске</span></p>
                   <template v-else>
                     <p class="mb-0 text-break">
                       {{ f.filename ?? 'файл' }}

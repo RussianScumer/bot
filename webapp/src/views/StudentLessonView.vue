@@ -58,7 +58,7 @@ watch(id, () => {
       </p>
       <p v-if="lesson.locked" class="text-body-secondary mb-1">{{ lesson.locked }}</p>
       <FilesBlock v-if="lesson.materials > 0" :lesson-id="lesson.id" source="materials" mode="view" title="Материалы" @changed="load" />
-      <FilesBlock v-if="lesson.homework > 0" :lesson-id="lesson.id" source="homework" mode="view" title="ДЗ" @changed="load" />
+      <FilesBlock v-if="lesson.homework > 0" :lesson-id="lesson.id" source="homework" :submitted="lesson.homework_submitted" mode="view" title="ДЗ" @changed="load" />
       <!-- Работы можно сдать и без задания. -->
       <FilesBlock v-if="lesson.status !== 'cancelled'" :lesson-id="lesson.id" source="works" mode="edit" title="Домашнее задание" @changed="load" />
     </template>

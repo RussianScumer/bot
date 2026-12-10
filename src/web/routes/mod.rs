@@ -72,6 +72,14 @@ pub fn api(lesson_file_max: usize) -> Router<AppState> {
             "/lessons/{id}/homework/start",
             post(lessons::start_homework),
         )
+        .route(
+            "/lessons/{id}/homework/board",
+            post(lessons::add_board_homework),
+        )
+        .route(
+            "/lessons/{id}/homework/board/submit",
+            post(my::submit_board),
+        )
         .route("/lessons/{id}/homework/send", post(my::send_homework))
         .route(
             "/lessons/{id}/homework/clear",

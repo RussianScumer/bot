@@ -14,6 +14,8 @@ const props = defineProps<{
   source: FileSource
   mode: 'edit' | 'view'
   title: string
+  /** Урок уже сдан этим учеником: кнопка «Сдал на доске» не нужна. */
+  submitted?: boolean
 }>()
 
 const emit = defineEmits<{ changed: [] }>()
@@ -33,6 +35,8 @@ const replacementId = ref<number | null>(null)
 const replacementFile = ref<File | null>(null)
 const downloadable = computed(() => items.value?.filter(item => item.url && !item.needs_web_upload) ?? [])
 const pending = computed(() => items.value?.filter(item => item.needs_web_upload).length ?? 0)
+// Есть задание на доске: ученику показывается одна кнопка сдачи на урок.
+const hasBoard = computed(() => items.value?.some(item => item.kind === 'board') ?? false)
 const nativeDownload = canDownloadWithSession()
 const canReplace = computed(() =>
   props.source === 'works' ? session.me?.role === 'student' : session.isTutor,
@@ -166,6 +170,21 @@ async function addText(): Promise<void> {
   }
 }
 
+// Сдача задания на доске: сервер отвечает сообщением, его и показываем.
+async function submitBoard(): Promise<void> {
+  if (busy.value) return
+  busy.value = true
+  try {
+    const { message } = await api.submitBoard(props.lessonId)
+    note.value = { text: message, ok: true }
+    emit('changed')
+  } catch (err) {
+    note.value = { text: errorText(err), ok: false }
+  } finally {
+    busy.value = false
+  }
+}
+
 async function finish(): Promise<void> {
   if (busy.value) return
   busy.value = true
@@ -288,7 +307,7 @@ async function saveComment(item: WorkItem): Promise<void> {
       <p v-if="items.length === 0" class="text-body-secondary mb-0">Пока пусто</p>
       <ul v-else class="list-group">
         <li v-for="item in items" :key="item.id" class="list-group-item">
-          <p v-if="item.kind === 'text'" class="mb-0 text-break" style="white-space: pre-wrap">{{ item.text }}</p>
+          <p v-if="item.kind === 'text' || item.kind === 'board'" class="mb-0 text-break" style="white-space: pre-wrap">{{ item.text }}<span v-if="item.kind === 'board'" class="badge text-bg-secondary ms-2">На доске</span></p>
           <template v-else>
             <p class="mb-0 text-break">
               <span v-if="source === 'works' && mode === 'view' && 'student_name' in item" class="text-body-secondary">{{ item.student_name }}: </span>{{ item.filename ?? 'файл' }}
@@ -333,6 +352,16 @@ async function saveComment(item: WorkItem): Promise<void> {
           </template>
         </li>
       </ul>
+      <!-- Сдача на доске: одна кнопка на урок, а не на задание; только ученику. -->
+      <button
+        v-if="source === 'homework' && mode === 'view' && session.me?.role === 'student' && hasBoard && !submitted"
+        type="button"
+        class="btn btn-outline-primary btn-sm mt-2"
+        :disabled="busy"
+        @click="submitBoard"
+      >
+        <i class="bi bi-check-circle" aria-hidden="true"></i> Сдал на доске
+      </button>
     </template>
     <p v-else-if="listError === null" class="text-body-secondary mb-0">Загрузка…</p>
     <template v-if="listError !== null">

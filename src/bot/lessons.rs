@@ -225,7 +225,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
             }
             // ДЗ доступно и у прошедшего урока, но не у отменённого.
             if lesson.status != LessonStatus::Cancelled {
-                rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
+                rows.push(vec![
+                    button("📝 ДЗ", Action::AttachHomework { lesson_id }),
+                    button("📋 ДЗ на доске", Action::AttachBoardHomework { lesson_id }),
+                ]);
                 if let Some(status) = &due_status {
                     rows.push(due_row(lesson_id, status.due.is_some()));
                 }
@@ -246,7 +249,10 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
                 "📎 Материалы",
                 Action::AttachMaterials { lesson_id },
             )]);
-            rows.push(vec![button("📝 ДЗ", Action::AttachHomework { lesson_id })]);
+            rows.push(vec![
+                button("📝 ДЗ", Action::AttachHomework { lesson_id }),
+                button("📋 ДЗ на доске", Action::AttachBoardHomework { lesson_id }),
+            ]);
             if let Some(status) = &due_status {
                 rows.push(due_row(lesson_id, status.due.is_some()));
             }
@@ -759,7 +765,10 @@ mod tests {
         assert!(screen.text.contains("📝 Задание: 1"));
         assert!(screen.text.contains("📥 Работы: 1"));
         let buttons = rows(screen.keyboard.inline_keyboard);
-        assert!(buttons.contains(&vec![("📝 ДЗ".to_string(), format!("hw:{id}"))]));
+        assert!(buttons.contains(&vec![
+            ("📝 ДЗ".to_string(), format!("hw:{id}")),
+            ("📋 ДЗ на доске".to_string(), format!("bw:{id}")),
+        ]));
         assert!(buttons.contains(&vec![("Показать работы".to_string(), format!("hr:{id}"))]));
 
         // У прошедшего урока ДЗ есть: оно делается после урока.
@@ -775,8 +784,10 @@ mod tests {
         let past_id = lessons[0].id;
         let screen = lesson_screen(&config, &db, past_id).await.unwrap();
         assert!(
-            rows(screen.keyboard.inline_keyboard)
-                .contains(&vec![("📝 ДЗ".to_string(), format!("hw:{past_id}"))])
+            rows(screen.keyboard.inline_keyboard).contains(&vec![
+                ("📝 ДЗ".to_string(), format!("hw:{past_id}")),
+                ("📋 ДЗ на доске".to_string(), format!("bw:{past_id}")),
+            ])
         );
 
         // У отменённого ДЗ нет, а просмотр работ остаётся.
@@ -787,7 +798,12 @@ mod tests {
             .unwrap();
         let screen = lesson_screen(&config, &db, id).await.unwrap();
         let buttons = rows(screen.keyboard.inline_keyboard);
-        assert!(!buttons.iter().flatten().any(|(text, _)| text == "📝 ДЗ"));
+        assert!(
+            !buttons
+                .iter()
+                .flatten()
+                .any(|(text, _)| text == "📝 ДЗ" || text == "📋 ДЗ на доске")
+        );
         assert!(buttons.contains(&vec![("Показать работы".to_string(), format!("hr:{id}"))]));
         let _ = std::fs::remove_file(&path);
     }

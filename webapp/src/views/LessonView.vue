@@ -25,6 +25,9 @@ const pending = ref(false)
 // Статус сдачи ДЗ (только репетитору) и черновик срока для datetime-local.
 const hwStatus = ref<HomeworkStatus | null>(null)
 const dueText = ref('')
+// Черновик описания «ДЗ на доске»; homeworkReload перемонтирует список ДЗ после добавления.
+const boardText = ref('')
+const homeworkReload = ref(0)
 
 // Номер запроса: ответ про прежний урок не перекрывает новый.
 let seq = 0
@@ -195,6 +198,18 @@ function clearDue(): Promise<void> {
   })
 }
 
+// Задание на доске: описание обязательно; список ДЗ перемонтируется, чтобы показать его.
+function addBoard(): Promise<void> {
+  const value = boardText.value.trim()
+  if (value === '') return Promise.resolve()
+  return run(() => api.addBoardHomework(id.value, value), () => {
+    boardText.value = ''
+    homeworkReload.value += 1
+    note.value = { text: 'Задание на доске добавлено', ok: true }
+    void load()
+  })
+}
+
 // Длительность: меняется только конец; занятое время и двойное нажатие отказывает сервер.
 function saveDuration(): Promise<void> {
   const value = whole(String(minutesText.value))
@@ -282,6 +297,15 @@ function saveDuration(): Promise<void> {
           <button v-if="lesson.homework_due !== null" type="button" class="btn btn-outline-danger" :disabled="pending" @click="clearDue">Убрать срок</button>
         </div>
       </section>
+      <!-- ДЗ на доске: только репетитору и неотменённому уроку; описание обязательно. -->
+      <section v-if="session.isTutor && lesson.status !== 'cancelled'" class="island mt-3 mb-3">
+        <h2 class="h6 text-uppercase mb-2">ДЗ на доске</h2>
+        <p v-if="lesson.board_url" class="mb-2 text-break">
+          <i class="bi bi-easel" aria-hidden="true"></i> <a :href="lesson.board_url" @click.prevent="openLink(lesson.board_url)">{{ lesson.board_url }}</a>
+        </p>
+        <textarea v-model="boardText" rows="2" class="form-control form-control-sm" placeholder="Что сделать на доске" aria-label="Описание задания на доске" :disabled="pending"></textarea>
+        <button type="button" class="btn btn-outline-primary btn-sm mt-2" :disabled="pending || boardText.trim() === ''" @click="addBoard">Задать на доске</button>
+      </section>
       <!-- Отметка посещаемости: текст репетитору и родителю, кнопки только репетитору, у прошедшего активного урока -->
       <section v-if="(session.isTutor || session.isParent) && lesson.status === 'active' && past" class="island mt-3 mb-3">
         <p class="mb-2">
@@ -312,8 +336,10 @@ function saveDuration(): Promise<void> {
           </section>
         </template>
         <FilesBlock
+          :key="`hw-${homeworkReload}`"
           :lesson-id="lesson.id"
           source="homework"
+          :submitted="lesson.homework_submitted"
           :mode="session.isTutor ? 'edit' : 'view'"
           title="Задание"
           @changed="load"

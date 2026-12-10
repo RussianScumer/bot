@@ -151,6 +151,32 @@ pub async fn on_callback(
                 });
             edit(&bot, message.chat().id, message.id(), screen).await
         }
+        // Ученик отмечает сдачу задания на доске; экран ДЗ перерисовывается.
+        (Role::Student(student), Action::BoardSubmitted { lesson_id }) => {
+            let reply = match crate::service::homework::submit_on_board(
+                &bot, &config, &db, &student, lesson_id,
+            )
+            .await
+            {
+                Ok(Ok(reply)) => reply.message.to_string(),
+                Ok(Err(refusal)) => refusal.text(),
+                Err(err) => {
+                    log::error!("Не удалось обработать нажатие {action}: {err:#}");
+                    "Что-то пошло не так, попробуйте ещё раз".to_string()
+                }
+            };
+            answer(&bot, &q, Some(&reply)).await;
+            let Some(message) = &q.message else {
+                return Ok(());
+            };
+            let screen = homework::student_menu(&config, &db, &student, lesson_id)
+                .await
+                .unwrap_or_else(|err| {
+                    log::error!("Не удалось обработать нажатие {action}: {err:#}");
+                    Screen::notice("Что-то пошло не так, попробуйте ещё раз", None)
+                });
+            edit(&bot, message.chat().id, message.id(), screen).await
+        }
         (Role::Student(student), Action::SubmissionDone { lesson_id }) => {
             answer(&bot, &q, None).await;
             let Some(message) = &q.message else {
@@ -286,6 +312,9 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::AttachHomework { lesson_id } => {
             homework::attach_screen(config, db, lesson_id, None).await
         }
+        Action::AttachBoardHomework { lesson_id } => {
+            homework::board_screen(config, db, lesson_id, None).await
+        }
         Action::HomeworkDone { lesson_id } => homework::done(bot, config, db, lesson_id).await,
         Action::ClearHomework { lesson_id } => homework::clear(config, db, lesson_id).await,
         // Обрабатываются в `on_callback` без смены экрана.
@@ -302,6 +331,9 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::ClearHomeworkDue { lesson_id } => homework::set_due(config, db, lesson_id, None).await,
         // Кнопки ученика: у репетитора их быть не должно.
         Action::BeginSubmission { lesson_id } => {
+            lessons::lesson_screen(config, db, lesson_id).await
+        }
+        Action::BoardSubmitted { lesson_id } => {
             lessons::lesson_screen(config, db, lesson_id).await
         }
         Action::SubmissionDone { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,

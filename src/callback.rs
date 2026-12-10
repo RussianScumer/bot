@@ -126,6 +126,8 @@ pub enum Action {
     ShowMaterials { lesson_id: i64 },
     /// ДЗ: следующие сообщения репетитора становятся заданием к уроку.
     AttachHomework { lesson_id: i64 },
+    /// ДЗ на доске: следующие сообщения репетитора становятся описанием задания.
+    AttachBoardHomework { lesson_id: i64 },
     /// ДЗ: закончить черновик задания, разослать ученикам, вернуться к карточке урока.
     HomeworkDone { lesson_id: i64 },
     /// ДЗ: удалить задание урока.
@@ -134,6 +136,8 @@ pub enum Action {
     ShowHomework { lesson_id: i64 },
     /// Сдача: следующие сообщения ученика становятся его работой к уроку.
     BeginSubmission { lesson_id: i64 },
+    /// Ученик отмечает сдачу задания на доске.
+    BoardSubmitted { lesson_id: i64 },
     /// Сдача: закончить черновик, уведомить репетитора.
     SubmissionDone { lesson_id: i64 },
     /// Работы: прислать нажавшему (репетитору все, ученику его).
@@ -322,10 +326,12 @@ impl fmt::Display for Action {
             Action::ClearMaterials { lesson_id } => write!(f, "mz:{lesson_id}"),
             Action::ShowMaterials { lesson_id } => write!(f, "mw:{lesson_id}"),
             Action::AttachHomework { lesson_id } => write!(f, "hw:{lesson_id}"),
+            Action::AttachBoardHomework { lesson_id } => write!(f, "bw:{lesson_id}"),
             Action::HomeworkDone { lesson_id } => write!(f, "hf:{lesson_id}"),
             Action::ClearHomework { lesson_id } => write!(f, "hz:{lesson_id}"),
             Action::ShowHomework { lesson_id } => write!(f, "ho:{lesson_id}"),
             Action::BeginSubmission { lesson_id } => write!(f, "hb:{lesson_id}"),
+            Action::BoardSubmitted { lesson_id } => write!(f, "bs:{lesson_id}"),
             Action::SubmissionDone { lesson_id } => write!(f, "hd:{lesson_id}"),
             Action::ShowWorks { lesson_id } => write!(f, "hr:{lesson_id}"),
             Action::HomeworkDue { lesson_id } => write!(f, "hu:{lesson_id}"),
@@ -465,6 +471,9 @@ impl FromStr for Action {
             ["hw", id] => Action::AttachHomework {
                 lesson_id: number(id)?,
             },
+            ["bw", id] => Action::AttachBoardHomework {
+                lesson_id: number(id)?,
+            },
             ["hf", id] => Action::HomeworkDone {
                 lesson_id: number(id)?,
             },
@@ -475,6 +484,9 @@ impl FromStr for Action {
                 lesson_id: number(id)?,
             },
             ["hb", id] => Action::BeginSubmission {
+                lesson_id: number(id)?,
+            },
+            ["bs", id] => Action::BoardSubmitted {
                 lesson_id: number(id)?,
             },
             ["hd", id] => Action::SubmissionDone {
@@ -719,10 +731,12 @@ mod tests {
                 lesson_id: i64::MIN,
             },
             Action::AttachHomework { lesson_id: 7 },
+            Action::AttachBoardHomework { lesson_id: 7 },
             Action::HomeworkDone { lesson_id: 7 },
             Action::ClearHomework { lesson_id: 7 },
             Action::ShowHomework { lesson_id: 7 },
             Action::BeginSubmission { lesson_id: 7 },
+            Action::BoardSubmitted { lesson_id: 7 },
             Action::SubmissionDone { lesson_id: 7 },
             Action::ShowWorks { lesson_id: 7 },
             Action::HomeworkDue { lesson_id: 7 },

@@ -9,6 +9,7 @@ use super::flow::{DAYS_AHEAD, Screen};
 use super::keyboards::{button, menu, none};
 use super::lessons::{back_to_lesson, lesson_gone, lesson_screen};
 use super::materials::{material_of, web_upload_notice};
+use super::stream;
 use crate::callback::Action;
 use crate::config::Config;
 use crate::db::{AttachmentTarget, Db};
@@ -49,6 +50,100 @@ pub async fn attach_screen(
     );
     lines.push(format!("Прикреплено: {count}"));
     Ok(Screen::new(lines.join("\n"), keyboard(lesson_id, count)))
+}
+
+/// Экран задания на доске: следующие сообщения репетитора станут его описанием.
+pub async fn board_screen(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    notice: Option<&str>,
+) -> Result<Screen> {
+    let lesson = match homework::start_board_homework(config, db, lesson_id).await? {
+        Ok(lesson) => lesson,
+        Err(Refusal::NotFound(_)) => return Ok(lesson_gone()),
+        Err(refusal) => return Ok(back_to_lesson(&refusal.text(), lesson_id)),
+    };
+    let count = db.board_homework_count(lesson_id).await?;
+
+    let mut lines = Vec::new();
+    if let Some(notice) = notice {
+        lines.push(notice.to_string());
+    }
+    lines.push(format!(
+        "📋 ДЗ на доске: {}, {}",
+        lesson.title,
+        text::moment(config.local(lesson.starts_at))
+    ));
+    lines.push("Пришлите описание задания: что сделать на доске. Описание обязательно.".to_string());
+    if count > 0 {
+        lines.push(format!("На доске: {count}"));
+    }
+    Ok(Screen::new(
+        lines.join("\n"),
+        InlineKeyboardMarkup::new([vec![button("Готово", Action::HomeworkDone { lesson_id })]]),
+    ))
+}
+
+/// Сохраняет сообщение репетитора как описание задания на доске из черновика `Board`.
+/// Не текст или пустое сообщение — повторный экран с подсказкой; черновик живёт дальше.
+pub(super) async fn attach_board(
+    config: &Config,
+    db: &Db,
+    lesson_id: i64,
+    msg: &Message,
+) -> Result<Screen> {
+    let Some(lesson) = db.lesson(lesson_id).await? else {
+        db.end_draft(config.id).await?;
+        return Ok(lesson_gone());
+    };
+    if let Some(reason) = homework::homework_locked(config, &lesson) {
+        db.end_draft(config.id).await?;
+        return Ok(back_to_lesson(
+            &format!("{reason}, задание не сохранено"),
+            lesson_id,
+        ));
+    }
+    let description = msg.text().map(str::trim).unwrap_or_default();
+    if description.is_empty() {
+        return board_screen(
+            config,
+            db,
+            lesson_id,
+            Some("Нужно описание: пришлите текстом, что сделать на доске"),
+        )
+        .await;
+    }
+    if let Err(refusal) = homework::add_board_homework(config, db, lesson_id, description).await? {
+        return Ok(match refusal {
+            Refusal::NotFound(_) => {
+                db.end_draft(config.id).await?;
+                lesson_gone()
+            }
+            Refusal::Locked(reason) => {
+                db.end_draft(config.id).await?;
+                back_to_lesson(&format!("{reason}, задание не сохранено"), lesson_id)
+            }
+            refusal => back_to_lesson(&refusal.text(), lesson_id),
+        });
+    }
+    // Пока репетитор присылает описание, черновик не истекает.
+    db.start_draft(
+        config.id,
+        lesson_id,
+        DraftKind::Board,
+        lessons::draft_expires(config),
+    )
+    .await?;
+    let count = db.board_homework_count(lesson_id).await?;
+    Ok(Screen::new(
+        format!(
+            "📋 Добавлено к уроку {}, {}. На доске: {count}",
+            lesson.title,
+            text::moment(config.local(lesson.starts_at))
+        ),
+        InlineKeyboardMarkup::new([vec![button("Готово", Action::HomeworkDone { lesson_id })]]),
+    ))
 }
 
 /// «Готово» репетитора: черновик заканчивается, ученики получают задание,
@@ -218,17 +313,27 @@ pub async fn student_menu(
         lesson.title,
         text::moment(config.local(lesson.starts_at))
     )];
-    lines.extend(due_lines(
-        config,
-        &lesson,
-        db.submission(lesson_id, student.id).await?,
-    ));
+    let submitted = db.submission(lesson_id, student.id).await?;
+    lines.extend(due_lines(config, &lesson, submitted));
     lines.push("Ваши уроки: /my".to_string());
+    let has_board = db.board_homework_count(lesson_id).await? > 0;
     let mut rows = Vec::new();
     if lesson.status != LessonStatus::Cancelled {
         rows.push(vec![button(
             "Сдать работу",
             Action::BeginSubmission { lesson_id },
+        )]);
+    }
+    if has_board
+        && let Some(url) = lesson.board_url.as_deref()
+        && let Some(button) = stream::join_button(url, "🖼 Открыть доску")
+    {
+        rows.push(vec![button]);
+    }
+    if has_board && lesson.status != LessonStatus::Cancelled && submitted.is_none() {
+        rows.push(vec![button(
+            "✅ Сдал на доске",
+            Action::BoardSubmitted { lesson_id },
         )]);
     }
     if db.student_work_count(lesson_id, student.id).await? > 0 {
@@ -586,6 +691,20 @@ mod tests {
             .collect()
     }
 
+    /// Только callback-данные кнопок: в меню ученика рядом бывают и URL-кнопки.
+    fn callback_data(screen: &Screen) -> Vec<String> {
+        screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| match &b.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[tokio::test]
     async fn attach_screen_starts_draft_and_allows_past() {
         let (db, path) = open("attach-screen").await;
@@ -629,6 +748,99 @@ mod tests {
             .unwrap();
         let screen = attach_screen(&config, &db, id, None).await.unwrap();
         assert_eq!(screen.text, "Урок отменён");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_screen_and_student_buttons() {
+        let (db, path) = open("board-screen").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+
+        // Экран: заголовок, обязательное описание и одна кнопка «Готово».
+        let screen = board_screen(&config, &db, id, None).await.unwrap();
+        let lesson = db.lesson(id).await.unwrap().unwrap();
+        assert_eq!(
+            screen.text,
+            format!(
+                "📋 ДЗ на доске: Иван, {}\n\
+                 Пришлите описание задания: что сделать на доске. Описание обязательно.",
+                text::moment(config.local(lesson.starts_at))
+            )
+        );
+        assert_eq!(
+            buttons(&screen),
+            [("Готово".to_string(), format!("hf:{id}"))]
+        );
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((id, DraftKind::Board))
+        );
+
+        // Пустое сообщение оставляет черновик и просит описание.
+        let screen = attach_board(&config, &db, id, &text_message(1, "   "))
+            .await
+            .unwrap();
+        assert!(
+            screen
+                .text
+                .contains("Нужно описание: пришлите текстом, что сделать на доске")
+        );
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((id, DraftKind::Board))
+        );
+
+        // Текст сохраняется заданием на доске, черновик продлевается.
+        let screen = attach_board(&config, &db, id, &text_message(1, "Сделать на доске"))
+            .await
+            .unwrap();
+        assert!(screen.text.contains("На доске: 1"));
+        let board = db.homework(id).await.unwrap().pop().unwrap();
+        assert_eq!(board.kind, MaterialKind::Board);
+        assert_eq!(db.board_homework_count(id).await.unwrap(), 1);
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((id, DraftKind::Board))
+        );
+
+        // Меню ученика: ссылка на доску и «Сдал на доске»; после сдачи кнопки сдачи нет.
+        let url = "https://board.example/ivan";
+        db.set_board_url(Who::Student(ivan.id), Some(url))
+            .await
+            .unwrap();
+        let screen = student_menu(&config, &db, &ivan, id).await.unwrap();
+        let urls: Vec<(String, String)> = screen
+            .keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|b| match &b.kind {
+                InlineKeyboardButtonKind::Url(url) => Some((b.text.clone(), url.to_string())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(urls, [("🖼 Открыть доску".to_string(), url.to_string())]);
+        assert!(callback_data(&screen).contains(&format!("bs:{id}")));
+        db.mark_submitted(id, ivan.id, now_utc(&config))
+            .await
+            .unwrap();
+        let screen = student_menu(&config, &db, &ivan, id).await.unwrap();
+        assert!(!callback_data(&screen).contains(&format!("bs:{id}")));
+
+        // Старая кнопка «ДЗ на доске» у отменённого урока: карточка и отказ.
+        cancel(&bot(), &config, &db, id, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let screen = board_screen(&config, &db, id, None).await.unwrap();
+        assert_eq!(screen.text, "Урок отменён");
+        assert_eq!(
+            buttons(&screen),
+            [("« К уроку".to_string(), format!("ls:{id}"))]
+        );
         let _ = std::fs::remove_file(&path);
     }
 

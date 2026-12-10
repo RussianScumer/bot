@@ -181,6 +181,11 @@ async fn attach(config: &Config, db: &Db, msg: &Message) -> Result<Option<Screen
         DraftKind::Homework => {
             return super::homework::attach(config, db, lesson_id, msg).await;
         }
+        DraftKind::Board => {
+            return super::homework::attach_board(config, db, lesson_id, msg)
+                .await
+                .map(Some);
+        }
         DraftKind::Duration => {
             return super::duration::save_minutes(config, db, lesson_id, msg)
                 .await
