@@ -19,6 +19,13 @@ const session = useSessionStore()
 const week = ref<Week | null>(null)
 const error = ref<string | null>(null)
 const heading = ref<HTMLHeadingElement | null>(null)
+// Одноразовая метка «фокус после регистрации»: снимаем её на монтировании, до
+// первого запроса, чтобы поздний ответ или уход со страницы не переносили фокус
+// на другой экран и не оставляли метку в записи истории.
+let focusHeadingOnce = window.history.state?.focusWeekHeading === true
+if (focusHeadingOnce) {
+  window.history.replaceState({ ...window.history.state, focusWeekHeading: false }, '')
+}
 // Выбранный день календаря; при загрузке другой недели выбирается заново.
 const selected = ref<DateStr | null>(null)
 // Вид недели: агенда — по умолчанию, календарь — альтернативный вид той же недели.
@@ -58,9 +65,10 @@ async function load(): Promise<void> {
       selected.value = defaultSelection(w)
     }
     // После регистрации курсор переходит на заголовок расписания; обычный вход
-    // на «Неделю» фокус не двигает. Метка одноразовая и не остаётся в истории.
-    if (window.history.state?.focusWeekHeading === true) {
-      window.history.replaceState({ ...window.history.state, focusWeekHeading: false }, '')
+    // на «Неделю» фокус не двигает. Метка снята на монтировании, поэтому фокус
+    // здесь двигается ровно один раз и только при живом компоненте.
+    if (focusHeadingOnce) {
+      focusHeadingOnce = false
       await nextTick()
       heading.value?.focus()
     }

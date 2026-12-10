@@ -33,6 +33,11 @@ const nameServerError = ref<string | null>(null)
 const tzServerError = ref<string | null>(null)
 const error = ref<string | null>(null)
 const busy = ref(false)
+// Замок отправки: validate() уступает управление (nextTick), и проверка busy
+// до неё не успевает закрыть второй submit. Замок берётся до первого await и
+// снимается, если проверка не прошла. busy включается только на время запроса,
+// чтобы проверка полей не помечала форму как сохраняющуюся.
+let submitting = false
 const nameInput = ref<HTMLInputElement | null>(null)
 const tzInput = ref<HTMLInputElement | null>(null)
 
@@ -73,16 +78,24 @@ async function validate(): Promise<boolean> {
 }
 
 async function submit(): Promise<void> {
-  if (busy.value) return
+  if (submitting) return
+  submitting = true
   error.value = null
   nameServerError.value = null
   tzServerError.value = null
-  if (!(await validate())) return
+  if (!(await validate())) {
+    submitting = false
+    return
+  }
   busy.value = true
+  // Значения на момент отправки: поздний 422 относится к ним, а не к тому, что
+  // пользователь успел исправить, пока запрос был в пути.
+  const submittedName = name.value.trim()
+  const submittedTimezone = timezone.value.trim()
   // Поле с серверной 422: фокус после снятия aria-busy, иначе диктор не прочитает ошибку.
   let focusAfter: HTMLInputElement | null = null
   try {
-    await api.createWorkspace({ name: name.value.trim(), timezone: timezone.value.trim() })
+    await api.createWorkspace({ name: submittedName, timezone: submittedTimezone })
     haptic('success')
     // Свежий /api/me: роль и кабинет в сессии появляются только после ответа сервера.
     await session.refresh()
@@ -99,12 +112,18 @@ async function submit(): Promise<void> {
       const field = serverErrorField(err.message)
       if (field === 'name') {
         nameTouched.value = true
-        nameServerError.value = err.message
-        focusAfter = nameInput.value
+        // Поле уже исправлено — серверная ошибка описывает прежнее значение,
+        // поэтому не помечаем его; новый текст остаётся в поле.
+        if (name.value.trim() === submittedName) {
+          nameServerError.value = err.message
+          focusAfter = nameInput.value
+        }
       } else if (field === 'timezone') {
         tzTouched.value = true
-        tzServerError.value = err.message
-        focusAfter = tzInput.value
+        if (timezone.value.trim() === submittedTimezone) {
+          tzServerError.value = err.message
+          focusAfter = tzInput.value
+        }
       } else {
         error.value = errorText(err)
       }
@@ -121,6 +140,7 @@ async function submit(): Promise<void> {
     }
   } finally {
     busy.value = false
+    submitting = false
   }
   await nextTick()
   focusAfter?.focus()
