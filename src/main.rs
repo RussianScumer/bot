@@ -94,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
     if config.webapp_url.is_some() {
         tokio::spawn(web::serve(web::AppState {
             config: config.clone(),
+            configs: configs.clone(),
             db: db.clone(),
             bot: bot.clone(),
         }));

@@ -320,18 +320,12 @@ pub async fn answer(
                 .await?;
         }
         Command::Help => {
-            let commands = if is_tutor {
-                Command::bot_commands()
-            } else if is_parent(&config, &db, &msg).await {
-                Command::parent_commands()
-            } else {
-                Command::public_commands()
-            };
+            let commands = help_commands(&role);
             bot.send_message(msg.chat.id, Command::help_text(&commands))
                 .await?;
         }
         Command::My => {
-            let screen = my(&config, &db, &msg).await;
+            let screen = my(&config, &db, &role, &msg).await;
             bot.send_message(msg.chat.id, screen.text)
                 .reply_markup(screen.keyboard)
                 .await?;
@@ -413,7 +407,7 @@ pub async fn answer(
             bot.send_message(msg.chat.id, text).await?;
         }
         Command::Children => {
-            let screen = children(&config, &db, &msg).await;
+            let screen = children(&config, &db, &role, &msg).await;
             bot.send_message(msg.chat.id, screen.text)
                 .reply_markup(screen.keyboard)
                 .await?;
@@ -438,15 +432,15 @@ pub async fn answer(
     Ok(())
 }
 
-/// Родитель ли отправитель: для фильтра /help. При ошибке базы — false (публичный список).
-async fn is_parent(config: &Config, db: &Db, msg: &Message) -> bool {
-    let Some(user) = &msg.from else {
-        return false;
-    };
-    matches!(
-        Role::of(config, db, user.id.0 as i64).await,
-        Ok(Role::Parent(_))
-    )
+/// Команды /help по уже решённой роли: посторонний и ученик видят публичный
+/// набор, родитель — родительский, репетитор — полный. Отдельного чтения роли
+/// и базы здесь нет.
+fn help_commands(role: &Role) -> Vec<BotCommand> {
+    match role {
+        Role::Tutor => Command::bot_commands(),
+        Role::Parent(_) => Command::parent_commands(),
+        Role::Student(_) | Role::Stranger => Command::public_commands(),
+    }
 }
 
 /// Выполняет /addgroup: находит или создаёт группу и показывает первый экран записи.
@@ -474,21 +468,12 @@ async fn add_group(config: &Config, db: &Db, args: &str) -> flow::Screen {
 }
 
 /// Выполняет /my: уроки ученика, репетитору — оставшиеся на сегодня.
-async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
+/// Роль уже решена кабинетом: посторонний не читает сегодняшние уроки кабинета.
+async fn my(config: &Config, db: &Db, role: &Role, msg: &Message) -> flow::Screen {
     let failed = || flow::Screen::new("Не удалось получить уроки на сегодня", keyboards::none());
     let webapp = config.webapp_url.as_ref().filter(|_| msg.chat.is_private());
-    let Some(user) = &msg.from else {
-        return failed();
-    };
-    let role = match Role::of(config, db, user.id.0 as i64).await {
-        Ok(role) => role,
-        Err(err) => {
-            log::error!("Не удалось найти ученика {}: {err:#}", user.id);
-            return failed();
-        }
-    };
     match role {
-        Role::Student(student) => lessons::my_screen(config, db, &student)
+        Role::Student(student) => lessons::my_screen(config, db, student)
             .await
             .map(|screen| with_webapp(screen, webapp))
             .unwrap_or_else(|err| {
@@ -507,19 +492,10 @@ async fn my(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
 }
 
 /// Выполняет /children: родителю список его детей, остальным подсказка.
-async fn children(config: &Config, db: &Db, msg: &Message) -> flow::Screen {
+/// Как и /my, роль уже решена кабинетом; посторонний ничего не читает.
+async fn children(config: &Config, db: &Db, role: &Role, msg: &Message) -> flow::Screen {
     let failed = || flow::Screen::new("Не удалось получить список детей", keyboards::none());
     let webapp = config.webapp_url.as_ref().filter(|_| msg.chat.is_private());
-    let Some(user) = &msg.from else {
-        return flow::Screen::new(CHILDREN_HINT, keyboards::none());
-    };
-    let role = match Role::of(config, db, user.id.0 as i64).await {
-        Ok(role) => role,
-        Err(err) => {
-            log::error!("Не удалось найти родителя {}: {err:#}", user.id);
-            return failed();
-        }
-    };
     let Role::Parent(parent) = role else {
         return flow::Screen::new(CHILDREN_HINT, keyboards::none());
     };
@@ -711,7 +687,7 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
     };
     // Такого приглашения нет (или его кабинет не обслуживается): принять нельзя,
     // а текст, как и раньше, зависит от роли отправителя.
-    let Some((kind, owner)) = scope else {
+    let Some((kind, owner, used_by)) = scope else {
         return match sender {
             Role::Tutor => invite_for_other(InviteKind::Student),
             Role::Student(_) => "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
@@ -719,6 +695,9 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
             Role::Stranger => invite_refusal(InviteError::NotFound, ASK_NEW),
         };
     };
+    // Свой повтор по той же ссылке — не «уже в списке»: принятие реактивирует
+    // запись. Чужой или ещё не принятый токен активного участника не трогает.
+    let replay = used_by == Some(user_id);
 
     // Конфиг, база и роль принявшего — в кабинете приглашения.
     let current = match ctx.for_tutor(owner, user_id).await {
@@ -731,11 +710,16 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
     let config = current.config;
     let db = current.db;
     // Свой репетитор и уже добавленные получают отказ; приглашение не тратится.
+    // Исключение — повтор тем же пользователем: его запись реактивируется.
     match current.role {
         Role::Tutor => return invite_for_other(kind),
-        Role::Student(_) => return "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
-        Role::Parent(_) => return format!("Вы уже в списке родителей. {PARENT_HINT}"),
-        Role::Stranger => {}
+        Role::Student(_) if !replay => {
+            return "Вы уже в списке учеников. Ваши уроки: /my".to_string();
+        }
+        Role::Parent(_) if !replay => {
+            return format!("Вы уже в списке родителей. {PARENT_HINT}");
+        }
+        _ => {}
     }
 
     let now = config.now().with_timezone(&Utc);
@@ -753,12 +737,15 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
                 Some(username) => format!("{} (@{username})", parent.name),
                 None => parent.name.clone(),
             };
-            notify::send(
-                bot,
-                config.id,
-                format!("Новый родитель по приглашению: {who}"),
-            )
-            .await;
+            // Повтор своей ссылки не шлёт репетитору второе «новый родитель».
+            if !replay {
+                notify::send(
+                    bot,
+                    config.id,
+                    format!("Новый родитель по приглашению: {who}"),
+                )
+                .await;
+            }
             format!(
                 "Готово, {}, вы в списке родителей. Здесь будут приходить уведомления о детях, \
                  а их занятия всегда можно посмотреть командой /children",
@@ -778,7 +765,10 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
                 Some(username) => format!("{} (@{username})", student.name),
                 None => student.name.clone(),
             };
-            notify::send(bot, config.id, format!("Новый ученик по приглашению: {who}")).await;
+            // Повтор своей ссылки не шлёт репетитору второе «новый ученик».
+            if !replay {
+                notify::send(bot, config.id, format!("Новый ученик по приглашению: {who}")).await;
+            }
             format!(
                 "Готово, {}, вы в списке учеников. Здесь будут приходить напоминания \
                  об уроках, а ваши уроки всегда можно посмотреть командой /my",
@@ -786,12 +776,9 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
             )
         }
     };
-    // Членство записано; выбранный кабинет — тот, что дальше обслуживает человека.
-    // Ошибка не отменяет запись: повтор той же ссылки выберет кабинет снова.
-    if let Err(err) = ctx.db.set_active_tutor(user_id, owner).await {
-        log::error!("Не удалось выбрать кабинет {owner} для {user_id}: {err:#}");
-        return FAILED.to_string();
-    }
+    // Членство и выбранный кабинет записаны одной транзакцией принятия
+    // (`Db::accept_invite`/`accept_parent_invite`): уведомление выше не может
+    // опередить фиксацию, а повтор той же ссылки выберет кабинет снова.
     text
 }
 
@@ -2142,9 +2129,9 @@ mod tests {
     async fn my_parent_hint() {
         let (db, path) = open("my-parent").await;
         let config = config();
-        testing::parent(&db, 55, "Ольга").await;
+        let parent = testing::parent(&db, 55, "Ольга").await;
         let msg = text_message(55, "/my");
-        let screen = my(&config, &db, &msg).await;
+        let screen = my(&config, &db, &Role::Parent(parent), &msg).await;
         assert_eq!(screen.text, "Дети: /children");
         assert!(screen.keyboard.inline_keyboard.is_empty());
         drop(db);
@@ -2158,13 +2145,42 @@ mod tests {
             webapp_url: Some(Url::parse("https://app.example.ru").unwrap()),
             ..config()
         };
-        testing::parent(&db, 55, "Ольга").await;
-        let screen = my(&config, &db, &text_message(55, "/my")).await;
+        let parent = testing::parent(&db, 55, "Ольга").await;
+        let screen = my(
+            &config,
+            &db,
+            &Role::Parent(parent),
+            &text_message(55, "/my"),
+        )
+        .await;
         assert_eq!(screen.text, "Дети: /children");
         let rows = &screen.keyboard.inline_keyboard;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].len(), 1);
         assert_eq!(rows[0][0].text, "Открыть приложение");
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn stranger_role_does_not_gain_tutor_day() {
+        let (db, path) = open("my-stranger-role").await;
+        // id конфига — bootstrap-репетитор: прежний повтор Role::of выдал бы ему
+        // кабинет даже после приостановки, хотя резолвер уже вернул Stranger.
+        let config = config();
+        assert_eq!(config.id, 1);
+
+        let screen = my(&config, &db, &Role::Stranger, &text_message(1, "/my")).await;
+        assert_eq!(screen.text, "Вы пока не записаны к репетитору");
+        assert!(screen.keyboard.inline_keyboard.is_empty());
+
+        assert_eq!(
+            children(&config, &db, &Role::Stranger, &text_message(1, "/children"))
+                .await
+                .text,
+            CHILDREN_HINT
+        );
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -2181,7 +2197,13 @@ mod tests {
         let parent = testing::parent(&db, 55, "Ольга").await;
 
         // Детей пока нет.
-        let screen = children(&config, &db, &text_message(55, "/children")).await;
+        let screen = children(
+            &config,
+            &db,
+            &Role::Parent(parent.clone()),
+            &text_message(55, "/children"),
+        )
+        .await;
         assert_eq!(
             screen.text,
             "Пока нет привязанных учеников. Попросите репетитора привязать детей"
@@ -2189,7 +2211,13 @@ mod tests {
 
         let student = testing::student(&db, 42, "Маша").await;
         db.link_child(parent.id, student.id).await.unwrap();
-        let screen = children(&config, &db, &text_message(55, "/children")).await;
+        let screen = children(
+            &config,
+            &db,
+            &Role::Parent(parent.clone()),
+            &text_message(55, "/children"),
+        )
+        .await;
         assert_eq!(
             screen.text,
             "Ваши дети: Маша. Занятия, ДЗ и тесты — в приложении"
@@ -2197,7 +2225,13 @@ mod tests {
         assert!(screen.keyboard.inline_keyboard.is_empty());
 
         // С включённым webapp в личке — кнопка «Открыть приложение».
-        let screen = children(&with_app, &db, &text_message(55, "/children")).await;
+        let screen = children(
+            &with_app,
+            &db,
+            &Role::Parent(parent.clone()),
+            &text_message(55, "/children"),
+        )
+        .await;
         let rows = &screen.keyboard.inline_keyboard;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].len(), 1);
@@ -2209,13 +2243,18 @@ mod tests {
 
         // Ученик и посторонний получают подсказку.
         assert_eq!(
-            children(&config, &db, &text_message(42, "/children"))
-                .await
-                .text,
+            children(
+                &config,
+                &db,
+                &Role::Student(student.clone()),
+                &text_message(42, "/children"),
+            )
+            .await
+            .text,
             CHILDREN_HINT
         );
         assert_eq!(
-            children(&config, &db, &text_message(777, "/children"))
+            children(&config, &db, &Role::Stranger, &text_message(777, "/children"))
                 .await
                 .text,
             CHILDREN_HINT
@@ -2228,18 +2267,20 @@ mod tests {
     #[tokio::test]
     async fn help_parent_filtered() {
         let (db, path) = open("help-parent").await;
-        let config = config();
-        testing::parent(&db, 55, "Ольга").await;
-        testing::student(&db, 42, "Маша").await;
+        let parent = testing::parent(&db, 55, "Ольга").await;
+        let student = testing::student(&db, 42, "Маша").await;
 
-        assert!(is_parent(&config, &db, &text_message(55, "/help")).await);
-        assert!(!is_parent(&config, &db, &text_message(42, "/help")).await);
-        assert!(!is_parent(&config, &db, &text_message(777, "/help")).await);
-        let names: Vec<_> = Command::parent_commands()
-            .into_iter()
-            .map(|c| c.command)
-            .collect();
-        assert_eq!(names, ["/help", "/children"]);
+        let names = |role: &Role| -> Vec<String> {
+            help_commands(role)
+                .into_iter()
+                .map(|command| command.command)
+                .collect()
+        };
+        assert_eq!(names(&Role::Parent(parent)), ["/help", "/children"]);
+        let public = names(&Role::Student(student));
+        assert_ne!(public, ["/help", "/children"]);
+        // Посторонний видит тот же публичный набор, что и ученик.
+        assert_eq!(names(&Role::Stranger), public);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -2401,6 +2442,185 @@ mod tests {
         assert_eq!(again.id, first.id);
         assert!(again.active);
         assert_eq!(db.active_tutor(777).await.unwrap(), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_active_replay_is_idempotent_and_quiet() {
+        let (db, path) = open("join-active-replay").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = base.now().with_timezone(&Utc);
+
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Ольга",
+            None,
+            InviteKind::Parent,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+        user(&db, 777, "Ольга").await;
+
+        let text = join(&bot, &ctx, Role::Stranger, &text_message(777, "/start"), &token).await;
+        assert!(text.starts_with("Готово, Ольга, вы в списке родителей"));
+        let first = db.parent_by_user_id(777).await.unwrap().unwrap();
+        assert!(first.active);
+        assert_eq!(db.active_tutor(777).await.unwrap(), Some(1));
+        assert_eq!(
+            testing::sent(&log),
+            vec![(1, "Новый родитель по приглашению: Ольга".to_string())]
+        );
+
+        // Повтор своей же ссылки, пока запись активна: успех, тот же id, без
+        // второго уведомления репетитору.
+        let text = join(
+            &bot,
+            &ctx,
+            Role::Parent(first.clone()),
+            &text_message(777, "/start"),
+            &token,
+        )
+        .await;
+        assert!(text.starts_with("Готово, Ольга, вы в списке родителей"));
+        let again = db.parent_by_user_id(777).await.unwrap().unwrap();
+        assert_eq!(again.id, first.id);
+        assert!(again.active);
+        assert_eq!(db.active_tutor(777).await.unwrap(), Some(1));
+        assert_eq!(testing::sent(&log).len(), 1);
+        let notices = testing::sent(&log).len();
+
+        // То же для ученического приглашения: активный ученик по своей ссылке
+        // реактивируется без второго уведомления.
+        let student_token = invite::new_token();
+        db.create_invite(
+            &student_token,
+            "Пётр",
+            None,
+            InviteKind::Student,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+        user(&db, 778, "Пётр").await;
+        let text = join(
+            &bot,
+            &ctx,
+            Role::Stranger,
+            &text_message(778, "/start"),
+            &student_token,
+        )
+        .await;
+        assert!(text.starts_with("Готово, Пётр, вы в списке учеников"));
+        let student = db.student_by_user_id(778).await.unwrap().unwrap();
+        assert_eq!(testing::sent(&log).len(), notices + 1);
+
+        let text = join(
+            &bot,
+            &ctx,
+            Role::Student(student),
+            &text_message(778, "/start"),
+            &student_token,
+        )
+        .await;
+        assert!(text.starts_with("Готово, Пётр, вы в списке учеников"));
+        assert_eq!(testing::sent(&log).len(), notices + 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_replay_after_expiry_is_expired() {
+        let (db, path) = open("join-expired-replay").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = base.now().with_timezone(&Utc);
+
+        // Приглашение уже принято этим пользователем, но срок истёк.
+        let past = now - TimeDelta::days(8);
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Ольга",
+            None,
+            InviteKind::Parent,
+            past,
+            past + TimeDelta::days(7),
+        )
+        .await
+        .unwrap();
+        user(&db, 777, "Ольга").await;
+        let parent = db
+            .accept_parent_invite(&token, 777, past + TimeDelta::hours(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let text = join(
+            &bot,
+            &ctx,
+            Role::Parent(parent),
+            &text_message(777, "/start"),
+            &token,
+        )
+        .await;
+        assert_eq!(
+            text,
+            "Срок действия приглашения истёк. Попросите репетитора прислать новую ссылку"
+        );
+        // Просроченный повтор ничего не уведомляет.
+        assert!(testing::sent(&log).is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_unrelated_active_member_keeps_invite_unused() {
+        let (db, path) = open("join-unrelated-active").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let bot = Bot::new("123456:test-token");
+        let now = base.now().with_timezone(&Utc);
+
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Пётр",
+            None,
+            InviteKind::Parent,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+        // Участник другого приглашения (used_by пуст) отказом ссылку не тратит.
+        let parent = testing::parent(&db, 55, "Ольга").await;
+        assert_eq!(
+            join(&bot, &ctx, Role::Parent(parent), &text_message(55, "/start"), &token).await,
+            "Вы уже в списке родителей. Дети: /children"
+        );
+        let scope = db.invite_scope(&token).await.unwrap().unwrap();
+        assert_eq!(scope.2, None);
+
+        // Приглашение по-прежнему доступно постороннему.
+        user(&db, 778, "Пётр").await;
+        let text = join(&bot, &ctx, Role::Stranger, &text_message(778, "/start"), &token).await;
+        assert!(text.starts_with("Готово, Пётр, вы в списке родителей"));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

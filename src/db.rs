@@ -725,24 +725,26 @@ impl Db {
         Ok(tutors)
     }
 
-    /// Кабинет приглашения для `/start`: вид приглашения и кабинет, в котором его
-    /// принимают. `None` — токена нет или обслуживать его кабинет нельзя.
+    /// Кабинет приглашения для `/start`: вид приглашения, кабинет, в котором его
+    /// принимают, и кто уже принял (`used_by`). `None` — токена нет или обслуживать
+    /// его кабинет нельзя.
     ///
     /// `invites.owner_id` — авторитет, а не кабинет отправителя. Переходное правило
     /// для старых строк без владельца — как в `tutors_of_user`: кабинет угадывается,
     /// только если он в базе ровно один и активен. Приостановленный кабинет не
-    /// обслуживается, поэтому его приглашение не принимается.
-    pub async fn invite_scope(&self, token: &str) -> Result<Option<(InviteKind, i64)>> {
+    /// обслуживается, поэтому его приглашение не принимается. `used_by` нужен
+    /// `/start`, чтобы отличить свой повтор от чужого активного участника.
+    pub async fn invite_scope(&self, token: &str) -> Result<Option<(InviteKind, i64, Option<i64>)>> {
         let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
-        let row: Option<(InviteKind, Option<i64>, Option<TutorStatus>)> = sqlx::query_as(
-            "SELECT i.kind, i.owner_id, t.status
+        let row: Option<(InviteKind, Option<i64>, Option<TutorStatus>, Option<i64>)> = sqlx::query_as(
+            "SELECT i.kind, i.owner_id, t.status, i.used_by
              FROM invites i LEFT JOIN tutors t ON t.id = i.owner_id
              WHERE i.token = ?",
         )
         .bind(token)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((kind, stored_owner, status)) = row else {
+        let Some((kind, stored_owner, status, used_by)) = row else {
             tx.commit().await?;
             return Ok(None);
         };
@@ -763,7 +765,7 @@ impl Db {
         // У строки без владельца единственный кабинет уже проверен как активный.
         let served = stored_owner.is_none() || status == Some(TutorStatus::Active);
         tx.commit().await?;
-        Ok(served.then_some((kind, owner)))
+        Ok(served.then_some((kind, owner, used_by)))
     }
 
     /// Активные кабинеты в порядке id: меню на старте и циклы jobs (слайс 5).
@@ -777,16 +779,16 @@ impl Db {
     }
 
     /// Кабинет, который обслуживает пользователя по правилу 5: свой активный
-    /// кабинет, затем сохранённый `active_tutor_id`, затем членства. Выбранный
-    /// по членствам кабинет записывается в `users.active_tutor_id`; `None` —
+    /// кабинет, затем сохранённый `active_tutor_id`, затем членства. `None` —
     /// посторонний или приостановленный репетитор.
     ///
-    /// Чтение роли, кабинетов и членств и запись выбора идут в одной транзакции
-    /// `BEGIN IMMEDIATE`: резолвер видит одно состояние базы, а явный выбор
-    /// кабинета (`set_active_tutor`), зафиксированный до неё, читается, не
-    /// затирается; зафиксированный позже — сам перекрывает запись резолвера.
+    /// Чтение только: роль, кабинеты и членства берутся из одного снимка
+    /// (`BEGIN DEFERRED`), но кабинет, выведенный из членств, не записывается.
+    /// Явный выбор делает только принятие приглашения (`accept_invite`,
+    /// `accept_parent_invite`), в своей транзакции; `set_active_tutor` — тот же
+    /// выбор для прямых вызовов.
     pub async fn active_tutor(&self, user_id: i64) -> Result<Option<i64>> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
 
         // Свой кабинет проверяется первым и целиком в этой же транзакции.
         let own: Option<TutorStatus> = sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
@@ -838,36 +840,17 @@ impl Db {
             tx.commit().await?;
             return Ok(None);
         };
-        sqlx::query("UPDATE users SET active_tutor_id = ? WHERE id = ?")
-            .bind(tutor)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(Some(tutor))
     }
 
-    /// Записывает активный кабинет пользователя. Вызывают `active_tutor` и
-    /// принятие приглашения (слайс 3); кабинет должен существовать и быть
-    /// активным.
+    /// Записывает активный кабинет пользователя. Принятие приглашения делает это
+    /// в своей транзакции (`set_active_tutor_on`), а этот метод нужен прямым
+    /// вызовам; кабинет должен существовать и быть активным.
     pub async fn set_active_tutor(&self, user_id: i64, tutor_id: i64) -> Result<()> {
-        let updated = sqlx::query(
-            "UPDATE users SET active_tutor_id = ?
-             WHERE id = ? AND EXISTS (
-                 SELECT 1 FROM tutors WHERE id = ? AND status = 'active'
-             )",
-        )
-        .bind(tutor_id)
-        .bind(user_id)
-        .bind(tutor_id)
-        .execute(&self.pool)
-        .await?;
-        if updated.rows_affected() == 0 {
-            bail!(
-                "нельзя выбрать кабинет {tutor_id} для пользователя {user_id}: \
-                 кабинет не активен или пользователь не найден"
-            );
-        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        set_active_tutor_on(&mut tx, user_id, tutor_id).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -930,11 +913,12 @@ impl Db {
     /// Принимает приглашение: делает пользователя учеником с именем и заметкой
     /// из приглашения и помечает приглашение использованным.
     ///
-    /// Внешний `Result` — сбой базы, внутренний — причина отказа. Ученик добавляется
-    /// и приглашение помечается в одной транзакции: либо оба, либо ничего. Вторым по
-    /// той же ссылке нельзя, а принявший её может повторить до истечения срока:
-    /// запись реактивируется с тем же id. Отказ роли (`role_conflict`) откатывает и
-    /// отметку, приглашение остаётся неиспользованным.
+    /// Внешний `Result` — сбой базы, внутренний — причина отказа. Ученик добавляется,
+    /// приглашение помечается и (для ручки с кабинетом) `users.active_tutor_id`
+    /// переключается в одной транзакции: либо всё, либо ничего. Вторым по той же
+    /// ссылке нельзя, а принявший её может повторить до истечения срока: запись
+    /// реактивируется с тем же id. Отказ роли (`role_conflict`) откатывает и отметку,
+    /// и выбор кабинета; приглашение остаётся неиспользованным.
     pub async fn accept_invite(
         &self,
         token: &str,
@@ -976,6 +960,12 @@ impl Db {
         }
         ensure_role_or_fail(&mut *tx, user_id, AccountRole::Student).await?;
         let student = add_student(&mut *tx, user_id, &invite.name, invite.note.as_deref()).await?;
+        // Ручка с кабинетом выбирает его в той же транзакции: ответ и уведомление
+        // не могут разойтись с записанным членством. Без кабинета (старые вызовы,
+        // тесты) выбор не пишется — прежняя форма.
+        if let Some(tutor) = self.owner {
+            set_active_tutor_on(&mut tx, user_id, tutor).await?;
+        }
 
         tx.commit().await?;
         Ok(Ok(student))
@@ -986,10 +976,11 @@ impl Db {
     ///
     /// Внешний `Result` — сбой базы, внутренний — причина отказа. Как `accept_invite`:
     /// `BEGIN IMMEDIATE`, условие `used_by` и `rows_affected` не дают принять
-    /// приглашение чужому или второй раз. Принявший его может повторить до
-    /// истечения срока: запись реактивируется с тем же id и новым именем (как
-    /// `add_student`). Отказ роли (`role_conflict`) откатывает и отметку,
-    /// приглашение остаётся неиспользованным.
+    /// приглашение чужому или второй раз; для ручки с кабинетом
+    /// `users.active_tutor_id` переключается в той же транзакции. Принявший его
+    /// может повторить до истечения срока: запись реактивируется с тем же id и новым
+    /// именем (как `add_student`). Отказ роли (`role_conflict`) откатывает и отметку,
+    /// и выбор кабинета; приглашение остаётся неиспользованным.
     pub async fn accept_parent_invite(
         &self,
         token: &str,
@@ -1029,6 +1020,10 @@ impl Db {
         }
         ensure_role_or_fail(&mut *tx, user_id, AccountRole::Parent).await?;
         let parent = add_parent(&mut *tx, user_id, &invite.name, now).await?;
+        // Как в accept_invite: выбор кабинета — в этой же транзакции.
+        if let Some(tutor) = self.owner {
+            set_active_tutor_on(&mut tx, user_id, tutor).await?;
+        }
 
         tx.commit().await?;
         Ok(Ok(parent))
@@ -4456,6 +4451,33 @@ async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<
         tutors.push(tutor);
     }
     Ok(tutors)
+}
+
+/// Проверяет и записывает активный кабинет в уже открытой транзакции: кабинет
+/// должен существовать, быть активным, а пользователь — иметь строку.
+async fn set_active_tutor_on(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+    tutor_id: i64,
+) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE users SET active_tutor_id = ?
+         WHERE id = ? AND EXISTS (
+             SELECT 1 FROM tutors WHERE id = ? AND status = 'active'
+         )",
+    )
+    .bind(tutor_id)
+    .bind(user_id)
+    .bind(tutor_id)
+    .execute(&mut *conn)
+    .await?;
+    if updated.rows_affected() == 0 {
+        bail!(
+            "нельзя выбрать кабинет {tutor_id} для пользователя {user_id}: \
+             кабинет не активен или пользователь не найден"
+        );
+    }
+    Ok(())
 }
 
 /// Проверяет и записывает роль `user_id`: первая роль записывается, та же
@@ -9668,7 +9690,8 @@ mod tests {
         assert_eq!(owner, None);
         assert_eq!(db.tutors_of_user(10).await.unwrap(), vec![1]);
         assert_eq!(db.active_tutor(10).await.unwrap(), Some(1));
-        assert_eq!(db.user_role(10).await.unwrap().unwrap().active_tutor_id, Some(1));
+        // Резолвер только читает: выбор из членств не записывается.
+        assert_eq!(db.user_role(10).await.unwrap().unwrap().active_tutor_id, None);
         assert_no_fk_violations(&db).await;
 
         drop(db);
@@ -9685,7 +9708,7 @@ mod tests {
 
         assert_eq!(db.tutors_of_user(10).await.unwrap(), vec![1, 2]);
         assert_eq!(db.active_tutor(10).await.unwrap(), Some(1));
-        assert_eq!(db.user_role(10).await.unwrap().unwrap().active_tutor_id, Some(1));
+        assert_eq!(db.user_role(10).await.unwrap().unwrap().active_tutor_id, None);
         db.set_active_tutor(10, 2).await.unwrap();
         assert_eq!(db.active_tutor(10).await.unwrap(), Some(2));
 
@@ -10799,7 +10822,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             db.invite_scope("owned").await.unwrap(),
-            Some((InviteKind::Student, 9))
+            Some((InviteKind::Student, 9, None))
         );
 
         // Приостановленный кабинет не обслуживается: приглашение как не найденное.
@@ -10831,7 +10854,7 @@ mod tests {
         // Единственный кабинет и он активен: старую строку обслуживаем.
         assert_eq!(
             db.invite_scope("legacy").await.unwrap(),
-            Some((InviteKind::Student, 1))
+            Some((InviteKind::Student, 1, None))
         );
 
         // Второй кабинет, приостановленный: активный уже не единственный.
@@ -10880,6 +10903,52 @@ mod tests {
             db.accept_invite("retry", 42, expires).await.unwrap().unwrap_err(),
             InviteError::Expired
         );
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn scoped_accept_selects_tutor_in_accept_transaction() {
+        let (db, path) = test_db("invite-scoped-accept").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        db.create_invite("scoped", "Маша", None, InviteKind::Student, now, now + TimeDelta::days(7))
+            .await
+            .unwrap();
+
+        // Ручка кабинета пишет членство и выбор кабинета одной транзакцией.
+        let student = db
+            .scoped(1)
+            .accept_invite("scoped", 42, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(student.active);
+        assert_eq!(db.user_role(42).await.unwrap().unwrap().active_tutor_id, Some(1));
+
+        // Отказ роли откатывает и членство, и выбор: приглашение не потрачено.
+        db.upsert_user(&user(43, None, "Пётр")).await.unwrap();
+        db.create_invite("parent", "Пётр", None, InviteKind::Parent, now, now + TimeDelta::days(7))
+            .await
+            .unwrap();
+        db.accept_parent_invite("parent", 43, now)
+            .await
+            .unwrap()
+            .unwrap();
+        db.create_invite("student", "Пётр", None, InviteKind::Student, now, now + TimeDelta::days(7))
+            .await
+            .unwrap();
+        let err = db
+            .scoped(1)
+            .accept_invite("student", 43, now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("role_conflict"), "{err}");
+        assert_eq!(db.user_role(43).await.unwrap().unwrap().active_tutor_id, None);
+        assert_eq!(db.invite_scope("student").await.unwrap().unwrap().2, None);
         assert_no_fk_violations(&db).await;
 
         drop(db);

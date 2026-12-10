@@ -301,6 +301,8 @@ impl Config {
 
 /// Кэш конфигов по кабинетам: один `Arc<Config>` на репетитора. Настройки читаются
 /// из базы один раз, `refresh` — единственная точка их обновления после сохранения.
+/// Чтение не засевает строку настроек: её создаёт старт, а отсутствие строки даёт
+/// общий снимок процесса.
 ///
 /// Каждая загрузка получает номер старта; запись публикуется, только если её номер
 /// не старше уже опубликованного. Так загрузка, начатая до сохранения настроек,
@@ -363,9 +365,11 @@ impl Configs {
     }
 
     async fn load(&self, db: &Db, tutor: i64) -> Result<Config> {
-        let seed = self.base.behavior().to_row();
-        let stored = db.ensure_app_settings(&seed).await?;
-        let behavior = BehaviorSettings::from_row(stored)?;
+        // Чтение только: отсутствие строки — снимок общей базы, а не запись seed.
+        let behavior = match db.app_settings().await? {
+            Some(stored) => BehaviorSettings::from_row(stored)?,
+            None => self.base.behavior(),
+        };
         Ok(Config::for_tutor(&self.base, tutor, behavior))
     }
 
@@ -692,8 +696,9 @@ mod tests {
         let scoped = db.scoped(1);
         let first = configs.get(&scoped).await.unwrap();
         assert_eq!(first.id, 1);
-        // Строка засеяна из base и читается без изменений.
+        // Строки нет — снимок из base; чтение её не создаёт.
         assert_eq!(first.behavior(), base.behavior());
+        assert_eq!(db.app_settings().await.unwrap(), None);
         assert!(Arc::ptr_eq(&first, &configs.get(&scoped).await.unwrap()));
 
         drop(db);

@@ -1,7 +1,7 @@
 //! Общая обвязка тестов API: состояние на временной базе, подпись initData, вызов роутера.
 use super::{AppState, auth};
 use crate::{
-    config::{BehaviorSettings, Config},
+    config::{BehaviorSettings, Config, Configs},
     db::Db,
     models::{InviteKind, Parent, Student, User, Who},
     service,
@@ -93,8 +93,10 @@ async fn app_with_config(name: &str, api: url::Url, config: Config) -> TestApp {
         .await
         .unwrap();
     let bot = Bot::new(TOKEN).set_api_url(api);
+    let config = Arc::new(config);
     let state = AppState {
-        config: Arc::new(config),
+        configs: Arc::new(Configs::new(config.clone())),
+        config,
         db,
         bot,
     };

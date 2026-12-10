@@ -35,6 +35,10 @@ impl AppContext {
     /// Кабинет отправителя по правилу 5: свой активный кабинет, затем сохранённый
     /// `active_tutor_id`, затем членства. Без кабинета — сегодняшний путь
     /// постороннего: общий конфиг, база без кабинета и `Role::Stranger`.
+    ///
+    /// Резолвер только читает: `active_tutor` не пишет выбор, а `Configs::get` не
+    /// засевает настройки. Строку пользователя сохраняет `commands::answer` до
+    /// вызова, как и раньше.
     pub async fn resolve(&self, from: Option<&TelegramUser>) -> Result<Current> {
         let Some(from) = from else {
             return Ok(self.stranger());
@@ -151,6 +155,9 @@ mod tests {
         assert!(matches!(&current.role, Role::Student(student) if student.name == "Маша"));
         assert_eq!(current.config.id, TUTOR);
         assert_eq!(current.db.tenant().unwrap(), TUTOR);
+        // Резолвер только читает: выбор кабинета и строка настроек не записаны.
+        assert_eq!(db.user_role(42).await.unwrap().unwrap().active_tutor_id, None);
+        assert!(db.app_settings().await.unwrap().is_none());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

@@ -126,17 +126,22 @@ pub async fn get(State(state): State<AppState>, _tutor: Tutor) -> Json<SettingsD
     Json(SettingsDto::from(&state.config.behavior()))
 }
 
-/// Полная замена: разобрать → проверить → записать в БД → обновить снимок.
-/// При ошибке записи снимок остаётся прежним: сеттер идёт после `await`.
+/// Полная замена: разобрать → проверить → записать в БД → обновить снимок и кэш
+/// кабинета. При ошибке записи ни один снимок не меняется: сеттеры идут после
+/// `await`. Кэш — тот же, что у бота, поэтому следующие обновления видят настройки.
 pub async fn save(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<SettingsBody>,
 ) -> Result<Json<SettingsDto>, ApiError> {
     let settings = body.into_behavior()?;
     state.db.save_app_settings(&row_for_db(&settings)?).await?;
     state.config.set_behavior(settings);
-    Ok(Json(SettingsDto::from(&state.config.behavior())))
+    let config = state
+        .configs
+        .refresh(&state.db.scoped(tutor.user.id))
+        .await?;
+    Ok(Json(SettingsDto::from(&config.behavior())))
 }
 
 #[cfg(test)]
@@ -235,6 +240,24 @@ mod tests {
         state.config.update_behavior(|b| b.step_minutes = 25);
         assert_eq!(get(&app, URI, Some(TUTOR_ID)).await.1["step_minutes"], 25);
         assert_eq!(state.db.app_settings().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn save_refreshes_shared_tutor_cache() {
+        let app = testing::app("settings-cache").await;
+        let scoped = app.state.db.scoped(TUTOR_ID);
+        // Бот уже брал конфиг кабинета: в кэше снимок env-дефолтов.
+        let before = app.state.configs.get(&scoped).await.unwrap();
+        assert_eq!(before.behavior().step_minutes, 60);
+
+        let (status, _) = put(&app, Some(TUTOR_ID), changed("step_minutes", json!(45))).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Тот же кэш, что у бота, отдаёт новую настройку без перезапуска.
+        let after = app.state.configs.get(&scoped).await.unwrap();
+        assert_eq!(after.behavior().step_minutes, 45);
+        // Старый Arc не менялся: обновление — замена снимка, как и ожидает бот.
+        assert_eq!(before.behavior().step_minutes, 60);
     }
 
     #[tokio::test]

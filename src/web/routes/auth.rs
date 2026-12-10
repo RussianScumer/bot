@@ -289,7 +289,7 @@ pub async fn info(State(state): State<AppState>) -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, Configs};
     use crate::web::{
         auth::{self, BAD_AUTH, EXPIRED, MAX_AGE_SECS, NO_SESSION, STRANGER},
         extract::BAD_REQUEST,
@@ -1795,11 +1795,13 @@ mod tests {
             .unwrap()
             .unwrap();
         // Тот же state, но SITE_URL не задан: вход по паролю от него не зависит.
+        let config = Arc::new(Config {
+            site_url: None,
+            ..testing::config()
+        });
         let router = crate::web::router(crate::web::AppState {
-            config: Arc::new(Config {
-                site_url: None,
-                ..testing::config()
-            }),
+            configs: Arc::new(Configs::new(config.clone())),
+            config,
             db: app.state.db.clone(),
             bot: app.state.bot.clone(),
         });
@@ -2002,11 +2004,13 @@ mod tests {
     async fn link_and_info_disabled() {
         let app = testing::app("auth-link-off").await;
         // Тот же state, но SITE_URL не задан.
+        let config = Arc::new(Config {
+            site_url: None,
+            ..testing::config()
+        });
         let router = crate::web::router(crate::web::AppState {
-            config: Arc::new(Config {
-                site_url: None,
-                ..testing::config()
-            }),
+            configs: Arc::new(Configs::new(config.clone())),
+            config,
             db: app.state.db.clone(),
             bot: app.state.bot.clone(),
         });

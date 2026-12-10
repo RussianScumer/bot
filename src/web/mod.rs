@@ -7,7 +7,10 @@ pub mod routes;
 #[cfg(test)]
 pub mod testing;
 
-use crate::{config::Config, db::Db};
+use crate::{
+    config::{Config, Configs},
+    db::Db,
+};
 use axum::{Router, http::{HeaderValue, Method, header}};
 use std::sync::Arc;
 use teloxide::Bot;
@@ -17,6 +20,8 @@ use tower_http::services::{ServeDir, ServeFile};
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    /// Тот же кэш, что у бота: сохранение настроек обновляет и его.
+    pub configs: Arc<Configs>,
     pub db: Db,
     pub bot: Bot,
 }
@@ -104,8 +109,10 @@ mod tests {
             fcm_service_account: None,
         };
         let bot = Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+        let config = Arc::new(config);
         let state = AppState {
-            config: Arc::new(config),
+            configs: Arc::new(Configs::new(config.clone())),
+            config,
             db,
             bot,
         };
