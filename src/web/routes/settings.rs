@@ -130,15 +130,24 @@ pub async fn get(State(state): State<AppState>, _tutor: Tutor) -> Json<SettingsD
 /// кабинета. При ошибке записи ни один снимок не меняется: сеттеры идут после
 /// `await`. Кэш — тот же, что у бота, и публикует уже сохранённый снимок, поэтому
 /// после коммита нет повторного чтения, которое могло бы отказать.
+///
+/// Запись и публикация — одна задача: отмена HTTP-запроса после коммита не
+/// оставит живой снимок и кэш бота со старыми настройками.
 pub async fn save(
     State(state): State<AppState>,
     tutor: Tutor,
     ApiJson(body): ApiJson<SettingsBody>,
 ) -> Result<Json<SettingsDto>, ApiError> {
     let settings = body.into_behavior()?;
-    state.db.save_app_settings(&row_for_db(&settings)?).await?;
-    state.config.set_behavior(settings.clone());
-    let config = state.configs.store(tutor.user.id, settings);
+    let row = row_for_db(&settings)?;
+    let tutor = tutor.user.id;
+    let db = state.db.clone();
+    let configs = state.configs.clone();
+    let config = tokio::spawn(async move {
+        configs.save(&db, tutor, &row, settings).await
+    })
+    .await
+    .map_err(|err| ApiError::Internal(anyhow::anyhow!("сохранение настроек: {err}")))??;
     Ok(Json(SettingsDto::from(&config.behavior())))
 }
 
@@ -261,6 +270,100 @@ mod tests {
         // Снимок опубликован из уже сохранённого результата, строка в базе — та же.
         assert_eq!(
             app.state.db.app_settings().await.unwrap().unwrap().step_minutes,
+            45
+        );
+    }
+
+    /// Два одновременных сохранения: пока первое стоит между коммитом и
+    /// публикацией, второе не должно успеть записать в базу. Иначе порядок
+    /// коммитов и публикаций разойдётся, и живой снимок останется от той
+    /// записи, что закоммитилась раньше.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_saves_keep_db_and_live_snapshot_in_commit_order() {
+        let app = testing::app("settings-race").await;
+        let state = &app.state;
+
+        // Держим снимок конфига: первое сохранение после коммита
+        // останавливается на обновлении памяти, пока тест не отпустит.
+        let held = state.config.behavior.write().unwrap();
+
+        let first = {
+            let router = app.router.clone();
+            tokio::spawn(async move {
+                testing::call(
+                    &router,
+                    Method::PUT,
+                    URI,
+                    Some(TUTOR_ID),
+                    Some(changed("step_minutes", json!(30))),
+                )
+                .await
+            })
+        };
+        let mut committed = false;
+        for _ in 0..200 {
+            if let Some(row) = state.db.app_settings().await.unwrap() {
+                assert_eq!(row.step_minutes, 30);
+                committed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(committed, "первое сохранение не дошло до базы");
+
+        let second = {
+            let router = app.router.clone();
+            tokio::spawn(async move {
+                testing::call(
+                    &router,
+                    Method::PUT,
+                    URI,
+                    Some(TUTOR_ID),
+                    Some(changed("step_minutes", json!(45))),
+                )
+                .await
+            })
+        };
+        let mut overtook = false;
+        for _ in 0..100 {
+            if state.db.app_settings().await.unwrap().unwrap().step_minutes == 45 {
+                overtook = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !overtook,
+            "второе сохранение записало базу до публикации первого"
+        );
+
+        drop(held);
+        let (first_status, first_body) = first.await.unwrap();
+        let (second_status, second_body) = second.await.unwrap();
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(second_status, StatusCode::OK);
+        // Ответы отражают собственные сохранения.
+        assert_eq!(first_body["step_minutes"], 30);
+        assert_eq!(second_body["step_minutes"], 45);
+
+        // Последнее сохранение — и в базе, и во всех живых снимках.
+        assert_eq!(
+            state.db.app_settings().await.unwrap().unwrap().step_minutes,
+            45
+        );
+        assert_eq!(state.config.behavior().step_minutes, 45);
+        assert_eq!(
+            state
+                .configs
+                .get(&state.db.scoped(TUTOR_ID))
+                .await
+                .unwrap()
+                .behavior()
+                .step_minutes,
+            45
+        );
+        assert_eq!(
+            get(&app, URI, Some(TUTOR_ID)).await.1["step_minutes"],
             45
         );
     }

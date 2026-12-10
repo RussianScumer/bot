@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use tokio::sync::Mutex;
 use url::Url;
 use crate::db::Db;
 use crate::models::AppSettings;
@@ -311,6 +312,10 @@ pub struct Configs {
     base: Arc<Config>,
     entries: RwLock<HashMap<i64, CachedConfig>>,
     next_version: AtomicU64,
+    /// Сериализует сохранение: запись в базу и публикация снимков идут одним
+    /// критическим участком, поэтому порядок коммитов совпадает с порядком
+    /// публикаций.
+    save_lock: Mutex<()>,
 }
 
 struct CachedConfig {
@@ -324,6 +329,7 @@ impl Configs {
             base,
             entries: RwLock::new(HashMap::new()),
             next_version: AtomicU64::new(0),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -346,6 +352,25 @@ impl Configs {
         let version = self.start_load();
         let config = Arc::new(Config::for_tutor(&self.base, tutor, behavior));
         self.publish(tutor, version, config)
+    }
+
+    /// Сохраняет настройки кабинета и публикует их: запись в базу, общий снимок
+    /// и кэш кабинета. Всё идёт под одним мьютексом — параллельное сохранение
+    /// не может закоммититься, пока предыдущее не опубликовало свой снимок,
+    /// поэтому база и память не расходятся. После коммита нет `await`:
+    /// вызывающий запускает `save` отдельной задачей, чтобы отмена запроса не
+    /// оставила в памяти снимок от проигравшей записи.
+    pub async fn save(
+        &self,
+        db: &Db,
+        tutor: i64,
+        row: &AppSettings,
+        behavior: BehaviorSettings,
+    ) -> Result<Arc<Config>> {
+        let _serial = self.save_lock.lock().await;
+        db.save_app_settings(row).await?;
+        self.base.set_behavior(behavior.clone());
+        Ok(self.store(tutor, behavior))
     }
 
     /// Номер загрузки: больше у той, что начата позже.

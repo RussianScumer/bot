@@ -929,9 +929,11 @@ impl Db {
     /// ссылке нельзя, а принявший её может повторить до истечения срока: запись
     /// реактивируется с тем же id. Первый раз, повтор и отказ уже активному
     /// участнику определяются в этой же транзакции; `Accepted::replay` говорит,
-    /// что ссылка была принята этим пользователем до неё. Отказ роли
-    /// (`role_conflict`) откатывает и отметку, и выбор кабинета; приглашение
-    /// остаётся неиспользованным.
+    /// что ссылка была принята этим пользователем до неё. Чужое использование
+    /// и срок ссылки отказывают раньше членства: активный участник по чужой
+    /// использованной или просроченной ссылке получает `Used`/`Expired`, а
+    /// свежая ссылка ему не тратится. Отказ роли (`role_conflict`) откатывает
+    /// и отметку, и выбор кабинета; приглашение остаётся неиспользованным.
     pub async fn accept_invite(
         &self,
         token: &str,
@@ -954,17 +956,20 @@ impl Db {
         if invite.kind != InviteKind::Student {
             return Ok(Err(InviteError::NotFound));
         }
-        // Повтор своей ссылки разрешён и не считается «уже в списке»; чужой
-        // активный участник отказ получает до траты ссылки. Оба решения — по
-        // снимку этой транзакции, а не по более раннему чтению вызывающего.
+        // Сначала состояние самой ссылки, как было в базе до слайса: чужое
+        // использование и срок важнее членства, иначе активный участник по
+        // чужой использованной или просроченной ссылке услышал бы «уже в
+        // списке». Повтор своей ссылки разрешён и не считается «уже в
+        // списке»; активному участнику свежая ссылка не тратится. Все решения —
+        // по снимку этой транзакции, а не по более раннему чтению вызывающего.
         let replay = invite.used_by == Some(user_id);
+        if let Err(err) = invite::check_accepting(&invite, user_id, now) {
+            return Ok(Err(err));
+        }
         if !replay {
             if let Some(refusal) = active_member_refusal(&mut tx, user_id).await? {
                 return Ok(Err(refusal));
             }
-        }
-        if let Err(err) = invite::check_accepting(&invite, user_id, now) {
-            return Ok(Err(err));
         }
 
         // Как при переносе: условие `used_by` и `rows_affected` не дают принять
@@ -1003,9 +1008,11 @@ impl Db {
     /// может повторить до истечения срока: запись реактивируется с тем же id и новым
     /// именем (как `add_student`). Первый раз, повтор и отказ уже активному
     /// участнику определяются в этой же транзакции; `Accepted::replay` говорит,
-    /// что ссылка была принята этим пользователем до неё. Отказ роли
-    /// (`role_conflict`) откатывает и отметку, и выбор кабинета; приглашение
-    /// остаётся неиспользованным.
+    /// что ссылка была принята этим пользователем до неё. Чужое использование
+    /// и срок ссылки отказывают раньше членства: активный участник по чужой
+    /// использованной или просроченной ссылке получает `Used`/`Expired`, а
+    /// свежая ссылка ему не тратится. Отказ роли (`role_conflict`) откатывает
+    /// и отметку, и выбор кабинета; приглашение остаётся неиспользованным.
     pub async fn accept_parent_invite(
         &self,
         token: &str,
@@ -1028,16 +1035,17 @@ impl Db {
         if invite.kind != InviteKind::Parent {
             return Ok(Err(InviteError::NotFound));
         }
-        // Как в accept_invite: повтор своей ссылки и чужой активный участник
-        // решаются по снимку этой транзакции, до отметки и выбора кабинета.
+        // Как в accept_invite: сначала состояние ссылки (чужое использование,
+        // срок), затем членство активного участника; повтор своей ссылки
+        // разрешён. Всё — по снимку этой транзакции, до отметки и выбора кабинета.
         let replay = invite.used_by == Some(user_id);
+        if let Err(err) = invite::check_accepting(&invite, user_id, now) {
+            return Ok(Err(err));
+        }
         if !replay {
             if let Some(refusal) = active_member_refusal(&mut tx, user_id).await? {
                 return Ok(Err(refusal));
             }
-        }
-        if let Err(err) = invite::check_accepting(&invite, user_id, now) {
-            return Ok(Err(err));
         }
 
         let marked = sqlx::query(
@@ -10969,6 +10977,121 @@ mod tests {
         assert_eq!(
             db.accept_invite("retry", 42, expires).await.unwrap().unwrap_err(),
             InviteError::Expired
+        );
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Чужое использование и срок ссылки важнее членства: активный участник по
+    /// чужой использованной или просроченной ссылке получает `Used`/`Expired`,
+    /// а не «уже в списке». Свежая чужая ссылка по-прежнему не тратится.
+    #[tokio::test]
+    async fn invite_refusal_prefers_link_state_over_membership() {
+        let (db, path) = test_db("invite-link-state").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(7);
+        let past = now - TimeDelta::days(8);
+        let expired = past + TimeDelta::days(7);
+
+        // Активный ученик 42 и активный родитель 43.
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        db.add_student(42, "Маша", None).await.unwrap();
+        db.upsert_user(&user(43, None, "Ольга")).await.unwrap();
+        db.create_invite("parent-own", "Ольга", None, InviteKind::Parent, now, expires)
+            .await
+            .unwrap();
+        db.accept_parent_invite("parent-own", 43, now)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Родительская ссылка, занятая другим, для активного ученика — `Used`.
+        db.upsert_user(&user(44, None, "Пётр")).await.unwrap();
+        db.create_invite("parent-used", "Пётр", None, InviteKind::Parent, now, expires)
+            .await
+            .unwrap();
+        db.accept_parent_invite("parent-used", 44, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.accept_parent_invite("parent-used", 42, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Used
+        );
+
+        // Просроченная родительская ссылка для него же — `Expired`.
+        db.create_invite("parent-old", "Пётр", None, InviteKind::Parent, past, expired)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_parent_invite("parent-old", 42, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Expired
+        );
+
+        // Свежая родительская ссылка: активному ученику отказ, ссылка цела.
+        db.create_invite("parent-fresh", "Пётр", None, InviteKind::Parent, now, expires)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_parent_invite("parent-fresh", 42, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::AlreadyStudent
+        );
+        assert_eq!(
+            db.invite_scope("parent-fresh").await.unwrap().unwrap().2,
+            None
+        );
+
+        // Зеркально: ученическая ссылка, занятая другим, для активного родителя.
+        db.upsert_user(&user(45, None, "Иван")).await.unwrap();
+        db.create_invite("student-used", "Иван", None, InviteKind::Student, now, expires)
+            .await
+            .unwrap();
+        db.accept_invite("student-used", 45, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.accept_invite("student-used", 43, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Used
+        );
+        db.create_invite("student-old", "Иван", None, InviteKind::Student, past, expired)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_invite("student-old", 43, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::Expired
+        );
+        db.create_invite("student-fresh", "Иван", None, InviteKind::Student, now, expires)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_invite("student-fresh", 43, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::AlreadyParent
+        );
+        assert_eq!(
+            db.invite_scope("student-fresh").await.unwrap().unwrap().2,
+            None
         );
         assert_no_fk_violations(&db).await;
 

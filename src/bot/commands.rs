@@ -2672,6 +2672,76 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Активный участник по чужой использованной или просроченной ссылке
+    /// слышит установленный текст про состояние ссылки, а не «уже в списке».
+    #[tokio::test]
+    async fn join_link_state_texts_win_over_membership() {
+        let (db, path) = open("join-link-state").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let bot = Bot::new("123456:test-token");
+        let now = base.now().with_timezone(&Utc);
+        let parent = testing::parent(&db, 55, "Ольга").await;
+
+        // Ссылку уже принял другой.
+        let used = invite::new_token();
+        db.create_invite(
+            &used,
+            "Пётр",
+            None,
+            InviteKind::Parent,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+        user(&db, 778, "Пётр").await;
+        db.accept_parent_invite(&used, 778, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            join(
+                &bot,
+                &ctx,
+                Role::Parent(parent.clone()),
+                &text_message(55, "/start"),
+                &used,
+            )
+            .await,
+            "Это приглашение уже использовано. Попросите репетитора прислать новую ссылку"
+        );
+
+        // Срок ссылки истёк.
+        let past = now - TimeDelta::days(8);
+        let expired = invite::new_token();
+        db.create_invite(
+            &expired,
+            "Пётр",
+            None,
+            InviteKind::Parent,
+            past,
+            past + TimeDelta::days(7),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            join(
+                &bot,
+                &ctx,
+                Role::Parent(parent),
+                &text_message(55, "/start"),
+                &expired,
+            )
+            .await,
+            "Срок действия приглашения истёк. Попросите репетитора прислать новую ссылку"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn join_unknown_token_keeps_sender_texts() {
         let (db, path) = open("join-unknown").await;
