@@ -298,7 +298,11 @@ pub async fn parent(db: &Db, user_id: i64, name: &str) -> Parent {
     )
     .await
     .unwrap();
-    db.accept_parent_invite(&token, user_id, now).await.unwrap().unwrap()
+    db.accept_parent_invite(&token, user_id, now)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
 }
 
 pub fn tomorrow(config: &Config, h: u32) -> NaiveDateTime {

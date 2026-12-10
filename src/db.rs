@@ -103,6 +103,14 @@ pub struct WebParent {
     pub password: String,
 }
 
+/// Итог принятия приглашения: запись и признак повтора. `replay` выставлен,
+/// если ссылку уже принял этот же пользователь до транзакции принятия.
+#[derive(Debug)]
+pub struct Accepted<T> {
+    pub value: T,
+    pub replay: bool,
+}
+
 /// A viewer identified by its role record (`students.id` / `parents.id`), not by
 /// `users.id`. Role rows survive Telegram linking and are not deleted by the app,
 /// while a synthetic negative `users.id` can be freed and reused by an unrelated
@@ -786,7 +794,9 @@ impl Db {
     /// (`BEGIN DEFERRED`), но кабинет, выведенный из членств, не записывается.
     /// Явный выбор делает только принятие приглашения (`accept_invite`,
     /// `accept_parent_invite`), в своей транзакции; `set_active_tutor` — тот же
-    /// выбор для прямых вызовов.
+    /// выбор для прямых вызовов. Веб-пути, которые будут резолвить кабинет,
+    /// обязаны использовать это чтение и не сохранять выведенный по умолчанию
+    /// выбор: он детерминированно получается заново.
     pub async fn active_tutor(&self, user_id: i64) -> Result<Option<i64>> {
         let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
 
@@ -917,14 +927,17 @@ impl Db {
     /// приглашение помечается и (для ручки с кабинетом) `users.active_tutor_id`
     /// переключается в одной транзакции: либо всё, либо ничего. Вторым по той же
     /// ссылке нельзя, а принявший её может повторить до истечения срока: запись
-    /// реактивируется с тем же id. Отказ роли (`role_conflict`) откатывает и отметку,
-    /// и выбор кабинета; приглашение остаётся неиспользованным.
+    /// реактивируется с тем же id. Первый раз, повтор и отказ уже активному
+    /// участнику определяются в этой же транзакции; `Accepted::replay` говорит,
+    /// что ссылка была принята этим пользователем до неё. Отказ роли
+    /// (`role_conflict`) откатывает и отметку, и выбор кабинета; приглашение
+    /// остаётся неиспользованным.
     pub async fn accept_invite(
         &self,
         token: &str,
         user_id: i64,
         now: DateTime<Utc>,
-    ) -> Result<Result<Student, InviteError>> {
+    ) -> Result<Result<Accepted<Student>, InviteError>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let invite = sqlx::query_as::<_, Invite>(
@@ -940,6 +953,15 @@ impl Db {
         // Родительское приглашение принимается только через accept_parent_invite.
         if invite.kind != InviteKind::Student {
             return Ok(Err(InviteError::NotFound));
+        }
+        // Повтор своей ссылки разрешён и не считается «уже в списке»; чужой
+        // активный участник отказ получает до траты ссылки. Оба решения — по
+        // снимку этой транзакции, а не по более раннему чтению вызывающего.
+        let replay = invite.used_by == Some(user_id);
+        if !replay {
+            if let Some(refusal) = active_member_refusal(&mut tx, user_id).await? {
+                return Ok(Err(refusal));
+            }
         }
         if let Err(err) = invite::check_accepting(&invite, user_id, now) {
             return Ok(Err(err));
@@ -968,7 +990,7 @@ impl Db {
         }
 
         tx.commit().await?;
-        Ok(Ok(student))
+        Ok(Ok(Accepted { value: student, replay }))
     }
 
     /// Принимает родительское приглашение: делает пользователя родителем с именем
@@ -979,14 +1001,17 @@ impl Db {
     /// приглашение чужому или второй раз; для ручки с кабинетом
     /// `users.active_tutor_id` переключается в той же транзакции. Принявший его
     /// может повторить до истечения срока: запись реактивируется с тем же id и новым
-    /// именем (как `add_student`). Отказ роли (`role_conflict`) откатывает и отметку,
-    /// и выбор кабинета; приглашение остаётся неиспользованным.
+    /// именем (как `add_student`). Первый раз, повтор и отказ уже активному
+    /// участнику определяются в этой же транзакции; `Accepted::replay` говорит,
+    /// что ссылка была принята этим пользователем до неё. Отказ роли
+    /// (`role_conflict`) откатывает и отметку, и выбор кабинета; приглашение
+    /// остаётся неиспользованным.
     pub async fn accept_parent_invite(
         &self,
         token: &str,
         user_id: i64,
         now: DateTime<Utc>,
-    ) -> Result<Result<Parent, InviteError>> {
+    ) -> Result<Result<Accepted<Parent>, InviteError>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let invite = sqlx::query_as::<_, Invite>(
@@ -1002,6 +1027,14 @@ impl Db {
         // Ученическое приглашение принимается только через accept_invite.
         if invite.kind != InviteKind::Parent {
             return Ok(Err(InviteError::NotFound));
+        }
+        // Как в accept_invite: повтор своей ссылки и чужой активный участник
+        // решаются по снимку этой транзакции, до отметки и выбора кабинета.
+        let replay = invite.used_by == Some(user_id);
+        if !replay {
+            if let Some(refusal) = active_member_refusal(&mut tx, user_id).await? {
+                return Ok(Err(refusal));
+            }
         }
         if let Err(err) = invite::check_accepting(&invite, user_id, now) {
             return Ok(Err(err));
@@ -1026,7 +1059,7 @@ impl Db {
         }
 
         tx.commit().await?;
-        Ok(Ok(parent))
+        Ok(Ok(Accepted { value: parent, replay }))
     }
 
     /// Сохраняет браузерную сессию: в базе только хеш токена, не сам токен.
@@ -4453,6 +4486,28 @@ async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<
     Ok(tutors)
 }
 
+/// Активная запись участника в уже открытой транзакции: такому пользователю
+/// чужое приглашение не выдаётся, а сама ссылка остаётся неиспользованной.
+/// Повтор своей ссылки эту проверку пропускает.
+async fn active_member_refusal(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<Option<InviteError>> {
+    if student_by_user_id(&mut *conn, user_id)
+        .await?
+        .is_some_and(|student| student.active)
+    {
+        return Ok(Some(InviteError::AlreadyStudent));
+    }
+    if parent_by_user_id(&mut *conn, user_id)
+        .await?
+        .is_some_and(|parent| parent.active)
+    {
+        return Ok(Some(InviteError::AlreadyParent));
+    }
+    Ok(None)
+}
+
 /// Проверяет и записывает активный кабинет в уже открытой транзакции: кабинет
 /// должен существовать, быть активным, а пользователь — иметь строку.
 async fn set_active_tutor_on(
@@ -5507,7 +5562,7 @@ mod tests {
         db.create_invite("mama", "Мама", None, InviteKind::Parent, now, now + TimeDelta::days(7))
             .await
             .unwrap();
-        let mama = db.accept_parent_invite("mama", 10, now).await.unwrap().unwrap();
+        let mama = db.accept_parent_invite("mama", 10, now).await.unwrap().unwrap().value;
         db.link_child(mama.id, ivan.id).await.unwrap();
         let children = db.children_of_parent(mama.id).await.unwrap();
         assert_eq!(children[0].payment_mode_individual, PaymentMode::PerLesson);
@@ -7280,8 +7335,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = db.accept_parent_invite(&token, 42, now).await.unwrap_err();
-        assert!(err.to_string().contains("role_conflict"), "{err}");
+        assert_eq!(
+            db.accept_parent_invite(&token, 42, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::AlreadyStudent
+        );
         assert!(db.parent_by_user_id(42).await.unwrap().is_none());
         let used_by: Option<i64> =
             sqlx::query_scalar("SELECT used_by FROM invites WHERE token = ?")
@@ -9645,8 +9705,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = db.accept_parent_invite(&token, 10, now).await.unwrap_err();
-        assert!(err.to_string().contains("role_conflict"), "{err}");
+        assert_eq!(
+            db.accept_parent_invite(&token, 10, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            InviteError::AlreadyStudent
+        );
         assert!(db.parent_by_user_id(10).await.unwrap().is_none());
         let used_by: Option<i64> =
             sqlx::query_scalar("SELECT used_by FROM invites WHERE token = ?")
@@ -10768,7 +10833,7 @@ mod tests {
         );
 
         // Имя и заметка берутся из приглашения, а не из Telegram.
-        let masha = db.accept_invite("tokenA", 1, now).await.unwrap().unwrap();
+        let masha = db.accept_invite("tokenA", 1, now).await.unwrap().unwrap().value;
         assert_eq!(masha.name, "Маша");
         assert_eq!(masha.note.as_deref(), Some("9 класс"));
         assert!(masha.active);
@@ -10885,12 +10950,14 @@ mod tests {
             .unwrap();
 
         let first = db.accept_invite("retry", 42, now).await.unwrap().unwrap();
-        assert!(first.active);
+        assert!(!first.replay);
+        assert!(first.value.active);
         // Убранный ученик возвращается по той же ссылке с тем же id.
         db.deactivate_student(42).await.unwrap();
         let again = db.accept_invite("retry", 42, now).await.unwrap().unwrap();
-        assert_eq!(again.id, first.id);
-        assert!(again.active);
+        assert!(again.replay);
+        assert_eq!(again.value.id, first.value.id);
+        assert!(again.value.active);
 
         // Другому — по-прежнему «использовано», строки не появляется.
         assert_eq!(
@@ -10925,7 +10992,8 @@ mod tests {
             .accept_invite("scoped", 42, now)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value;
         assert!(student.active);
         assert_eq!(db.user_role(42).await.unwrap().unwrap().active_tutor_id, Some(1));
 
@@ -10938,6 +11006,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // Роль в `users` остаётся родительской: отказ теперь даёт `ensure_role`,
+        // а не проверка активного членства (её запись убрана).
+        db.deactivate_parent(43).await.unwrap();
         db.create_invite("student", "Пётр", None, InviteKind::Student, now, now + TimeDelta::days(7))
             .await
             .unwrap();
@@ -12013,7 +12084,8 @@ mod tests {
             .accept_parent_invite("tokenP", 1, now)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value;
         assert_eq!(mama.name, "Мама Ивана");
         assert_eq!(mama.user_id, 1);
         assert!(mama.active);
@@ -12079,7 +12151,8 @@ mod tests {
             .accept_parent_invite("tokenAgain", 1, now)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value;
         assert_eq!(back.id, mama.id);
         assert_eq!(back.name, "Мама Ивана Петрова");
         assert!(back.active);
@@ -12225,12 +12298,14 @@ mod tests {
             .accept_parent_invite("mama", 10, now)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value;
         let papa = db
             .accept_parent_invite("papa", 11, now)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value;
 
         assert!(db.children_of_parent(mama.id).await.unwrap().is_empty());
         assert!(db.parents_of_student(ivan.id).await.unwrap().is_empty());

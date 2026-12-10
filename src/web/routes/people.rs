@@ -645,6 +645,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
+                    .value
             }
         };
 

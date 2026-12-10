@@ -300,13 +300,13 @@ impl Config {
 }
 
 /// Кэш конфигов по кабинетам: один `Arc<Config>` на репетитора. Настройки читаются
-/// из базы один раз, `refresh` — единственная точка их обновления после сохранения.
-/// Чтение не засевает строку настроек: её создаёт старт, а отсутствие строки даёт
-/// общий снимок процесса.
+/// из базы один раз, `store` — единственная точка их обновления после сохранения:
+/// он публикует уже сохранённый снимок и не перечитывает базу. Чтение не засевает
+/// строку настроек: её создаёт старт, а отсутствие строки даёт общий снимок процесса.
 ///
 /// Каждая загрузка получает номер старта; запись публикуется, только если её номер
 /// не старше уже опубликованного. Так загрузка, начатая до сохранения настроек,
-/// не может завершиться после `refresh` и вернуть старый снимок.
+/// не может завершиться после `store` и вернуть старый снимок.
 pub struct Configs {
     base: Arc<Config>,
     entries: RwLock<HashMap<i64, CachedConfig>>,
@@ -338,12 +338,14 @@ impl Configs {
         Ok(self.publish(tutor, version, config))
     }
 
-    /// Перечитывает настройки кабинета и заменяет запись: вызывается после сохранения.
-    pub async fn refresh(&self, db: &Db) -> Result<Arc<Config>> {
-        let tutor = db.tenant()?;
+    /// Публикует уже сохранённый снимок настроек кабинета, не читая базу: вызывается
+    /// после успешной записи, поэтому повторное чтение не может отказать после
+    /// коммита. Номер загрузки тот же, что у `get`: более ранняя загрузка,
+    /// завершившаяся позже, не перезапишет этот снимок.
+    pub fn store(&self, tutor: i64, behavior: BehaviorSettings) -> Arc<Config> {
         let version = self.start_load();
-        let config = Arc::new(self.load(db, tutor).await?);
-        Ok(self.publish(tutor, version, config))
+        let config = Arc::new(Config::for_tutor(&self.base, tutor, behavior));
+        self.publish(tutor, version, config)
     }
 
     /// Номер загрузки: больше у той, что начата позже.
@@ -706,8 +708,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configs_cache_refreshes_after_save() {
-        let (db, path) = test_db("refresh").await;
+    async fn configs_store_publishes_saved_snapshot() {
+        let (db, path) = test_db("store").await;
         db.bootstrap_owner(1).await.unwrap();
         let base = Arc::new(base_config());
         let configs = Configs::new(base.clone());
@@ -716,14 +718,14 @@ mod tests {
         let before = configs.get(&scoped).await.unwrap();
         assert_eq!(before.behavior().step_minutes, 60);
 
-        let mut row = before.behavior().to_row();
-        row.step_minutes = 45;
-        scoped.save_app_settings(&row).await.unwrap();
+        let mut saved = before.behavior();
+        saved.step_minutes = 45;
+        scoped.save_app_settings(&saved.to_row()).await.unwrap();
 
-        // Без refresh запись не меняется: единственная точка обновления — он.
+        // Без store запись не меняется: кэш не перечитывает базу сам.
         assert!(Arc::ptr_eq(&before, &configs.get(&scoped).await.unwrap()));
 
-        let after = configs.refresh(&scoped).await.unwrap();
+        let after = configs.store(1, saved);
         assert_eq!(after.behavior().step_minutes, 45);
         assert_eq!(after.id, 1);
         assert!(Arc::ptr_eq(&after, &configs.get(&scoped).await.unwrap()));
@@ -732,7 +734,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Загрузка, начатая раньше `refresh`, не должна перекрывать новый снимок,
+    /// Загрузка, начатая раньше `store`, не должна перекрывать новый снимок,
     /// даже если завершилась позже. Порядок задаёт номер старта, а не финиша.
     #[test]
     fn configs_ignore_stale_publication() {
@@ -769,6 +771,20 @@ mod tests {
             &latest
         ));
         assert_eq!(latest.behavior().step_minutes, 15);
+
+        // store получает номер старта: загрузка, начатая до публикации
+        // сохранённого снимка, его не перекрывает.
+        let stale = configs.start_load();
+        let mut saved = stored_behavior();
+        saved.step_minutes = 45;
+        let stored = configs.store(1, saved);
+        let mut old = stored_behavior();
+        old.step_minutes = 10;
+        assert!(Arc::ptr_eq(
+            &configs.publish(1, stale, Arc::new(Config::for_tutor(&base, 1, old))),
+            &stored
+        ));
+        assert_eq!(stored.behavior().step_minutes, 45);
     }
 
     fn sample_row() -> AppSettings {

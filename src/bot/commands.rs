@@ -649,6 +649,13 @@ fn invite_refusal(reason: InviteError, ask_new: &str) -> String {
         InviteError::NotFound => "Приглашение не найдено.",
         InviteError::Used => "Это приглашение уже использовано.",
         InviteError::Expired => "Срок действия приглашения истёк.",
+        // Активному участнику ссылка не нужна: новую просить не надо.
+        InviteError::AlreadyStudent => {
+            return "Вы уже в списке учеников. Ваши уроки: /my".to_string();
+        }
+        InviteError::AlreadyParent => {
+            return format!("Вы уже в списке родителей. {PARENT_HINT}");
+        }
     };
     format!("{reason} {ask_new}")
 }
@@ -687,7 +694,7 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
     };
     // Такого приглашения нет (или его кабинет не обслуживается): принять нельзя,
     // а текст, как и раньше, зависит от роли отправителя.
-    let Some((kind, owner, used_by)) = scope else {
+    let Some((kind, owner, _)) = scope else {
         return match sender {
             Role::Tutor => invite_for_other(InviteKind::Student),
             Role::Student(_) => "Вы уже в списке учеников. Ваши уроки: /my".to_string(),
@@ -695,10 +702,6 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
             Role::Stranger => invite_refusal(InviteError::NotFound, ASK_NEW),
         };
     };
-    // Свой повтор по той же ссылке — не «уже в списке»: принятие реактивирует
-    // запись. Чужой или ещё не принятый токен активного участника не трогает.
-    let replay = used_by == Some(user_id);
-
     // Конфиг, база и роль принявшего — в кабинете приглашения.
     let current = match ctx.for_tutor(owner, user_id).await {
         Ok(current) => current,
@@ -709,30 +712,26 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
     };
     let config = current.config;
     let db = current.db;
-    // Свой репетитор и уже добавленные получают отказ; приглашение не тратится.
-    // Исключение — повтор тем же пользователем: его запись реактивируется.
-    match current.role {
-        Role::Tutor => return invite_for_other(kind),
-        Role::Student(_) if !replay => {
-            return "Вы уже в списке учеников. Ваши уроки: /my".to_string();
-        }
-        Role::Parent(_) if !replay => {
-            return format!("Вы уже в списке родителей. {PARENT_HINT}");
-        }
-        _ => {}
+    // Свой репетитор получает отказ; приглашение не тратится. Уже добавленный
+    // участник и повтор тем же пользователем решаются в транзакции принятия,
+    // поэтому устаревшая роль этого чтения не может отказать повтору.
+    if matches!(current.role, Role::Tutor) {
+        return invite_for_other(kind);
     }
 
     let now = config.now().with_timezone(&Utc);
     let text = match kind {
         InviteKind::Parent => {
-            let parent = match db.accept_parent_invite(token, user_id, now).await {
-                Ok(Ok(parent)) => parent,
+            let accepted = match db.accept_parent_invite(token, user_id, now).await {
+                Ok(Ok(accepted)) => accepted,
                 Ok(Err(reason)) => return invite_refusal(reason, ASK_NEW),
                 Err(err) => {
                     log::error!("Не удалось принять приглашение для {user_id}: {err:#}");
                     return FAILED.to_string();
                 }
             };
+            let replay = accepted.replay;
+            let parent = accepted.value;
             let who = match &user.username {
                 Some(username) => format!("{} (@{username})", parent.name),
                 None => parent.name.clone(),
@@ -753,14 +752,16 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
             )
         }
         InviteKind::Student => {
-            let student = match db.accept_invite(token, user_id, now).await {
-                Ok(Ok(student)) => student,
+            let accepted = match db.accept_invite(token, user_id, now).await {
+                Ok(Ok(accepted)) => accepted,
                 Ok(Err(reason)) => return invite_refusal(reason, ASK_NEW),
                 Err(err) => {
                     log::error!("Не удалось принять приглашение для {user_id}: {err:#}");
                     return FAILED.to_string();
                 }
             };
+            let replay = accepted.replay;
+            let student = accepted.value;
             let who = match &user.username {
                 Some(username) => format!("{} (@{username})", student.name),
                 None => student.name.clone(),
@@ -776,9 +777,10 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
             )
         }
     };
-    // Членство и выбранный кабинет записаны одной транзакцией принятия
-    // (`Db::accept_invite`/`accept_parent_invite`): уведомление выше не может
-    // опередить фиксацию, а повтор той же ссылки выберет кабинет снова.
+    // Членство, выбранный кабинет и признак «первый раз или повтор» записаны
+    // одной транзакцией принятия (`Db::accept_invite`/`accept_parent_invite`):
+    // ответ и уведомление выше идут только от её результата, а повтор той же
+    // ссылки выберет кабинет снова.
     text
 }
 
@@ -2006,7 +2008,8 @@ mod tests {
             .accept_parent_invite(token, 777, now)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value;
         assert_eq!(parent.name, "Ольга");
         assert_eq!(parent.user_id, 777);
         assert!(parent.active);
@@ -2540,6 +2543,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn join_simultaneous_same_user_accepts_notify_once() {
+        let (db, path) = open("join-simultaneous").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = base.now().with_timezone(&Utc);
+
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Ольга",
+            None,
+            InviteKind::Parent,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+        user(&db, 777, "Ольга").await;
+
+        // Два одновременных нажатия одной ссылки одним пользователем: транзакция
+        // принятия решает, кто первый, а кто повтор, поэтому оба получают успех,
+        // а уведомление уходит не больше одного раза.
+        let msg = text_message(777, "/start");
+        let (first, second) = tokio::join!(
+            join(&bot, &ctx, Role::Stranger, &msg, &token),
+            join(&bot, &ctx, Role::Stranger, &msg, &token),
+        );
+        assert!(first.starts_with("Готово, Ольга, вы в списке родителей"));
+        assert!(second.starts_with("Готово, Ольга, вы в списке родителей"));
+        assert_eq!(testing::sent(&log).len(), 1);
+        let parent = db.parent_by_user_id(777).await.unwrap().unwrap();
+        assert!(parent.active);
+        assert_eq!(db.active_tutor(777).await.unwrap(), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn join_replay_after_expiry_is_expired() {
         let (db, path) = open("join-expired-replay").await;
         seed_tutor(&db).await;
@@ -2567,7 +2612,8 @@ mod tests {
             .accept_parent_invite(&token, 777, past + TimeDelta::hours(1))
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .value;
 
         let text = join(
             &bot,

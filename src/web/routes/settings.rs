@@ -128,7 +128,8 @@ pub async fn get(State(state): State<AppState>, _tutor: Tutor) -> Json<SettingsD
 
 /// Полная замена: разобрать → проверить → записать в БД → обновить снимок и кэш
 /// кабинета. При ошибке записи ни один снимок не меняется: сеттеры идут после
-/// `await`. Кэш — тот же, что у бота, поэтому следующие обновления видят настройки.
+/// `await`. Кэш — тот же, что у бота, и публикует уже сохранённый снимок, поэтому
+/// после коммита нет повторного чтения, которое могло бы отказать.
 pub async fn save(
     State(state): State<AppState>,
     tutor: Tutor,
@@ -136,11 +137,8 @@ pub async fn save(
 ) -> Result<Json<SettingsDto>, ApiError> {
     let settings = body.into_behavior()?;
     state.db.save_app_settings(&row_for_db(&settings)?).await?;
-    state.config.set_behavior(settings);
-    let config = state
-        .configs
-        .refresh(&state.db.scoped(tutor.user.id))
-        .await?;
+    state.config.set_behavior(settings.clone());
+    let config = state.configs.store(tutor.user.id, settings);
     Ok(Json(SettingsDto::from(&config.behavior())))
 }
 
@@ -250,14 +248,21 @@ mod tests {
         let before = app.state.configs.get(&scoped).await.unwrap();
         assert_eq!(before.behavior().step_minutes, 60);
 
-        let (status, _) = put(&app, Some(TUTOR_ID), changed("step_minutes", json!(45))).await;
+        let (status, saved) =
+            put(&app, Some(TUTOR_ID), changed("step_minutes", json!(45))).await;
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["step_minutes"], 45);
 
         // Тот же кэш, что у бота, отдаёт новую настройку без перезапуска.
         let after = app.state.configs.get(&scoped).await.unwrap();
         assert_eq!(after.behavior().step_minutes, 45);
         // Старый Arc не менялся: обновление — замена снимка, как и ожидает бот.
         assert_eq!(before.behavior().step_minutes, 60);
+        // Снимок опубликован из уже сохранённого результата, строка в базе — та же.
+        assert_eq!(
+            app.state.db.app_settings().await.unwrap().unwrap().step_minutes,
+            45
+        );
     }
 
     #[tokio::test]

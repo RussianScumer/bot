@@ -93,8 +93,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let err = db.accept_parent_invite(&token, 42, now).await.unwrap_err();
-        assert!(err.to_string().contains("role_conflict"), "{err}");
+        let err = db.accept_parent_invite(&token, 42, now).await.unwrap().unwrap_err();
+        assert_eq!(err, crate::invite::InviteError::AlreadyStudent);
         // Убранный ученик остаётся без роли; родителем он уже не станет.
         db.deactivate_student(42).await.unwrap();
         assert!(matches!(Role::of(config, db, 42).await.unwrap(), Role::Stranger));
