@@ -397,10 +397,11 @@ impl Db {
     /// если `tutors` пуста, назначает NULL-владельцев единственному репетитору и
     /// записывает роли пользователей. Здесь же получают кабинет прежние
     /// web-аккаунты без привязки (миграция паролей идёт раньше bootstrap и на
-    /// прямой пересборке не видит ещё не созданного кабинета) и отзываются
-    /// прежние сессии без кабинета у пользователей с членством в нескольких
-    /// кабинетах. Повторный вызов идемпотентен; вызывается на каждом старте,
-    /// пока старые запросы ещё пишут `owner_id IS NULL`.
+    /// прямой пересборке не видит ещё не созданного кабинета). Прежние сессии
+    /// отзываются один раз миграцией, а не на каждом старте: иначе новая
+    /// законная сессия общего аккаунта удалялась бы при каждом перезапуске.
+    /// Повторный вызов идемпотентен; вызывается на каждом старте, пока старые
+    /// запросы ещё пишут `owner_id IS NULL`.
     pub async fn bootstrap_owner(&self, admin_id: i64) -> Result<()> {
         let now = Utc::now().trunc_subsecs(0);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -642,29 +643,6 @@ impl Db {
         .await?
         .rows_affected();
 
-        // Прежние сессии без кабинета: пока пользователь состоит ровно в одном
-        // кабинете, правило 5 разрешает их однозначно. Членство в двух и более
-        // кабинетах делает такую сессию кросс-кабинетной: она переключается
-        // вместе с выбранным кабинетом. Отзываем только их; в базе с одним
-        // кабинетом и у пользователей с одним членством прежние сессии остаются.
-        let revoked_sessions = sqlx::query(
-            "DELETE FROM sessions
-             WHERE tutor_id IS NULL
-               AND (SELECT COUNT(*) FROM tutors) > 1
-               AND user_id IN (
-                   SELECT user_id FROM (
-                       SELECT user_id, owner_id FROM students WHERE owner_id IS NOT NULL
-                       UNION
-                       SELECT user_id, owner_id FROM parents WHERE owner_id IS NOT NULL
-                   )
-                   GROUP BY user_id
-                   HAVING COUNT(DISTINCT owner_id) > 1
-               )",
-        )
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-
         let fk = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(&mut *tx)
             .await?;
@@ -685,13 +663,6 @@ impl Db {
                 pinned_sole
             );
         }
-        if revoked_sessions > 0 {
-            log::warn!(
-                "owner bootstrap: отозвано {revoked_sessions} прежних сессий \
-                 пользователей с членством в нескольких кабинетах"
-            );
-        }
-
         if let Some(name) = created {
             log::info!("Создан кабинет {admin_id} «{name}»");
         } else if let Some(owner) = owner {
@@ -1001,28 +972,6 @@ impl Db {
         set_active_tutor_on(&mut tx, user_id, tutor_id).await?;
         tx.commit().await?;
         Ok(())
-    }
-
-    /// Кабинет, в котором пользователь состоит ровно один раз; `None` — членств
-    /// нет, они не имеют владельца (база без кабинетов) или их больше одного.
-    /// Любая активность строки учитывается: неактивная строка остаётся
-    /// происхождением пароля и после деактивации. Нужен глобальному слиянию
-    /// web-аккаунта с Telegram, чтобы сессия одного кабинета не переносила
-    /// членства другого.
-    pub async fn unique_membership_tutor(&self, user_id: i64) -> Result<Option<i64>> {
-        let owner = sqlx::query_scalar(
-            "SELECT CASE WHEN COUNT(DISTINCT owner_id) = 1 THEN MIN(owner_id) END
-             FROM (
-                 SELECT owner_id FROM students WHERE user_id = ?
-                 UNION
-                 SELECT owner_id FROM parents WHERE user_id = ?
-             )",
-        )
-        .bind(user_id)
-        .bind(user_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(owner)
     }
 
     /// Делает пользователя учеником (upsert). Если он уже есть в списке,
@@ -1522,6 +1471,39 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Выдаёт ссылку привязки только в кабинете дескриптора и только если
+    /// источник состоит ровно в нём одном. Проверка членства, проверка
+    /// кабинета выдачи и запись строки идут в одной транзакции
+    /// `BEGIN IMMEDIATE`, поэтому членство, появившееся после проверки входа
+    /// (например, пока ждали ответ Bot API), не проскочит. `false` — ссылка не
+    /// создана; отказ не пишет строку.
+    pub async fn create_telegram_link_for_member(
+        &self,
+        token: &str,
+        user_id: i64,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let tutor = self.tenant()?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if unique_membership_tutor(&mut *tx, user_id).await? != Some(tutor) {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO telegram_links (token, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token)
+        .bind(user_id)
+        .bind(tutor)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Принимает ссылку привязки и переносит web-аккаунт на Telegram id в одной
@@ -6618,6 +6600,32 @@ async fn invite_owner_on(
         None if tutors.is_empty() => Ok(Some(None)),
         None => Ok(sole_active_tutor(&tutors).map(Some)),
     }
+}
+
+/// Кабинет, в котором пользователь состоит ровно один раз; `None` — членств
+/// нет, они не имеют владельца (база без кабинетов) или их больше одного.
+/// Любая активность строки учитывается: неактивная строка остаётся
+/// происхождением пароля и после деактивации. Нужен глобальному слиянию
+/// web-аккаунта с Telegram, чтобы сессия одного кабинета не переносила
+/// членства другого. Читает соединение вызывающего, чтобы проверка выдачи
+/// ссылки видела то же состояние, в котором пишется строка.
+async fn unique_membership_tutor(
+    conn: &mut SqliteConnection,
+    user_id: i64,
+) -> Result<Option<i64>> {
+    let owner = sqlx::query_scalar(
+        "SELECT CASE WHEN COUNT(DISTINCT owner_id) = 1 THEN MIN(owner_id) END
+         FROM (
+             SELECT owner_id FROM students WHERE user_id = ?
+             UNION
+             SELECT owner_id FROM parents WHERE user_id = ?
+         )",
+    )
+    .bind(user_id)
+    .bind(user_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(owner)
 }
 
 /// Обслуживает ли активный кабинет `tutor` пользователя `user_id`: он сам
@@ -12465,41 +12473,139 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Прежняя сессия без кабинета у пользователя с членством в двух кабинетах
-    /// кросс-кабинетна и отзывается при старте; единственное членство,
-    /// посторонний и привязанная сессия остаются.
+    /// Прямая пересборка: у web-аккаунта с членством в двух кабинетах нельзя
+    /// восстановить, какой кабинет выдал прежнюю сессию, поэтому отзываются все
+    /// его сессии — и без кабинета, и уже привязанные к кабинету A или B.
+    /// Сессия аккаунта с одним кабинетом и сессия не-web аккаунта остаются:
+    /// миграция трогает только общие web-аккаунты.
     #[tokio::test]
-    async fn bootstrap_revokes_legacy_cross_workspace_sessions() {
-        let (db, path) = test_db("legacy-cross-session").await;
-        let now = Utc::now().trunc_subsecs(0);
-        let expires = now + TimeDelta::days(30);
+    async fn upgrade_revokes_shared_web_sessions() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-migration-shared-sessions-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261210000008, &pool)
+            .await
+            .unwrap();
+        let now = "2026-12-01T00:00:00Z";
+        let expires = "2027-01-01T00:00:00Z";
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Первый')",
+            "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Второй')",
+            "INSERT INTO users (id, username, name) VALUES (10, NULL, 'Общий')",
+            "INSERT INTO users (id, username, name) VALUES (11, NULL, 'Один')",
+            "INSERT INTO users (id, username, name) VALUES (12, NULL, 'Telegram')",
+            "INSERT INTO tutors (id, name, created_at) VALUES (1, 'Первый', '2026-12-01T00:00:00Z')",
+            "INSERT INTO tutors (id, name, created_at) VALUES (2, 'Второй', '2026-12-01T00:00:00Z')",
+            "INSERT INTO students (user_id, name, active, owner_id) VALUES (10, 'Общий', 1, 1)",
+            "INSERT INTO parents (user_id, name, active, created_at, owner_id)
+             VALUES (10, 'Общий', 0, '2026-12-01T00:00:00Z', 2)",
+            "INSERT INTO students (user_id, name, active, owner_id) VALUES (11, 'Один', 1, 1)",
+            "INSERT INTO students (user_id, name, active, owner_id) VALUES (12, 'Telegram', 1, 1)",
+            "INSERT INTO parents (user_id, name, active, created_at, owner_id)
+             VALUES (12, 'Telegram', 1, '2026-12-01T00:00:00Z', 2)",
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at, tutor_id)
+             VALUES (10, '79990000010', 'hash', '2026-12-01T00:00:00Z', 1)",
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at, tutor_id)
+             VALUES (11, '79990000011', 'hash', '2026-12-01T00:00:00Z', 1)",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        for (user_id, token, tutor) in [
+            (10, "shared-a", Some(1)),
+            (10, "shared-b", Some(2)),
+            (10, "shared-null", None),
+            (11, "single-bound", Some(1)),
+            (11, "single-null", None),
+            (12, "tg-a", Some(1)),
+            (12, "tg-b", Some(2)),
+            (1, "tutor", Some(1)),
+        ] {
+            sqlx::query(
+                "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(token)
+            .bind(user_id)
+            .bind(tutor)
+            .bind(now)
+            .bind(expires)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
 
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+
+        let tokens: Vec<String> =
+            sqlx::query_scalar("SELECT token_hash FROM sessions ORDER BY token_hash")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            tokens,
+            ["single-bound", "single-null", "tg-a", "tg-b", "tutor"]
+        );
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty(), "PRAGMA foreign_key_check: {fk:?}");
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Отзыв общих сессий — разовый шаг миграции. Новая законная сессия общего
+    /// web-аккаунта в кабинете A переживает перезапуск: bootstrap её не трогает.
+    #[tokio::test]
+    async fn shared_web_session_survives_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-shared-session-restart-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let db = Db::connect(&url).await.unwrap();
         seed_tutor(&db, 1, "Первый", "active").await;
         seed_tutor(&db, 2, "Второй", "active").await;
         seed_student_row(&db, 10, Some(1), true).await;
         seed_parent_row(&db, 10, Some(2), true).await;
-        seed_student_row(&db, 11, Some(1), true).await;
-        db.upsert_user(&user(12, None, "Гость")).await.unwrap();
-
-        for (user_id, token) in [(10, "cross"), (11, "single"), (12, "stranger"), (2, "tutor")] {
-            db.create_session(user_id, token, now, expires).await.unwrap();
-        }
-        // Привязанная к кабинету сессия того же пользователя не отзывается.
-        db.scoped(1)
-            .create_session(10, "pinned", now, expires)
+        sqlx::query(
+            "INSERT INTO web_accounts (user_id, login, password_hash, created_at, tutor_id)
+             VALUES (10, '79990000010', 'hash', '2026-12-01T00:00:00Z', 1)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let issued = db
+            .scoped(1)
+            .create_tutor_session(10, "new-login", now, now + TimeDelta::days(30))
             .await
             .unwrap();
+        assert!(issued);
+        drop(db);
 
+        let db = Db::connect(&url).await.unwrap();
         db.bootstrap_owner(1).await.unwrap();
-
         let tokens: Vec<String> =
             sqlx::query_scalar("SELECT token_hash FROM sessions ORDER BY token_hash")
                 .fetch_all(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(tokens, ["pinned", "single", "stranger", "tutor"]);
+        assert_eq!(tokens, ["new-login"]);
         assert_no_fk_violations(&db).await;
-
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

@@ -296,16 +296,6 @@ pub async fn telegram_link(
     if state.db.login_by_user_id(caller.user.id).await?.is_none() {
         return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
     }
-    // Слияние переносит все членства аккаунта в Telegram. Сессия (пароль)
-    // одного кабинета не должна решать за другой: источник обязан состоять
-    // ровно в кабинете, который его обслуживает. Проверка повторяется при
-    // принятии ссылки: за её жизнь членство могло появиться снова.
-    let Some(owner) = state.db.unique_membership_tutor(caller.user.id).await? else {
-        return Err(Refusal::Locked(SHARED_IDENTITY).into());
-    };
-    if owner != caller.tutor {
-        return Err(Refusal::Locked(SHARED_IDENTITY).into());
-    }
     let me = match state.bot.get_me().await {
         Ok(me) => me,
         Err(err) => {
@@ -313,13 +303,22 @@ pub async fn telegram_link(
             return Err(ApiError::Internal(err.into()));
         }
     };
+    // Слияние переносит все членства аккаунта в Telegram. Сессия (пароль)
+    // одного кабинета не должна решать за другой: источник обязан состоять
+    // ровно в кабинете, который его обслуживает. Проверка идёт после ответа
+    // Bot API и в одной транзакции с записью ссылки, иначе членство,
+    // появившееся за время ожидания, проскочило бы. При принятии ссылки
+    // членство проверяется ещё раз: за её жизнь оно могло появиться снова.
     let now = service::now_utc(&state.config);
     let token = invite::new_token();
-    state
+    let issued = state
         .db
         .scoped(caller.tutor)
-        .create_telegram_link(&token, caller.user.id, now, web_login::expires_at(now))
+        .create_telegram_link_for_member(&token, caller.user.id, now, web_login::expires_at(now))
         .await?;
+    if !issued {
+        return Err(Refusal::Locked(SHARED_IDENTITY).into());
+    }
     Ok(axum::Json(serde_json::json!({
         "token": token,
         "url": invite::link(me.username(), &format!("link_{token}")),
@@ -1689,6 +1688,134 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// Второе членство появляется, пока маршрут ждёт ответ Bot API: проверка
+    /// и запись ссылки одной транзакцией после ожидания видят его и отказывают.
+    #[tokio::test]
+    async fn telegram_link_refuses_membership_added_during_bot_lookup() {
+        use tokio::sync::Notify;
+
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hit = reached.clone();
+        let go = release.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stub = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let hit = hit.clone();
+            let go = go.clone();
+            async move {
+                if uri.path().to_ascii_lowercase().ends_with("/getme") {
+                    hit.notify_one();
+                    go.notified().await;
+                    axum::Json(json!({"ok": true, "result": {
+                        "id": 999,
+                        "is_bot": true,
+                        "first_name": "Бот",
+                        "username": BOT_USERNAME,
+                        "can_join_groups": false,
+                        "can_read_all_group_messages": false,
+                        "supports_inline_queries": false,
+                    }}))
+                    .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, "stub").into_response()
+                }
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+        let api = url::Url::parse(&format!("http://{addr}/")).unwrap();
+
+        let app = testing::app_with_api("auth-tg-link-race", api).await;
+        let other = testing::second_tutor(&app).await;
+        let web = app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = format!("session={}", session_token(&headers));
+
+        let router = app.router.clone();
+        let request = tokio::spawn(async move {
+            testing::call_cookie(
+                &router,
+                Method::POST,
+                "/api/auth/telegram/link",
+                Some(&cookie),
+                None,
+                Vec::new(),
+            )
+            .await
+        });
+        reached.notified().await;
+        app.state
+            .db
+            .scoped(other)
+            .add_student(web.student.user_id, "Маша", None)
+            .await
+            .unwrap();
+        release.notify_one();
+        let (status, _, bytes) = request.await.unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": SHARED_IDENTITY })
+        );
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM telegram_links")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    /// Новая законная сессия общего web-аккаунта, выданная паролем в кабинете
+    /// A, переживает перезапуск: прежние сессии отзываются только миграцией.
+    #[tokio::test]
+    async fn shared_web_login_survives_restart() {
+        let app = testing::app("auth-shared-restart").await;
+        let other = testing::second_tutor(&app).await;
+        let web = app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        app.state
+            .db
+            .scoped(other)
+            .add_student(web.student.user_id, "Маша", None)
+            .await
+            .unwrap();
+
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = session_token(&headers);
+        assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
+
+        app.state.db.bootstrap_owner(TUTOR_ID).await.unwrap();
+
+        let (status, _, _) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&format!("session={token}")),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
     }
 
     #[tokio::test]
