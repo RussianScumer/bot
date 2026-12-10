@@ -2784,6 +2784,9 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Прикрепляет материал, задание или работу к уроку этого кабинета.
+    /// Чужой урок (а для работы и чужой ученик) выглядит как отсутствующий:
+    /// строка не создаётся, ошибка `урок вне кабинета` / `ученик вне кабинета`.
     pub async fn add_incoming_attachment(
         &self,
         target: AttachmentTarget,
@@ -2791,21 +2794,45 @@ impl Db {
         attachment: IncomingAttachment<'_>,
         now: DateTime<Utc>,
     ) -> Result<i64> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM lessons WHERE id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            guard = guard.bind(owner);
+        }
+        if guard.fetch_optional(&self.pool).await?.is_none() {
+            bail!("урок вне кабинета: {lesson_id}");
+        }
+        if let AttachmentTarget::Work(student_id) = &target {
+            let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT 1 FROM students WHERE id = ? AND ({filter})"
+            )))
+            .bind(*student_id);
+            if let Some(owner) = owner {
+                guard = guard.bind(owner);
+            }
+            if guard.fetch_optional(&self.pool).await?.is_none() {
+                bail!("ученик вне кабинета: {student_id}");
+            }
+        }
         let query = match target {
             AttachmentTarget::Materials => sqlx::query(
-                "INSERT INTO materials (lesson_id, kind, file_id, text, filename, size, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO materials (lesson_id, kind, file_id, text, filename, size, created_at, owner_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(lesson_id),
             AttachmentTarget::Homework => sqlx::query(
-                "INSERT INTO homework (lesson_id, kind, file_id, text, filename, size, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO homework (lesson_id, kind, file_id, text, filename, size, created_at, owner_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(lesson_id),
             AttachmentTarget::Work(student_id) => sqlx::query(
                 "INSERT INTO homework_works
-                 (lesson_id, student_id, kind, file_id, text, filename, size, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                 (lesson_id, student_id, kind, file_id, text, filename, size, created_at, owner_id)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(lesson_id)
             .bind(student_id),
@@ -2817,6 +2844,7 @@ impl Db {
             .bind(attachment.filename)
             .bind(attachment.size)
             .bind(now)
+            .bind(owner)
             .execute(&self.pool)
             .await?;
         match target {
@@ -2828,6 +2856,8 @@ impl Db {
         }
     }
 
+    /// Запоминает размер файла, который не удалось отправить: только у строки
+    /// этого кабинета. Чужая строка не меняется.
     pub async fn mark_oversized_attachment(
         &self,
         source: AttachmentSource,
@@ -2835,17 +2865,21 @@ impl Db {
         file_id: &str,
         size: i64,
     ) -> Result<()> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
         let query = format!(
-            "UPDATE {} SET size = ? WHERE id = ? AND file_id = ?",
+            "UPDATE {} SET size = ? WHERE id = ? AND file_id = ? AND ({filter})",
             source.table()
         );
         // Имя таблицы выбирается из закрытого списка AttachmentSource.
-        sqlx::query(sqlx::AssertSqlSafe(query))
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(size)
             .bind(id)
-            .bind(file_id)
-            .execute(&self.pool)
-            .await?;
+            .bind(file_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query.execute(&self.pool).await?;
         Ok(())
     }
 
@@ -2876,54 +2910,84 @@ impl Db {
         .await
     }
 
-    /// Все материалы урока в порядке добавления.
+    /// Все материалы урока этого кабинета в порядке добавления; чужой урок
+    /// выглядит пустым.
     pub async fn materials(&self, lesson_id: i64) -> Result<Vec<Material>> {
-        let materials = sqlx::query_as::<_, Material>(
-            "SELECT id, kind, file_id, text, path, filename, mime, size FROM materials WHERE lesson_id = ? ORDER BY id",
-        )
-        .bind(lesson_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(materials)
-    }
-
-    /// Материалы урока, которые ещё не уходили с напоминанием.
-    pub async fn unsent_materials(&self, lesson_id: i64) -> Result<Vec<Material>> {
-        let materials = sqlx::query_as::<_, Material>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Material>(sqlx::AssertSqlSafe(format!(
             "SELECT id, kind, file_id, text, path, filename, mime, size FROM materials
-             WHERE lesson_id = ? AND sent = 0 ORDER BY id",
-        )
-        .bind(lesson_id)
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE lesson_id = ? AND ({filter}) ORDER BY id"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let materials = query.fetch_all(&self.pool).await?;
         Ok(materials)
     }
 
-    /// Отмечает отправленными материалы урока с id не больше `last_id`: добавленные
-    /// после выборки останутся неотправленными и уйдут со следующим напоминанием.
+    /// Материалы урока этого кабинета, которые ещё не уходили с напоминанием.
+    pub async fn unsent_materials(&self, lesson_id: i64) -> Result<Vec<Material>> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Material>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, kind, file_id, text, path, filename, mime, size FROM materials
+             WHERE lesson_id = ? AND sent = 0 AND ({filter}) ORDER BY id"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let materials = query.fetch_all(&self.pool).await?;
+        Ok(materials)
+    }
+
+    /// Отмечает отправленными материалы урока этого кабинета с id не больше
+    /// `last_id`: добавленные после выборки останутся неотправленными и уйдут со
+    /// следующим напоминанием.
     pub async fn mark_materials_sent(&self, lesson_id: i64, last_id: i64) -> Result<()> {
-        sqlx::query("UPDATE materials SET sent = 1 WHERE lesson_id = ? AND id <= ?")
-            .bind(lesson_id)
-            .bind(last_id)
-            .execute(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE materials SET sent = 1 WHERE lesson_id = ? AND id <= ? AND ({filter})"
+        )))
+        .bind(lesson_id)
+        .bind(last_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query.execute(&self.pool).await?;
         Ok(())
     }
 
-    /// Удаляет все материалы урока. Возвращает, сколько удалено.
+    /// Удаляет все материалы урока этого кабинета. Возвращает, сколько удалено.
     pub async fn clear_materials(&self, lesson_id: i64) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM materials WHERE lesson_id = ?")
-            .bind(lesson_id)
-            .execute(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM materials WHERE lesson_id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
 
+    /// Сколько материалов у урока этого кабинета.
     pub async fn material_count(&self, lesson_id: i64) -> Result<i64> {
-        let count = sqlx::query_scalar("SELECT COUNT(*) FROM materials WHERE lesson_id = ?")
-            .bind(lesson_id)
-            .fetch_one(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM materials WHERE lesson_id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
@@ -3003,33 +3067,50 @@ impl Db {
         Ok(true)
     }
 
-    /// Все задания урока в порядке добавления.
+    /// Все задания урока этого кабинета в порядке добавления; чужой урок
+    /// выглядит пустым.
     pub async fn homework(&self, lesson_id: i64) -> Result<Vec<Material>> {
-        let homework = sqlx::query_as::<_, Material>(
-            "SELECT id, kind, file_id, text, path, filename, mime, size FROM homework WHERE lesson_id = ? ORDER BY id",
-        )
-        .bind(lesson_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Material>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, kind, file_id, text, path, filename, mime, size FROM homework
+             WHERE lesson_id = ? AND ({filter}) ORDER BY id"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let homework = query.fetch_all(&self.pool).await?;
         Ok(homework)
     }
 
+    /// Сколько заданий у урока этого кабинета.
     pub async fn homework_count(&self, lesson_id: i64) -> Result<i64> {
-        let count = sqlx::query_scalar("SELECT COUNT(*) FROM homework WHERE lesson_id = ?")
-            .bind(lesson_id)
-            .fetch_one(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM homework WHERE lesson_id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
-    /// Сколько у урока заданий на доске.
+    /// Сколько у урока этого кабинета заданий на доске.
     pub async fn board_homework_count(&self, lesson_id: i64) -> Result<i64> {
-        let count = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM homework WHERE lesson_id = ? AND kind = 'board'",
-        )
-        .bind(lesson_id)
-        .fetch_one(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM homework WHERE lesson_id = ? AND kind = 'board' AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
@@ -3346,6 +3427,7 @@ impl Db {
     }
 
     /// Прикрепляет материал, загруженный из браузера: файл на диске, не в Telegram.
+    /// Урок этого кабинета обязателен; чужой выглядит как отсутствующий.
     /// Возвращает id новой строки.
     pub async fn add_material_file(
         &self,
@@ -3358,9 +3440,21 @@ impl Db {
         text: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<i64> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM lessons WHERE id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            guard = guard.bind(owner);
+        }
+        if guard.fetch_optional(&self.pool).await?.is_none() {
+            bail!("урок вне кабинета: {lesson_id}");
+        }
         let id = sqlx::query_scalar::<_, i64>(
-            "INSERT INTO materials (lesson_id, kind, file_id, text, created_at, path, filename, mime, size)
-             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO materials (lesson_id, kind, file_id, text, created_at, path, filename, mime, size, owner_id)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(lesson_id)
         .bind(kind)
@@ -3370,14 +3464,16 @@ impl Db {
         .bind(filename)
         .bind(mime)
         .bind(size)
+        .bind(owner)
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
     }
 
     /// Заменяет Telegram-файл материала файлом с диска, сохраняя id строки.
-    /// `text = None` оставляет прежнюю подпись. `false`, если строки нет или она
-    /// уже не Telegram-файл: замена не должна затирать чужую запись.
+    /// `text = None` оставляет прежнюю подпись. `false`, если строки нет, она
+    /// уже не Telegram-файл или принадлежит другому кабинету: замена не должна
+    /// затирать чужую запись.
     pub async fn replace_attachment(
         &self,
         source: AttachmentSource,
@@ -3385,15 +3481,17 @@ impl Db {
         file_id: &str,
         replacement: ReplacementFile<'_>,
     ) -> Result<bool> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
         let query = format!(
             "UPDATE {}
              SET kind = ?, file_id = NULL, path = ?, filename = ?, mime = ?, size = ?,
                  text = COALESCE(?, text)
-             WHERE id = ? AND file_id = ? AND path IS NULL",
+             WHERE id = ? AND file_id = ? AND path IS NULL AND ({filter})",
             source.table(),
         );
         // Имя таблицы выбирается из закрытого списка AttachmentSource.
-        let result = sqlx::query(sqlx::AssertSqlSafe(query))
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(replacement.kind)
             .bind(replacement.path)
             .bind(replacement.filename)
@@ -3401,13 +3499,16 @@ impl Db {
             .bind(replacement.size)
             .bind(replacement.text)
             .bind(id)
-            .bind(file_id)
-            .execute(&self.pool)
-            .await?;
+            .bind(file_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Прикрепляет задание, загруженное из браузера. Возвращает id новой строки.
+    /// Прикрепляет задание, загруженное из браузера. Урок этого кабинета
+    /// обязателен; чужой выглядит как отсутствующий. Возвращает id новой строки.
     pub async fn add_homework_file(
         &self,
         lesson_id: i64,
@@ -3419,9 +3520,21 @@ impl Db {
         text: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<i64> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM lessons WHERE id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            guard = guard.bind(owner);
+        }
+        if guard.fetch_optional(&self.pool).await?.is_none() {
+            bail!("урок вне кабинета: {lesson_id}");
+        }
         let id = sqlx::query_scalar::<_, i64>(
-            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at, path, filename, mime, size)
-             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at, path, filename, mime, size, owner_id)
+             VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(lesson_id)
         .bind(kind)
@@ -3431,12 +3544,15 @@ impl Db {
         .bind(filename)
         .bind(mime)
         .bind(size)
+        .bind(owner)
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
     }
 
-    /// Прикрепляет работу ученика, загруженную из браузера. Возвращает id новой строки.
+    /// Прикрепляет работу ученика, загруженную из браузера. Урок и ученик этого
+    /// кабинета обязательны; чужие выглядят как отсутствующие.
+    /// Возвращает id новой строки.
     pub async fn add_work_file(
         &self,
         lesson_id: i64,
@@ -3449,9 +3565,31 @@ impl Db {
         text: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<i64> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM lessons WHERE id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            guard = guard.bind(owner);
+        }
+        if guard.fetch_optional(&self.pool).await?.is_none() {
+            bail!("урок вне кабинета: {lesson_id}");
+        }
+        let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM students WHERE id = ? AND ({filter})"
+        )))
+        .bind(student_id);
+        if let Some(owner) = owner {
+            guard = guard.bind(owner);
+        }
+        if guard.fetch_optional(&self.pool).await?.is_none() {
+            bail!("ученик вне кабинета: {student_id}");
+        }
         let id = sqlx::query_scalar::<_, i64>(
-            "INSERT INTO homework_works (lesson_id, student_id, kind, file_id, text, created_at, path, filename, mime, size)
-             VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO homework_works (lesson_id, student_id, kind, file_id, text, created_at, path, filename, mime, size, owner_id)
+             VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(lesson_id)
         .bind(student_id)
@@ -3462,178 +3600,247 @@ impl Db {
         .bind(filename)
         .bind(mime)
         .bind(size)
+        .bind(owner)
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
     }
 
-    /// Все работы урока с именем ученика: по имени ученика, затем в порядке добавления.
+    /// Все работы урока этого кабинета с именем ученика: по имени ученика, затем
+    /// в порядке добавления. Чужой урок и чужой ученик не видны.
     pub async fn works(&self, lesson_id: i64) -> Result<Vec<Work>> {
-        let works = sqlx::query_as::<_, Work>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Work>(sqlx::AssertSqlSafe(format!(
             "SELECT w.id, w.kind, w.file_id, w.text, w.path, w.filename, w.mime, w.size,
                     s.name AS student_name, w.comment
              FROM homework_works w JOIN students s ON s.id = w.student_id
-             WHERE w.lesson_id = ? ORDER BY s.name, w.id",
-        )
-        .bind(lesson_id)
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE w.lesson_id = ? AND (w.{filter}) AND (s.{filter}) ORDER BY s.name, w.id"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner).bind(owner);
+        }
+        let works = query.fetch_all(&self.pool).await?;
         Ok(works)
     }
 
     /// Работы одного ученика к уроку в порядке добавления.
     pub async fn student_works(&self, lesson_id: i64, student_id: i64) -> Result<Vec<Material>> {
-        let works = sqlx::query_as::<_, Material>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Material>(sqlx::AssertSqlSafe(format!(
             "SELECT id, kind, file_id, text, path, filename, mime, size FROM homework_works
-             WHERE lesson_id = ? AND student_id = ? ORDER BY id",
-        )
+             WHERE lesson_id = ? AND student_id = ? AND ({filter}) ORDER BY id"
+        )))
         .bind(lesson_id)
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let works = query.fetch_all(&self.pool).await?;
         Ok(works)
     }
 
-    /// Комментарий репетитора к работе; `None` стирает. Текст хранится как передан:
-    /// trim и «пустое → None» — на сервисе. `false`, если работы с таким id нет.
+    /// Комментарий репетитора к работе этого кабинета; `None` стирает. Текст
+    /// хранится как передан: trim и «пустое → None» — на сервисе. `false`, если
+    /// работы с таким id нет или она чужая.
     pub async fn set_work_comment(&self, work_id: i64, comment: Option<&str>) -> Result<bool> {
-        let result = sqlx::query("UPDATE homework_works SET comment = ? WHERE id = ?")
-            .bind(comment)
-            .bind(work_id)
-            .execute(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE homework_works SET comment = ? WHERE id = ? AND ({filter})"
+        )))
+        .bind(comment)
+        .bind(work_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Id ученика, сдавшего работу; `None`, если работы нет. Для проверки «чья работа».
+    /// Id ученика, сдавшего работу; `None`, если работы нет или она чужая.
+    /// Для проверки «чья работа».
     pub async fn work_student(&self, work_id: i64) -> Result<Option<i64>> {
-        let student_id =
-            sqlx::query_scalar::<_, i64>("SELECT student_id FROM homework_works WHERE id = ?")
-                .bind(work_id)
-                .fetch_optional(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT student_id FROM homework_works WHERE id = ? AND ({filter})"
+        )))
+        .bind(work_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let student_id = query.fetch_optional(&self.pool).await?;
         Ok(student_id)
     }
 
     /// Работы одного ученика к уроку с именем и комментарием, в порядке добавления.
     /// В отличие от `student_works` (материалы для отправки ботом) отдаёт полные `Work`.
     pub async fn student_work_details(&self, lesson_id: i64, student_id: i64) -> Result<Vec<Work>> {
-        let works = sqlx::query_as::<_, Work>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Work>(sqlx::AssertSqlSafe(format!(
             "SELECT w.id, w.kind, w.file_id, w.text, w.path, w.filename, w.mime, w.size,
                     s.name AS student_name, w.comment
              FROM homework_works w JOIN students s ON s.id = w.student_id
-             WHERE w.lesson_id = ? AND w.student_id = ? ORDER BY w.id",
-        )
+             WHERE w.lesson_id = ? AND w.student_id = ?
+               AND (w.{filter}) AND (s.{filter}) ORDER BY w.id"
+        )))
         .bind(lesson_id)
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner).bind(owner);
+        }
+        let works = query.fetch_all(&self.pool).await?;
         Ok(works)
     }
 
-    /// Всего работ у урока (все ученики).
+    /// Всего работ у урока этого кабинета (все ученики).
     pub async fn work_count(&self, lesson_id: i64) -> Result<i64> {
-        let count = sqlx::query_scalar("SELECT COUNT(*) FROM homework_works WHERE lesson_id = ?")
-            .bind(lesson_id)
-            .fetch_one(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM homework_works WHERE lesson_id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
-    /// Работ одного ученика у урока.
+    /// Работ одного ученика у урока этого кабинета.
     pub async fn student_work_count(&self, lesson_id: i64, student_id: i64) -> Result<i64> {
-        let count = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM homework_works WHERE lesson_id = ? AND student_id = ?",
-        )
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM homework_works WHERE lesson_id = ? AND student_id = ? AND ({filter})"
+        )))
         .bind(lesson_id)
-        .bind(student_id)
-        .fetch_one(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
-    /// Материал по id вместе с id его урока: для отдачи файла.
+    /// Материал по id вместе с id его урока: для отдачи файла. Чужой id — `None`.
     pub async fn material_file(&self, id: i64) -> Result<Option<(i64, Material)>> {
-        let row = sqlx::query(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT lesson_id, id, kind, file_id, text, path, filename, mime, size
-             FROM materials WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM materials WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let row = query.fetch_optional(&self.pool).await?;
         let Some(row) = row else { return Ok(None) };
         Ok(Some((row.try_get::<i64, _>("lesson_id")?, Material::from_row(&row)?)))
     }
 
-    /// Задание по id вместе с id его урока: для отдачи файла.
+    /// Задание по id вместе с id его урока: для отдачи файла. Чужой id — `None`.
     pub async fn homework_file(&self, id: i64) -> Result<Option<(i64, Material)>> {
-        let row = sqlx::query(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT lesson_id, id, kind, file_id, text, path, filename, mime, size
-             FROM homework WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM homework WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let row = query.fetch_optional(&self.pool).await?;
         let Some(row) = row else { return Ok(None) };
         Ok(Some((row.try_get::<i64, _>("lesson_id")?, Material::from_row(&row)?)))
     }
 
-    /// Работа по id вместе с id её ученика: для отдачи файла.
+    /// Работа по id вместе с id её ученика: для отдачи файла. Чужой id — `None`.
     pub async fn work_file(&self, id: i64) -> Result<Option<(i64, Material)>> {
-        let row = sqlx::query(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT student_id, id, kind, file_id, text, path, filename, mime, size
-             FROM homework_works WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM homework_works WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let row = query.fetch_optional(&self.pool).await?;
         let Some(row) = row else { return Ok(None) };
         Ok(Some((row.try_get::<i64, _>("student_id")?, Material::from_row(&row)?)))
     }
 
-    /// Имена файлов на диске у материалов урока: для удаления при очистке.
+    /// Имена файлов на диске у материалов этого кабинета: для удаления при очистке.
     pub async fn material_paths(&self, lesson_id: i64) -> Result<Vec<String>> {
-        let paths = sqlx::query_scalar::<_, String>(
-            "SELECT path FROM materials WHERE lesson_id = ? AND path IS NOT NULL",
-        )
-        .bind(lesson_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "SELECT path FROM materials WHERE lesson_id = ? AND path IS NOT NULL AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let paths = query.fetch_all(&self.pool).await?;
         Ok(paths)
     }
 
-    /// Имена файлов на диске у заданий урока: для удаления при очистке.
+    /// Имена файлов на диске у заданий этого кабинета: для удаления при очистке.
     pub async fn homework_paths(&self, lesson_id: i64) -> Result<Vec<String>> {
-        let paths = sqlx::query_scalar::<_, String>(
-            "SELECT path FROM homework WHERE lesson_id = ? AND path IS NOT NULL",
-        )
-        .bind(lesson_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+            "SELECT path FROM homework WHERE lesson_id = ? AND path IS NOT NULL AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let paths = query.fetch_all(&self.pool).await?;
         Ok(paths)
     }
 
-    /// Имена файлов на диске у работ одного ученика: для удаления при очистке.
+    /// Имена файлов на диске у работ одного ученика этого кабинета: для удаления
+    /// при очистке.
     pub async fn student_work_paths(&self, lesson_id: i64, student_id: i64) -> Result<Vec<String>> {
-        let paths = sqlx::query_scalar::<_, String>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
             "SELECT path FROM homework_works
-             WHERE lesson_id = ? AND student_id = ? AND path IS NOT NULL",
-        )
+             WHERE lesson_id = ? AND student_id = ? AND path IS NOT NULL AND ({filter})"
+        )))
         .bind(lesson_id)
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let paths = query.fetch_all(&self.pool).await?;
         Ok(paths)
     }
 
-    /// Удаляет работы одного ученика у урока. Возвращает, сколько удалено.
+    /// Удаляет работы одного ученика у урока этого кабинета. Возвращает, сколько
+    /// удалено; чужой урок или ученик не трогает ничего.
     pub async fn clear_student_works(&self, lesson_id: i64, student_id: i64) -> Result<u64> {
-        let result =
-            sqlx::query("DELETE FROM homework_works WHERE lesson_id = ? AND student_id = ?")
-                .bind(lesson_id)
-                .bind(student_id)
-                .execute(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM homework_works WHERE lesson_id = ? AND student_id = ? AND ({filter})"
+        )))
+        .bind(lesson_id)
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected())
     }
 
@@ -9133,8 +9340,8 @@ mod tests {
             sqlx::query(sql).execute(&pool).await.unwrap();
         }
         sqlx::query(
-            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status)
-             VALUES (7, 3, ?, ?, 'active')",
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+             VALUES (7, 3, ?, ?, 'active', 1)",
         )
         .bind(at(10, 11).start)
         .bind(at(10, 11).end)
@@ -14054,6 +14261,304 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn materials_files_and_works_are_scoped_to_owner() {
+        let (db, path) = test_db("content-scope").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1 = db.scoped(1).student_by_user_id(10).await.unwrap().unwrap().id;
+        let s2 = db.scoped(2).student_by_user_id(11).await.unwrap().unwrap().id;
+        let now = at(10, 11).start;
+        let (l1, l2) = (100_i64, 200_i64);
+        for (lesson, student, owner) in [(l1, s1, 1_i64), (l2, s2, 2_i64)] {
+            sqlx::query(
+                "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+                 VALUES (?, ?, ?, ?, 'active', ?)",
+            )
+            .bind(lesson)
+            .bind(student)
+            .bind(at(10, 11).start)
+            .bind(at(10, 11).end)
+            .bind(owner)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        // Свои вставки идут; чужой урок выглядит как отсутствующий.
+        assert_eq!(
+            db.scoped(1)
+                .add_material(l1, MaterialKind::Text, None, None, Some("Свой"), now)
+                .await
+                .unwrap(),
+            1
+        );
+        let err = db
+            .scoped(2)
+            .add_material(l1, MaterialKind::Text, None, None, Some("Чужой"), now)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("вне кабинета"), "{err}");
+        assert_eq!(
+            db.scoped(1)
+                .add_homework(l1, MaterialKind::Text, None, Some("ДЗ"), now)
+                .await
+                .unwrap(),
+            1
+        );
+        let err = db
+            .scoped(2)
+            .add_homework(l1, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("вне кабинета"), "{err}");
+        assert_eq!(
+            db.scoped(1)
+                .add_work(l1, s1, MaterialKind::Text, None, Some("Работа"), now)
+                .await
+                .unwrap(),
+            1
+        );
+        // Чужой урок и чужой ученик работы отсекаются.
+        for err in [
+            db.scoped(2)
+                .add_work(l1, s1, MaterialKind::Text, None, Some("Работа"), now)
+                .await
+                .unwrap_err()
+                .to_string(),
+            db.scoped(1)
+                .add_work(l1, s2, MaterialKind::Text, None, Some("Работа"), now)
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(err.contains("вне кабинета"), "{err}");
+        }
+
+        // Содержимое второго кабинета.
+        db.scoped(2)
+            .add_material(l2, MaterialKind::Text, None, None, Some("Второй"), now)
+            .await
+            .unwrap();
+        db.scoped(2)
+            .add_homework(l2, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.scoped(2)
+            .add_work(l2, s2, MaterialKind::Text, None, Some("Работа"), now)
+            .await
+            .unwrap();
+
+        // Файлы на диске: свои строки у каждого кабинета, чужие не создаются.
+        let m1_file = db
+            .scoped(1)
+            .add_material_file(l1, MaterialKind::Document, "one.pdf", "application/pdf", 10, "one.pdf", None, now)
+            .await
+            .unwrap();
+        let h1_file = db
+            .scoped(1)
+            .add_homework_file(l1, MaterialKind::Document, "hw.pdf", "application/pdf", 11, "hw.pdf", None, now)
+            .await
+            .unwrap();
+        let w1_file = db
+            .scoped(1)
+            .add_work_file(l1, s1, MaterialKind::Document, "work.pdf", "application/pdf", 12, "work.pdf", None, now)
+            .await
+            .unwrap();
+        let m2_file = db
+            .scoped(2)
+            .add_material_file(l2, MaterialKind::Document, "two.pdf", "application/pdf", 13, "two.pdf", None, now)
+            .await
+            .unwrap();
+        let h2_file = db
+            .scoped(2)
+            .add_homework_file(l2, MaterialKind::Document, "hw2.pdf", "application/pdf", 14, "hw2.pdf", None, now)
+            .await
+            .unwrap();
+        let w2_file = db
+            .scoped(2)
+            .add_work_file(l2, s2, MaterialKind::Document, "work2.pdf", "application/pdf", 15, "work2.pdf", None, now)
+            .await
+            .unwrap();
+        for err in [
+            db.scoped(2)
+                .add_material_file(l1, MaterialKind::Document, "x.pdf", "application/pdf", 1, "x.pdf", None, now)
+                .await
+                .unwrap_err()
+                .to_string(),
+            db.scoped(2)
+                .add_homework_file(l1, MaterialKind::Document, "x.pdf", "application/pdf", 1, "x.pdf", None, now)
+                .await
+                .unwrap_err()
+                .to_string(),
+            db.scoped(2)
+                .add_work_file(l1, s1, MaterialKind::Document, "x.pdf", "application/pdf", 1, "x.pdf", None, now)
+                .await
+                .unwrap_err()
+                .to_string(),
+            db.scoped(1)
+                .add_work_file(l1, s2, MaterialKind::Document, "x.pdf", "application/pdf", 1, "x.pdf", None, now)
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(err.contains("вне кабинета"), "{err}");
+        }
+
+        // Чужие списки, счётчики и пути пусты, чужой файл не отдаётся.
+        assert!(db.scoped(1).materials(l2).await.unwrap().is_empty());
+        assert!(db.scoped(1).unsent_materials(l2).await.unwrap().is_empty());
+        assert!(db.scoped(1).homework(l2).await.unwrap().is_empty());
+        assert!(db.scoped(1).works(l2).await.unwrap().is_empty());
+        assert!(db.scoped(1).student_works(l2, s2).await.unwrap().is_empty());
+        assert!(db.scoped(1).student_work_details(l2, s2).await.unwrap().is_empty());
+        assert_eq!(db.scoped(1).material_count(l2).await.unwrap(), 0);
+        assert_eq!(db.scoped(1).homework_count(l2).await.unwrap(), 0);
+        assert_eq!(db.scoped(1).board_homework_count(l2).await.unwrap(), 0);
+        assert_eq!(db.scoped(1).work_count(l2).await.unwrap(), 0);
+        assert_eq!(db.scoped(1).student_work_count(l2, s2).await.unwrap(), 0);
+        assert!(db.scoped(1).material_paths(l2).await.unwrap().is_empty());
+        assert!(db.scoped(1).homework_paths(l2).await.unwrap().is_empty());
+        assert!(db.scoped(1).student_work_paths(l2, s2).await.unwrap().is_empty());
+        assert!(db.scoped(1).material_file(m2_file).await.unwrap().is_none());
+        assert!(db.scoped(1).homework_file(h2_file).await.unwrap().is_none());
+        assert!(db.scoped(1).work_file(w2_file).await.unwrap().is_none());
+        assert_eq!(db.scoped(1).material_file(m1_file).await.unwrap().unwrap().0, l1);
+        assert_eq!(db.scoped(1).homework_file(h1_file).await.unwrap().unwrap().0, l1);
+        assert_eq!(db.scoped(1).work_file(w1_file).await.unwrap().unwrap().0, s1);
+
+        // Очистка чужого кабинета не удаляет его строки.
+        assert_eq!(db.scoped(1).clear_materials(l2).await.unwrap(), 0);
+        assert_eq!(db.scoped(1).clear_student_works(l2, s2).await.unwrap(), 0);
+        assert_eq!(db.scoped(2).clear_materials(l2).await.unwrap(), 2);
+        assert_eq!(db.scoped(2).clear_student_works(l2, s2).await.unwrap(), 2);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn attachment_updates_refuse_foreign_rows() {
+        let (db, path) = test_db("content-updates").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1 = db.scoped(1).student_by_user_id(10).await.unwrap().unwrap().id;
+        let s2 = db.scoped(2).student_by_user_id(11).await.unwrap().unwrap().id;
+        let now = at(10, 11).start;
+        let (l1, l2) = (100_i64, 200_i64);
+        for (lesson, student, owner) in [(l1, s1, 1_i64), (l2, s2, 2_i64)] {
+            sqlx::query(
+                "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+                 VALUES (?, ?, ?, ?, 'active', ?)",
+            )
+            .bind(lesson)
+            .bind(student)
+            .bind(at(10, 11).start)
+            .bind(at(10, 11).end)
+            .bind(owner)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+
+        // Комментарий к чужой работе не пишется.
+        db.scoped(2)
+            .add_work(l2, s2, MaterialKind::Text, None, Some("Работа"), now)
+            .await
+            .unwrap();
+        let work2 = db.scoped(2).student_works(l2, s2).await.unwrap()[0].id;
+        assert!(!db.scoped(1).set_work_comment(work2, Some("чужой")).await.unwrap());
+        assert!(db.scoped(2).set_work_comment(work2, Some("свой")).await.unwrap());
+        assert_eq!(
+            db.scoped(2).student_work_details(l2, s2).await.unwrap()[0]
+                .comment
+                .as_deref(),
+            Some("свой")
+        );
+
+        // Замена чужого Telegram-файла не трогает строку.
+        db.scoped(2)
+            .add_material(l2, MaterialKind::Document, Some("FILE2"), Some(1), Some("Файл"), now)
+            .await
+            .unwrap();
+        let material2 = db.scoped(2).materials(l2).await.unwrap()[0].id;
+        let replacement = || ReplacementFile {
+            kind: MaterialKind::Document,
+            filename: "r.pdf",
+            mime: "application/pdf",
+            size: 5,
+            path: "r.pdf",
+            text: None,
+        };
+        assert!(!db
+            .scoped(1)
+            .replace_attachment(
+                AttachmentSource::Materials,
+                material2,
+                "FILE2",
+                replacement(),
+            )
+            .await
+            .unwrap());
+        assert!(db
+            .scoped(2)
+            .replace_attachment(
+                AttachmentSource::Materials,
+                material2,
+                "FILE2",
+                replacement(),
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            db.scoped(2).material_file(material2).await.unwrap().unwrap().1.path.as_deref(),
+            Some("r.pdf")
+        );
+
+        // Размер чужого «слишком большого» файла не меняется.
+        db.scoped(2)
+            .add_material(l2, MaterialKind::Document, Some("BIG2"), Some(1), Some("Большой"), now)
+            .await
+            .unwrap();
+        let big = db
+            .scoped(2)
+            .materials(l2)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.file_id.as_deref() == Some("BIG2"))
+            .unwrap();
+        assert_eq!(big.size, Some(1));
+        db.scoped(1)
+            .mark_oversized_attachment(AttachmentSource::Materials, big.id, "BIG2", 999)
+            .await
+            .unwrap();
+        let size = |materials: Vec<Material>| {
+            materials
+                .into_iter()
+                .find(|m| m.id == big.id)
+                .unwrap()
+                .size
+        };
+        assert_eq!(size(db.scoped(2).materials(l2).await.unwrap()), Some(1));
+        db.scoped(2)
+            .mark_oversized_attachment(AttachmentSource::Materials, big.id, "BIG2", 42)
+            .await
+            .unwrap();
+        assert_eq!(size(db.scoped(2).materials(l2).await.unwrap()), Some(42));
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
