@@ -202,7 +202,7 @@ pub struct CommentBody {
 /// Кабинет настроенного администратора для новых строк: после старта это его
 /// `tutors.id`, а без строки кабинета (тесты, старые вызовы) — прежний общий
 /// дескриптор.
-async fn cabinet_db(state: &AppState, tutor: &Tutor) -> Result<Db, ApiError> {
+pub(super) async fn cabinet_db(state: &AppState, tutor: &Tutor) -> Result<Db, ApiError> {
     match state.db.active_tutor(tutor.user.id).await? {
         Some(owner) => Ok(state.db.scoped(owner)),
         None => Ok(state.db.clone()),

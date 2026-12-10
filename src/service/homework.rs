@@ -57,6 +57,9 @@ pub async fn start_board_homework(
     let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok(Err(Refusal::NotFound("Урок не найден")));
     };
+    if !db.can_manage_lesson(lesson_id).await? {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
     if let Some(reason) = homework_locked(config, &lesson) {
         return Ok(Err(Refusal::Locked(reason)));
     }
@@ -81,6 +84,9 @@ pub async fn add_board_homework(
     let Some(lesson) = db.lesson(lesson_id).await? else {
         return Ok(Err(Refusal::NotFound("Урок не найден")));
     };
+    if !db.can_manage_lesson(lesson_id).await? {
+        return Ok(Err(Refusal::NotFound("Урок не найден")));
+    }
     if let Some(reason) = homework_locked(config, &lesson) {
         return Ok(Err(Refusal::Locked(reason)));
     }
@@ -550,9 +556,10 @@ async fn notify_submission(
     Ok(delivered)
 }
 
-/// Ученик отмечает сдачу задания на доске: одна вставка факта сдачи без перезаписи.
-/// Повтор возвращает «Уже отмечено» и ничего не отправляет. Черновик не трогается:
-/// открытая сдача файлов может принадлежать другому экрану.
+/// Ученик отмечает сдачу задания на доске: проверки урока, получателя и задания
+/// и одна вставка факта сдачи — одним запросом, без перезаписи. Повтор возвращает
+/// «Уже отмечено» и ничего не отправляет. Черновик не трогается: открытая сдача
+/// файлов может принадлежать другому экрану.
 pub async fn submit_on_board(
     bot: &Bot,
     config: &Config,
@@ -560,6 +567,20 @@ pub async fn submit_on_board(
     student: &Student,
     lesson_id: i64,
 ) -> Result<Result<Reply, Refusal>> {
+    let now = now_utc(config);
+    // Единственная авторитетная проверка: урок не отменён, задание на доске есть,
+    // ученик — получатель урока, сдачи ещё нет. Уведомляем только после вставки.
+    if db.mark_submitted_once(lesson_id, student.id, now).await? {
+        let Some(lesson) = db.lesson(lesson_id).await? else {
+            return Ok(Err(Refusal::NotFound("Урок не найден")));
+        };
+        let delivered = notify_submission(bot, config, db, student, &lesson, now, true).await?;
+        return Ok(Ok(Reply {
+            message: "Отмечено: ДЗ сдано",
+            delivered,
+        }));
+    }
+    // Вставка не прошла: та же причина отказа, что была до записи.
     // Чужой урок для ученика выглядит так же, как несуществующий.
     if !db
         .lesson_recipients(lesson_id)
@@ -579,17 +600,9 @@ pub async fn submit_on_board(
             "Задание на доске не задано".to_string(),
         )));
     }
-    let now = now_utc(config);
-    if !db.mark_submitted_once(lesson_id, student.id, now).await? {
-        return Ok(Ok(Reply {
-            message: "Уже отмечено",
-            delivered: true,
-        }));
-    }
-    let delivered = notify_submission(bot, config, db, student, &lesson, now, true).await?;
     Ok(Ok(Reply {
-        message: "Отмечено: ДЗ сдано",
-        delivered,
+        message: "Уже отмечено",
+        delivered: true,
     }))
 }
 
@@ -2071,5 +2084,43 @@ mod tests {
             .unwrap();
         assert_eq!(cancelled_submit.err(), Some(Refusal::Locked("Урок отменён")));
         assert_eq!(state.db.submission(id, ivan.id).await.unwrap(), Some(first));
+    }
+
+    #[tokio::test]
+    async fn board_homework_respects_tutor_scope() {
+        let (db, path) = open("board-scope").await;
+        let config = config();
+        let ivan = student(&db, 2, "Иван").await;
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        db.bootstrap_owner(config.id).await.unwrap();
+
+        // Свой кабинет и строка без владельца (единственный активный) доступны.
+        let own = db.scoped(config.id);
+        start_board_homework(&config, &own, id).await.unwrap().unwrap();
+        add_board_homework(&config, &own, id, "Сделать на доске")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.board_homework_count(id).await.unwrap(), 1);
+
+        // Чужой кабинет видит урок как несуществующий и ничего не пишет.
+        let foreign = db.scoped(99);
+        assert_eq!(
+            start_board_homework(&config, &foreign, id)
+                .await
+                .unwrap()
+                .err(),
+            Some(Refusal::NotFound("Урок не найден"))
+        );
+        assert_eq!(
+            add_board_homework(&config, &foreign, id, "Доска")
+                .await
+                .unwrap()
+                .err(),
+            Some(Refusal::NotFound("Урок не найден"))
+        );
+        assert_eq!(db.board_homework_count(id).await.unwrap(), 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

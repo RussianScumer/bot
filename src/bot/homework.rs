@@ -81,7 +81,7 @@ pub async fn board_screen(
     }
     Ok(Screen::new(
         lines.join("\n"),
-        InlineKeyboardMarkup::new([vec![button("Готово", Action::HomeworkDone { lesson_id })]]),
+        InlineKeyboardMarkup::new([vec![button("Готово", Action::BoardHomeworkDone { lesson_id })]]),
     ))
 }
 
@@ -142,7 +142,7 @@ pub(super) async fn attach_board(
             lesson.title,
             text::moment(config.local(lesson.starts_at))
         ),
-        InlineKeyboardMarkup::new([vec![button("Готово", Action::HomeworkDone { lesson_id })]]),
+        InlineKeyboardMarkup::new([vec![button("Готово", Action::BoardHomeworkDone { lesson_id })]]),
     ))
 }
 
@@ -151,6 +151,20 @@ pub(super) async fn attach_board(
 pub async fn done(bot: &Bot, config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
     db.end_draft(config.id).await?;
     if db.homework_count(lesson_id).await? > 0 {
+        // Недошедшее уведомление уже залогировано; результат доставки не показываем.
+        homework::assign_notice(bot, config, db, lesson_id).await?;
+    }
+    lesson_screen(config, db, lesson_id).await
+}
+
+/// «Готово» экрана задания на доске: закрывает черновик, только если он всё ещё
+/// принадлежит этому уроку и виду «доска», и только тогда рассылает задание.
+/// Старая кнопка другого урока чужой черновик не трогает и ничего не шлёт.
+pub async fn board_done(bot: &Bot, config: &Config, db: &Db, lesson_id: i64) -> Result<Screen> {
+    let closed = db
+        .end_draft_if(config.id, lesson_id, DraftKind::Board, now_utc(config))
+        .await?;
+    if closed && db.board_homework_count(lesson_id).await? > 0 {
         // Недошедшее уведомление уже залогировано; результат доставки не показываем.
         homework::assign_notice(bot, config, db, lesson_id).await?;
     }
@@ -588,9 +602,10 @@ mod tests {
     use crate::service::booking;
     use crate::service::lessons::cancel;
     use crate::storage;
+    use crate::web::testing;
     use chrono::{NaiveDateTime, TimeDelta};
     use teloxide::types::InlineKeyboardButtonKind;
-    use std::sync::RwLock;
+    use std::sync::{Arc, Mutex, RwLock};
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
@@ -771,7 +786,7 @@ mod tests {
         );
         assert_eq!(
             buttons(&screen),
-            [("Готово".to_string(), format!("hf:{id}"))]
+            [("Готово".to_string(), format!("bd:{id}"))]
         );
         assert_eq!(
             db.draft(config.id, now_utc(&config)).await.unwrap(),
@@ -841,6 +856,49 @@ mod tests {
             buttons(&screen),
             [("« К уроку".to_string(), format!("ls:{id}"))]
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_done_closes_only_its_draft() {
+        let (db, path) = open("board-done").await;
+        let config = config();
+        let ivan = student(&db, 2, "Иван").await;
+        let petr = student(&db, 3, "Пётр").await;
+        let board_lesson = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let other_lesson = lesson_of(&db, &petr, tomorrow(12)).await;
+        db.add_homework(
+            board_lesson,
+            MaterialKind::Board,
+            None,
+            Some("Доска"),
+            now_utc(&config),
+        )
+        .await
+        .unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new("0:test").set_api_url(testing::send_stub(log.clone()).await);
+
+        // Живой черновик другого экрана старая кнопка не закрывает и не уведомляет.
+        board_screen(&config, &db, board_lesson, None).await.unwrap();
+        attach_screen(&config, &db, other_lesson, None).await.unwrap();
+        let screen = board_done(&bot, &config, &db, board_lesson).await.unwrap();
+        assert_eq!(
+            db.draft(config.id, now_utc(&config)).await.unwrap(),
+            Some((other_lesson, DraftKind::Homework))
+        );
+        assert!(testing::sent(&log).is_empty());
+        assert!(screen.text.contains("Иван"));
+
+        // Свой живой черновик закрывается, задание уходит один раз; повтор молчит.
+        board_screen(&config, &db, board_lesson, None).await.unwrap();
+        board_done(&bot, &config, &db, board_lesson).await.unwrap();
+        assert_eq!(db.draft(config.id, now_utc(&config)).await.unwrap(), None);
+        assert_eq!(testing::sent(&log).len(), 1);
+        board_done(&bot, &config, &db, board_lesson).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 1);
+
         let _ = std::fs::remove_file(&path);
     }
 

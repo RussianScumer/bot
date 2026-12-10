@@ -16,6 +16,8 @@ const props = defineProps<{
   title: string
   /** Урок уже сдан этим учеником: кнопка «Сдал на доске» не нужна. */
   submitted?: boolean
+  /** Урок отменён: задание видно, но сдавать его уже некуда. */
+  cancelled?: boolean
 }>()
 
 const emit = defineEmits<{ changed: [] }>()
@@ -62,6 +64,9 @@ async function load(): Promise<void> {
     if (my === seq) listError.value = errorText(err)
   }
 }
+
+// Перечитать список без перемонтирования: черновики полей ввода остаются.
+defineExpose({ reload: load })
 
 watch(
   () => props.lessonId,
@@ -199,6 +204,8 @@ async function finish(): Promise<void> {
       // Ученик: сервер отвечает сообщением, его и показываем.
       const { message } = await api.finishHomework(props.lessonId)
       note.value = { text: message, ok: true }
+      // Сдача файлом — тот же факт, что «Сдал на доске»: обновляем смешанный статус.
+      emit('changed')
     }
   } catch (err) {
     note.value = { text: errorText(err), ok: false }
@@ -354,7 +361,7 @@ async function saveComment(item: WorkItem): Promise<void> {
       </ul>
       <!-- Сдача на доске: одна кнопка на урок, а не на задание; только ученику. -->
       <button
-        v-if="source === 'homework' && mode === 'view' && session.me?.role === 'student' && hasBoard && !submitted"
+        v-if="source === 'homework' && mode === 'view' && session.me?.role === 'student' && hasBoard && !submitted && !cancelled"
         type="button"
         class="btn btn-outline-primary btn-sm mt-2"
         :disabled="busy"

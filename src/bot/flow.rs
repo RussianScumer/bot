@@ -190,6 +190,12 @@ pub async fn on_callback(
                 });
             edit(&bot, message.chat().id, message.id(), screen).await
         }
+        // Кнопка ученика: у репетитора её быть не должно, чужую карточку не показываем.
+        (Role::Tutor, Action::BoardSubmitted { .. }) => {
+            log::warn!("Нажатие {action} от репетитора {}", q.from.id);
+            answer(&bot, &q, Some("Эта кнопка не для вас")).await;
+            Ok(())
+        }
         (Role::Tutor, action) => {
             // Репетитор узнаётся без сети, так что Telegram отвечаем первым же запросом,
             // иначе на кнопке крутятся часики.
@@ -316,6 +322,9 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
             homework::board_screen(config, db, lesson_id, None).await
         }
         Action::HomeworkDone { lesson_id } => homework::done(bot, config, db, lesson_id).await,
+        Action::BoardHomeworkDone { lesson_id } => {
+            homework::board_done(bot, config, db, lesson_id).await
+        }
         Action::ClearHomework { lesson_id } => homework::clear(config, db, lesson_id).await,
         // Обрабатываются в `on_callback` без смены экрана.
         Action::ShowHomework { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
@@ -333,9 +342,8 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
         Action::BeginSubmission { lesson_id } => {
             lessons::lesson_screen(config, db, lesson_id).await
         }
-        Action::BoardSubmitted { lesson_id } => {
-            lessons::lesson_screen(config, db, lesson_id).await
-        }
+        // Кнопка ученика: у репетитора её быть не должно; карточку не показываем.
+        Action::BoardSubmitted { .. } => Ok(Screen::notice("Эта кнопка не для вас", None)),
         Action::SubmissionDone { lesson_id } => lessons::lesson_screen(config, db, lesson_id).await,
         Action::StreamLink { lesson_id } => {
             stream::link_screen(config, db, lesson_id, LinkKind::Stream, None).await
@@ -1126,6 +1134,34 @@ mod tests {
             assert_eq!(body["text"], "Эта кнопка не для вас");
         }
         assert_eq!(db.lesson(id).await.unwrap().unwrap().homework_due, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn board_submit_press_is_refused_for_tutor() {
+        let (db, path) = open("board-submit-tutor").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        on_callback(
+            bot,
+            query(base.id, &format!("bs:{id}"), true),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+
+        let log = log.lock().unwrap();
+        // Только отказ: карточка чужого урока не перерисовывается.
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].0, "answer");
+        assert_eq!(log[0].1["text"], "Эта кнопка не для вас");
+        drop(log);
+        assert_eq!(db.submission(id, ivan.id).await.unwrap(), None);
         let _ = std::fs::remove_file(&path);
     }
 

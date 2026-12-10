@@ -2637,8 +2637,10 @@ impl Db {
         Ok(())
     }
 
-    /// Факт сдачи без перезаписи: первая отметка побеждает. `true`, если строка
-    /// записана сейчас, `false` — сдача уже была.
+    /// Факт сдачи без перезаписи: первая отметка побеждает. Вставка одна и та же
+    /// проверяет, что урок не отменён, у него есть задание на доске и ученик —
+    /// получатель урока, поэтому между проверкой и записью нет окна. `true`, если
+    /// строка записана сейчас, `false` — сдача уже была или условия не выполнены.
     pub async fn mark_submitted_once(
         &self,
         lesson_id: i64,
@@ -2646,12 +2648,37 @@ impl Db {
         at: DateTime<Utc>,
     ) -> Result<bool> {
         let result = sqlx::query(
-            "INSERT OR IGNORE INTO homework_submissions (lesson_id, student_id, submitted_at)
-             VALUES (?, ?, ?)",
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at)
+             SELECT ?, ?, ?
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM homework_submissions WHERE lesson_id = ? AND student_id = ?
+             )
+             AND EXISTS (
+                 SELECT 1 FROM lessons WHERE id = ? AND status <> 'cancelled'
+             )
+             AND EXISTS (
+                 SELECT 1 FROM homework WHERE lesson_id = ? AND kind = 'board'
+             )
+             AND EXISTS (
+                 SELECT 1
+                 FROM lessons l
+                 JOIN students s
+                   ON s.id = l.student_id
+                   OR s.id IN (
+                       SELECT m.student_id FROM group_members m WHERE m.group_id = l.group_id
+                   )
+                 WHERE l.id = ? AND s.id = ? AND s.active = 1
+             )",
         )
         .bind(lesson_id)
         .bind(student_id)
         .bind(at)
+        .bind(lesson_id)
+        .bind(student_id)
+        .bind(lesson_id)
+        .bind(lesson_id)
+        .bind(lesson_id)
+        .bind(student_id)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -3279,12 +3306,51 @@ impl Db {
         Ok(found.is_some())
     }
 
+    /// Может ли текущий дескриптор открывать урок и сохранять его задания:
+    /// общий — любой существующий, кабинет — только свой (и строку без владельца,
+    /// пока кабинет в базе единственный активный). Условие владельца — то же,
+    /// что у ссылки на доску.
+    pub async fn can_manage_lesson(&self, lesson_id: i64) -> Result<bool> {
+        let sql = match self.owner {
+            None => "SELECT id FROM lessons WHERE id = ?".to_string(),
+            Some(_) => format!("SELECT id FROM lessons WHERE id = ? AND ({BOARD_OWNER_FILTER})"),
+        };
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(lesson_id);
+        if let Some(owner) = self.owner {
+            query = query.bind(owner).bind(owner);
+        }
+        let found: Option<i64> = query.fetch_optional(&self.pool).await?;
+        Ok(found.is_some())
+    }
+
     pub async fn end_draft(&self, user_id: i64) -> Result<()> {
         sqlx::query("DELETE FROM material_drafts WHERE user_id = ?")
             .bind(user_id)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Удаляет живой черновик, только если он принадлежит этому уроку и виду;
+    /// `true` — черновик закрыт сейчас. Старая кнопка не закрывает чужой черновик.
+    pub async fn end_draft_if(
+        &self,
+        user_id: i64,
+        lesson_id: i64,
+        kind: DraftKind,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM material_drafts
+             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?",
+        )
+        .bind(user_id)
+        .bind(lesson_id)
+        .bind(kind)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Находит группу по имени без учёта регистра или создаёт её. Имя обрезается по краям.
@@ -13496,6 +13562,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 1);
+
+        // Без задания на доске вставка не проходит, даже если урок и ученик те же.
+        let Booking::Added(other) = db
+            .add_lessons(Who::Student(ivan.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let plain = other[0].id;
+        db.add_homework(plain, MaterialKind::Text, None, Some("Читать"), now)
+            .await
+            .unwrap();
+        assert!(!db.mark_submitted_once(plain, ivan.id, later).await.unwrap());
+        assert_eq!(db.submission(plain, ivan.id).await.unwrap(), None);
+
+        // Чужой ученик урок не получает и отметку не пишет.
+        let petr = pupil(&db, 2, "Пётр").await;
+        assert!(!db.mark_submitted_once(lesson_id, petr.id, later).await.unwrap());
+        assert_eq!(db.submission(lesson_id, petr.id).await.unwrap(), None);
+
+        // Отменённый урок: вставка не проходит, даже если строки ещё нет.
+        db.clear_submission(lesson_id, ivan.id).await.unwrap();
+        db.cancel_lesson(lesson_id).await.unwrap();
+        assert!(!db.mark_submitted_once(lesson_id, ivan.id, later).await.unwrap());
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn lesson_scope_follows_cabinet_and_legacy_rows() {
+        let (db, path) = test_db("lesson-scope").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+
+        // Строка без владельца: единственный активный кабинет видит её по
+        // переходному правилу, общий дескриптор — тоже; чужой id — нет.
+        assert!(db.can_manage_lesson(id).await.unwrap());
+        assert!(db.scoped(1).can_manage_lesson(id).await.unwrap());
+        assert!(!db.scoped(99).can_manage_lesson(id).await.unwrap());
+
+        // Строку с владельцем видит только её кабинет.
+        sqlx::query("UPDATE lessons SET owner_id = 1 WHERE id = ?")
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(db.scoped(1).can_manage_lesson(id).await.unwrap());
+        assert!(!db.scoped(99).can_manage_lesson(id).await.unwrap());
+
+        // Два активных кабинета: строку без владельца больше нельзя угадать.
+        db.upsert_user(&user(2, None, "Второй")).await.unwrap();
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Второй', 'active', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE lessons SET owner_id = NULL WHERE id = ?")
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(!db.scoped(1).can_manage_lesson(id).await.unwrap());
+        assert!(!db.scoped(2).can_manage_lesson(id).await.unwrap());
+        assert!(db.can_manage_lesson(id).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

@@ -130,6 +130,8 @@ pub enum Action {
     AttachBoardHomework { lesson_id: i64 },
     /// ДЗ: закончить черновик задания, разослать ученикам, вернуться к карточке урока.
     HomeworkDone { lesson_id: i64 },
+    /// ДЗ на доске: закончить черновик доски, разослать ученикам, вернуться к карточке.
+    BoardHomeworkDone { lesson_id: i64 },
     /// ДЗ: удалить задание урока.
     ClearHomework { lesson_id: i64 },
     /// ДЗ: прислать задание нажавшему (репетитору или ученику урока).
@@ -328,6 +330,7 @@ impl fmt::Display for Action {
             Action::AttachHomework { lesson_id } => write!(f, "hw:{lesson_id}"),
             Action::AttachBoardHomework { lesson_id } => write!(f, "bw:{lesson_id}"),
             Action::HomeworkDone { lesson_id } => write!(f, "hf:{lesson_id}"),
+            Action::BoardHomeworkDone { lesson_id } => write!(f, "bd:{lesson_id}"),
             Action::ClearHomework { lesson_id } => write!(f, "hz:{lesson_id}"),
             Action::ShowHomework { lesson_id } => write!(f, "ho:{lesson_id}"),
             Action::BeginSubmission { lesson_id } => write!(f, "hb:{lesson_id}"),
@@ -475,6 +478,9 @@ impl FromStr for Action {
                 lesson_id: number(id)?,
             },
             ["hf", id] => Action::HomeworkDone {
+                lesson_id: number(id)?,
+            },
+            ["bd", id] => Action::BoardHomeworkDone {
                 lesson_id: number(id)?,
             },
             ["hz", id] => Action::ClearHomework {
@@ -733,6 +739,7 @@ mod tests {
             Action::AttachHomework { lesson_id: 7 },
             Action::AttachBoardHomework { lesson_id: 7 },
             Action::HomeworkDone { lesson_id: 7 },
+            Action::BoardHomeworkDone { lesson_id: 7 },
             Action::ClearHomework { lesson_id: 7 },
             Action::ShowHomework { lesson_id: 7 },
             Action::BeginSubmission { lesson_id: 7 },

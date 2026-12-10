@@ -25,9 +25,9 @@ const pending = ref(false)
 // Статус сдачи ДЗ (только репетитору) и черновик срока для datetime-local.
 const hwStatus = ref<HomeworkStatus | null>(null)
 const dueText = ref('')
-// Черновик описания «ДЗ на доске»; homeworkReload перемонтирует список ДЗ после добавления.
+// Черновик описания «ДЗ на доске»; список ДЗ перечитывается без перемонтирования.
 const boardText = ref('')
-const homeworkReload = ref(0)
+const homeworkBlock = ref<InstanceType<typeof FilesBlock> | null>(null)
 
 // Номер запроса: ответ про прежний урок не перекрывает новый.
 let seq = 0
@@ -61,6 +61,8 @@ watch(
     card.value = null
     note.value = null
     hwStatus.value = null
+    // Несохранённое описание и ответ запроса принадлежат прежнему уроку.
+    boardText.value = ''
     load()
   },
   { immediate: true },
@@ -198,13 +200,14 @@ function clearDue(): Promise<void> {
   })
 }
 
-// Задание на доске: описание обязательно; список ДЗ перемонтируется, чтобы показать его.
+// Задание на доске: описание обязательно; список ДЗ перечитывается, чтобы показать его.
 function addBoard(): Promise<void> {
   const value = boardText.value.trim()
+  const lessonId = id.value
   if (value === '') return Promise.resolve()
-  return run(() => api.addBoardHomework(id.value, value), () => {
+  return run(() => api.addBoardHomework(lessonId, value), () => {
     boardText.value = ''
-    homeworkReload.value += 1
+    homeworkBlock.value?.reload()
     note.value = { text: 'Задание на доске добавлено', ok: true }
     void load()
   })
@@ -336,7 +339,7 @@ function saveDuration(): Promise<void> {
           </section>
         </template>
         <FilesBlock
-          :key="`hw-${homeworkReload}`"
+          ref="homeworkBlock"
           :lesson-id="lesson.id"
           source="homework"
           :submitted="lesson.homework_submitted"

@@ -63,12 +63,14 @@ pub struct BoardBody {
 /// а черновик репетитора не заканчивается — он может принадлежать другому экрану.
 pub async fn add_board_homework(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<BoardBody>,
 ) -> Result<StatusCode, ApiError> {
-    service::homework::add_board_homework(&state.config, &state.db, id, &body.text).await??;
-    service::homework::assign_notice(&state.bot, &state.config, &state.db, id).await?;
+    // Кабинет настроенного репетитора: чужой урок ему не виден, как и в боте.
+    let db = super::people::cabinet_db(&state, &tutor).await?;
+    service::homework::add_board_homework(&state.config, &db, id, &body.text).await??;
+    service::homework::assign_notice(&state.bot, &state.config, &db, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1741,6 +1743,8 @@ mod tests {
     async fn board_homework_route() {
         let app = testing::app("lessons-board-homework").await;
         let (state, config) = (&app.state, &app.state.config);
+        // Настроенный кабинет: маршрут работает через его дескриптор, а не общий.
+        state.db.bootstrap_owner(TUTOR_ID).await.unwrap();
         let ivan = student(&state.db, 42, "Иван").await;
         let id = book(state, Who::Student(ivan.id), tomorrow(config, 10)).await;
         let router = &app.router;

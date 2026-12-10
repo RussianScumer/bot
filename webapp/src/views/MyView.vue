@@ -357,7 +357,7 @@ async function refreshMe(): Promise<void> {
         <p v-if="l.locked" class="text-body-secondary mt-2 mb-0">{{ l.locked }}</p>
         <p v-if="notes[l.id]" class="mt-2 mb-0" :class="notes[l.id].ok ? 'text-body-secondary' : 'text-danger-emphasis'">{{ notes[l.id].text }}</p>
         <FilesBlock v-if="l.materials > 0" :lesson-id="l.id" source="materials" mode="view" title="Материалы" @changed="load" />
-        <FilesBlock v-if="l.homework > 0" :lesson-id="l.id" source="homework" :submitted="l.homework_submitted" mode="view" title="ДЗ" @changed="load" />
+        <FilesBlock v-if="l.homework > 0" :lesson-id="l.id" source="homework" :submitted="l.homework_submitted" :cancelled="l.status === 'cancelled'" mode="view" title="ДЗ" @changed="load" />
         <!-- Сдача доступна и прошедшему уроку; работы можно сдать и без задания -->
         <FilesBlock v-if="l.status !== 'cancelled'" :lesson-id="l.id" source="works" mode="edit" title="Домашнее задание" @changed="load" />
       </li>
