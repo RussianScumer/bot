@@ -301,10 +301,12 @@ const TENANT_TABLES: [&str; 29] = [
 // тоже без строк кабинета.
 // Всё остальное, что читает или пишет таблицу из TENANT_TABLES, со слайса 6 начинается
 // с `let owner = self.tenant()?;` и связывает `owner_id = ?`. В этом слайсе таких
-// фильтров ещё нет: `scoped` пока не меняет ни одного результата. Исключение — ссылка
-// на доску: `board_url`, `set_board_url` и `can_manage_board` уже проверяют владельца
-// строки, чтобы бот с несколькими активными кабинетами не читал и не менял чужую ссылку
-// до общего слайса.
+// фильтров ещё нет: `scoped` пока не меняет ни одного результата. Исключения: ссылка
+// на доску (`board_url`, `set_board_url`, `can_manage_board`) уже проверяет владельца
+// строки, чтобы бот с несколькими активными кабинетами не читал и не менял чужую
+// ссылку до общего слайса, а `role_records` и `session_viewer` читают
+// `students`/`parents` в выбранном кабинете, чтобы роль одной заявки не пришла из
+// другого кабинета.
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -1089,6 +1091,56 @@ impl Db {
         Ok(())
     }
 
+    /// Сессия в кабинет дескриптора: проверка «кабинет активен и пользователь в
+    /// нём состоит» (`served_tutor_on`, то же правило, что у `session_viewer`) и
+    /// запись строки — в одной транзакции `BEGIN IMMEDIATE`. `false` — кабинет
+    /// пользователя не обслуживает, строки нет. Общий дескриптор по-прежнему
+    /// пишет прежнюю строку без кабинета через `create_session`.
+    pub async fn create_tutor_session(
+        &self,
+        user_id: i64,
+        token_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let tutor = self.tenant()?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !served_tutor_on(&mut *tx, tutor, user_id).await? {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(tutor)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Прямой SQL для тестов: готовит состояние, которое проверки ролей создать
+    /// не дают (например, ученик в одном кабинете и родитель в другом).
+    #[cfg(test)]
+    pub(crate) async fn exec_test_sql(&self, sql: &str) -> Result<()> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string()))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Одно число для тестов: проверка, что отказ не оставил строки сессии.
+    #[cfg(test)]
+    pub(crate) async fn scalar_test_sql(&self, sql: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_string()))
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
     /// Пользователь сессии, пока она не истекла; `None` — неизвестна или истекла.
     pub async fn session_user(&self, token_hash: &str, now: DateTime<Utc>) -> Result<Option<i64>> {
         let user_id = sqlx::query_scalar(
@@ -1110,7 +1162,9 @@ impl Db {
     /// Сессия с `tutor_id IS NULL` резолвится правилом 5 в том же снимке. Сессия
     /// с сохранённым кабинетом обслуживается, только если он активен и
     /// пользователь в нём состоит (свой кабинет — по строке `tutors`); иначе
-    /// `tutor = None` и откат к другому кабинету запрещён.
+    /// `tutor = None` и откат к другому кабинету запрещён. Записи роли читаются
+    /// только в обслуживаемом кабинете, поэтому ученик одного кабинета не даёт
+    /// роли ученика в другом.
     pub async fn session_viewer(
         &self,
         token_hash: &str,
@@ -1136,20 +1190,18 @@ impl Db {
         .flatten();
         let tutor = match stored_tutor {
             Some(tutor) => {
-                let status: Option<TutorStatus> =
-                    sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
-                        .bind(tutor)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                // `tutors_of_user_on` не включает собственный кабинет пользователя.
-                let member = user.id == tutor
-                    || tutors_of_user_on(&mut *tx, user.id).await?.contains(&tutor);
-                (status == Some(TutorStatus::Active) && member).then_some(tutor)
+                served_tutor_on(&mut *tx, tutor, user.id)
+                    .await?
+                    .then_some(tutor)
             }
             None => active_tutor_on(&mut *tx, user.id).await?,
         };
-        let student = student_by_user_id(&mut *tx, user.id).await?;
-        let parent = parent_by_user_id(&mut *tx, user.id).await?;
+        // Роль читается только в обслуживаемом кабинете: иначе ученик одного
+        // кабинета дал бы права родителю другого. Без кабинета роли нет.
+        let (student, parent) = match tutor {
+            Some(tutor) => role_records_on(&mut *tx, tutor, user.id).await?,
+            None => (None, None),
+        };
         tx.commit().await?;
         Ok(Some(SessionViewer {
             user,
@@ -1158,6 +1210,18 @@ impl Db {
             student,
             parent,
         }))
+    }
+
+    /// Записи роли пользователя в кабинете дескриптора: ученик и родитель из
+    /// одного снимка. Строка без владельца видна, только пока кабинет в базе
+    /// единственный и активен; приоритет ученика над родителем применяет
+    /// вызывающий. Общий дескриптор не годится — нужен ровно один кабинет.
+    pub async fn role_records(&self, user_id: i64) -> Result<(Option<Student>, Option<Parent>)> {
+        let tutor = self.tenant()?;
+        let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
+        let records = role_records_on(&mut *tx, tutor, user_id).await?;
+        tx.commit().await?;
+        Ok(records)
     }
 
     /// Удаляет сессию при выходе; отсутствие строки — не ошибка.
@@ -4729,6 +4793,12 @@ const BOARD_OWNER_FILTER: &str = "owner_id = ? OR (owner_id IS NULL \
      AND (SELECT COUNT(*) FROM tutors) = 1 \
      AND EXISTS (SELECT 1 FROM tutors WHERE id = ? AND status = 'active'))";
 
+/// Условие владельца строки роли: то же переходное правило, что у
+/// `BOARD_OWNER_FILTER`. Два `?` — id кабинета.
+const ROLE_OWNER_FILTER: &str = "owner_id = ? OR (owner_id IS NULL \
+     AND (SELECT COUNT(*) FROM tutors) = 1 \
+     AND EXISTS (SELECT 1 FROM tutors WHERE id = ? AND status = 'active'))";
+
 /// Переходное правило для строк без владельца: кабинет угадывается, только если
 /// в базе ровно один кабинет и он активен. Приостановленный единственный — не он.
 fn sole_active_tutor(tutors: &[(i64, TutorStatus)]) -> Option<i64> {
@@ -4736,6 +4806,25 @@ fn sole_active_tutor(tutors: &[(i64, TutorStatus)]) -> Option<i64> {
         [(id, status)] if *status == TutorStatus::Active => Some(*id),
         _ => None,
     }
+}
+
+/// Обслуживает ли активный кабинет `tutor` пользователя `user_id`: он сам
+/// репетитор или его активный участник. Одно правило для проверки сессии
+/// (`session_viewer`) и её выдачи (`create_tutor_session`).
+async fn served_tutor_on(
+    conn: &mut SqliteConnection,
+    tutor: i64,
+    user_id: i64,
+) -> Result<bool> {
+    let status: Option<TutorStatus> = sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
+        .bind(tutor)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if status != Some(TutorStatus::Active) {
+        return Ok(false);
+    }
+    // `tutors_of_user_on` не включает собственный кабинет пользователя.
+    Ok(user_id == tutor || tutors_of_user_on(&mut *conn, user_id).await?.contains(&tutor))
 }
 
 /// Правило 5 в уже открытой транзакции вызывающего; выведенный выбор не
@@ -4821,6 +4910,38 @@ async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<
         tutors.push(tutor);
     }
     Ok(tutors)
+}
+
+/// Записи роли пользователя в одном кабинете для уже открытой транзакции
+/// вызывающего. Строка без владельца видна, только пока кабинет в базе
+/// единственный и активен (`ROLE_OWNER_FILTER`). Приоритет ученика над
+/// родителем применяет `Role::from_records`, поэтому читаются обе строки.
+async fn role_records_on(
+    conn: &mut SqliteConnection,
+    tutor: i64,
+    user_id: i64,
+) -> Result<(Option<Student>, Option<Parent>)> {
+    // Таблица и условие — литералы этого модуля; `?` — значения ниже.
+    let student = sqlx::query_as::<_, Student>(sqlx::AssertSqlSafe(format!(
+        "SELECT id, user_id, name, note, active, price, lesson_minutes,
+                payment_mode_individual, payment_mode_group, payment_reminder_recipient
+         FROM students WHERE user_id = ? AND ({ROLE_OWNER_FILTER})"
+    )))
+    .bind(user_id)
+    .bind(tutor)
+    .bind(tutor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let parent = sqlx::query_as::<_, Parent>(sqlx::AssertSqlSafe(format!(
+        "SELECT id, user_id, name, active FROM parents
+         WHERE user_id = ? AND ({ROLE_OWNER_FILTER})"
+    )))
+    .bind(user_id)
+    .bind(tutor)
+    .bind(tutor)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok((student, parent))
 }
 
 /// Активная запись участника в уже открытой транзакции: такому пользователю
@@ -7140,6 +7261,93 @@ mod tests {
         assert_eq!(viewer.tutor, None);
         assert_no_fk_violations(&db).await;
 
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Второй активный кабинет и пользователь с разными ролями в двух
+    /// кабинетах: ученик в 2 и родитель в 1. Приложение такую пару создать не
+    /// даёт (проверки ролей), поэтому строки пишутся напрямую — данные старых баз.
+    async fn mixed_role_rows(db: &Db, user_id: i64) {
+        let now = Utc::now().trunc_subsecs(0);
+        db.upsert_user(&user(2, None, "Борис")).await.unwrap();
+        sqlx::query(
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Борис', 'active', ?, ?)",
+        )
+        .bind(now)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.upsert_user(&user(user_id, None, "Оба")).await.unwrap();
+        sqlx::query(
+            "INSERT INTO parents (user_id, name, created_at, owner_id)
+             VALUES (?, 'Оба', ?, 1)",
+        )
+        .bind(user_id)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO students (user_id, name, owner_id) VALUES (?, 'Оба', 2)")
+            .bind(user_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_viewer_scopes_role_records_to_served_tutor() {
+        let (db, path) = test_db("session-viewer-role-scope").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+
+        // Пока кабинет единственный, строка без владельца видна; у
+        // приостановленного единственного — уже нет.
+        db.upsert_user(&user(43, None, "Без владельца")).await.unwrap();
+        sqlx::query("INSERT INTO students (user_id, name) VALUES (43, 'Без владельца')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let (student, parent) = db.scoped(1).role_records(43).await.unwrap();
+        assert!(student.is_some());
+        assert!(parent.is_none());
+        sqlx::query("UPDATE tutors SET status = 'suspended' WHERE id = 1")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let (student, _) = db.scoped(1).role_records(43).await.unwrap();
+        assert!(student.is_none());
+        sqlx::query("UPDATE tutors SET status = 'active' WHERE id = 1")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        mixed_role_rows(&db, 42).await;
+
+        // Строка без владельца больше не угадывается: в базе два кабинета.
+        let (student, parent) = db.scoped(1).role_records(43).await.unwrap();
+        assert!(student.is_none());
+        assert!(parent.is_none());
+
+        db.scoped(1).create_session(42, "a", now, expires).await.unwrap();
+        db.scoped(2).create_session(42, "b", now, expires).await.unwrap();
+
+        // Родитель в 1 не становится учеником из 2.
+        let a = db.session_viewer("a", now).await.unwrap().unwrap();
+        assert_eq!(a.tutor, Some(1));
+        assert!(a.student.is_none());
+        assert_eq!(a.parent.unwrap().user_id, 42);
+
+        // И наоборот: ученик в 2 не становится родителем из 1.
+        let b = db.session_viewer("b", now).await.unwrap().unwrap();
+        assert_eq!(b.tutor, Some(2));
+        assert_eq!(b.student.unwrap().user_id, 42);
+        assert!(b.parent.is_none());
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

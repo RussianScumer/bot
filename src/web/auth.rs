@@ -188,6 +188,9 @@ pub fn clear_session_cookie() -> String {
 
 /// Создаёт сессию на 30 дней и возвращает СЫРОЙ токен: cookie строит маршрут.
 /// Доли секунды срезаются: база сравнивает время как текст (`Config::now`).
+/// Только для тестов: выдача входа идёт через `issue_tenant_session`, которая
+/// проверяет членство в кабинете.
+#[cfg(test)]
 pub async fn issue_session(db: &Db, user_id: i64, now: DateTime<Utc>) -> anyhow::Result<String> {
     let now = now.trunc_subsecs(0);
     let token = new_session_token();
@@ -196,15 +199,27 @@ pub async fn issue_session(db: &Db, user_id: i64, now: DateTime<Utc>) -> anyhow:
     Ok(token)
 }
 
-/// Сессия в кабинете `tutor`; кабинет уже разрешён вызывающим. Тонкая обёртка
-/// над `issue_session`: новый только дескриптор кабинета.
+/// Сессия в кабинете `tutor`; кабинет уже разрешён вызывающим. `None` — кабинет
+/// больше не обслуживает пользователя: членство проверилось и записалось в
+/// одной транзакции (`create_tutor_session`), cookie выдавать нельзя.
 pub async fn issue_tenant_session(
     db: &Db,
     tutor: i64,
     user_id: i64,
     now: DateTime<Utc>,
-) -> anyhow::Result<String> {
-    issue_session(&db.scoped(tutor), user_id, now).await
+) -> anyhow::Result<Option<String>> {
+    let now = now.trunc_subsecs(0);
+    let token = new_session_token();
+    let issued = db
+        .scoped(tutor)
+        .create_tutor_session(
+            user_id,
+            &session_hash(&token),
+            now,
+            now + TimeDelta::days(SESSION_DAYS),
+        )
+        .await?;
+    Ok(issued.then_some(token))
 }
 
 /// Первое непустое значение cookie `session` из заголовков запроса.
@@ -343,7 +358,10 @@ pub(crate) async fn viewer_of(parts: &mut Parts, state: &AppState) -> Result<Vie
             };
             let db = state.db.scoped(tutor);
             let config = state.configs.get(&db).await?;
-            let role = Role::of(&config, &db, user.id).await?;
+            // Записи роли — только из выбранного кабинета: ученик другого
+            // кабинета не даёт здесь роли ученика.
+            let (student, parent) = db.role_records(user.id).await?;
+            let role = Role::from_records(&config, user.id, student, parent);
             // Кабинет без роли прав не даёт: та же ветка, что у `AppContext::resolve`.
             if matches!(role, Role::Stranger) {
                 return Ok(no_tutor(parts, state, user, true));
@@ -1036,6 +1054,16 @@ mod tests {
             .0
     }
 
+    fn bearer_parts(token: &str) -> Parts {
+        Request::builder()
+            .uri("/api/me")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
     fn tma_parts(user_id: i64) -> Parts {
         Request::builder()
             .uri("/api/me")
@@ -1158,6 +1186,80 @@ mod tests {
             tenant_of(&mut fresh, state).await,
             Err(ApiError::Forbidden(STRANGER))
         ));
+    }
+
+    /// Второй активный кабинет и пользователь с ролями в обоих: родитель в
+    /// `TUTOR_ID` и ученик во втором. Новую смешанную пару приложение создать не
+    /// даёт, поэтому строки пишутся напрямую — как данные старых баз.
+    async fn mixed_role_workspaces(state: &AppState, user_id: i64) -> i64 {
+        let now = "2026-12-01T00:00:00Z";
+        state
+            .db
+            .exec_test_sql(&format!(
+                "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Борис');
+                 INSERT INTO tutors (id, name, status, created_at, activated_at)
+                 VALUES (2, 'Борис', 'active', '{now}', '{now}');
+                 INSERT INTO users (id, username, name) VALUES ({user_id}, NULL, 'Оба');
+                 INSERT INTO parents (user_id, name, created_at, owner_id)
+                 VALUES ({user_id}, 'Оба', '{now}', {TUTOR_ID});
+                 INSERT INTO students (user_id, name, owner_id)
+                 VALUES ({user_id}, 'Оба', 2);
+                 UPDATE users SET active_tutor_id = {TUTOR_ID} WHERE id = {user_id};"
+            ))
+            .await
+            .unwrap();
+        2
+    }
+
+    /// Роль заявки читается только в выбранном кабинете: ученик второго кабинета
+    /// не даёт здесь роли ученика, а связанная сессия не переезжает в чужой.
+    #[tokio::test]
+    async fn mixed_role_records_follow_resolved_workspace() {
+        let app = testing::app("auth-mixed-role-scope").await;
+        let state = &app.state;
+        let now = crate::service::now_utc(&state.config);
+        assert_eq!(mixed_role_workspaces(state, 42).await, 2);
+
+        // Mini App: правило 5 выбирает сохранённый кабинет 1, роль — родитель
+        // из 1, хотя ученик пользователь только во 2.
+        let mut parts = tma_parts(42);
+        let tenant = tenant_of(&mut parts, state).await.unwrap();
+        assert_eq!(tenant.tutor, TUTOR_ID);
+        let Role::Parent(parent) = tenant.role else {
+            panic!("tma must resolve the parent of the selected workspace");
+        };
+        assert_eq!(parent.user_id, 42);
+
+        // Cookie и Bearer, привязанные к кабинету 1, дают ту же роль.
+        let a = new_session_token();
+        state
+            .db
+            .scoped(TUTOR_ID)
+            .create_session(42, &session_hash(&a), now, now + TimeDelta::days(1))
+            .await
+            .unwrap();
+        for mut parts in [cookie_parts(&a), bearer_parts(&a)] {
+            let caller = Caller::from_request_parts(&mut parts, state).await.unwrap();
+            let Role::Parent(parent) = caller.role else {
+                panic!("the bound session must keep the parent role of its workspace");
+            };
+            assert_eq!(parent.user_id, 42);
+        }
+
+        // Кабинет 2 даёт ученика из 2, а не родителя из 1.
+        let b = new_session_token();
+        state
+            .db
+            .scoped(2)
+            .create_session(42, &session_hash(&b), now, now + TimeDelta::days(1))
+            .await
+            .unwrap();
+        let mut parts = cookie_parts(&b);
+        let caller = Caller::from_request_parts(&mut parts, state).await.unwrap();
+        let Role::Student(student) = caller.role else {
+            panic!("the session of workspace 2 must be its student");
+        };
+        assert_eq!(student.user_id, 42);
     }
 
     /// Регрессия границы аутентификации: личность и роль сессии читаются одним

@@ -49,9 +49,12 @@ pub async fn telegram(
             name: user.full_name(),
         })
         .await?;
-    let token =
+    let Some(token) =
         auth::issue_tenant_session(&state.db, tutor, user.id, service::now_utc(&state.config))
-            .await?;
+            .await?
+    else {
+        return Err(ApiError::Forbidden(auth::STRANGER));
+    };
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -109,7 +112,11 @@ pub async fn link(
             None => return Err(ApiError::Forbidden(auth::STRANGER)),
         },
     };
-    let token = auth::issue_tenant_session(&state.db, tutor, user_id, now).await?;
+    // Проверка членства — в транзакции выдачи: связанная ссылка не откатывается
+    // к другому кабинету и не оставляет cookie, которую потом отзовут.
+    let Some(token) = auth::issue_tenant_session(&state.db, tutor, user_id, now).await? else {
+        return Err(ApiError::Forbidden(auth::STRANGER));
+    };
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -177,9 +184,12 @@ pub async fn password(
     let Some(tutor) = state.db.active_tutor(user_id).await? else {
         return Err(ApiError::Forbidden(auth::STRANGER));
     };
-    let token =
+    let Some(token) =
         auth::issue_tenant_session(&state.db, tutor, user_id, service::now_utc(&state.config))
-            .await?;
+            .await?
+    else {
+        return Err(ApiError::Forbidden(auth::STRANGER));
+    };
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -797,6 +807,46 @@ mod tests {
         );
     }
 
+    /// Виджет не выдаёт cookie в кабинет, который выбрала только старая
+    /// неоднозначная строка: активного членства там нет.
+    #[tokio::test]
+    async fn widget_refuses_legacy_selection_without_membership() {
+        let app = testing::app("auth-widget-unserved").await;
+        legacy_selection_without_membership(&app, 42).await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let body = widget_body(
+            &[
+                ("auth_date", now.as_str()),
+                ("first_name", "Без членства"),
+                ("id", "42"),
+            ],
+            TOKEN,
+        );
+        let (status, headers, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram",
+            None,
+            Some("application/json"),
+            body.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     #[tokio::test]
     async fn widget_login_stays_closed_with_flag_on() {
         let app = testing::app_with_registration("auth-widget-flag-on").await;
@@ -993,6 +1043,29 @@ mod tests {
             .await
             .unwrap();
         token
+    }
+
+    /// Пользователь без активного членства, но с сохранённым кабинетом:
+    /// `legacy_ambiguous` заставляет правило 5 выбрать его, хотя сессию в этом
+    /// кабинете выдавать нельзя.
+    async fn legacy_selection_without_membership(app: &testing::TestApp, user_id: i64) {
+        app.state
+            .db
+            .upsert_user(&User {
+                id: user_id,
+                username: None,
+                name: "Без членства".into(),
+            })
+            .await
+            .unwrap();
+        app.state
+            .db
+            .exec_test_sql(&format!(
+                "UPDATE users SET role = NULL, legacy_ambiguous = 1,
+                        active_tutor_id = {TUTOR_ID} WHERE id = {user_id}"
+            ))
+            .await
+            .unwrap();
     }
 
     async fn post_link(
@@ -1649,6 +1722,46 @@ mod tests {
         );
     }
 
+    /// Пароль не выдаёт cookie в кабинет, который выбрала только старая
+    /// неоднозначная строка: активного членства там нет.
+    #[tokio::test]
+    async fn password_refuses_legacy_selection_without_membership() {
+        let app = testing::app("auth-password-unserved").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        app.state
+            .db
+            .exec_test_sql(&format!(
+                "DELETE FROM students WHERE user_id = {};
+                 UPDATE users SET legacy_ambiguous = 1, active_tutor_id = {TUTOR_ID}
+                 WHERE id = {}",
+                web.student.user_id, web.student.user_id
+            ))
+            .await
+            .unwrap();
+        let (status, headers, bytes) =
+            post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     #[tokio::test]
     async fn password_login_rejections() {
         let app = testing::app("auth-password-bad").await;
@@ -2069,6 +2182,77 @@ mod tests {
         assert_eq!(
             stored_session_tutor(&app, &session_token(&headers)).await,
             Some(TUTOR_ID)
+        );
+    }
+
+    /// Связанная ссылка не открывает сессию, если членство в её кабинете убрали
+    /// после выдачи ссылки; к другому кабинету она не откатывается.
+    #[tokio::test]
+    async fn link_refuses_bound_workspace_without_membership() {
+        let app = testing::app("auth-link-member-removed").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&app.state.config);
+        let link_token = invite::new_token();
+        app.state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_login(&link_token, 42, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        // Членство убрали, но сама ссылка осталась: обмен должен отказать.
+        app.state
+            .db
+            .exec_test_sql("UPDATE students SET active = 0 WHERE user_id = 42")
+            .await
+            .unwrap();
+
+        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Токен потрачен до отказа: повтор даёт прежний ответ «уже использована».
+        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": "Ссылка уже использована" })
+        );
+        assert!(headers.get("set-cookie").is_none());
+    }
+
+    /// Прежняя ссылка без кабинета тоже не выдаёт cookie, если правило 5
+    /// выбрало кабинет только по старой неоднозначной строке.
+    #[tokio::test]
+    async fn link_refuses_legacy_selection_without_membership() {
+        let app = testing::app("auth-link-unserved").await;
+        legacy_selection_without_membership(&app, 42).await;
+        let link_token = web_login_token(&app, 42).await;
+        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                .await
+                .unwrap(),
+            0
         );
     }
 
