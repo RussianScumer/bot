@@ -228,6 +228,8 @@ pub enum TelegramLinkError {
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
+    /// Кабинет, от имени которого работает дескриптор; `None` — общий.
+    owner: Option<i64>,
 }
 
 /// Владелец сессии одной строкой запроса: `sessions` и `users` читаются
@@ -270,6 +272,15 @@ const TENANT_TABLES: [&str; 29] = [
     "releases_sent",
 ];
 
+// Общие запросы: не зависят от кабинета и никогда не зовут `tenant()`.
+// upsert_user, users, user_by_id, user_by_username, user_timezone, set_user_timezone,
+// viewer_timezone, init_viewer_timezone, create_session, session_user, session_owner,
+// session_viewer, delete_session, web_*, create_telegram_link, accept_telegram_link,
+// take_web_login, upsert_device, devices_of_user, delete_device,
+// throttle_check, throttle_record, throttle_clear.
+// Всё остальное, что читает или пишет таблицу из TENANT_TABLES, со слайса 6 начинается
+// с `let owner = self.tenant()?;` и связывает `owner_id = ?`. В этом слайсе таких
+// фильтров ещё нет: `scoped` пока не меняет ни одного результата.
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -287,7 +298,23 @@ impl Db {
             .await
             .context("не удалось применить миграции")?;
 
-        Ok(Db { pool })
+        Ok(Db { pool, owner: None })
+    }
+
+    /// Дескриптор кабинета: тот же пул, явный владелец. Вызывают только резолверы
+    /// (`bot::context`, `web::auth`), циклы jobs и тесты; id берётся из `tutors`,
+    /// а не из запроса.
+    pub(crate) fn scoped(&self, owner: i64) -> Db {
+        Db { pool: self.pool.clone(), owner: Some(owner) }
+    }
+
+    /// Владелец дескриптора. Единственное чтение `owner`: запрос без кабинета
+    /// получает отказ, а не строки чужого репетитора.
+    pub(crate) fn tenant(&self) -> Result<i64> {
+        match self.owner {
+            Some(owner) => Ok(owner),
+            None => bail!("запрос без репетитора: нет контекста"),
+        }
     }
 
     /// Первый кабинет и владелец прежних строк: создаёт репетитора `admin_id`,
@@ -8281,6 +8308,77 @@ mod tests {
         assert_eq!(tutor_rows(&db).await, tutors_after);
         assert_eq!(identity_rows(&db).await, identity_after);
         assert!(tables_not_owned_by(&db, 7).await.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tenant_without_owner_fails() {
+        let (db, path) = test_db("tenant").await;
+
+        // Дескриптор из `connect` — общий: tenant() отказывает, а не подставляет id.
+        assert_eq!(
+            db.tenant().unwrap_err().to_string(),
+            "запрос без репетитора: нет контекста"
+        );
+        assert_eq!(db.scoped(1).tenant().unwrap(), 1);
+        // Клон сохраняет владельца.
+        assert_eq!(db.scoped(1).clone().tenant().unwrap(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn scoped_handle_shares_pool_and_keeps_owner() {
+        let (db, path) = test_db("scoped-pool").await;
+
+        // Запись общим дескриптором видна дескриптору кабинета.
+        db.upsert_user(&user(5, Some("u"), "Ученик"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.scoped(1).user_by_id(5).await.unwrap().unwrap().name,
+            "Ученик"
+        );
+
+        // И наоборот: один пул, один файл.
+        db.scoped(1)
+            .upsert_user(&user(6, None, "Второй"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.user_by_id(6).await.unwrap().unwrap().name,
+            "Второй"
+        );
+        assert_eq!(db.scoped(1).tenant().unwrap(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn identity_query_on_scoped_handle_ignores_owner() {
+        // `test_db` не создаёт ни одного репетитора: кабинета 9 в базе нет.
+        let (db, path) = test_db("scoped-identity").await;
+
+        db.scoped(9)
+            .upsert_user(&user(7, None, "Без кабинета"))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.user_by_id(7).await.unwrap().unwrap().name,
+            "Без кабинета"
+        );
+        assert!(
+            db.scoped(9)
+                .users()
+                .await
+                .unwrap()
+                .iter()
+                .any(|u| u.id == 7)
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

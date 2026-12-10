@@ -2,13 +2,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::prelude::*;
 use chrono_tz::Tz;
 use std::{
+    collections::HashMap,
     env,
     net::SocketAddr,
     path::PathBuf,
     str::FromStr,
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use url::Url;
+use crate::db::Db;
 use crate::models::AppSettings;
 
 /// Поведенческие настройки расписания; меняются на лету, без перезапуска.
@@ -225,6 +227,22 @@ impl Config {
         self.id == id
     }
 
+    /// Конфиг кабинета: общие поля копируются, свои — id и снимок настроек.
+    pub fn for_tutor(base: &Config, tutor: i64, behavior: BehaviorSettings) -> Config {
+        Config {
+            behavior: RwLock::new(behavior),
+            id: tutor,
+            database_url: base.database_url.clone(),
+            webapp_url: base.webapp_url.clone(),
+            site_url: base.site_url.clone(),
+            http_addr: base.http_addr,
+            webapp_dir: base.webapp_dir.clone(),
+            uploads_dir: base.uploads_dir.clone(),
+            lesson_file_max_mb: base.lesson_file_max_mb,
+            fcm_service_account: base.fcm_service_account.clone(),
+        }
+    }
+
     /// Снимок поведенческих настроек: клон под read-lock.
     pub fn behavior(&self) -> BehaviorSettings {
         self.read_behavior().clone()
@@ -275,6 +293,53 @@ impl Config {
     /// Предел вложения из браузера в байтах.
     pub fn lesson_file_max(&self) -> usize {
         (self.lesson_file_max_mb as usize).saturating_mul(1024 * 1024)
+    }
+}
+
+/// Кэш конфигов по кабинетам: один `Arc<Config>` на репетитора. Настройки читаются
+/// из базы один раз, `refresh` — единственная точка их обновления после сохранения.
+pub struct Configs {
+    base: Arc<Config>,
+    entries: RwLock<HashMap<i64, Arc<Config>>>,
+}
+
+impl Configs {
+    pub fn new(base: Arc<Config>) -> Configs {
+        Configs { base, entries: RwLock::new(HashMap::new()) }
+    }
+
+    /// Конфиг кабинета, которому принадлежит `db`; без кабинета — ошибка `tenant()`.
+    pub async fn get(&self, db: &Db) -> Result<Arc<Config>> {
+        let tutor = db.tenant()?;
+        if let Some(config) = self.read_entries().get(&tutor) {
+            return Ok(config.clone());
+        }
+        let config = Arc::new(self.load(db, tutor).await?);
+        self.write_entries().insert(tutor, config.clone());
+        Ok(config)
+    }
+
+    /// Перечитывает настройки кабинета и заменяет запись: вызывается после сохранения.
+    pub async fn refresh(&self, db: &Db) -> Result<Arc<Config>> {
+        let tutor = db.tenant()?;
+        let config = Arc::new(self.load(db, tutor).await?);
+        self.write_entries().insert(tutor, config.clone());
+        Ok(config)
+    }
+
+    async fn load(&self, db: &Db, tutor: i64) -> Result<Config> {
+        let seed = self.base.behavior().to_row();
+        let stored = db.ensure_app_settings(&seed).await?;
+        let behavior = BehaviorSettings::from_row(stored)?;
+        Ok(Config::for_tutor(&self.base, tutor, behavior))
+    }
+
+    fn read_entries(&self) -> RwLockReadGuard<'_, HashMap<i64, Arc<Config>>> {
+        self.entries.read().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_entries(&self) -> RwLockWriteGuard<'_, HashMap<i64, Arc<Config>>> {
+        self.entries.write().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -509,6 +574,122 @@ mod tests {
         config.update_behavior(|b| b.timezone = chrono_tz::Europe::Moscow);
         assert_eq!(config.behavior().timezone, chrono_tz::Europe::Moscow);
         assert_eq!(config.now().timezone(), chrono_tz::Europe::Moscow);
+    }
+
+    /// Настройки, которые переживают круг `to_row` → `from_row`: тестовый
+    /// умолчанию не годится, его пустые списки пишутся в базу как "" и не читаются.
+    fn stored_behavior() -> BehaviorSettings {
+        BehaviorSettings {
+            reminders: vec![5, 30, 1440],
+            payment_reminders: vec![1, 3],
+            homework_reminders: vec![3, 24],
+            ..BehaviorSettings::test_default()
+        }
+    }
+
+    fn base_config() -> Config {
+        Config {
+            behavior: RwLock::new(stored_behavior()),
+            id: 1,
+            database_url: "sqlite://test".to_string(),
+            webapp_url: Some(url::Url::parse("https://app.example.ru").unwrap()),
+            site_url: None,
+            http_addr: "0.0.0.0:8080".parse().unwrap(),
+            webapp_dir: PathBuf::from("/app/webapp"),
+            uploads_dir: PathBuf::from("uploads"),
+            lesson_file_max_mb: 50,
+            fcm_service_account: None,
+        }
+    }
+
+    async fn test_db(name: &str) -> (Db, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("bot-test-config-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        (db, path)
+    }
+
+    #[test]
+    fn config_for_tutor_has_own_id_and_behavior() {
+        let base = base_config();
+        let mut behavior = stored_behavior();
+        behavior.step_minutes = 45;
+        let tutor = Config::for_tutor(&base, 42, behavior);
+
+        assert_eq!(tutor.id, 42);
+        assert_eq!(tutor.behavior().step_minutes, 45);
+        assert_eq!(base.behavior().step_minutes, 60);
+        assert_eq!(base.id, 1);
+        assert!(tutor.is_admin(42) && !tutor.is_admin(1));
+
+        // Общие поля скопированы, а не потеряны.
+        assert_eq!(tutor.database_url, base.database_url);
+        assert_eq!(tutor.webapp_url, base.webapp_url);
+        assert_eq!(tutor.site_url, base.site_url);
+        assert_eq!(tutor.http_addr, base.http_addr);
+        assert_eq!(tutor.webapp_dir, base.webapp_dir);
+        assert_eq!(tutor.uploads_dir, base.uploads_dir);
+        assert_eq!(tutor.lesson_file_max_mb, base.lesson_file_max_mb);
+        assert_eq!(tutor.fcm_service_account, base.fcm_service_account);
+
+        // Снимки настроек — разные блокировки.
+        tutor.update_behavior(|b| b.step_minutes = 30);
+        assert_eq!(tutor.behavior().step_minutes, 30);
+        assert_eq!(base.behavior().step_minutes, 60);
+    }
+
+    #[tokio::test]
+    async fn configs_get_requires_scope_and_caches() {
+        let (db, path) = test_db("cache").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let base = Arc::new(base_config());
+        let configs = Configs::new(base.clone());
+
+        // Общий дескриптор кабинет не определяет: кэш отказывает, как `tenant()`.
+        assert_eq!(
+            configs.get(&db).await.err().unwrap().to_string(),
+            "запрос без репетитора: нет контекста"
+        );
+
+        let scoped = db.scoped(1);
+        let first = configs.get(&scoped).await.unwrap();
+        assert_eq!(first.id, 1);
+        // Строка засеяна из base и читается без изменений.
+        assert_eq!(first.behavior(), base.behavior());
+        assert!(Arc::ptr_eq(&first, &configs.get(&scoped).await.unwrap()));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn configs_cache_refreshes_after_save() {
+        let (db, path) = test_db("refresh").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let base = Arc::new(base_config());
+        let configs = Configs::new(base.clone());
+        let scoped = db.scoped(1);
+
+        let before = configs.get(&scoped).await.unwrap();
+        assert_eq!(before.behavior().step_minutes, 60);
+
+        let mut row = before.behavior().to_row();
+        row.step_minutes = 45;
+        scoped.save_app_settings(&row).await.unwrap();
+
+        // Без refresh запись не меняется: единственная точка обновления — он.
+        assert!(Arc::ptr_eq(&before, &configs.get(&scoped).await.unwrap()));
+
+        let after = configs.refresh(&scoped).await.unwrap();
+        assert_eq!(after.behavior().step_minutes, 45);
+        assert_eq!(after.id, 1);
+        assert!(Arc::ptr_eq(&after, &configs.get(&scoped).await.unwrap()));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn sample_row() -> AppSettings {
