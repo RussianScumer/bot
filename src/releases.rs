@@ -5,8 +5,9 @@
 //! `Dockerfile` копирует в сборку только `src` и `migrations`, иначе `include_str!`
 //! не нашёл бы файл при сборке образа.
 
-use crate::config::Config;
+use crate::config::{Config, Configs};
 use crate::db::Db;
+use crate::jobs;
 use crate::notify;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use teloxide::prelude::*;
@@ -59,10 +60,25 @@ fn recipients(tutor: i64, students: &[i64]) -> Vec<i64> {
 }
 
 /// Фоновая задача: один раз за запуск. Ошибки базы только пишутся в лог.
-pub async fn announce(bot: Bot, config: Arc<Config>, db: Db) {
-    if let Err(err) = send_newest(&bot, &config, &db).await {
+pub async fn announce(bot: Bot, configs: Arc<Configs>, db: Db) {
+    if let Err(err) = announce_once(&bot, &configs, &db).await {
         log::error!("Не удалось разослать новости версии: {err:#}");
     }
+}
+
+/// Один проход по кабинетам. Ошибка кабинета логируется и не мешает другим;
+/// ошибка списка кабинетов — общая; отказ гейта не ставит отметку `releases_sent`,
+/// поэтому после него рассылка следующего запуска идёт заново.
+pub(crate) async fn announce_once(bot: &Bot, configs: &Configs, db: &Db) -> anyhow::Result<()> {
+    for scope in jobs::scopes(configs, db).await? {
+        if let Err(err) = send_newest(bot, &scope.config, &scope.db).await {
+            log::error!(
+                "Не удалось разослать новости версии кабинету {}: {err:#}",
+                scope.tutor
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn send_newest(bot: &Bot, config: &Config, db: &Db) -> anyhow::Result<()> {
@@ -107,7 +123,17 @@ async fn send_newest(bot: &Bot, config: &Config, db: &Db) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::testing;
     use chrono::NaiveDate;
+    use std::sync::Mutex;
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir()
+            .join(format!("bot-test-releases-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display())).await.unwrap();
+        (db, path)
+    }
 
     #[test]
     fn parses_entries_newest_first() {
@@ -167,5 +193,39 @@ mod tests {
                 r.id
             );
         }
+    }
+
+    #[tokio::test]
+    async fn announce_once_refuses_two_tutors_without_marking() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("two-tutors").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.exec_test_sql(
+            "INSERT INTO users (id, name) VALUES (2, 'Второй');
+             INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Второй', 'active', '2026-12-10 10:00:00', '2026-12-10 10:00:00');",
+        )
+        .await
+        .unwrap();
+
+        // Два кабинета: гейт закрыт, отметка версии не тратится, сообщений нет.
+        announce_once(&bot, &configs, &db).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+
+        // Второй кабинет удалён: следующий запуск рассылает новости —
+        // значит, отказ отметку не съел. Получатель — репетитор рассылающего кабинета.
+        db.exec_test_sql("DELETE FROM tutors WHERE id = 2").await.unwrap();
+        announce_once(&bot, &configs, &db).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 1);
+        assert_eq!(testing::sent(&log)[0].0, testing::TUTOR_ID);
+
+        // Отметка потреблена: третий запуск молчит.
+        announce_once(&bot, &configs, &db).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -297,8 +297,8 @@ const TENANT_TABLES: [&str; 29] = [
 // резолверы: читают членства только чтобы вернуть id кабинета, строк кабинета не отдают.
 // `can_register` читает `students`/`parents` без `owner_id` намеренно: членство в
 // любом кабинете запрещает новую роль (почему — в его doc-комментарии).
-// `invite_scope` и `active_tutors` — маршрутизация приглашения и список кабинетов:
-// тоже без строк кабинета.
+// `invite_scope`, `active_tutors` и `tutors` — маршрутизация приглашения, меню и гейт
+// jobs: только id/число/строки кабинета, данных учеников не отдают.
 // Всё остальное, что читает или пишет таблицу из TENANT_TABLES, со слайса 6 начинается
 // с `let owner = self.tenant()?;` и связывает `owner_id = ?`. В этом слайсе таких
 // фильтров ещё нет: `scoped` пока не меняет ни одного результата. Исключения: ссылка
@@ -823,6 +823,19 @@ impl Db {
             sqlx::query_scalar("SELECT id FROM tutors WHERE status = 'active' ORDER BY id")
                 .fetch_all(&self.pool)
                 .await?;
+        Ok(tutors)
+    }
+
+    /// Все кабинеты по id, в любом статусе. Гейт фоновых задач: пока чтения jobs
+    /// общие (слайсы 6–7), тик разрешён только базе ровно с одним кабинетом,
+    /// поэтому приостановленный второй кабинет тоже должен быть виден —
+    /// `active_tutors` его скрывает. Общий запрос: строк кабинета не отдаёт.
+    pub async fn tutors(&self) -> Result<Vec<Tutor>> {
+        let tutors = sqlx::query_as::<_, Tutor>(
+            "SELECT id, name, status, created_at, activated_at FROM tutors ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(tutors)
     }
 
@@ -10805,6 +10818,29 @@ mod tests {
         seed_tutor(&db, 8, "Третий", "suspended").await;
 
         assert_eq!(db.active_tutors().await.unwrap(), vec![1, 9]);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tutors_lists_every_status() {
+        let (db, path) = test_db("tutors-all").await;
+        db.bootstrap_owner(1).await.unwrap();
+        seed_tutor(&db, 9, "Второй", "active").await;
+        seed_tutor(&db, 8, "Третий", "suspended").await;
+
+        let tutors: Vec<(i64, TutorStatus)> =
+            db.tutors().await.unwrap().into_iter().map(|t| (t.id, t.status)).collect();
+        assert_eq!(
+            tutors,
+            vec![
+                (1, TutorStatus::Active),
+                (8, TutorStatus::Suspended),
+                (9, TutorStatus::Active),
+            ]
+        );
         assert_no_fk_violations(&db).await;
 
         drop(db);

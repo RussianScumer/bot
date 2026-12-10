@@ -19,6 +19,7 @@ mod db;
 mod digest;
 mod homework_reminders;
 mod invite;
+mod jobs;
 mod login_throttle;
 mod models;
 mod notify;
@@ -85,12 +86,12 @@ async fn main() -> anyhow::Result<()> {
         Err(err) => log::warn!("Не удалось получить список кабинетов: {err:#}"),
     }
 
-    tokio::spawn(reminders::run(bot.clone(), config.clone(), db.clone()));
-    tokio::spawn(payment_reminders::run(bot.clone(), config.clone(), db.clone()));
-    tokio::spawn(consumption::run(bot.clone(), config.clone(), db.clone()));
-    tokio::spawn(homework_reminders::run(bot.clone(), config.clone(), db.clone()));
-    tokio::spawn(digest::run(bot.clone(), config.clone(), db.clone()));
-    tokio::spawn(releases::announce(bot.clone(), config.clone(), db.clone()));
+    tokio::spawn(reminders::run(bot.clone(), configs.clone(), db.clone()));
+    tokio::spawn(payment_reminders::run(bot.clone(), configs.clone(), db.clone()));
+    tokio::spawn(consumption::run(bot.clone(), configs.clone(), db.clone()));
+    tokio::spawn(homework_reminders::run(bot.clone(), configs.clone(), db.clone()));
+    tokio::spawn(digest::run(bot.clone(), configs.clone(), db.clone()));
+    tokio::spawn(releases::announce(bot.clone(), configs.clone(), db.clone()));
     if config.webapp_url.is_some() {
         tokio::spawn(web::serve(web::AppState {
             config: config.clone(),

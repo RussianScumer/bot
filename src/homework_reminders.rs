@@ -10,8 +10,9 @@
 
 use crate::bot::keyboards::button;
 use crate::callback::Action;
-use crate::config::Config;
+use crate::config::{Config, Configs};
 use crate::db::Db;
+use crate::jobs;
 use crate::rich::{self, Notice};
 use crate::service::homework;
 use crate::{notify, text};
@@ -25,15 +26,29 @@ use tokio::time::MissedTickBehavior;
 const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Фоновая задача, работает, пока работает бот.
-pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
-    let mut tick = tokio::time::interval(CHECK_EVERY);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+pub async fn run(bot: Bot, configs: Arc<Configs>, db: Db) {
+    let mut ticker = tokio::time::interval(CHECK_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
-        if let Err(err) = send_due(&bot, &config, &db).await {
+        ticker.tick().await;
+        if let Err(err) = tick(&bot, &configs, &db).await {
             log::error!("Не удалось разослать напоминания о ДЗ: {err:#}");
         }
     }
+}
+
+/// Один проход по кабинетам. Ошибка кабинета логируется и не мешает другим;
+/// ошибка списка кабинетов общая для тика.
+pub(crate) async fn tick(bot: &Bot, configs: &Configs, db: &Db) -> Result<()> {
+    for scope in jobs::scopes(configs, db).await? {
+        if let Err(err) = send_due(bot, &scope.config, &scope.db).await {
+            log::error!(
+                "Не удалось разослать напоминания о ДЗ кабинету {}: {err:#}",
+                scope.tutor
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
@@ -148,6 +163,7 @@ fn overdue_text(lesson: NaiveDateTime, names: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::{Booking, UtcInterval};
     use crate::models::{MaterialKind, Student, User, Who};
     use crate::schedule::Interval;
@@ -475,6 +491,48 @@ mod tests {
             .find(|v| v["chat_id"].as_i64() == Some(testing::TUTOR_ID))
             .unwrap();
         assert!(tutor.get("parse_mode").is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tick_marks_once_for_the_only_tutor() {
+        // Окна напоминаний есть только в сохранённой строке кабинета; в конфиге
+        // `main` список пуст, поэтому отметку может поставить лишь scope.config.
+        let bot = Bot::new(testing::TOKEN)
+            .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("tick-hw").await;
+        db.bootstrap_owner(1).await.unwrap();
+        // Строка настроек как в бою: env задаёт все три списка, пустая колонка
+        // списка не читается обратно (`BehaviorSettings::from_row` — ошибка).
+        db.ensure_app_settings(
+            &BehaviorSettings {
+                reminders: vec![5, 30, 1440],
+                payment_reminders: vec![1, 3],
+                homework_reminders: vec![3, 24],
+                ..BehaviorSettings::test_default()
+            }
+            .to_row(),
+        )
+        .await
+        .unwrap();
+        let ivan = pupil(&db, 10, "Иван").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let l = lesson(&db, Who::Student(ivan.id), now, 2).await;
+        db.add_homework(l, MaterialKind::Text, None, Some("ДЗ"), now).await.unwrap();
+        // Срок уже прошёл: самое маленькое окно, один раз.
+        db.set_homework_due(l, Some(now - TimeDelta::hours(1))).await.unwrap();
+
+        tick(&bot, &configs, &db).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        assert_eq!(sent_hours(&rows, l), Some(3));
+
+        // Повторный проход (перезапуск): новых отметок нет.
+        tick(&bot, &configs, &db).await.unwrap();
+        let rows = db.homework_reminders_due(now, 24).await.unwrap();
+        assert_eq!(sent_hours(&rows, l), Some(3));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

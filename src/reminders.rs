@@ -8,8 +8,9 @@
 use crate::bot::keyboards::button;
 use crate::bot::stream;
 use crate::callback::Action;
-use crate::config::Config;
+use crate::config::{Config, Configs};
 use crate::db::Db;
+use crate::jobs;
 use crate::rich::{self, Notice};
 use crate::{notify, text};
 use anyhow::Result;
@@ -22,15 +23,29 @@ use tokio::time::MissedTickBehavior;
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// Фоновая задача, работает, пока работает бот.
-pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
-    let mut tick = tokio::time::interval(CHECK_EVERY);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+pub async fn run(bot: Bot, configs: Arc<Configs>, db: Db) {
+    let mut ticker = tokio::time::interval(CHECK_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
-        if let Err(err) = send_due(&bot, &config, &db).await {
+        ticker.tick().await;
+        if let Err(err) = tick(&bot, &configs, &db).await {
             log::error!("Не удалось разослать напоминания: {err:#}");
         }
     }
+}
+
+/// Один проход по кабинетам. Ошибка кабинета логируется и не мешает другим;
+/// ошибка списка кабинетов общая для тика.
+pub(crate) async fn tick(bot: &Bot, configs: &Configs, db: &Db) -> Result<()> {
+    for scope in jobs::scopes(configs, db).await? {
+        if let Err(err) = send_due(bot, &scope.config, &scope.db).await {
+            log::error!(
+                "Не удалось разослать напоминания кабинету {}: {err:#}",
+                scope.tutor
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
@@ -181,7 +196,13 @@ fn tutor_notice(title: &str, when: &Notice, attached: &str) -> Notice {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDateTime;
+    use crate::config::BehaviorSettings;
+    use crate::db::{Booking, UtcInterval};
+    use crate::models::{Student, User, Who};
+    use crate::schedule::Interval;
+    use crate::web::testing;
+    use chrono::{NaiveDateTime, SubsecRound};
+    use std::sync::Mutex;
     use teloxide::types::InlineKeyboardButtonKind;
 
     const REMINDERS: [u64; 3] = [5, 30, 1440];
@@ -405,5 +426,77 @@ mod tests {
             let rows = buttons(keyboard);
             assert_eq!(rows[1], vec![("🖼 Доска".to_string(), url.clone())]);
         }
+    }
+
+    async fn open(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir()
+            .join(format!("bot-test-remind-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}", path.display())).await.unwrap();
+        (db, path)
+    }
+
+    async fn pupil(db: &Db, user_id: i64, name: &str) -> Student {
+        db.upsert_user(&User { id: user_id, username: None, name: name.to_string() })
+            .await
+            .unwrap();
+        db.add_student(user_id, name, None).await.unwrap()
+    }
+
+    /// Урок на час от `start`; пояс теста UTC, поэтому `and_utc` корректен.
+    async fn lesson(db: &Db, who: Who, start: NaiveDateTime) -> i64 {
+        let slot: UtcInterval =
+            Interval::new(start.and_utc(), start.and_utc() + TimeDelta::hours(1));
+        let Booking::Added(lessons) = db.add_lessons(who, &[slot]).await.unwrap() else {
+            panic!("свободное время должно записаться");
+        };
+        lessons[0].id
+    }
+
+    #[tokio::test]
+    async fn tick_uses_stored_tutor_timezone() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        // База — UTC и без напоминаний: сообщение с поясом Москвы может прийти
+        // только из сохранённых настроек кабинета, а не из конфига `main`.
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("tick-tz").await;
+        db.bootstrap_owner(1).await.unwrap();
+        // Строка настроек как в бою: env задаёт все три списка, пустая колонка
+        // списка не читается обратно (`BehaviorSettings::from_row` — ошибка).
+        db.ensure_app_settings(
+            &BehaviorSettings {
+                reminders: vec![5, 30],
+                payment_reminders: vec![1, 3],
+                homework_reminders: vec![3, 24],
+                timezone: chrono_tz::Europe::Moscow,
+                ..BehaviorSettings::test_default()
+            }
+            .to_row(),
+        )
+        .await
+        .unwrap();
+        let ivan = pupil(&db, 10, "Иван").await;
+        let start = Utc::now().trunc_subsecs(0) + TimeDelta::minutes(10);
+        lesson(&db, Who::Student(ivan.id), start.naive_utc()).await;
+
+        tick(&bot, &configs, &db).await.unwrap();
+        // Ученику и репетитору — по одному сообщению; репетитору — первое вступление.
+        let sent = testing::sent(&log);
+        assert_eq!(sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(), vec![10, 1]);
+        let tutor = &sent[1].1;
+        assert!(tutor.contains("Напоминание: Иван, урок"));
+        // Часы в поясе кабинета, а не базы: сравниваем именно часы, чтобы тест
+        // не зависел от округления минут.
+        let moscow = start.with_timezone(&chrono_tz::Europe::Moscow).naive_local();
+        assert!(tutor.contains(&text::time(moscow)));
+        assert!(!tutor.contains(&text::time(start.naive_utc())));
+
+        // Повторный проход: напоминание уже отмечено, новых сообщений нет.
+        tick(&bot, &configs, &db).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

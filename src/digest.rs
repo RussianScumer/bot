@@ -10,8 +10,9 @@
 
 use crate::bot::keyboards::button;
 use crate::callback::Action;
-use crate::config::Config;
+use crate::config::{Config, Configs};
 use crate::db::Db;
+use crate::jobs;
 use crate::service::homework;
 use crate::{notify, text};
 use anyhow::Result;
@@ -24,20 +25,30 @@ const CHECK_EVERY: Duration = Duration::from_secs(60);
 
 /// Фоновая задача. Без `DIGEST_TIME` сводка выключена, но цикл продолжает работать
 /// и ждёт, пока её включат в настройках.
-pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
-    let mut tick = tokio::time::interval(CHECK_EVERY);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+pub async fn run(bot: Bot, configs: Arc<Configs>, db: Db) {
+    let mut ticker = tokio::time::interval(CHECK_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
-        // Время сводки читаем на каждом тике: включение из настроек работает без перезапуска.
-        let at = config.behavior().digest_time;
-        let Some(at) = at else {
-            continue;
-        };
-        if let Err(err) = send_due(&bot, &config, &db, at).await {
+        ticker.tick().await;
+        if let Err(err) = tick(&bot, &configs, &db).await {
             log::error!("Не удалось отправить сводку: {err:#}");
         }
     }
+}
+
+/// Один проход по кабинетам. Время сводки читается из настроек кабинета на каждом
+/// тике: включение из настроек работает без перезапуска. Ошибка кабинета
+/// логируется и не мешает другим; ошибка списка кабинетов общая для тика.
+pub(crate) async fn tick(bot: &Bot, configs: &Configs, db: &Db) -> Result<()> {
+    for scope in jobs::scopes(configs, db).await? {
+        let Some(at) = scope.config.behavior().digest_time else {
+            continue;
+        };
+        if let Err(err) = send_due(bot, &scope.config, &scope.db, at).await {
+            log::error!("Не удалось отправить сводку кабинету {}: {err:#}", scope.tutor);
+        }
+    }
+    Ok(())
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db, at: NaiveTime) -> Result<()> {
@@ -210,6 +221,7 @@ fn digest_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::{Booking, UtcInterval};
     use crate::models::{MaterialKind, Student, User, Who};
     use crate::schedule::Interval;
@@ -599,6 +611,39 @@ mod tests {
         // Повторный проход: отметка уже потреблена.
         send_due(&bot, &config, &db, at).await.unwrap();
         assert_eq!(testing::sent(&log), vec![(1, expected)]);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tick_reads_digest_time_from_stored_settings() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        // В конфиге `main` сводка выключена: отметку дня может снять только
+        // сохранённое время кабинета.
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("tick-digest").await;
+        db.bootstrap_owner(1).await.unwrap();
+        // Строка настроек как в бою: env задаёт все три списка, пустая колонка
+        // списка не читается обратно (`BehaviorSettings::from_row` — ошибка).
+        db.ensure_app_settings(
+            &BehaviorSettings {
+                digest_time: Some(NaiveTime::from_hms_opt(0, 0, 0).unwrap()),
+                reminders: vec![5, 30, 1440],
+                payment_reminders: vec![1, 3],
+                homework_reminders: vec![3, 24],
+                ..BehaviorSettings::test_default()
+            }
+            .to_row(),
+        )
+        .await
+        .unwrap();
+
+        tick(&bot, &configs, &db).await.unwrap();
+        // Отметка дня уже снята тиком; пустой день сообщения не отправляет.
+        assert!(!db.mark_digest(Utc::now().date_naive()).await.unwrap());
+        assert!(testing::sent(&log).is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

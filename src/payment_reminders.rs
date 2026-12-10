@@ -9,8 +9,9 @@
 //! в базе, поэтому после перезапуска напоминания не дублируются, а пропущенные
 //! за время простоя сводятся к одному, самому свежему.
 
-use crate::config::Config;
+use crate::config::{Config, Configs};
 use crate::db::Db;
+use crate::jobs;
 use crate::{notify, text};
 use crate::models::ReminderRecipient;
 use anyhow::Result;
@@ -25,15 +26,29 @@ use tokio::time::MissedTickBehavior;
 const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Фоновая задача, работает, пока работает бот.
-pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
-    let mut tick = tokio::time::interval(CHECK_EVERY);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+pub async fn run(bot: Bot, configs: Arc<Configs>, db: Db) {
+    let mut ticker = tokio::time::interval(CHECK_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
-        if let Err(err) = send_due(&bot, &config, &db).await {
+        ticker.tick().await;
+        if let Err(err) = tick(&bot, &configs, &db).await {
             log::error!("Не удалось разослать напоминания об оплате: {err:#}");
         }
     }
+}
+
+/// Один проход по кабинетам. Ошибка кабинета логируется и не мешает другим;
+/// ошибка списка кабинетов общая для тика.
+pub(crate) async fn tick(bot: &Bot, configs: &Configs, db: &Db) -> Result<()> {
+    for scope in jobs::scopes(configs, db).await? {
+        if let Err(err) = send_due(bot, &scope.config, &scope.db).await {
+            log::error!(
+                "Не удалось разослать напоминания об оплате кабинету {}: {err:#}",
+                scope.tutor
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
@@ -152,6 +167,7 @@ fn reminder_button(config: &Config, student_id: i64, parent: bool) -> Option<Inl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BehaviorSettings;
     use crate::db::PaymentPatch;
     use crate::db::StudentPaymentPatch;
     use crate::models::{PaymentReminder, Student, User};
@@ -502,5 +518,51 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&uploads);
+    }
+
+    #[tokio::test]
+    async fn tick_marks_once_for_the_only_tutor() {
+        // Бот недоступен: отметка ставится до отправки, поэтому повторный тик
+        // ничего не меняет. Сроки напоминаний есть только в сохранённой строке
+        // кабинета; в конфиге `main` списки пусты, поэтому отметку может
+        // поставить только `scope.config`.
+        let bot = Bot::new(testing::TOKEN)
+            .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("tick-pay").await;
+        db.bootstrap_owner(1).await.unwrap();
+        // Строка настроек как в бою: env задаёт все три списка, пустая колонка
+        // списка не читается обратно (`BehaviorSettings::from_row` — ошибка).
+        db.ensure_app_settings(
+            &BehaviorSettings {
+                reminders: vec![5, 30],
+                payment_reminders: vec![1, 3],
+                homework_reminders: vec![3, 24],
+                ..BehaviorSettings::test_default()
+            }
+            .to_row(),
+        )
+        .await
+        .unwrap();
+        let ivan = pupil(&db, 10, "Иван").await;
+        let today = Utc::now().date_naive();
+        let now = Utc::now().trunc_subsecs(0);
+        // Просроченный счёт: самое маленькое окно, один раз.
+        let payment = db
+            .add_payment(ivan.id, None, None, 1, 1000, today - TimeDelta::days(5), now)
+            .await
+            .unwrap();
+
+        tick(&bot, &configs, &db).await.unwrap();
+        let rows = db.unpaid_payments_due(today, 3).await.unwrap();
+        assert_eq!(sent_days(&rows, payment.id), Some(1));
+
+        // Повторный проход (перезапуск): новых отметок нет.
+        tick(&bot, &configs, &db).await.unwrap();
+        let rows = db.unpaid_payments_due(today, 3).await.unwrap();
+        assert_eq!(sent_days(&rows, payment.id), Some(1));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

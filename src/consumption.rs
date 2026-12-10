@@ -10,8 +10,9 @@
 //! списания и уведомления не дублируются; если оплаченного счёта пока нет,
 //! кандидат просто ждёт следующего тика.
 
-use crate::config::Config;
+use crate::config::{Config, Configs};
 use crate::db::Db;
+use crate::jobs;
 use crate::models::{Attendance, ConsumptionCandidate, ConsumptionReason};
 use crate::service::now_utc;
 use crate::{notify, text};
@@ -26,15 +27,26 @@ use tokio::time::MissedTickBehavior;
 const CHECK_EVERY: Duration = Duration::from_secs(15 * 60);
 
 /// Фоновая задача, работает, пока работает бот.
-pub async fn run(bot: Bot, config: Arc<Config>, db: Db) {
-    let mut tick = tokio::time::interval(CHECK_EVERY);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+pub async fn run(bot: Bot, configs: Arc<Configs>, db: Db) {
+    let mut ticker = tokio::time::interval(CHECK_EVERY);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
-        if let Err(err) = consume_due(&bot, &config, &db).await {
+        ticker.tick().await;
+        if let Err(err) = tick(&bot, &configs, &db).await {
             log::error!("Не удалось обработать списания занятий: {err:#}");
         }
     }
+}
+
+/// Один проход по кабинетам. Ошибка кабинета логируется и не мешает другим;
+/// ошибка списка кабинетов общая для тика.
+pub(crate) async fn tick(bot: &Bot, configs: &Configs, db: &Db) -> Result<()> {
+    for scope in jobs::scopes(configs, db).await? {
+        if let Err(err) = consume_due(bot, &scope.config, &scope.db).await {
+            log::error!("Не удалось обработать списания кабинету {}: {err:#}", scope.tutor);
+        }
+    }
+    Ok(())
 }
 
 async fn consume_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
@@ -433,6 +445,34 @@ mod tests {
         let entries = log.lock().unwrap();
         assert_eq!(entries[0]["chat_id"].as_i64(), Some(testing::TUTOR_ID));
         assert!(entries[0].get("reply_markup").is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tick_consumes_for_the_only_tutor() {
+        // Единственный кабинет: тик идёт через общий гейт и пишет в его базу.
+        let bot = Bot::new(testing::TOKEN)
+            .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("tick-consume").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let ivan = pupil(&db, 10, "Иван").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let package = paid(&db, ivan.id, 1, now - TimeDelta::hours(1)).await;
+        let l = lesson(&db, Who::Student(ivan.id), now, -2).await;
+        db.set_attendance(l, Some(Attendance::Attended)).await.unwrap();
+
+        tick(&bot, &configs, &db).await.unwrap();
+        let row = db.consumption_for_lesson(l, ivan.id).await.unwrap().unwrap();
+        assert_eq!(row.payment_id, package.id);
+        assert_eq!(row.delta, -1);
+        assert_eq!(row.reason, ConsumptionReason::Attended);
+
+        // Повторный проход (перезапуск): пары со строкой журнала уже нет в выборке.
+        tick(&bot, &configs, &db).await.unwrap();
+        assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
