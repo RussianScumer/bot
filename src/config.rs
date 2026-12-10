@@ -316,6 +316,11 @@ pub struct Configs {
     /// критическим участком, поэтому порядок коммитов совпадает с порядком
     /// публикаций.
     save_lock: Mutex<()>,
+    /// Сколько сохранений прямо сейчас ждут `save_lock`. Тестовый зонд: регрессия
+    /// на порядок коммита и публикации ждёт, пока второе сохранение встанет
+    /// в очередь за мьютексом, а не просто медленно стартует.
+    #[cfg(test)]
+    save_waiters: std::sync::atomic::AtomicUsize,
 }
 
 struct CachedConfig {
@@ -330,6 +335,8 @@ impl Configs {
             entries: RwLock::new(HashMap::new()),
             next_version: AtomicU64::new(0),
             save_lock: Mutex::new(()),
+            #[cfg(test)]
+            save_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -367,10 +374,21 @@ impl Configs {
         row: &AppSettings,
         behavior: BehaviorSettings,
     ) -> Result<Arc<Config>> {
+        // Тестовый зонд: считается, пока задача стоит в очереди за мьютексом.
+        #[cfg(test)]
+        self.save_waiters.fetch_add(1, Ordering::SeqCst);
         let _serial = self.save_lock.lock().await;
+        #[cfg(test)]
+        self.save_waiters.fetch_sub(1, Ordering::SeqCst);
         db.save_app_settings(row).await?;
         self.base.set_behavior(behavior.clone());
         Ok(self.store(tutor, behavior))
+    }
+
+    /// Сколько сохранений прямо сейчас ждёт `save_lock` (только для тестов).
+    #[cfg(test)]
+    pub(crate) fn save_waiters(&self) -> usize {
+        self.save_waiters.load(Ordering::SeqCst)
     }
 
     /// Номер загрузки: больше у той, что начата позже.

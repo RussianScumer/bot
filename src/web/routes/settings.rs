@@ -275,9 +275,9 @@ mod tests {
     }
 
     /// Два одновременных сохранения: пока первое стоит между коммитом и
-    /// публикацией, второе не должно успеть записать в базу. Иначе порядок
-    /// коммитов и публикаций разойдётся, и живой снимок останется от той
-    /// записи, что закоммитилась раньше.
+    /// публикацией, второе уже ждёт на границе записи и не должно успеть
+    /// записать в базу. Иначе порядок коммитов и публикаций разойдётся, и живой
+    /// снимок останется от той записи, что закоммитилась раньше.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_saves_keep_db_and_live_snapshot_in_commit_order() {
         let app = testing::app("settings-race").await;
@@ -324,16 +324,22 @@ mod tests {
                 .await
             })
         };
-        let mut overtook = false;
-        for _ in 0..100 {
-            if state.db.app_settings().await.unwrap().unwrap().step_minutes == 45 {
-                overtook = true;
-                break;
+        // Ждём, пока второе сохранение встанет в очередь за мьютексом: только
+        // тогда оно гарантированно дошло до записи, а не просто медленно
+        // стартует. Пока первое не опубликовало снимок, мьютекс у него, поэтому
+        // второе освободиться не может и ожидание не закончится само.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.configs.save_waiters() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(
-            !overtook,
+        })
+        .await
+        .expect("второе сохранение не дошло до границы записи");
+
+        // Второе стоит в очереди за первым — в базе всё ещё коммит первого.
+        assert_eq!(
+            state.db.app_settings().await.unwrap().unwrap().step_minutes,
+            30,
             "второе сохранение записало базу до публикации первого"
         );
 
@@ -345,6 +351,8 @@ mod tests {
         // Ответы отражают собственные сохранения.
         assert_eq!(first_body["step_minutes"], 30);
         assert_eq!(second_body["step_minutes"], 45);
+        // Оба сохранения прошли границу записи: очередь за мьютексом пуста.
+        assert_eq!(state.configs.save_waiters(), 0);
 
         // Последнее сохранение — и в базе, и во всех живых снимках.
         assert_eq!(
