@@ -295,7 +295,10 @@ const TENANT_TABLES: [&str; 29] = [
 // тоже без строк кабинета.
 // Всё остальное, что читает или пишет таблицу из TENANT_TABLES, со слайса 6 начинается
 // с `let owner = self.tenant()?;` и связывает `owner_id = ?`. В этом слайсе таких
-// фильтров ещё нет: `scoped` пока не меняет ни одного результата.
+// фильтров ещё нет: `scoped` пока не меняет ни одного результата. Исключение — ссылка
+// на доску: `board_url`, `set_board_url` и `can_manage_board` уже проверяют владельца
+// строки, чтобы бот с несколькими активными кабинетами не читал и не менял чужую ссылку
+// до общего слайса.
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -3182,31 +3185,60 @@ impl Db {
     }
 
     /// Сохраняет ссылку на доску ученика или группы, `None` стирает её.
-    /// Возвращает `false`, если такого ученика или группы нет.
+    /// Возвращает `false`, если такого ученика или группы нет или он чужой кабинету.
     pub async fn set_board_url(&self, who: Who, url: Option<&str>) -> Result<bool> {
-        let (sql, id) = match who {
-            Who::Student(id) => ("UPDATE students SET board_url = ? WHERE id = ?", id),
-            Who::Group(id) => ("UPDATE groups SET board_url = ? WHERE id = ?", id),
+        let (table, id) = board_table(who);
+        let sql = match self.owner {
+            None => format!("UPDATE {table} SET board_url = ? WHERE id = ?"),
+            Some(_) => {
+                format!("UPDATE {table} SET board_url = ? WHERE id = ? AND ({BOARD_OWNER_FILTER})")
+            }
         };
-        let result = sqlx::query(sql)
-            .bind(url)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        // Имя таблицы — из закрытого `board_table`, остальное — литералы и `?`.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(url).bind(id);
+        if let Some(owner) = self.owner {
+            query = query.bind(owner).bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Ссылка на доску ученика или группы.
+    /// Ссылка на доску ученика или группы. `None` у чужой кабинету строки.
     pub async fn board_url(&self, who: Who) -> Result<Option<String>> {
-        let (sql, id) = match who {
-            Who::Student(id) => ("SELECT board_url FROM students WHERE id = ?", id),
-            Who::Group(id) => ("SELECT board_url FROM groups WHERE id = ?", id),
+        let (table, id) = board_table(who);
+        let sql = match self.owner {
+            None => format!("SELECT board_url FROM {table} WHERE id = ?"),
+            Some(_) => {
+                format!("SELECT board_url FROM {table} WHERE id = ? AND ({BOARD_OWNER_FILTER})")
+            }
         };
-        let url: Option<Option<String>> = sqlx::query_scalar(sql)
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        // Имя таблицы — из закрытого `board_table`, остальное — литералы и `?`.
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(id);
+        if let Some(owner) = self.owner {
+            query = query.bind(owner).bind(owner);
+        }
+        let url: Option<Option<String>> = query.fetch_optional(&self.pool).await?;
         Ok(url.flatten())
+    }
+
+    /// Может ли текущий дескриптор читать и менять ссылку на доску этой строки:
+    /// общий — любую существующую, кабинет — только свою (и строку без владельца,
+    /// пока кабинет в базе единственный активный).
+    pub async fn can_manage_board(&self, who: Who) -> Result<bool> {
+        let (table, id) = board_table(who);
+        let sql = match self.owner {
+            None => format!("SELECT id FROM {table} WHERE id = ?"),
+            Some(_) => {
+                format!("SELECT id FROM {table} WHERE id = ? AND ({BOARD_OWNER_FILTER})")
+            }
+        };
+        // Имя таблицы — из закрытого `board_table`, остальное — литералы и `?`.
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql)).bind(id);
+        if let Some(owner) = self.owner {
+            query = query.bind(owner).bind(owner);
+        }
+        let found: Option<i64> = query.fetch_optional(&self.pool).await?;
+        Ok(found.is_some())
     }
 
     pub async fn end_draft(&self, user_id: i64) -> Result<()> {
@@ -4480,6 +4512,21 @@ where
     .await?;
     Ok(result.rows_affected() > 0)
 }
+
+/// Таблица и id строки, к которой относится ссылка на доску.
+fn board_table(who: Who) -> (&'static str, i64) {
+    match who {
+        Who::Student(id) => ("students", id),
+        Who::Group(id) => ("groups", id),
+    }
+}
+
+/// Условие владельца для ссылки на доску: свой кабинет видит свои строки, а строку
+/// без владельца — только пока кабинет в базе единственный и активный (то же
+/// переходное правило, что у `sole_active_tutor`). Два `?` — id кабинета.
+const BOARD_OWNER_FILTER: &str = "owner_id = ? OR (owner_id IS NULL \
+     AND (SELECT COUNT(*) FROM tutors) = 1 \
+     AND EXISTS (SELECT 1 FROM tutors WHERE id = ? AND status = 'active'))";
 
 /// Переходное правило для строк без владельца: кабинет угадывается, только если
 /// в базе ровно один кабинет и он активен. Приостановленный единственный — не он.
@@ -11020,6 +11067,155 @@ mod tests {
         assert_eq!(db.board_url(Who::Student(ivan.id)).await.unwrap(), None);
         let lesson = db.lesson(own[0].id).await.unwrap().unwrap();
         assert!(lesson.board_url.is_none());
+    }
+
+    /// Ссылка на доску не выходит за пределы кабинета: чужой ученик или группа
+    /// не читаются и не меняются, а строка без владельца при двух кабинетах
+    /// не угадывается.
+    #[tokio::test]
+    async fn board_url_is_scoped_to_owner() {
+        let (db, path) = test_db("board-owner").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let first: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let second: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let group: i64 = sqlx::query_scalar(
+            "INSERT INTO groups (name, owner_id) VALUES ('Группа', 2) RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+
+        let first_db = db.scoped(1);
+        let second_db = db.scoped(2);
+        let url = "https://board.example/first";
+        assert!(
+            first_db
+                .set_board_url(Who::Student(first), Some(url))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !second_db
+                .set_board_url(Who::Student(first), Some("https://board.example/evil"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            first_db
+                .board_url(Who::Student(first))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            second_db.board_url(Who::Student(first)).await.unwrap(),
+            None
+        );
+        assert!(
+            first_db
+                .can_manage_board(Who::Student(first))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !second_db
+                .can_manage_board(Who::Student(first))
+                .await
+                .unwrap()
+        );
+
+        let group_url = "https://board.example/group";
+        assert!(
+            second_db
+                .set_board_url(Who::Group(group), Some(group_url))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !first_db
+                .set_board_url(Who::Group(group), Some("https://board.example/evil"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(first_db.board_url(Who::Group(group)).await.unwrap(), None);
+        assert_eq!(
+            second_db
+                .board_url(Who::Group(group))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(group_url)
+        );
+
+        // Строка без владельца при двух активных кабинетах не угадывается.
+        seed_student_row(&db, 12, None, true).await;
+        let unowned: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 12")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            !first_db
+                .can_manage_board(Who::Student(unowned))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !first_db
+                .set_board_url(Who::Student(unowned), Some(url))
+                .await
+                .unwrap()
+        );
+        assert_eq!(first_db.board_url(Who::Student(unowned)).await.unwrap(), None);
+
+        // Общий дескриптор не фильтрует: веб и тесты видят сохранённую ссылку.
+        assert_eq!(
+            db.board_url(Who::Student(first)).await.unwrap().as_deref(),
+            Some(url)
+        );
+        assert_eq!(db.board_url(Who::Student(second)).await.unwrap(), None);
+        assert_eq!(
+            db.board_url(Who::Group(group)).await.unwrap().as_deref(),
+            Some(group_url)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Пока кабинет единственный и активный, строки без владельца (переходные)
+    /// остаются доступны; второй кабинет закрывает их.
+    #[tokio::test]
+    async fn board_url_unowned_rows_need_sole_active_tutor() {
+        let (db, path) = test_db("board-unowned").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_student_row(&db, 10, None, true).await;
+        let student: i64 =
+            sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        let first = db.scoped(1);
+        assert!(first.can_manage_board(Who::Student(student)).await.unwrap());
+        assert!(
+            first
+                .set_board_url(Who::Student(student), Some("https://board.example/x"))
+                .await
+                .unwrap()
+        );
+
+        // Второй кабинет, пусть и приостановленный, делает NULL-владельца неоднозначным.
+        seed_tutor(&db, 2, "Второй", "suspended").await;
+        assert!(!first.can_manage_board(Who::Student(student)).await.unwrap());
+        assert_eq!(first.board_url(Who::Student(student)).await.unwrap(), None);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

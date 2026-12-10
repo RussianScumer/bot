@@ -170,9 +170,6 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     if let Some(url) = &lesson.stream_url {
         lines.push(format!("🔗 {url}"));
     }
-    if let Some(url) = &lesson.board_url {
-        lines.push(format!("🖼 {}", stream::display_url(url)));
-    }
 
     let materials = db.material_count(lesson.id).await?;
     if materials > 0 {
@@ -293,11 +290,12 @@ pub async fn lesson_screen(config: &Config, db: &Db, lesson_id: i64) -> Result<S
     )]);
     // Ссылка на доску тоже принадлежит ученику или группе, поэтому вне `locked`.
     rows.push(vec![button("🖼 Доска", Action::BoardLink { lesson_id })]);
-    // Полная ссылка на доску остаётся открываемой: в тексте карточки она обрезана.
-    if let Some(button) = lesson
-        .board_url
-        .as_deref()
-        .and_then(|url| stream::join_button(url, "🖼 Открыть доску"))
+    // В тексте карточки ссылки нет: её длина не должна упираться в лимит Telegram.
+    // Полный адрес открывается кнопкой и только у своего ученика или группы.
+    if lesson.board_url.is_some()
+        && let Some(who) = stream::who_of(&lesson)
+        && let Some(url) = db.board_url(who).await?
+        && let Some(button) = stream::join_button(&url, "🖼 Открыть доску")
     {
         rows.push(vec![button]);
     }
@@ -1106,8 +1104,8 @@ mod tests {
                 .any(|(text, data)| text == "🖼 Доска" && data == &format!("bl:{first}"))
         );
 
-        // Ссылка ученика: строка на карточке, кнопка «🖼 Доска» и одна ссылка в /my
-        // на два урока.
+        // Ссылка ученика: в тексте карточки её нет, есть кнопка «🖼 Доска»
+        // и одна ссылка в /my на два урока.
         let url = "https://board.example/ivan";
         assert!(
             db.set_board_url(Who::Student(ivan.id), Some(url))
@@ -1115,7 +1113,8 @@ mod tests {
                 .unwrap()
         );
         let screen = lesson_screen(&config, &db, first).await.unwrap();
-        assert!(screen.text.contains(&format!("🖼 {url}")));
+        assert!(!screen.text.lines().any(|line| line.starts_with("🖼 ")));
+        assert!(!screen.text.contains(url));
         assert!(
             callback_pairs(screen.keyboard.inline_keyboard.clone())
                 .contains(&("🖼 Доска".to_string(), format!("bl:{first}")))
@@ -1163,8 +1162,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Длинная ссылка на доску не раздувает карточку: в тексте она обрезана,
-    /// а в кнопке и в /my остаётся полный адрес.
+    /// Длинная ссылка на доску вообще не попадает в текст карточки: он остаётся
+    /// коротким, а полный адрес открывается кнопкой и есть в /my.
     #[tokio::test]
     async fn long_board_url_keeps_card_short_and_button_full() {
         let (db, path) = open("board-long").await;
@@ -1180,7 +1179,7 @@ mod tests {
 
         let screen = lesson_screen(&config, &db, first).await.unwrap();
         assert!(screen.text.chars().count() < 4096);
-        assert!(screen.text.contains(&format!("🖼 {}", stream::display_url(&url))));
+        assert!(!screen.text.lines().any(|line| line.starts_with("🖼 ")));
         assert!(!screen.text.contains(&url));
         assert!(
             url_buttons(screen.keyboard.inline_keyboard)

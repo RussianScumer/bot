@@ -4,7 +4,7 @@
 //! сообщение сохраняется как ссылка ученика или группы этого урока. Как и у материалов,
 //! режим «следующее сообщение» лежит в базе (`material_drafts`, вид `link` или `boardlink`).
 //! Ссылку на трансляцию показывают напоминания, `/my` и карточка урока; ссылку на доску —
-//! там же.
+//! там же, а в тексте карточки её заменяет кнопка с полным адресом.
 
 use super::flow::Screen;
 use super::keyboards::button;
@@ -91,10 +91,19 @@ impl LinkKind {
             LinkKind::Board => people::set_board_url(db, who, url).await,
         }
     }
+
+    /// Доступна ли ссылка этого вида текущему кабинету. Трансляция — как раньше;
+    /// доску чужого ученика или группы кабинет не читает и не меняет.
+    async fn allowed(self, db: &Db, who: Who) -> Result<bool> {
+        match self {
+            LinkKind::Stream => Ok(true),
+            LinkKind::Board => db.can_manage_board(who).await,
+        }
+    }
 }
 
 /// Чья ссылка: ученика или группы урока.
-fn who_of(lesson: &LessonDetails) -> Option<Who> {
+pub(super) fn who_of(lesson: &LessonDetails) -> Option<Who> {
     match (lesson.student_id, lesson.group_id) {
         (Some(id), _) => Some(Who::Student(id)),
         (None, Some(id)) => Some(Who::Group(id)),
@@ -117,6 +126,9 @@ pub async fn link_screen(
     let Some(who) = who_of(&lesson) else {
         return Ok(lesson_gone());
     };
+    if !kind.allowed(db, who).await? {
+        return Ok(lesson_gone());
+    }
     db.start_draft(config.id, lesson_id, kind.draft(), draft_expires(config))
         .await?;
     let current = kind.current(db, who).await?;
@@ -160,6 +172,9 @@ pub async fn clear(config: &Config, db: &Db, lesson_id: i64, kind: LinkKind) -> 
     let Some(who) = who_of(&lesson) else {
         return Ok(lesson_gone());
     };
+    if !kind.allowed(db, who).await? {
+        return Ok(lesson_gone());
+    }
     // Ученика или группы может уже не быть: экран ниже покажет урок как есть.
     let _ = kind.set(db, who, None).await?;
     link_screen(config, db, lesson_id, kind, Some("Ссылка удалена")).await
@@ -182,6 +197,10 @@ pub async fn save(
         db.end_draft(config.id).await?;
         return Ok(lesson_gone());
     };
+    if !kind.allowed(db, who).await? {
+        db.end_draft(config.id).await?;
+        return Ok(lesson_gone());
+    }
     let again =
         || InlineKeyboardMarkup::new([vec![button("Готово", Action::MaterialsDone { lesson_id })]]);
     let Some(text) = msg.text() else {
@@ -201,12 +220,13 @@ pub async fn save(
     Ok(card)
 }
 
-/// Сколько символов ссылки показывать в тексте сообщения. Telegram не принимает
-/// сообщение длиннее 4096 символов, а карточку с полной длинной ссылкой не прочитать.
+/// Сколько символов ссылки показывать в тексте экрана. Telegram не принимает
+/// сообщение длиннее 4096 символов, а экран редактора с полной длинной ссылкой
+/// не прочитать.
 const MAX_URL_CHARS: usize = 256;
 
-/// Ссылка для текста сообщения: длинная обрезается, чтобы карточка или экран не
-/// упирались в лимит Telegram. Сохранённый адрес и кнопки-ссылки остаются полными.
+/// Ссылка для текста экрана: длинная обрезается, чтобы экран не упирался в лимит
+/// Telegram. Сохранённый адрес и кнопки-ссылки остаются полными.
 pub fn display_url(url: &str) -> String {
     if url.chars().count() <= MAX_URL_CHARS {
         return url.to_string();
@@ -473,7 +493,87 @@ mod tests {
             urls(&screen),
             [("🖼 Открыть доску".to_string(), url.clone())]
         );
+
+        // Подтверждение сохранения добавляет префикс, но в карточке ссылки нет:
+        // даже с префиксом текст далёк от лимита Telegram.
+        let saved = save(
+            &config,
+            &db,
+            id,
+            LinkKind::Board,
+            &text_message(config.id, &url),
+        )
+        .await
+        .unwrap();
+        assert!(saved.text.starts_with("Ссылка на доску сохранена"));
+        assert!(saved.text.chars().count() < 4096);
+        assert!(!saved.text.contains(&url));
+        assert!(!saved.text.contains(&display_url(&url)));
+        assert_eq!(
+            urls(&saved),
+            [("🖼 Открыть доску".to_string(), url.clone())]
+        );
         assert_eq!(db.board_url(Who::Student(ivan.id)).await.unwrap(), Some(url));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Чужой кабинет не открывает, не меняет и не стирает ссылку на доску.
+    #[tokio::test]
+    async fn board_link_refused_for_foreign_tutor() {
+        let (db, path) = open("board-foreign").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let ivan = student(&db, 10, "Иван").await;
+        // Второй вызов назначает владельца строкам, созданным после старта.
+        db.bootstrap_owner(1).await.unwrap();
+        let id = lesson_of(&db, &ivan, tomorrow(11)).await;
+        let url = "https://board.example/ivan";
+        assert!(
+            db.set_board_url(Who::Student(ivan.id), Some(url))
+                .await
+                .unwrap()
+        );
+
+        let foreign = db.scoped(999);
+        let mut foreign_config = config();
+        foreign_config.id = 999;
+        let screen = link_screen(&foreign_config, &foreign, id, LinkKind::Board, None)
+            .await
+            .unwrap();
+        assert_eq!(screen.text, "Урок не найден");
+        assert_eq!(
+            foreign
+                .draft(999, now_utc(&foreign_config))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(foreign.board_url(Who::Student(ivan.id)).await.unwrap(), None);
+
+        let saved = save(
+            &foreign_config,
+            &foreign,
+            id,
+            LinkKind::Board,
+            &text_message(999, "https://board.example/evil"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.text, "Урок не найден");
+        let cleared = clear(&foreign_config, &foreign, id, LinkKind::Board)
+            .await
+            .unwrap();
+        assert_eq!(cleared.text, "Урок не найден");
+        assert_eq!(
+            db.board_url(Who::Student(ivan.id)).await.unwrap().as_deref(),
+            Some(url)
+        );
+
+        // Свой кабинет продолжает открывать экран ссылки.
+        let own = db.scoped(1);
+        let screen = link_screen(&config(), &own, id, LinkKind::Board, None)
+            .await
+            .unwrap();
+        assert!(screen.text.starts_with("🖼 Ссылка на доску: Иван"));
         let _ = std::fs::remove_file(&path);
     }
 }
