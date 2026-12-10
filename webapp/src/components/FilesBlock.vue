@@ -238,7 +238,7 @@ async function open(item: FileItem | WorkItem): Promise<void> {
   if (busy.value) return
   busy.value = true
   try {
-    await openFile(props.source, item.id)
+    await openFile(props.source, item.id, item.filename)
   } catch (err) {
     note.value = { text: errorText(err), ok: false }
     if (err instanceof ApiError && err.status === 422) await load()

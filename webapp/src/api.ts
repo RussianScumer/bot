@@ -1,5 +1,5 @@
 // Единственное место, где приложение ходит на сервер.
-import { initData } from './telegram'
+import { inTelegram, initData } from './telegram'
 import type {
   AddedStudent, AppSettings, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked,
   BookingCheck, BookingChecked, BookingRequest, Cancelled, Consumption, DateStr,
@@ -426,8 +426,36 @@ export function uploadQr(file: File): Promise<QrAdded> {
   return uploadLessonFile<QrAdded>('/payment-settings/qr', file)
 }
 
-/** Скачивание файла по пути /api с подписью (образец downloadFile). */
-async function downloadPath(path: string): Promise<Blob> {
+/** Скачанный файл и имя, под которым его нужно сохранить. */
+interface Downloaded {
+  blob: Blob
+  filename: string
+}
+
+/** Имя из Content-Disposition: сначала RFC 5987 (filename*), затем quoted filename. */
+function dispositionFilename(header: string | null): string | null {
+  if (header === null) return null
+  const utf8 = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header)
+  if (utf8 !== null) {
+    try {
+      return decodeURIComponent(utf8[1].trim())
+    } catch {
+      // битое процентное кодирование — пробуем обычный filename
+    }
+  }
+  const quoted = /filename\s*=\s*"([^"]*)"/i.exec(header)
+  return quoted === null ? null : quoted[1]
+}
+
+/** PDF без расширения в имени получает .pdf: строки Telegram часто без типа файла. */
+function pdfExtension(name: string, type: string): string {
+  const mime = type.split(';')[0].trim().toLowerCase()
+  if (mime !== 'application/pdf') return name
+  return /\.[A-Za-z0-9]{1,8}$/.test(name) ? name : `${name}.pdf`
+}
+
+/** Скачивание файла по пути /api с подписью: имя берём из заголовка, затем запасное. */
+async function downloadPath(path: string, fallback?: string | null): Promise<Downloaded> {
   let res: Response
   try {
     res = await fetch(`/api${path}`, { headers: authHeaders() })
@@ -435,7 +463,9 @@ async function downloadPath(path: string): Promise<Blob> {
     throw new ApiError(0, NETWORK_ERROR)
   }
   if (!res.ok) throw await responseError(res)
-  return await res.blob()
+  const blob = await res.blob()
+  const name = dispositionFilename(res.headers.get('Content-Disposition')) ?? fallback ?? 'файл'
+  return { blob, filename: pdfExtension(name, blob.type) }
 }
 
 /** Открывает blob в новой вкладке; ссылка живёт минуту. */
@@ -456,8 +486,8 @@ function saveBlob(blob: Blob, filename?: string | null): void {
 }
 
 /** Скачивание файла ответа с подписью: ссылка без заголовка не откроется. */
-export function downloadUpload(id: number): Promise<Blob> {
-  return downloadPath(`/uploads/${id}`)
+export async function downloadUpload(id: number): Promise<Blob> {
+  return (await downloadPath(`/uploads/${id}`)).blob
 }
 
 /** Открывает файл ответа в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
@@ -465,9 +495,13 @@ export async function openUpload(id: number): Promise<void> {
   openBlob(await downloadUpload(id))
 }
 
-/** Скачивание файла урока с подписью: ссылка без заголовка не откроется. */
-export function downloadFile(source: FileSource, id: number): Promise<Blob> {
-  return downloadPath(`/files/${source}/${id}`)
+/** Скачивание файла урока с подписью: имя приходит в Content-Disposition. */
+export async function downloadFile(
+  source: FileSource,
+  id: number,
+  fallback?: string | null,
+): Promise<Downloaded> {
+  return downloadPath(`/files/${source}/${id}`, fallback)
 }
 
 export function canDownloadWithSession(): boolean {
@@ -484,22 +518,42 @@ export function lessonArchiveUrl(lessonId: number, source: FileSource): string {
 
 export async function saveLessonArchive(lessonId: number, source: FileSource): Promise<void> {
   const path = `/lessons/${lessonId}/files/${source}/zip`
-  saveBlob(await downloadPath(path), 'файлы урока.zip')
+  saveBlob((await downloadPath(path)).blob, 'файлы урока.zip')
 }
 
-/** Открывает файл урока в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
-export async function openFile(source: FileSource, id: number): Promise<void> {
-  openBlob(await downloadFile(source, id))
+/** Что можно показать во вкладке: медиа везде, PDF — только вне Telegram,
+ *  где вкладка остаётся живым предпросмотром. Документы в Mini App сразу
+ *  скачиваются: blob: ссылка не несёт имени, и Telegram придумывает случайное. */
+function previewInTab(blob: Blob): boolean {
+  const mime = blob.type.split(';')[0].trim().toLowerCase()
+  if (mime.startsWith('image/') || mime.startsWith('audio/') || mime.startsWith('video/')) return true
+  return mime === 'application/pdf' && !inTelegram()
+}
+
+/** Открывает файл урока: медиа во вкладке, документы — именованным скачиванием. */
+export async function openFile(
+  source: FileSource,
+  id: number,
+  fallback?: string | null,
+): Promise<void> {
+  const file = await downloadFile(source, id, fallback)
+  if (previewInTab(file.blob)) openBlob(file.blob)
+  else saveBlob(file.blob, file.filename)
 }
 
 /** Сохраняет файл урока: blob-ссылка и временная ссылка с атрибутом download. */
-export async function saveFile(source: FileSource, id: number, filename?: string | null): Promise<void> {
-  saveBlob(await downloadFile(source, id), filename)
+export async function saveFile(
+  source: FileSource,
+  id: number,
+  fallback?: string | null,
+): Promise<void> {
+  const file = await downloadFile(source, id, fallback)
+  saveBlob(file.blob, file.filename)
 }
 
 /** Скачивание чека с подписью: ссылка без заголовка не откроется. */
-export function downloadReceipt(id: number): Promise<Blob> {
-  return downloadPath(`/receipts/${id}/file`)
+export async function downloadReceipt(id: number): Promise<Blob> {
+  return (await downloadPath(`/receipts/${id}/file`)).blob
 }
 
 /** Открывает чек в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */
@@ -513,8 +567,8 @@ export async function saveReceipt(id: number, filename?: string | null): Promise
 }
 
 /** Скачивание QR-файла с подписью; 404 «Файл не найден», когда QR не сохранён. */
-export function downloadQr(): Promise<Blob> {
-  return downloadPath('/payment-settings/qr')
+export async function downloadQr(): Promise<Blob> {
+  return (await downloadPath('/payment-settings/qr')).blob
 }
 
 /** Открывает QR в новой вкладке: скачивает с подписью и отдаёт blob-ссылке. */

@@ -209,7 +209,7 @@ async function open(source: FileSource, item: FileItem | WorkItem): Promise<void
   busy.value = true
   fileError.value = null
   try {
-    await openFile(source, item.id)
+    await openFile(source, item.id, item.filename)
   } catch (err) {
     fileError.value = errorText(err)
     if (err instanceof ApiError && err.status === 422) await loadHomework()
