@@ -129,6 +129,10 @@ pub async fn on_message(bot: Bot, msg: Message, ctx: AppContext) -> ResponseResu
     if !msg.chat.is_private() {
         return Ok(());
     }
+    // Посторонний с живым черновиком регистрации отвечает мастеру, а не подсказке.
+    if super::registration::on_text(&bot, &msg, &ctx, &role).await? {
+        return Ok(());
+    }
     // Ученик с живым черновиком сдачи присылает работы к уроку.
     if let Role::Student(student) = &role {
         let reply = super::homework::attach_submission(&config, &db, student, &msg)
@@ -382,6 +386,15 @@ mod tests {
         }))
     }
 
+    /// Текстовое сообщение в личном чате отправителя.
+    fn text_message(user_id: i64, text: &str) -> Message {
+        message(serde_json::json!({
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": user_id, "type": "private", "first_name": "Тест"},
+            "text": text,
+        }))
+    }
+
     #[test]
     fn material_sizes_from_telegram() {
         let document = message(serde_json::json!({
@@ -490,6 +503,48 @@ mod tests {
         assert_eq!(testing::sent(&log), vec![(777, STRANGER_HINT.to_string())]);
         // Посторонний не прикрепляет файл: черновика у него нет и не появилось.
         assert!(db.draft(777, chrono::Utc::now()).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn stranger_signup_text_saves_draft_name() {
+        let (db, path) = open("stranger-signup-text").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let now = now_utc(&base);
+        db.upsert_user(&crate::models::User {
+            id: 777,
+            username: None,
+            name: "Анна".to_string(),
+        })
+        .await
+        .unwrap();
+        db.start_signup_draft(777, Some("Анна"), now + TimeDelta::minutes(15))
+            .await
+            .unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        on_message(
+            bot,
+            text_message(777, "Иван Петров"),
+            ctx(&base, &db).with_registration(true),
+        )
+        .await
+        .unwrap();
+
+        let draft = db.signup_draft(777, now).await.unwrap().unwrap();
+        assert_eq!(draft.name.as_deref(), Some("Иван Петров"));
+        assert_eq!(draft.stage, crate::models::SignupStage::Timezone);
+        assert!(
+            testing::sent(&log)
+                .iter()
+                .any(|(_, text)| text.contains("Часовой пояс")),
+            "{:?}",
+            testing::sent(&log)
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

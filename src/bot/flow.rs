@@ -68,6 +68,10 @@ pub async fn on_callback(
             return Ok(());
         }
     };
+    // Мастер регистрации решает сам: роль ещё посторонний, кабинета нет.
+    if let Action::Signup { step } = action {
+        return super::registration::on_callback(&bot, &q, &ctx, step).await;
+    }
     let current = match ctx.resolve(Some(&q.from)).await {
         Ok(current) => current,
         Err(err) => {
@@ -363,13 +367,15 @@ async fn tutor_screen(bot: &Bot, config: &Config, db: &Db, action: Action) -> Re
             student_id,
         } => groups::toggle(bot, config, db, group_id, student_id).await,
         Action::Abort => Ok(Screen::new("Ничего не изменено", none())),
+        // Разобрано до матрицы ролей; ветка нужна только для полноты match.
+        Action::Signup { .. } => Ok(Screen::new("Регистрация кабинета недоступна", none())),
     }
 }
 
 /// Отвечает на нажатие; `text` показывается всплывающей подсказкой.
 /// После перезапуска старые нажатия приходят просроченными, и ответить на них
 /// уже нельзя. Само нажатие от этого не хуже, поэтому только логируем.
-async fn answer(bot: &Bot, q: &CallbackQuery, text: Option<&str>) {
+pub(super) async fn answer(bot: &Bot, q: &CallbackQuery, text: Option<&str>) {
     let mut request = bot.answer_callback_query(q.id.clone());
     if let Some(text) = text {
         request = request.text(text);
@@ -381,7 +387,7 @@ async fn answer(bot: &Bot, q: &CallbackQuery, text: Option<&str>) {
 
 /// Меняет сообщение на `screen`. Повторное нажатие той же кнопки даёт тот же текст,
 /// и Telegram отвечает ошибкой «message is not modified»: её достаточно залогировать.
-async fn edit(
+pub(super) async fn edit(
     bot: &Bot,
     chat_id: ChatId,
     message_id: MessageId,

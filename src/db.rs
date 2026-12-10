@@ -5,9 +5,9 @@ use crate::models::{
     HomeworkReminder, HomeworkStudentStatus, Invite, InviteKind, Lesson, LessonDetails,
     LessonWarning, Material, MaterialKind, Parent, Payment, PaymentMode, PaymentReceipt,
     PaymentReminder, PaymentSettings, PaymentStats, PendingConsumption, ReceiptRole,
-    ReminderRecipient, RoleConflict, SeriesOption, SignupRefusal, Student, StudentComment, Test,
-    TestAssignment, TestSubmission, TestUpload, Tutor, TutorStatus, UpcomingLesson, User, UserRole,
-    WebLogin, Who, Work, Workspace,
+    ReminderRecipient, RoleConflict, SeriesOption, SignupDraft, SignupRefusal, SignupStage,
+    Student, StudentComment, Test, TestAssignment, TestSubmission, TestUpload, Tutor, TutorStatus,
+    UpcomingLesson, User, UserRole, WebLogin, Who, Work, Workspace,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
@@ -344,6 +344,9 @@ const TENANT_TABLES: [&str; 29] = [
 // кабинет (`role_records`, `session_viewer`).
 // `register_tutor` — глобальная запись провижининга: намеренно не зовёт `tenant()`
 // и пишет `users`/`tutors`/настройки нового кабинета одной транзакцией `BEGIN IMMEDIATE`.
+// `start_signup_draft`, `signup_draft`, `set_signup_name`, `set_signup_timezone` и
+// `end_signup_draft` — глобальные чтения и записи черновика диалога регистрации:
+// намеренно не зовут `tenant()` и строк кабинета не держат.
 
 /// INSERT строки настроек без перезаписи существующей. Один SQL для пула
 /// (`ensure_app_settings`) и открытой транзакции (`register_tutor`): вставка
@@ -1002,6 +1005,104 @@ impl Db {
 
         tx.commit().await?;
         Ok(Ok(Workspace { tutor: user_id, created: true }))
+    }
+
+    /// Начинает черновик регистрации: одна строка на пользователя, новая попытка
+    /// перезаписывает старую и снова начинает с шага имени. Срок проверяет
+    /// вызывающий: `false` — строки `users` нет, писать не о ком.
+    pub async fn start_signup_draft(
+        &self,
+        user_id: i64,
+        name: Option<&str>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "INSERT INTO signup_drafts (user_id, name, timezone, stage, expires_at)
+             SELECT ?, ?, NULL, 'name', ?
+             WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 name = excluded.name, timezone = NULL, stage = 'name',
+                 expires_at = excluded.expires_at",
+        )
+        .bind(user_id)
+        .bind(name)
+        .bind(expires_at)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Живой черновик пользователя: строка с неистёкшим сроком, иначе `None`.
+    /// Просроченная строка не удаляется — её перезапишет новое начало.
+    pub async fn signup_draft(
+        &self,
+        user_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<SignupDraft>> {
+        let draft = sqlx::query_as::<_, SignupDraft>(
+            "SELECT name, timezone, stage FROM signup_drafts
+             WHERE user_id = ? AND expires_at > ?",
+        )
+        .bind(user_id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(draft)
+    }
+
+    /// Сохраняет имя кабинета и переводит черновик на шаг часового пояса.
+    /// `stage` в условии делает старое нажатие «Оставить» на шаге имени повтором
+    /// без записи: `false` — черновика нет, он истёк или шаг уже другой.
+    pub async fn set_signup_name(
+        &self,
+        user_id: i64,
+        name: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE signup_drafts SET name = ?, stage = 'timezone', expires_at = ?
+             WHERE user_id = ? AND stage = 'name' AND expires_at > ?",
+        )
+        .bind(name)
+        .bind(expires_at)
+        .bind(user_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Сохраняет часовой пояс и переводит черновик на подтверждение; та же
+    /// защита шага и срока, что у `set_signup_name`.
+    pub async fn set_signup_timezone(
+        &self,
+        user_id: i64,
+        timezone: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE signup_drafts SET timezone = ?, stage = 'confirm', expires_at = ?
+             WHERE user_id = ? AND stage = 'timezone' AND expires_at > ?",
+        )
+        .bind(timezone)
+        .bind(expires_at)
+        .bind(user_id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Удаляет черновик: отмена, отказ провижининга и конец мастера.
+    pub async fn end_signup_draft(&self, user_id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM signup_drafts WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     /// Активные кабинеты пользователя в порядке приоритета: сначала ученик с
@@ -14016,6 +14117,115 @@ mod tests {
         assert_eq!(tutor_rows(&db).await, tutors);
         assert_eq!(app_settings_rows(&db).await, settings);
         assert_eq!(settings.len(), 1);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn signup_draft_round_trip() {
+        let (db, path) = test_db("signup-draft-round-trip").await;
+        db.upsert_user(&user(42, None, "Иван")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::minutes(15);
+
+        assert!(db.start_signup_draft(42, Some("Иван"), expires).await.unwrap());
+        assert_eq!(
+            db.signup_draft(42, now).await.unwrap(),
+            Some(SignupDraft {
+                name: Some("Иван".to_string()),
+                timezone: None,
+                stage: SignupStage::Name,
+            })
+        );
+
+        assert!(
+            db.set_signup_name(42, "Иван Петров", now, expires)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.signup_draft(42, now).await.unwrap(),
+            Some(SignupDraft {
+                name: Some("Иван Петров".to_string()),
+                timezone: None,
+                stage: SignupStage::Timezone,
+            })
+        );
+        // Шаг уже другой: старое нажатие имени ничего не меняет.
+        assert!(
+            !db.set_signup_name(42, "Другое имя", now, expires)
+                .await
+                .unwrap()
+        );
+
+        assert!(
+            db.set_signup_timezone(42, "Asia/Vladivostok", now, expires)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.signup_draft(42, now).await.unwrap(),
+            Some(SignupDraft {
+                name: Some("Иван Петров".to_string()),
+                timezone: Some("Asia/Vladivostok".to_string()),
+                stage: SignupStage::Confirm,
+            })
+        );
+
+        db.end_signup_draft(42).await.unwrap();
+        assert_eq!(db.signup_draft(42, now).await.unwrap(), None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn signup_draft_expiry_and_unknown_user() {
+        let (db, path) = test_db("signup-draft-expiry").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        // Строки users нет: черновик не создаётся.
+        assert!(
+            !db.start_signup_draft(99, Some("Иван"), now + TimeDelta::minutes(15))
+                .await
+                .unwrap()
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signup_drafts")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+
+        db.upsert_user(&user(42, None, "Иван")).await.unwrap();
+        assert!(
+            db.start_signup_draft(42, Some("Иван"), now - TimeDelta::minutes(1))
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.signup_draft(42, now).await.unwrap(), None);
+        assert!(
+            !db.set_signup_name(42, "Иван Петров", now, now + TimeDelta::minutes(15))
+                .await
+                .unwrap()
+        );
+
+        // Новое начало снова с шага имени и без имени из профиля.
+        assert!(
+            db.start_signup_draft(42, None, now + TimeDelta::minutes(15))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.signup_draft(42, now).await.unwrap(),
+            Some(SignupDraft {
+                name: None,
+                timezone: None,
+                stage: SignupStage::Name,
+            })
+        );
         assert_no_fk_violations(&db).await;
 
         drop(db);

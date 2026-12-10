@@ -610,6 +610,23 @@ pub struct Workspace {
     pub created: bool,
 }
 
+/// Шаг мастера регистрации: имя кабинета, часовой пояс, подтверждение.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(rename_all = "lowercase")]
+pub enum SignupStage {
+    Name,
+    Timezone,
+    Confirm,
+}
+
+/// Черновик регистрации из чата; живёт в глобальной `signup_drafts` до срока.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct SignupDraft {
+    pub name: Option<String>,
+    pub timezone: Option<String>,
+    pub stage: SignupStage,
+}
+
 /// Состояние кабинета: активный обслуживается, приостановленный — нет.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
 #[sqlx(rename_all = "lowercase")]

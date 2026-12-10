@@ -18,6 +18,9 @@ pub struct AppContext {
     pub base: Arc<Config>,
     pub configs: Arc<Configs>,
     pub db: Db,
+    /// Самостоятельная регистрация кабинетов в чате; в проде `false` до аудита
+    /// двух кабинетов (слайс 11), тесты включают builder’ом.
+    pub registration_open: bool,
 }
 
 /// Отправитель вместе с кабинетом, который его обслуживает. Живёт одно обновление.
@@ -29,7 +32,20 @@ pub struct Current {
 
 impl AppContext {
     pub fn new(base: Arc<Config>, configs: Arc<Configs>, db: Db) -> AppContext {
-        AppContext { base, configs, db }
+        AppContext {
+            base,
+            configs,
+            db,
+            registration_open: false,
+        }
+    }
+
+    /// Включает мастер регистрации: только тесты этого слайса и будущий
+    /// `PUBLIC_REGISTRATION` из слайса 11.
+    #[cfg(test)]
+    pub fn with_registration(mut self, open: bool) -> AppContext {
+        self.registration_open = open;
+        self
     }
 
     /// Кабинет отправителя по правилу 5: свой активный кабинет, затем сохранённый
@@ -234,6 +250,20 @@ mod tests {
         assert!(matches!(current.role, Role::Stranger));
         assert!(Arc::ptr_eq(&current.config, &base));
         assert_eq!(current.db.tenant().unwrap_err().to_string(), NO_SCOPE);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn signup_is_closed_by_default() {
+        let (db, path) = open("ctx-signup-flag").await;
+        let base = Arc::new(config());
+        let ctx = AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone());
+
+        // В проде флаг закрыт; включить его может только тест.
+        assert!(!ctx.registration_open);
+        assert!(ctx.with_registration(true).registration_open);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

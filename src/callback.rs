@@ -171,6 +171,19 @@ pub enum Action {
     ToggleMember { group_id: i64, student_id: i64 },
     /// Бросить текущий диалог.
     Abort,
+    /// Регистрация кабинета: CTA и шаги мастера.
+    Signup { step: SignupStep },
+}
+
+/// Шаг мастера регистрации. В строке — одна буква и, для города, индекс.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignupStep {
+    Start,
+    KeepName,
+    Zone(u8),
+    KeepZone,
+    Confirm,
+    Cancel,
 }
 
 /// Почему строка не распознана как `Action`.
@@ -363,6 +376,18 @@ impl fmt::Display for Action {
                 write!(f, "at:{lesson_id}:{mark}")
             }
             Action::Abort => write!(f, "x"),
+            Action::Signup { step: SignupStep::Zone(index) } => write!(f, "rg:z:{index}"),
+            Action::Signup { step } => {
+                let letter = match step {
+                    SignupStep::Start => "s",
+                    SignupStep::KeepName => "n",
+                    SignupStep::Zone(_) => unreachable!("город разобран выше"),
+                    SignupStep::KeepZone => "k",
+                    SignupStep::Confirm => "c",
+                    SignupStep::Cancel => "x",
+                };
+                write!(f, "rg:{letter}")
+            }
         }
     }
 }
@@ -544,6 +569,19 @@ impl FromStr for Action {
                 },
             },
             ["x"] => Action::Abort,
+            ["rg", "z", index] => Action::Signup {
+                step: SignupStep::Zone(number(index)?),
+            },
+            ["rg", letter] => Action::Signup {
+                step: match *letter {
+                    "s" => SignupStep::Start,
+                    "n" => SignupStep::KeepName,
+                    "k" => SignupStep::KeepZone,
+                    "c" => SignupStep::Confirm,
+                    "x" => SignupStep::Cancel,
+                    _ => return Err(ParseActionError::BadFlag),
+                },
+            },
             [prefix, ..] if PREFIXES.contains(prefix) => {
                 return Err(ParseActionError::WrongFieldCount);
             }
@@ -554,10 +592,10 @@ impl FromStr for Action {
 }
 
 /// Префиксы всех вариантов: отличают лишние или недостающие поля от чужого префикса.
-const PREFIXES: [&str; 43] = [
+const PREFIXES: [&str; 44] = [
     "ad", "st", "dy", "tm", "rp", "ok", "ls", "ca", "cl", "mo", "md", "mt", "mc", "mv", "sc", "sw",
     "un", "wk", "nc", "am", "mf", "mz", "mw", "hw", "hf", "hz", "ho", "hb", "hd", "hr", "sl", "sx",
-    "gm", "tg", "x", "at", "hu", "ud", "ut", "ux", "du", "ds", "bc",
+    "gm", "tg", "x", "at", "hu", "ud", "ut", "ux", "du", "ds", "bc", "rg",
 ];
 
 /// Только цифры, с минусом для отрицательных: без `+` и пробелов, которые пропускает `parse`.
@@ -869,6 +907,27 @@ mod tests {
             },
             Action::ClearHomeworkDue { lesson_id: i64::MIN },
             Action::ClearHomeworkDue { lesson_id: i64::MAX },
+            Action::Signup {
+                step: SignupStep::Start,
+            },
+            Action::Signup {
+                step: SignupStep::KeepName,
+            },
+            Action::Signup {
+                step: SignupStep::Zone(0),
+            },
+            Action::Signup {
+                step: SignupStep::Zone(u8::MAX),
+            },
+            Action::Signup {
+                step: SignupStep::KeepZone,
+            },
+            Action::Signup {
+                step: SignupStep::Confirm,
+            },
+            Action::Signup {
+                step: SignupStep::Cancel,
+            },
         ]
     }
 
@@ -895,6 +954,13 @@ mod tests {
         };
         assert_eq!(action.to_string(), "ok:42:202611031700:8:1");
         assert_eq!(Action::Abort.to_string(), "x");
+        assert_eq!(
+            Action::Signup {
+                step: SignupStep::Zone(3)
+            }
+            .to_string(),
+            "rg:z:3"
+        );
         assert_eq!(
             Action::PickStudent {
                 who: Who::Group(12)

@@ -7,6 +7,7 @@ pub mod homework;
 pub mod keyboards;
 pub mod lessons;
 pub mod materials;
+pub mod registration;
 pub mod reschedule;
 pub mod role;
 pub mod stream;

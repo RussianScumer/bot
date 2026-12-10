@@ -214,7 +214,7 @@ pub(super) const CHILDREN_HINT: &str = "Это команда для родит�
 const OPEN_WEBAPP: &str = "Открыть приложение";
 
 /// Добавляет под экраном кнопку веб-приложения, если оно включено и уместно.
-fn with_webapp(mut screen: flow::Screen, url: Option<&Url>) -> flow::Screen {
+pub(super) fn with_webapp(mut screen: flow::Screen, url: Option<&Url>) -> flow::Screen {
     if let Some(url) = url {
         screen.keyboard = screen.keyboard.append_row([InlineKeyboardButton::web_app(
             OPEN_WEBAPP,
@@ -225,7 +225,7 @@ fn with_webapp(mut screen: flow::Screen, url: Option<&Url>) -> flow::Screen {
 }
 
 /// Ответ на `/start` без приглашения: подсказка, с чего начать, по роли.
-fn welcome(role: &Role, monday: NaiveDate) -> flow::Screen {
+pub(super) fn welcome(role: &Role, monday: NaiveDate) -> flow::Screen {
     match role {
         Role::Tutor => flow::Screen::new(
             "Здравствуйте! Записать урок — «➕ Записать», расписание на неделю — «📅 Неделя». \
@@ -311,10 +311,30 @@ pub async fn answer(
                 .webapp_url
                 .as_ref()
                 .filter(|_| msg.chat.is_private() && !matches!(role, Role::Stranger));
-            let screen = with_webapp(
-                welcome(&role, week_start(config.now().date_naive())),
-                webapp,
-            );
+            // Регистрация кабинета: только открытый флаг, личка и свободный id.
+            // `can_register` решает показ; право проверяет `register_tutor` заново.
+            let signup = ctx.registration_open
+                && msg.chat.is_private()
+                && matches!(role, Role::Stranger)
+                && match msg.from.as_ref() {
+                    Some(user) => ctx
+                        .db
+                        .can_register(user.id.0 as i64)
+                        .await
+                        .unwrap_or_else(|err| {
+                            log::error!("Не удалось проверить регистрацию: {err:#}");
+                            false
+                        }),
+                    None => false,
+                };
+            let screen = if signup {
+                super::registration::signup_welcome(&config)
+            } else {
+                with_webapp(
+                    welcome(&role, week_start(config.now().date_naive())),
+                    webapp,
+                )
+            };
             bot.send_message(msg.chat.id, screen.text)
                 .reply_markup(screen.keyboard)
                 .await?;
@@ -1478,6 +1498,77 @@ mod tests {
             testing::sent(&log),
             vec![(1, "Что-то пошло не так, попробуйте ещё раз".to_string())]
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn registration_prompt_hidden_when_flag_off() {
+        let (db, path) = open("registration-prompt").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let open = Arc::new(Config {
+            webapp_url: Some(Url::parse("https://app.example.ru").unwrap()),
+            ..config()
+        });
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        // Флаг закрыт по умолчанию: прежний текст постороннего и пустая клавиатура.
+        answer(
+            bot.clone(),
+            text_message(777, "/start"),
+            Command::Start(String::new()),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            testing::sent(&log),
+            vec![(777, format!("Здравствуйте! {STRANGER_HINT}"))]
+        );
+        let body = log.lock().unwrap().last().unwrap().clone();
+        assert_eq!(body["reply_markup"]["inline_keyboard"], serde_json::json!([]));
+
+        // Флаг открыт: приветствие макета, кнопка регистрации и приложение.
+        answer(
+            bot.clone(),
+            text_message(777, "/start"),
+            Command::Start(String::new()),
+            ctx(&open, &db).with_registration(true),
+        )
+        .await
+        .unwrap();
+        let sent = testing::sent(&log);
+        assert!(
+            sent.last()
+                .unwrap()
+                .1
+                .starts_with("Здравствуйте! Здесь можно создать профиль репетитора"),
+            "{}",
+            sent.last().unwrap().1
+        );
+        let body = log.lock().unwrap().last().unwrap().clone();
+        let rows = body["reply_markup"]["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows[0][0]["text"], "Стать репетитором");
+        assert_eq!(rows[0][0]["callback_data"], "rg:s");
+        assert_eq!(rows[1][0]["text"], "Открыть приложение");
+
+        // Ученик с открытым флагом получает своё приветствие и не видит CTA.
+        testing::student(&db, 42, "Маша").await;
+        answer(
+            bot,
+            text_message(42, "/start"),
+            Command::Start(String::new()),
+            ctx(&open, &db).with_registration(true),
+        )
+        .await
+        .unwrap();
+        let sent = testing::sent(&log);
+        assert!(sent.last().unwrap().1.starts_with("Здравствуйте, Маша!"));
+        let body = log.lock().unwrap().last().unwrap().clone();
+        assert!(!body.to_string().contains("rg:s"));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
