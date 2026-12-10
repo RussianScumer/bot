@@ -2870,10 +2870,11 @@ impl Db {
         .await
     }
 
-    /// Записывает задание на доске из живого черновика репетитора и удаляет этот
-    /// черновик одной транзакцией. Черновик удаляется только при совпадении
-    /// пользователя, урока, вида и срока; без такого совпадения задание не пишется
-    /// и возвращается `false` — повторное сообщение не добавит второе задание.
+    /// Записывает задание на доске из живого черновика репетитора этого кабинета
+    /// и удаляет этот черновик одной транзакцией. Черновик удаляется только при
+    /// совпадении кабинета, пользователя, урока, вида и срока, а урок должен
+    /// принадлежать кабинету; без такого совпадения задание не пишется и
+    /// возвращается `false` — повторное сообщение не добавит второе задание.
     pub async fn add_homework_from_draft(
         &self,
         user_id: i64,
@@ -2882,28 +2883,39 @@ impl Db {
         text: &str,
         now: DateTime<Utc>,
     ) -> Result<bool> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let consumed = sqlx::query(
+        let mut consumed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM material_drafts
-             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?",
-        )
+             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?
+               AND ({filter})
+               AND EXISTS (SELECT 1 FROM lessons l2 WHERE l2.id = ? AND (l2.{filter}))"
+        )))
         .bind(user_id)
         .bind(lesson_id)
         .bind(draft_kind)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        .bind(now);
+        if let Some(owner) = owner {
+            consumed = consumed.bind(owner);
+        }
+        consumed = consumed.bind(lesson_id);
+        if let Some(owner) = owner {
+            consumed = consumed.bind(owner);
+        }
+        let consumed = consumed.execute(&mut *tx).await?;
         if consumed.rows_affected() == 0 {
             return Ok(false);
         }
         sqlx::query(
-            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at)
-             VALUES (?, ?, NULL, ?, ?)",
+            "INSERT INTO homework (lesson_id, kind, file_id, text, created_at, owner_id)
+             VALUES (?, ?, NULL, ?, ?, ?)",
         )
         .bind(lesson_id)
         .bind(MaterialKind::Board)
         .bind(text)
         .bind(now)
+        .bind(owner)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3544,8 +3556,10 @@ impl Db {
         Ok(result.rows_affected())
     }
 
-    /// Следующие сообщения пользователя до `expires_at` прикрепляются к уроку.
-    /// Прежний черновик пользователя заменяется.
+    /// Следующие сообщения пользователя до `expires_at` прикрепляются к уроку
+    /// этого кабинета. Прежний черновик пользователя в нём заменяется; черновик
+    /// того же пользователя в другом кабинете не виден. Урок вне кабинета —
+    /// ошибка `черновик вне кабинета`.
     pub async fn start_draft(
         &self,
         user_id: i64,
@@ -3553,34 +3567,53 @@ impl Db {
         kind: DraftKind,
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at) VALUES (?, ?, ?, ?)
-             ON CONFLICT(user_id) DO UPDATE
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let sql = format!(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at, owner_id)
+             SELECT ?, ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM lessons l2 WHERE l2.id = ? AND (l2.{filter}))
+             ON CONFLICT DO UPDATE
              SET lesson_id = excluded.lesson_id, kind = excluded.kind,
-                 expires_at = excluded.expires_at",
-        )
-        .bind(user_id)
-        .bind(lesson_id)
-        .bind(kind)
-        .bind(expires_at)
-        .execute(&self.pool)
-        .await?;
+                 expires_at = excluded.expires_at"
+        );
+        // Условие из закрытого `people_filter`; id и владелец — только `?`.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user_id)
+            .bind(lesson_id)
+            .bind(kind)
+            .bind(expires_at)
+            .bind(owner)
+            .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
+        if result.rows_affected() == 0 {
+            bail!("черновик вне кабинета: урок {lesson_id}");
+        }
         Ok(())
     }
 
-    /// Урок и вид черновика пользователя; `None`, если черновика нет или он истёк.
+    /// Урок и вид черновика пользователя в этом кабинете; `None`, если черновика
+    /// нет или он истёк.
     pub async fn draft(
         &self,
         user_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Option<(i64, DraftKind)>> {
-        let draft = sqlx::query_as(
-            "SELECT lesson_id, kind FROM material_drafts WHERE user_id = ? AND expires_at > ?",
-        )
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT lesson_id, kind FROM material_drafts
+             WHERE user_id = ? AND expires_at > ? AND ({filter})"
+        )))
         .bind(user_id)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await?;
+        .bind(now);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let draft = query.fetch_optional(&self.pool).await?;
         Ok(draft)
     }
 
@@ -3690,15 +3723,22 @@ impl Db {
     }
 
     pub async fn end_draft(&self, user_id: i64) -> Result<()> {
-        sqlx::query("DELETE FROM material_drafts WHERE user_id = ?")
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM material_drafts WHERE user_id = ? AND ({filter})"
+        )))
+        .bind(user_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query.execute(&self.pool).await?;
         Ok(())
     }
 
-    /// Удаляет живой черновик, только если он принадлежит этому уроку и виду;
-    /// `true` — черновик закрыт сейчас. Старая кнопка не закрывает чужой черновик.
+    /// Удаляет живой черновик этого кабинета, только если он принадлежит этому
+    /// уроку и виду; `true` — черновик закрыт сейчас. Старая кнопка не закрывает
+    /// чужой черновик.
     pub async fn end_draft_if(
         &self,
         user_id: i64,
@@ -3706,16 +3746,21 @@ impl Db {
         kind: DraftKind,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let result = sqlx::query(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM material_drafts
-             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?",
-        )
+             WHERE user_id = ? AND lesson_id = ? AND kind = ? AND expires_at > ?
+               AND ({filter})"
+        )))
         .bind(user_id)
         .bind(lesson_id)
         .bind(kind)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
+        .bind(now);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -8919,8 +8964,8 @@ mod tests {
         assert_eq!(kept, ("link".to_string(), Some(1)));
         // Новый вид проходит расширенный CHECK, неизвестный — нет.
         sqlx::query(
-            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
-             VALUES (5, 7, 'boardlink', ?)",
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at, owner_id)
+             VALUES (5, 7, 'boardlink', ?, 1)",
         )
         .bind(at(20, 21).end)
         .execute(&db.pool)
@@ -9086,8 +9131,8 @@ mod tests {
             Some((7, DraftKind::BoardLink))
         );
         sqlx::query(
-            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
-             VALUES (5, 7, 'board', ?)",
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at, owner_id)
+             VALUES (5, 7, 'board', ?, 1)",
         )
         .bind(at(20, 21).end)
         .execute(&db.pool)
@@ -9586,6 +9631,7 @@ mod tests {
             "students_legacy_user",
             "parents_legacy_user",
             "groups_legacy_name",
+            "material_drafts_legacy_user",
             "lessons_owner_starts_at",
             "payments_owner",
             "invites_owner",
@@ -10365,8 +10411,9 @@ mod tests {
         db.bootstrap_owner(1).await.unwrap();
 
         // Запись людей уже знает кабинет: единственный активный репетитор
-        // получает строку сразу. Черновик и отметка дайджеста пока пишутся без
-        // владельца: их пути переедут в слайсы 6.2 и 7.
+        // получает строку сразу. Черновик следует за разрешённым кабинетом;
+        // отметка дайджеста пока пишется без владельца: её путь переедет в
+        // слайс 7.
         db.upsert_user(&user(4, None, "Пётр")).await.unwrap();
         let late = db.add_student(4, "Пётр", None).await.unwrap();
         assert_eq!(late.id, 11);
@@ -10393,7 +10440,7 @@ mod tests {
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(owner, None);
+        assert_eq!(owner, Some(1));
         let owner: Option<i64> =
             sqlx::query_scalar("SELECT owner_id FROM digests_sent WHERE day = '2026-12-02'")
                 .fetch_one(&db.pool)
@@ -13454,6 +13501,148 @@ mod tests {
         // родительского принятия остался.
         assert_eq!(db.user_role(43).await.unwrap().unwrap().active_tutor_id, Some(1));
         assert_eq!(db.invite_scope("student").await.unwrap().unwrap().2, None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn material_drafts_are_per_tutor() {
+        let (db, path) = test_db("drafts-per-tutor").await;
+        seed_tutor(&db, 1, "Иван", "active").await;
+        seed_tutor(&db, 2, "Пётр", "active").await;
+        db.upsert_user(&user(10, None, "Ученик")).await.unwrap();
+        db.upsert_user(&user(11, None, "Второй")).await.unwrap();
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE owner_id = 1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s2: i64 = sqlx::query_scalar("SELECT id FROM students WHERE owner_id = 2")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let future = now + TimeDelta::minutes(30);
+        for (id, student, owner) in [(1, s1, 1), (2, s2, 2)] {
+            sqlx::query(
+                "INSERT INTO lessons (id, student_id, starts_at, ends_at, owner_id)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(student)
+            .bind(now)
+            .bind(now + TimeDelta::hours(1))
+            .bind(owner)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        let (l1, l2) = (1, 2);
+
+        // Один и тот же Telegram-пользователь держит черновик в каждом кабинете.
+        db.scoped(1)
+            .start_draft(10, l1, DraftKind::Materials, future)
+            .await
+            .unwrap();
+        db.scoped(2)
+            .start_draft(10, l2, DraftKind::Materials, future)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.scoped(1).draft(10, now).await.unwrap(),
+            Some((l1, DraftKind::Materials))
+        );
+        assert_eq!(
+            db.scoped(2).draft(10, now).await.unwrap(),
+            Some((l2, DraftKind::Materials))
+        );
+        let ids: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM material_drafts WHERE user_id = 10 ORDER BY owner_id")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+
+        // Чужой урок не создаёт черновик и не переносит свой.
+        let err = db
+            .scoped(1)
+            .start_draft(10, l2, DraftKind::Materials, future)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("черновик вне кабинета"), "{err}");
+
+        // Черновик потребляется только в своём кабинете: чужой вызов не пишет
+        // задание и не удаляет черновик.
+        db.scoped(2)
+            .start_draft(10, l2, DraftKind::Board, future)
+            .await
+            .unwrap();
+        assert!(
+            !db.scoped(1)
+                .add_homework_from_draft(10, l2, DraftKind::Board, "Доска", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.scoped(2).draft(10, now).await.unwrap(),
+            Some((l2, DraftKind::Board))
+        );
+        assert!(
+            db.scoped(2)
+                .add_homework_from_draft(10, l2, DraftKind::Board, "Доска", now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.scoped(2).draft(10, now).await.unwrap(), None);
+        let board_owner: Option<i64> = sqlx::query_scalar(
+            "SELECT owner_id FROM homework WHERE lesson_id = ? AND kind = 'board'",
+        )
+        .bind(l2)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(board_owner, Some(2));
+        assert_eq!(
+            db.scoped(1).draft(10, now).await.unwrap(),
+            Some((l1, DraftKind::Materials))
+        );
+
+        // Ключ кабинета не даёт второй строки тому же пользователю.
+        let duplicate = sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at, owner_id)
+             VALUES (10, ?, 'materials', ?, 1)",
+        )
+        .bind(l1)
+        .bind(future)
+        .execute(&db.pool)
+        .await;
+        assert!(duplicate.is_err());
+
+        // База без кабинетов по-прежнему держит один черновик на пользователя.
+        sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (11, ?, 'materials', ?)",
+        )
+        .bind(l1)
+        .bind(future)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let legacy_duplicate = sqlx::query(
+            "INSERT INTO material_drafts (user_id, lesson_id, kind, expires_at)
+             VALUES (11, ?, 'materials', ?)",
+        )
+        .bind(l1)
+        .bind(future)
+        .execute(&db.pool)
+        .await;
+        assert!(legacy_duplicate.is_err());
+
         assert_no_fk_violations(&db).await;
 
         drop(db);
