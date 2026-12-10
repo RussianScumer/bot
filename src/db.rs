@@ -302,6 +302,16 @@ impl Db {
             .fetch_all(&mut *tx)
             .await?;
 
+        // ADMIN_ID — авторитет обслуживания: стартовать под id, которого нет среди
+        // сохранённых кабинетов, нельзя, иначе бот и веб обслужили бы чужой id.
+        if !tutor_ids.is_empty() && !tutor_ids.contains(&admin_id) {
+            bail!(
+                "ADMIN_ID={admin_id} не совпадает с сохранёнными репетиторами {tutor_ids:?}: \
+                 кабинет выбирается только из базы, обслуживание с чужим id запрещено; \
+                 верните ADMIN_ID к сохранённому значению"
+            );
+        }
+
         // `owner` — выбранный кабинет; `created` — имя, если кабинет создан этим вызовом.
         let mut created: Option<String> = None;
         let owner: Option<i64> = match tutor_ids.as_slice() {
@@ -409,7 +419,8 @@ impl Db {
         }
 
         // Роли: репетитор важнее любых членств; дальше — ученик или родитель,
-        // и только когда роль ещё не выбрана. Обе строки — флаг неоднозначности.
+        // и только когда роль ещё не выбрана. Обе строки — только флаг
+        // неоднозначности: уже выбранную позже роль повторный старт не сбрасывает.
         sqlx::query(
             "UPDATE users SET role = 'tutor', legacy_ambiguous = 0
              WHERE id IN (SELECT id FROM tutors)",
@@ -417,7 +428,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "UPDATE users SET role = NULL, legacy_ambiguous = 1
+            "UPDATE users SET legacy_ambiguous = 1
              WHERE id NOT IN (SELECT id FROM tutors)
                AND EXISTS (SELECT 1 FROM students s WHERE s.user_id = users.id)
                AND EXISTS (SELECT 1 FROM parents p WHERE p.user_id = users.id)",
@@ -485,12 +496,6 @@ impl Db {
             log::info!("Создан кабинет {admin_id} «{name}»");
         } else if let Some(owner) = owner {
             log::info!("Кабинет уже есть: {owner}");
-            if owner != admin_id {
-                log::warn!(
-                    "ADMIN_ID={admin_id} не совпадает с сохранённым репетитором {owner}: \
-                     владельцы не меняются, смените ADMIN_ID обратно"
-                );
-            }
         } else {
             log::warn!(
                 "В базе {} репетитора(ов), усыновлять NULL-строки не требуется",
@@ -8311,8 +8316,33 @@ mod tests {
                 .unwrap();
         assert_eq!(owner, None);
 
-        // Другой ADMIN_ID не создаёт второй кабинет и не переписывает владельцев.
-        db.bootstrap_owner(3).await.unwrap();
+        // Другой ADMIN_ID отвергается до обслуживания: чужой кабинет не начинается,
+        // владельцы и роли не меняются.
+        let err = db.bootstrap_owner(3).await.unwrap_err().to_string();
+        assert!(err.contains("ADMIN_ID=3"), "{err}");
+        assert!(err.contains("[1]"), "{err}");
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+            .bind(late.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, None);
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(tutors.len(), 1);
+        assert_eq!(tutors[0].0, 1);
+        let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 5);
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = 4")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(role, None);
+
+        // Повторный старт с настоящим ADMIN_ID забирает поздние строки.
+        db.bootstrap_owner(1).await.unwrap();
         let tutors = tutor_rows(&db).await;
         assert_eq!(tutors.len(), 1);
         assert_eq!(tutors[0].0, 1);
@@ -8431,6 +8461,21 @@ mod tests {
                 .unwrap();
         assert_eq!(triggers, 0);
 
+        // Поддержка уже выбрала роль неоднозначному пользователю: повторный
+        // старт сохраняет роль и только подтверждает старый флаг.
+        sqlx::query("UPDATE users SET role = 'student' WHERE id = 5")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.bootstrap_owner(1).await.unwrap();
+        let row: (Option<String>, i64, Option<i64>) = sqlx::query_as(
+            "SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = 5",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (Some("student".to_string()), 1, Some(1)));
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
@@ -8504,6 +8549,77 @@ mod tests {
                 .unwrap();
         assert_eq!(row, (Some("student".to_string()), Some(9)));
         assert!(null_owner_tables(&db).await.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_rolls_back_adopted_rows_on_failure() {
+        let (db, path, _) = legacy_db("rollback").await;
+
+        // Сбой после того, как часть таблиц уже усыновлена: последняя таблица
+        // отказывает в UPDATE, поэтому весь BEGIN IMMEDIATE обязан откатиться.
+        sqlx::query(
+            "CREATE TRIGGER bootstrap_fail_adoption BEFORE UPDATE ON releases_sent
+             BEGIN SELECT RAISE(ABORT, 'bootstrap rollback probe'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let err = db.bootstrap_owner(1).await.unwrap_err().to_string();
+        assert!(err.contains("bootstrap rollback probe"), "{err}");
+
+        // Ни кабинет, ни роли, ни владельцы не остались от откатившейся попытки.
+        let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(tutors, 0);
+        for table in TENANT_TABLES {
+            let owned: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(owner_id) FROM {table}"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(owned, 0, "{table}");
+        }
+        assert_eq!(
+            identity_rows(&db).await,
+            [
+                (-4, None, 0, None),
+                (1, None, 0, None),
+                (2, None, 0, None),
+                (3, None, 0, None),
+            ]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bootstrap_owner_concurrent_starts_are_serialized() {
+        let (db, path, _) = legacy_db("concurrent").await;
+
+        // Два старта на одном кабинете: BEGIN IMMEDIATE сериализует их, второй
+        // видит готового репетитора и не создаёт второго.
+        let (first, second) = tokio::join!(db.bootstrap_owner(1), db.bootstrap_owner(1));
+        first.unwrap();
+        second.unwrap();
+
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(tutors.len(), 1);
+        assert_eq!(tutors[0].0, 1);
+        assert!(null_owner_tables(&db).await.is_empty());
+        assert!(tables_not_owned_by(&db, 1).await.is_empty());
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
