@@ -588,6 +588,9 @@ mod tests {
             Caller {
                 user: caller_user,
                 role: Role::Student(student),
+                tutor: TUTOR_ID,
+                config: app.state.config.clone(),
+                db: app.state.db.scoped(TUTOR_ID),
             },
             ApiJson(TzBody {
                 tz: "Europe/Moscow".into(),

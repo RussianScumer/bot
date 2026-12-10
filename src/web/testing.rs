@@ -370,6 +370,20 @@ pub async fn book(state: &AppState, who: Who, start: NaiveDateTime) -> i64 {
         .id
 }
 
+/// Запись урока в явном кабинете: после второго репетитора общий `state.db`
+/// неоднозначен, а конфиг и база урока должны быть одного кабинета.
+pub async fn book_for(app: &TestApp, tutor: i64, who: Who, start: NaiveDateTime) -> i64 {
+    let db = app.state.db.scoped(tutor);
+    let config = app.state.configs.get(&db).await.unwrap();
+    service::booking::commit(&app.state.bot, &config, &db, who, start, 1, false)
+        .await
+        .unwrap()
+        .ok()
+        .unwrap()
+        .lessons[0]
+        .id
+}
+
 pub fn iso(at: NaiveDateTime) -> String {
     at.format("%Y-%m-%dT%H:%M:%S").to_string()
 }

@@ -37,20 +37,18 @@ pub struct Card {
 }
 
 pub async fn start_materials(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::lessons::start_materials(&state.config, &state.db, id).await??;
+    service::lessons::start_materials(&tutor.config, &tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn start_homework(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::homework::start_homework(&state.config, &state.db, id).await??;
+    service::homework::start_homework(&tutor.config, &tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -67,37 +65,28 @@ pub async fn add_board_homework(
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<BoardBody>,
 ) -> Result<StatusCode, ApiError> {
-    // Кабинет настроенного репетитора: чужой урок ему не виден, как и в боте.
-    // Без активного кабинета (в том числе приостановленного) запись не идёт:
-    // общего запасного пути у этого маршрута нет.
-    let Some(owner) = state.db.active_tutor(tutor.user.id).await? else {
-        return Err(ApiError::Forbidden("Кабинет недоступен"));
-    };
-    let db = state.db.scoped(owner);
-    service::homework::add_board_homework(&state.config, &db, id, &body.text).await??;
-    service::homework::assign_notice(&state.bot, &state.config, &db, id).await?;
+    service::homework::add_board_homework(&tutor.config, &tutor.db, id, &body.text).await??;
+    service::homework::assign_notice(&state.bot, &tutor.config, &tutor.db, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Удаляет задание неотменённого урока вместе с файлами на диске; прошедший урок разрешён.
 pub async fn clear_homework(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::homework::clear_homework(&state.config, &state.db, id).await??;
+    service::homework::clear_homework(&tutor.config, &tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn week(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiQuery(query): ApiQuery<WeekQuery>,
 ) -> Result<Json<Week>, ApiError> {
-    let today = state.config.now().date_naive();
+    let today = tutor.config.now().date_naive();
     let monday = week_start(near_date(today, query.start.unwrap_or(today))?);
-    let lessons = service::week_lessons(&state.config, &state.db, monday).await?;
-    let lessons = LessonDto::load_all(&state.config, &state.db, &lessons, None).await?;
+    let lessons = service::week_lessons(&tutor.config, &tutor.db, monday).await?;
+    let lessons = LessonDto::load_all(&tutor.config, &tutor.db, &lessons, None).await?;
     Ok(Json(Week {
         monday,
         today,
@@ -108,7 +97,6 @@ pub async fn week(
 /// Карточка урока: репетитору любая, родителю — уроки его детей
 /// (счётчики работ и тестов — по его детям), ученику по-прежнему закрыта.
 pub async fn lesson(
-    State(state): State<AppState>,
     caller: Caller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Card>, ApiError> {
@@ -116,18 +104,18 @@ pub async fn lesson(
     if matches!(caller.role, Role::Student(_)) {
         return Err(ApiError::Forbidden(auth::TUTOR_ONLY));
     }
-    let Some(lesson) = state.db.lesson(id).await? else {
+    let Some(lesson) = caller.db.lesson(id).await? else {
         return Err(Refusal::NotFound("Урок не найден").into());
     };
     let members = match lesson.group_id {
-        Some(group_id) => service::member_names(&state.db, group_id).await?,
+        Some(group_id) => service::member_names(&caller.db, group_id).await?,
         None => Vec::new(),
     };
     let dto = match &caller.role {
-        Role::Tutor => LessonDto::load(&state.config, &state.db, &lesson, None).await?,
+        Role::Tutor => LessonDto::load(&caller.config, &caller.db, &lesson, None).await?,
         Role::Parent(parent) => {
-            let recipients = state.db.lesson_recipients(id).await?;
-            let children: Vec<Student> = state
+            let recipients = caller.db.lesson_recipients(id).await?;
+            let children: Vec<Student> = caller
                 .db
                 .children_of_parent(parent.id)
                 .await?
@@ -138,27 +126,27 @@ pub async fn lesson(
                 return Err(Refusal::NotFound("Урок не найден").into());
             }
             let viewer = ViewerTz::load(
-                &state.db,
-                state.config.behavior().timezone,
+                &caller.db,
+                caller.config.behavior().timezone,
                 ViewerId::Parent(parent.id),
             )
             .await?;
-            let materials = state.db.material_count(id).await?;
-            let homework = state.db.homework_count(id).await?;
+            let materials = caller.db.material_count(id).await?;
+            let homework = caller.db.homework_count(id).await?;
             let mut works = 0;
             let mut tests = 0;
             // Родителю флаг общий: ДЗ сдано, когда сдали все его дети в уроке.
             let mut homework_submitted = true;
             for child in &children {
-                works += state.db.student_work_count(id, child.id).await?;
-                tests += state.db.student_lesson_test_count(id, child.id).await?;
-                homework_submitted &= state.db.submission(id, child.id).await?.is_some();
+                works += caller.db.student_work_count(id, child.id).await?;
+                tests += caller.db.student_lesson_test_count(id, child.id).await?;
+                homework_submitted &= caller.db.submission(id, child.id).await?.is_some();
             }
             let payment_status =
-                service::payments::lesson_status(&state.config, &state.db, &lesson).await?;
+                service::payments::lesson_status(&caller.config, &caller.db, &lesson).await?;
             LessonDto::new_in(
                 viewer.tz,
-                &state.config,
+                &caller.config,
                 &lesson,
                 materials,
                 homework,
@@ -303,15 +291,14 @@ pub struct CancelledDto {
 }
 
 pub async fn move_check(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<MoveCheckBody>,
 ) -> Result<Json<MoveChecked>, ApiError> {
-    let today = state.config.now().date_naive();
+    let today = tutor.config.now().date_naive();
     near_date(today, body.start.date())?;
     let prepared =
-        service::moving::prepare(&state.config, &state.db, id, body.whole_series, body.start)
+        service::moving::prepare(&tutor.config, &tutor.db, id, body.whole_series, body.start)
             .await??;
     Ok(Json(MoveChecked {
         title: prepared.target.lesson.title.clone(),
@@ -325,16 +312,16 @@ pub async fn move_check(
 
 pub async fn move_lesson(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<MoveBody>,
 ) -> Result<Json<Moved>, ApiError> {
-    let today = state.config.now().date_naive();
+    let today = tutor.config.now().date_naive();
     near_date(today, body.start.date())?;
     let moved = service::moving::commit(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         body.whole_series,
         body.start,
@@ -352,14 +339,14 @@ pub async fn move_lesson(
 /// Проверки и отказ — в сервисе; здесь только тело запроса и ответ.
 pub async fn set_duration(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<DurationBody>,
 ) -> Result<Json<DurationChanged>, ApiError> {
     let changed = service::duration::commit(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         body.whole_series,
         body.minutes,
@@ -373,14 +360,13 @@ pub async fn set_duration(
 }
 
 pub async fn swap_check(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<SwapBody>,
 ) -> Result<Json<SwapChecked>, ApiError> {
-    let today = state.config.now().date_naive();
+    let today = tutor.config.now().date_naive();
     near_date(today, body.start.date())?;
-    let pair = service::swapping::prepare(&state.config, &state.db, id, body.start).await??;
+    let pair = service::swapping::prepare(&tutor.config, &tutor.db, id, body.start).await??;
     Ok(Json(SwapChecked {
         title: pair.lesson.title.clone(),
         moves: moves(&pair.moves),
@@ -403,14 +389,14 @@ pub async fn swap_check(
 
 pub async fn swap(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<SwapBody>,
 ) -> Result<Json<Swapped>, ApiError> {
-    let today = state.config.now().date_naive();
+    let today = tutor.config.now().date_naive();
     near_date(today, body.start.date())?;
     let swap =
-        service::swapping::commit(&state.bot, &state.config, &state.db, id, body.start).await??;
+        service::swapping::commit(&state.bot, &tutor.config, &tutor.db, id, body.start).await??;
     Ok(Json(Swapped {
         lesson_ids: swap.pair.moves.iter().map(|m| m.lesson_id).collect(),
         summary: swap.summary,
@@ -420,11 +406,11 @@ pub async fn swap(
 
 pub async fn cancel(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<CancelBody>,
 ) -> Result<Json<CancelledDto>, ApiError> {
-    let c = service::lessons::cancel(&state.bot, &state.config, &state.db, id, body.whole_series)
+    let c = service::lessons::cancel(&state.bot, &tutor.config, &tutor.db, id, body.whole_series)
         .await??;
     Ok(Json(CancelledDto {
         cancelled: c.starts,
@@ -442,11 +428,11 @@ pub struct AttendanceBody {
 /// Отметка репетитора о посещении: ставит, меняет или снимает у прошедшего активного урока.
 pub async fn set_attendance(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<AttendanceBody>,
 ) -> Result<StatusCode, ApiError> {
-    service::lessons::set_attendance(&state.bot, &state.config, &state.db, id, body.attendance)
+    service::lessons::set_attendance(&state.bot, &tutor.config, &tutor.db, id, body.attendance)
         .await??;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -477,12 +463,11 @@ where
 /// Срок сдачи ДЗ: местное время репетитора (`ГГГГ-ММ-ДДTЧЧ:ММ`) или `null` — убрать срок.
 /// Проверки и отказ — в сервисе; здесь только тело запроса и ответ.
 pub async fn set_homework_due(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<DueBody>,
 ) -> Result<StatusCode, ApiError> {
-    service::homework::set_due(&state.config, &state.db, id, body.due).await??;
+    service::homework::set_due(&tutor.config, &tutor.db, id, body.due).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -494,11 +479,10 @@ pub struct HomeworkStatusBody {
 /// Кто сдал ДЗ урока: срок, счётчики и список активных получателей.
 /// Отменённый урок статус тоже показывает; прошедший — тем более.
 pub async fn homework_status(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<HomeworkStatusBody>, ApiError> {
-    let Some(status) = service::homework::status(&state.config, &state.db, id).await? else {
+    let Some(status) = service::homework::status(&tutor.config, &tutor.db, id).await? else {
         return Err(Refusal::NotFound("Урок не найден").into());
     };
     Ok(Json(HomeworkStatusBody { status }))
@@ -510,11 +494,8 @@ pub struct HomeworkOverview {
 }
 
 /// Обзор ДЗ репетитора: неотменённые уроки с заданием по сроку, без срока — в конце.
-pub async fn homework_overview(
-    State(state): State<AppState>,
-    _tutor: Tutor,
-) -> Result<Json<HomeworkOverview>, ApiError> {
-    let items = service::homework::overview(&state.config, &state.db).await?;
+pub async fn homework_overview(tutor: Tutor) -> Result<Json<HomeworkOverview>, ApiError> {
+    let items = service::homework::overview(&tutor.config, &tutor.db).await?;
     Ok(Json(HomeworkOverview { items }))
 }
 
@@ -528,7 +509,10 @@ mod tests {
         web::{
             auth::{NO_AUTH, STRANGER, TUTOR_ONLY},
             dto::local,
-            testing::{self, CHANGED, TUTOR_ID, book, iso, lesson_ids, parent, student, tomorrow},
+            testing::{
+                self, CHANGED, TUTOR_ID, book, book_for, iso, lesson_ids, parent, student,
+                tomorrow,
+            },
         },
     };
     use axum::http::{Method, StatusCode};
@@ -920,6 +904,41 @@ mod tests {
             get("/api/lessons/abc".into(), Some(55)).await,
             (StatusCode::BAD_REQUEST, err(BAD))
         );
+    }
+
+    #[tokio::test]
+    async fn two_tutors_lesson_card_is_404() {
+        let app = testing::app("lessons-two-tutors").await;
+        let other = testing::second_tutor(&app).await;
+        let b = app.state.db.scoped(other);
+        let boy = student(&b, 77, "Чужой").await;
+        let lesson = book_for(
+            &app,
+            other,
+            Who::Student(boy.id),
+            tomorrow(&app.state.config, 10),
+        )
+        .await;
+        let day = tomorrow(&app.state.config, 10).date();
+        let router = &app.router;
+        let get = |uri: String, id| async move {
+            testing::call(router, Method::GET, &uri, id, None).await
+        };
+
+        let (status, body) = get(format!("/api/week?start={day}"), Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!ids(&body).contains(&lesson));
+
+        let foreign = get(format!("/api/lessons/{lesson}"), Some(TUTOR_ID)).await;
+        assert_eq!(foreign, (StatusCode::NOT_FOUND, err("Урок не найден")));
+        assert_eq!(
+            foreign,
+            get("/api/lessons/999999".into(), Some(TUTOR_ID)).await
+        );
+
+        let (status, body) = get(format!("/api/lessons/{lesson}"), Some(other)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["lesson"]["id"], lesson);
     }
 
     async fn post(app: &testing::TestApp, uri: &str, body: Value) -> (StatusCode, Value) {

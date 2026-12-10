@@ -447,10 +447,15 @@ pub(crate) async fn tenant_of(parts: &mut Parts, state: &AppState) -> Result<Ten
 }
 
 /// Любой допустимый вызывающий: репетитор, активный ученик или активный родитель.
+/// Несёт тот же кабинет, что `Tutor`, чтобы обработчики смешанных ролей не читали
+/// `AppState.db`/`AppState.config`.
 pub struct Caller {
     pub user: InitUser,
     /// Никогда не `Role::Stranger`.
     pub role: Role,
+    pub tutor: i64,
+    pub config: Arc<Config>,
+    pub db: Db,
 }
 
 impl FromRequestParts<AppState> for Caller {
@@ -463,7 +468,13 @@ impl FromRequestParts<AppState> for Caller {
         let Some(tenant) = tenant_opt(parts, state).await? else {
             return Err(ApiError::Forbidden(STRANGER));
         };
-        Ok(Caller { user: tenant.user, role: tenant.role })
+        Ok(Caller {
+            user: tenant.user,
+            role: tenant.role,
+            tutor: tenant.tutor,
+            config: tenant.config,
+            db: tenant.db,
+        })
     }
 }
 
