@@ -208,26 +208,6 @@ pub enum Moving {
     Stale,
 }
 
-/// Назначения с названием теста, именем ученика и последней сдачей.
-/// Последняя сдача — с наибольшим id: повторные сдачи идут по возрастанию.
-/// Условие — литерал внутри кода, данные только через `?`.
-macro_rules! assignment_info_sql {
-    ($tail:literal) => {
-        concat!(
-            "SELECT a.id, a.test_id, a.student_id, a.lesson_id, t.title, s.name AS student_name,
-                    t.allow_retakes, l.starts_at AS lesson_start, a.created_at,
-                    sub.status, sub.auto_score, sub.auto_total, sub.grade, sub.comment, sub.submitted_at
-             FROM test_assignments a
-             JOIN tests t ON t.id = a.test_id
-             JOIN students s ON s.id = a.student_id
-             LEFT JOIN lessons l ON l.id = a.lesson_id
-             LEFT JOIN test_submissions sub ON sub.id = (
-                 SELECT MAX(id) FROM test_submissions WHERE assignment_id = a.id) ",
-            $tail
-        )
-    };
-}
-
 macro_rules! target_lessons_sql {
     ($condition:literal) => {
         concat!(
@@ -4528,7 +4508,7 @@ impl Db {
         Ok(ids)
     }
 
-    /// Создаёт тест в библиотеке.
+    /// Создаёт тест в библиотеке этого кабинета.
     pub async fn create_test(
         &self,
         title: &str,
@@ -4537,11 +4517,13 @@ impl Db {
         allow_retakes: bool,
         now: DateTime<Utc>,
     ) -> Result<Test> {
+        let owner = self.people_owner().await?;
         let test = sqlx::query_as::<_, Test>(
-            "INSERT INTO tests (title, json, answers, allow_retakes, created_at)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO tests (owner_id, title, json, answers, allow_retakes, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)
              RETURNING id, title, json, answers, allow_retakes, created_at",
         )
+        .bind(owner)
         .bind(title)
         .bind(json)
         .bind(answers)
@@ -4552,28 +4534,39 @@ impl Db {
         Ok(test)
     }
 
-    /// Все тесты библиотеки, новые сверху.
+    /// Все тесты библиотеки этого кабинета, новые сверху.
     pub async fn tests(&self) -> Result<Vec<Test>> {
-        let tests = sqlx::query_as::<_, Test>(
-            "SELECT id, title, json, answers, allow_retakes, created_at FROM tests ORDER BY id DESC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Test>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, title, json, answers, allow_retakes, created_at
+             FROM tests WHERE ({filter}) ORDER BY id DESC"
+        )));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let tests = query.fetch_all(&self.pool).await?;
         Ok(tests)
     }
 
+    /// Тест этого кабинета; чужой id выглядит отсутствующим.
     pub async fn test_by_id(&self, id: i64) -> Result<Option<Test>> {
-        let test = sqlx::query_as::<_, Test>(
-            "SELECT id, title, json, answers, allow_retakes, created_at FROM tests WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, Test>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, title, json, answers, allow_retakes, created_at
+             FROM tests WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let test = query.fetch_optional(&self.pool).await?;
         Ok(test)
     }
 
     /// Обновляет библиотечный тест; назначения хранят свои снимки и не меняются.
-    /// Возвращает `false`, если теста нет.
+    /// Возвращает `false`, если теста нет или он чужой.
     pub async fn update_test(
         &self,
         id: i64,
@@ -4582,39 +4575,60 @@ impl Db {
         answers: &str,
         allow_retakes: bool,
     ) -> Result<bool> {
-        let result = sqlx::query(
-            "UPDATE tests SET title = ?, json = ?, answers = ?, allow_retakes = ? WHERE id = ?",
-        )
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tests SET title = ?, json = ?, answers = ?, allow_retakes = ?
+             WHERE id = ? AND ({filter})"
+        )))
         .bind(title)
         .bind(json)
         .bind(answers)
         .bind(allow_retakes)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
     /// Удаляет тест; сервис сначала проверяет, что назначений нет.
+    /// Чужой id выглядит отсутствующим.
     pub async fn delete_test(&self, id: i64) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM tests WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM tests WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
+    /// Сколько раз тест этого кабинета назначен.
     pub async fn test_assignment_count(&self, test_id: i64) -> Result<i64> {
-        let count =
-            sqlx::query_scalar("SELECT COUNT(*) FROM test_assignments WHERE test_id = ?")
-                .bind(test_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_assignments WHERE test_id = ? AND ({filter})"
+        )))
+        .bind(test_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
     /// Назначает тест ученикам: по строке на ученика со снимком json+answers.
     /// Все строки в одной транзакции: группа раскрывается целиком или никак.
+    /// Тест, ученик и урок должны быть своего кабинета, иначе ошибка
+    /// `тест вне кабинета` / `ученик вне кабинета` / `урок вне кабинета`
+    /// и ни одной строки.
     pub async fn assign_test(
         &self,
         test_id: i64,
@@ -4624,14 +4638,30 @@ impl Db {
         answers: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<TestAssignment>> {
+        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "tests", test_id, owner).await? {
+            bail!("тест вне кабинета: {test_id}");
+        }
+        for &student_id in student_ids {
+            if !owned_row_on(&mut *tx, "students", student_id, owner).await? {
+                bail!("ученик вне кабинета: {student_id}");
+            }
+        }
+        if let Some(lesson_id) = lesson_id {
+            if !owned_row_on(&mut *tx, "lessons", lesson_id, owner).await? {
+                bail!("урок вне кабинета: {lesson_id}");
+            }
+        }
         let mut assignments = Vec::with_capacity(student_ids.len());
         for &student_id in student_ids {
             let assignment = sqlx::query_as::<_, TestAssignment>(
-                "INSERT INTO test_assignments (test_id, student_id, lesson_id, json, answers, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)
+                "INSERT INTO test_assignments
+                     (owner_id, test_id, student_id, lesson_id, json, answers, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
                  RETURNING id, test_id, student_id, lesson_id, json, answers, created_at",
             )
+            .bind(owner)
             .bind(test_id)
             .bind(student_id)
             .bind(lesson_id)
@@ -4646,58 +4676,83 @@ impl Db {
         Ok(assignments)
     }
 
+    /// Назначение этого кабинета; чужой id выглядит отсутствующим.
     pub async fn assignment(&self, id: i64) -> Result<Option<TestAssignment>> {
-        let assignment = sqlx::query_as::<_, TestAssignment>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestAssignment>(sqlx::AssertSqlSafe(format!(
             "SELECT id, test_id, student_id, lesson_id, json, answers, created_at
-             FROM test_assignments WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM test_assignments WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let assignment = query.fetch_optional(&self.pool).await?;
         Ok(assignment)
     }
 
     /// Назначения теста с последней сдачей каждого ученика, по порядку назначения.
     pub async fn assignments_for_test(&self, test_id: i64) -> Result<Vec<AssignmentInfo>> {
-        assignment_infos(&self.pool, "a.test_id = ?", test_id).await
+        let owner = self.people_owner().await?;
+        assignment_infos(&self.pool, "a.test_id = ?", test_id, owner).await
     }
 
-    /// Назначения ученика, новые сверху.
+    /// Назначения ученика, новые сверху; чужой ученик выглядит отсутствующим.
     pub async fn assignments_for_student(&self, student_id: i64) -> Result<Vec<AssignmentInfo>> {
-        let rows = sqlx::query_as::<_, AssignmentInfo>(assignment_info_sql!(
-            "WHERE a.student_id = ? ORDER BY a.id DESC"
-        ))
-        .bind(student_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let owner = self.people_owner().await?;
+        let sql = format!(
+            "{} WHERE a.student_id = ? AND (a.{}) ORDER BY a.id DESC",
+            assignment_info_sql(""),
+            people_filter(owner)
+        );
+        let mut query =
+            sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql)).bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
         Ok(rows)
     }
 
-    /// Назначения к уроку: все или только одного ученика.
+    /// Назначения к уроку: все или только одного ученика. Чужой урок или
+    /// ученик выглядит отсутствующим.
     pub async fn assignments_for_lesson(
         &self,
         lesson_id: i64,
         student_id: Option<i64>,
     ) -> Result<Vec<AssignmentInfo>> {
+        let owner = self.people_owner().await?;
         let rows = match student_id {
             Some(id) => {
-                sqlx::query_as::<_, AssignmentInfo>(assignment_info_sql!(
-                    "WHERE a.lesson_id = ? AND a.student_id = ? ORDER BY a.id"
-                ))
-                .bind(lesson_id)
-                .bind(id)
-                .fetch_all(&self.pool)
-                .await?
+                let sql = format!(
+                    "{} WHERE a.lesson_id = ? AND a.student_id = ? AND (a.{}) ORDER BY a.id",
+                    assignment_info_sql(""),
+                    people_filter(owner)
+                );
+                let mut query =
+                    sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql))
+                        .bind(lesson_id)
+                        .bind(id);
+                if let Some(owner) = owner {
+                    query = query.bind(owner);
+                }
+                query.fetch_all(&self.pool).await?
             }
-            None => assignment_infos(&self.pool, "a.lesson_id = ?", lesson_id).await?,
+            None => assignment_infos(&self.pool, "a.lesson_id = ?", lesson_id, owner).await?,
         };
         Ok(rows)
     }
 
     /// Удаляет назначение вместе с загрузками и сдачами (сервис сначала
     /// проверяет, что сдач нет; загрузки могли остаться без сдачи).
+    /// Чужое назначение не удаляется: `false`, строки на месте.
     pub async fn delete_assignment(&self, id: i64) -> Result<bool> {
+        let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "test_assignments", id, owner).await? {
+            return Ok(false);
+        }
         sqlx::query("DELETE FROM test_uploads WHERE assignment_id = ?")
             .bind(id)
             .execute(&mut *tx)
@@ -4715,28 +4770,41 @@ impl Db {
     }
 
     /// Последняя сдача назначения (при повторных сдачах считается она).
+    /// Чужое назначение выглядит отсутствующим.
     pub async fn latest_submission(&self, assignment_id: i64) -> Result<Option<TestSubmission>> {
-        let submission = sqlx::query_as::<_, TestSubmission>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestSubmission>(sqlx::AssertSqlSafe(format!(
             "SELECT id, assignment_id, answers, auto_score, auto_total, grade, comment,
                     status, submitted_at, reviewed_at
-             FROM test_submissions WHERE assignment_id = ? ORDER BY id DESC LIMIT 1",
-        )
-        .bind(assignment_id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM test_submissions WHERE assignment_id = ? AND ({filter})
+             ORDER BY id DESC LIMIT 1"
+        )))
+        .bind(assignment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let submission = query.fetch_optional(&self.pool).await?;
         Ok(submission)
     }
 
+    /// Число сдач назначения этого кабинета.
     pub async fn submission_count(&self, assignment_id: i64) -> Result<i64> {
-        let count =
-            sqlx::query_scalar("SELECT COUNT(*) FROM test_submissions WHERE assignment_id = ?")
-                .bind(assignment_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_submissions WHERE assignment_id = ? AND ({filter})"
+        )))
+        .bind(assignment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
-    /// Записывает сдачу со статусом `submitted`.
+    /// Записывает сдачу со статусом `submitted`. Чужое назначение — ошибка
+    /// `назначение вне кабинета`, строка не пишется.
     pub async fn add_submission(
         &self,
         assignment_id: i64,
@@ -4745,13 +4813,18 @@ impl Db {
         auto_total: Option<i64>,
         now: DateTime<Utc>,
     ) -> Result<TestSubmission> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "test_assignments", assignment_id, owner).await? {
+            bail!("назначение вне кабинета: {assignment_id}");
+        }
         let submission = sqlx::query_as::<_, TestSubmission>(
             "INSERT INTO test_submissions
-                 (assignment_id, answers, auto_score, auto_total, status, submitted_at)
-             VALUES (?, ?, ?, ?, 'submitted', ?)
+                 (owner_id, assignment_id, answers, auto_score, auto_total, status, submitted_at)
+             VALUES (?, ?, ?, ?, ?, 'submitted', ?)
              RETURNING id, assignment_id, answers, auto_score, auto_total, grade, comment,
                        status, submitted_at, reviewed_at",
         )
+        .bind(owner)
         .bind(assignment_id)
         .bind(answers)
         .bind(auto_score)
@@ -4763,7 +4836,7 @@ impl Db {
     }
 
     /// Проверка репетитора: оценка и комментарий, статус `reviewed`.
-    /// Возвращает `false`, если сдачи нет.
+    /// Возвращает `false`, если сдачи нет или она чужая.
     pub async fn review_submission(
         &self,
         id: i64,
@@ -4771,20 +4844,26 @@ impl Db {
         comment: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<bool> {
-        let result = sqlx::query(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE test_submissions
-             SET grade = ?, comment = ?, status = 'reviewed', reviewed_at = ? WHERE id = ?",
-        )
+             SET grade = ?, comment = ?, status = 'reviewed', reviewed_at = ?
+             WHERE id = ? AND ({filter})"
+        )))
         .bind(grade)
         .bind(comment)
         .bind(now)
-        .bind(id)
-        .execute(&self.pool)
-        .await?;
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let result = query.execute(&self.pool).await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Записывает загруженный файл ответа.
+    /// Записывает загруженный файл ответа. Чужое назначение — ошибка
+    /// `назначение вне кабинета`, строка не пишется.
     pub async fn add_upload(
         &self,
         assignment_id: i64,
@@ -4795,11 +4874,17 @@ impl Db {
         path: &str,
         now: DateTime<Utc>,
     ) -> Result<TestUpload> {
+        let owner = self.people_owner().await?;
+        if !owned_row_on(&self.pool, "test_assignments", assignment_id, owner).await? {
+            bail!("назначение вне кабинета: {assignment_id}");
+        }
         let upload = sqlx::query_as::<_, TestUpload>(
-            "INSERT INTO test_uploads (assignment_id, question, filename, mime, size, path, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO test_uploads
+                 (owner_id, assignment_id, question, filename, mime, size, path, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING id, assignment_id, question, filename, mime, size, path, created_at",
         )
+        .bind(owner)
         .bind(assignment_id)
         .bind(question)
         .bind(filename)
@@ -4812,52 +4897,71 @@ impl Db {
         Ok(upload)
     }
 
+    /// Файл ответа этого кабинета; чужой id выглядит отсутствующим.
     pub async fn upload(&self, id: i64) -> Result<Option<TestUpload>> {
-        let upload = sqlx::query_as::<_, TestUpload>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestUpload>(sqlx::AssertSqlSafe(format!(
             "SELECT id, assignment_id, question, filename, mime, size, path, created_at
-             FROM test_uploads WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+             FROM test_uploads WHERE id = ? AND ({filter})"
+        )))
+        .bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let upload = query.fetch_optional(&self.pool).await?;
         Ok(upload)
     }
 
-    /// Файлы назначения в порядке загрузки.
+    /// Файлы назначения этого кабинета в порядке загрузки.
     pub async fn uploads_for_assignment(&self, assignment_id: i64) -> Result<Vec<TestUpload>> {
-        let uploads = sqlx::query_as::<_, TestUpload>(
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestUpload>(sqlx::AssertSqlSafe(format!(
             "SELECT id, assignment_id, question, filename, mime, size, path, created_at
-             FROM test_uploads WHERE assignment_id = ? ORDER BY id",
-        )
-        .bind(assignment_id)
-        .fetch_all(&self.pool)
-        .await?;
+             FROM test_uploads WHERE assignment_id = ? AND ({filter}) ORDER BY id"
+        )))
+        .bind(assignment_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let uploads = query.fetch_all(&self.pool).await?;
         Ok(uploads)
     }
 
-    /// Сколько тестов назначено к уроку (всем ученикам).
+    /// Сколько тестов этого кабинета назначено к уроку (всем ученикам).
     pub async fn lesson_test_count(&self, lesson_id: i64) -> Result<i64> {
-        let count =
-            sqlx::query_scalar("SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ?")
-                .bind(lesson_id)
-                .fetch_one(&self.pool)
-                .await?;
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ? AND ({filter})"
+        )))
+        .bind(lesson_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
-    /// Сколько тестов назначено к уроку одному ученику.
+    /// Сколько тестов этого кабинета назначено к уроку одному ученику.
     pub async fn student_lesson_test_count(
         &self,
         lesson_id: i64,
         student_id: i64,
     ) -> Result<i64> {
-        let count = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM test_assignments WHERE lesson_id = ? AND student_id = ?",
-        )
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM test_assignments
+             WHERE lesson_id = ? AND student_id = ? AND ({filter})"
+        )))
         .bind(lesson_id)
-        .bind(student_id)
-        .fetch_one(&self.pool)
-        .await?;
+        .bind(student_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let count = query.fetch_one(&self.pool).await?;
         Ok(count)
     }
 
@@ -5620,18 +5724,43 @@ impl Db {
     }
 }
 
+/// Назначения с названием теста, именем ученика и последней сдачей.
+/// Последняя сдача — с наибольшим id: повторные сдачи идут по возрастанию.
+/// Тест, ученик, урок и сдача читаются только вместе с тем же владельцем;
+/// вызывающий добавляет свой `WHERE`.
+fn assignment_info_sql(tail: &str) -> String {
+    format!(
+        "SELECT a.id, a.test_id, a.student_id, a.lesson_id, t.title, s.name AS student_name,
+                t.allow_retakes, l.starts_at AS lesson_start, a.created_at,
+                sub.status, sub.auto_score, sub.auto_total, sub.grade, sub.comment, sub.submitted_at
+         FROM test_assignments a
+         JOIN tests t ON t.id = a.test_id AND t.owner_id IS a.owner_id
+         JOIN students s ON s.id = a.student_id AND s.owner_id IS a.owner_id
+         LEFT JOIN lessons l ON l.id = a.lesson_id AND l.owner_id IS a.owner_id
+         LEFT JOIN test_submissions sub ON sub.id = (
+             SELECT MAX(id) FROM test_submissions
+             WHERE assignment_id = a.id AND test_submissions.owner_id IS a.owner_id) {tail}"
+    )
+}
+
 async fn assignment_infos(
     pool: &SqlitePool,
     condition: &str,
     id: i64,
+    owner: Option<i64>,
 ) -> Result<Vec<AssignmentInfo>> {
     // Условие — внутренний литерал («a.test_id = ?» или «a.lesson_id = ?»),
     // данные только через `?`, поэтому динамическая строка безопасна.
-    let sql = format!("{} WHERE {condition} ORDER BY a.id", assignment_info_sql!(""));
-    let rows = sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql))
-        .bind(id)
-        .fetch_all(pool)
-        .await?;
+    let sql = format!(
+        "{} WHERE {condition} AND (a.{}) ORDER BY a.id",
+        assignment_info_sql(""),
+        people_filter(owner)
+    );
+    let mut query = sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql)).bind(id);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    let rows = query.fetch_all(pool).await?;
     Ok(rows)
 }
 
@@ -5750,6 +5879,30 @@ fn people_filter(owner: Option<i64>) -> &'static str {
         Some(_) => PEOPLE_OWNER_FILTER,
         None => PEOPLE_LEGACY_FILTER,
     }
+}
+
+/// Есть ли строка `id` таблицы `table` в области `owner`. Имя таблицы приходит
+/// только закрытым литералом из места вызова; владельца уже разрешил
+/// `people_owner()`. Возвращает `false` для чужой строки и для отсутствующей.
+/// В открытой транзакции передаётся `&mut *tx`, чтобы она осталась пригодной.
+async fn owned_row_on<'e, E>(
+    executor: E,
+    table: &'static str,
+    id: i64,
+    owner: Option<i64>,
+) -> Result<bool>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let sql = format!(
+        "SELECT 1 FROM {table} WHERE id = ? AND ({})",
+        people_filter(owner)
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(id);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    Ok(query.fetch_optional(executor).await?.is_some())
 }
 
 /// Переходное правило для строк без владельца: кабинет угадывается, только если
@@ -15776,6 +15929,274 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_library_is_per_tutor() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("tests-owners").await;
+        let now = Utc::now().trunc_subsecs(0);
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let foreign_student = db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+
+        let own = db
+            .scoped(1)
+            .create_test("Свой", "{\"v\":1}", "{}", false, now)
+            .await
+            .unwrap();
+        let foreign = db
+            .scoped(2)
+            .create_test("Чужой", "{\"v\":2}", "{}", false, now)
+            .await
+            .unwrap();
+
+        // Чужая библиотека не видна и не меняется; своя — на месте.
+        let ids: Vec<i64> = db
+            .scoped(1)
+            .tests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, [own.id]);
+        assert!(db.scoped(1).test_by_id(foreign.id).await.unwrap().is_none());
+        assert!(
+            !db.scoped(1)
+                .update_test(foreign.id, "Взлом", "{}", "{}", true)
+                .await
+                .unwrap()
+        );
+        assert!(!db.scoped(1).delete_test(foreign.id).await.unwrap());
+        let untouched = db.scoped(2).test_by_id(foreign.id).await.unwrap().unwrap();
+        assert_eq!(untouched.title, "Чужой");
+
+        // Чужой тест или ученик отвергаются до вставки.
+        let err = db
+            .scoped(1)
+            .assign_test(foreign.id, &[own_student.id], None, "{}", "{}", now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("тест вне кабинета"), "{err}");
+        let err = db
+            .scoped(1)
+            .assign_test(own.id, &[foreign_student.id], None, "{}", "{}", now)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ученик вне кабинета"), "{err}");
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_assignments")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Свой тест без назначений удаляется.
+        assert!(db.scoped(1).delete_test(own.id).await.unwrap());
+        assert!(db.scoped(1).test_by_id(own.id).await.unwrap().is_none());
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_assignments_and_uploads_are_per_tutor() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("assignments-owners").await;
+        let now = Utc::now().trunc_subsecs(0);
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        let own_student = db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        let foreign_student = db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+        let own = db
+            .scoped(1)
+            .create_test("Свой", "{\"v\":1}", "{}", true, now)
+            .await
+            .unwrap();
+        let Booking::Added(own_lessons) = db
+            .scoped(1)
+            .add_lessons(Who::Student(own_student.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let own_lesson = own_lessons[0].id;
+        let Booking::Added(foreign_lessons) = db
+            .scoped(2)
+            .add_lessons(Who::Student(foreign_student.id), &[at(12, 13)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let foreign_lesson = foreign_lessons[0].id;
+
+        let a = db
+            .scoped(1)
+            .assign_test(
+                own.id,
+                &[own_student.id],
+                Some(own_lesson),
+                "{\"v\":1}",
+                "{}",
+                now,
+            )
+            .await
+            .unwrap()
+            .remove(0);
+
+        // Чужое назначение и его урок выглядят отсутствующими; своё видно целым.
+        assert!(db.scoped(2).assignment(a.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(2)
+                .assignments_for_test(own.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(2)
+                .assignments_for_lesson(own_lesson, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(2)
+                .assignments_for_student(own_student.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.scoped(1)
+                .assignments_for_lesson(foreign_lesson, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let own_info = db.scoped(1).assignments_for_test(own.id).await.unwrap();
+        assert_eq!(own_info.len(), 1);
+        assert_eq!(own_info[0].title, "Свой");
+        assert_eq!(own_info[0].student_name, "Иван");
+        assert_eq!(own_info[0].lesson_start, Some(at(10, 11).start));
+
+        // Чужая сдача не пишется и не видна; своя проверяется.
+        let err = db
+            .scoped(2)
+            .add_submission(a.id, "{}", None, None, now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("назначение вне кабинета"),
+            "{err}"
+        );
+        let sub = db
+            .scoped(1)
+            .add_submission(a.id, "{}", Some(1), Some(1), now)
+            .await
+            .unwrap();
+        assert!(db.scoped(2).latest_submission(a.id).await.unwrap().is_none());
+        assert_eq!(db.scoped(2).submission_count(a.id).await.unwrap(), 0);
+        assert!(db.scoped(1).latest_submission(a.id).await.unwrap().is_some());
+        assert_eq!(db.scoped(1).submission_count(a.id).await.unwrap(), 1);
+        assert!(
+            !db.scoped(2)
+                .review_submission(sub.id, "5", None, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.scoped(1)
+                .review_submission(sub.id, "5", None, now)
+                .await
+                .unwrap()
+        );
+
+        // Чужая загрузка не пишется и не видна; счётчики уроков свои.
+        let err = db
+            .scoped(2)
+            .add_upload(a.id, "q1", "a.png", "image/png", 1, "rnd", now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("назначение вне кабинета"),
+            "{err}"
+        );
+        let u = db
+            .scoped(1)
+            .add_upload(a.id, "q1", "a.png", "image/png", 1, "rnd", now)
+            .await
+            .unwrap();
+        assert!(db.scoped(2).upload(u.id).await.unwrap().is_none());
+        assert!(
+            db.scoped(2)
+                .uploads_for_assignment(a.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.scoped(1).uploads_for_assignment(a.id).await.unwrap().len(),
+            1
+        );
+        assert_eq!(db.scoped(1).lesson_test_count(own_lesson).await.unwrap(), 1);
+        assert_eq!(
+            db.scoped(1)
+                .student_lesson_test_count(own_lesson, own_student.id)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.scoped(2).lesson_test_count(own_lesson).await.unwrap(), 0);
+        assert_eq!(
+            db.scoped(2)
+                .student_lesson_test_count(own_lesson, own_student.id)
+                .await
+                .unwrap(),
+            0
+        );
+
+        // Чужое удаление ничего не трогает; своё убирает детей вместе с родителем.
+        assert!(!db.scoped(2).delete_assignment(a.id).await.unwrap());
+        assert!(db.scoped(1).assignment(a.id).await.unwrap().is_some());
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_submissions")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_uploads")
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(db.scoped(1).delete_assignment(a.id).await.unwrap());
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_submissions")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM test_uploads")
+                .await
+                .unwrap(),
+            0
+        );
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
