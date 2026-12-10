@@ -65,8 +65,12 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
             continue;
         };
         // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
-        // чем слать одно и то же напоминание каждую минуту.
-        db.mark_reminded(lesson.lesson_id, due).await?;
+        // чем слать одно и то же напоминание каждую минуту. Отправляем, только если
+        // отметка этого кабинета действительно записана: строка с тем же глобальным
+        // ключом чужого владельца не должна стать поводом для повторной отправки.
+        if !db.mark_reminded(lesson.lesson_id, due).await? {
+            continue;
+        }
         let when = when_notice(now_utc, lesson.starts_at, behavior.timezone);
         // Материалы уходят с первым напоминанием, а добавленные позже — со следующим.
         // Как и напоминание, сначала отметка, потом отправка.
@@ -495,6 +499,42 @@ mod tests {
         // Повторный проход: напоминание уже отмечено, новых сообщений нет.
         tick(&bot, &configs, &db).await.unwrap();
         assert_eq!(testing::sent(&log).len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Отметка прежнего писателя без владельца не видна кабинету, но занимает
+    /// глобальный ключ. Напоминание не уходит: локальная отметка не записана,
+    /// поэтому каждый проход молчит, а не дублирует отправку.
+    #[tokio::test]
+    async fn mismatched_sent_mark_does_not_resend() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let config = testing::config().with_behavior(|b| b.reminders = vec![5, 30]);
+        let (db, path) = open("mismatched-mark").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let ivan = pupil(&db, 10, "Иван").await;
+        let start = Utc::now().trunc_subsecs(0) + TimeDelta::minutes(10);
+        let id = lesson(&db, Who::Student(ivan.id), start.naive_utc()).await;
+        db.exec_test_sql(&format!(
+            "INSERT INTO reminders_sent (lesson_id, minutes_before) VALUES ({id}, 30)"
+        ))
+        .await
+        .unwrap();
+
+        send_due(&bot, &config, &db.scoped(1)).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+        // Повторный проход не шлёт и не трогает чужую строку.
+        send_due(&bot, &config, &db.scoped(1)).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+        let upcoming = db
+            .scoped(1)
+            .upcoming_lessons(start - TimeDelta::hours(1), start + TimeDelta::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(upcoming.len(), 1);
+        assert_eq!(upcoming[0].sent_min, None);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

@@ -2522,7 +2522,13 @@ impl Db {
                AND (l.student_id = ?
                     OR l.group_id IN (SELECT m.group_id FROM group_members m
                                       WHERE m.student_id = ?
-                                        AND m.owner_id IS l.owner_id))
+                                        AND m.owner_id IS l.owner_id
+                                        AND EXISTS (SELECT 1 FROM students ms
+                                                    WHERE ms.id = m.student_id
+                                                      AND ms.owner_id IS l.owner_id)
+                                        AND EXISTS (SELECT 1 FROM groups mg
+                                                    WHERE mg.id = m.group_id
+                                                      AND mg.owner_id IS l.owner_id)))
                AND (s.id IS NOT NULL OR g.id IS NOT NULL)
                AND (l.{filter})
              ORDER BY l.starts_at"
@@ -2790,8 +2796,10 @@ impl Db {
     }
 
     /// Отмечает, что напоминание за `minutes_before` минут об уроке этого кабинета
-    /// отправлено. Повторная отметка ничего не меняет. Чужой урок — ошибка, отметки нет.
-    pub async fn mark_reminded(&self, lesson_id: i64, minutes_before: u64) -> Result<()> {
+    /// отправлено. Повторная отметка ничего не меняет. `true`, если отметка этого
+    /// кабинета записана сейчас; `false` — уже была, в том числе чужая строка с тем
+    /// же глобальным ключом. Чужой урок — ошибка, отметки нет.
+    pub async fn mark_reminded(&self, lesson_id: i64, minutes_before: u64) -> Result<bool> {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2811,8 +2819,8 @@ impl Db {
         .bind(lesson_id)
         .bind(minutes_before as i64)
         .bind(owner);
-        query.execute(&self.pool).await?;
-        Ok(())
+        let result = query.execute(&self.pool).await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Отмечает, что сводка за `day` отправлена. `false`, если уже была отмечена.
@@ -3287,7 +3295,8 @@ impl Db {
     /// проверяет, что урок не отменён, у него есть задание на доске и ученик —
     /// получатель урока, поэтому между проверкой и записью нет окна. Чужой урок
     /// или ученик — ошибка `вне кабинета`, строка не пишется. `true`, если строка
-    /// записана сейчас, `false` — сдача уже была или условия не выполнены.
+    /// записана сейчас, `false` — сдача уже была или условия не выполнены. Строка
+    /// того же глобального ключа у другого владельца — ошибка конфликта.
     pub async fn mark_submitted_once(
         &self,
         lesson_id: i64,
@@ -3342,6 +3351,12 @@ impl Db {
                    OR s.id IN (
                        SELECT m.student_id FROM group_members m
                        WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id
+                         AND EXISTS (SELECT 1 FROM students ms
+                                     WHERE ms.id = m.student_id
+                                       AND ms.owner_id IS l.owner_id)
+                         AND EXISTS (SELECT 1 FROM groups mg
+                                     WHERE mg.id = m.group_id
+                                       AND mg.owner_id IS l.owner_id)
                    )
                  WHERE l.id = ? AND s.id = ? AND s.active = 1
                    AND (l.{filter}) AND (s.{filter})
@@ -3366,6 +3381,23 @@ impl Db {
             query = query.bind(owner).bind(owner);
         }
         let result = query.execute(&self.pool).await?;
+        if result.rows_affected() == 0 {
+            // Строка с глобальным ключом (урок, ученик) могла остаться от прежнего
+            // владельца. Это конфликт данных, а не повторная сдача этого кабинета.
+            let existing: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT owner_id FROM homework_submissions
+                 WHERE lesson_id = ? AND student_id = ?",
+            )
+            .bind(lesson_id)
+            .bind(student_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if existing.is_some_and(|existing| existing != owner) {
+                bail!(
+                    "сдача принадлежит другому кабинету: урок {lesson_id}, ученик {student_id}"
+                );
+            }
+        }
         Ok(result.rows_affected() > 0)
     }
 
@@ -3415,7 +3447,13 @@ impl Db {
              JOIN students s
                ON s.id = l.student_id
                OR s.id IN (SELECT m.student_id FROM group_members m
-                           WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id)
+                           WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id
+                             AND EXISTS (SELECT 1 FROM students ms
+                                         WHERE ms.id = m.student_id
+                                           AND ms.owner_id IS l.owner_id)
+                             AND EXISTS (SELECT 1 FROM groups mg
+                                         WHERE mg.id = m.group_id
+                                           AND mg.owner_id IS l.owner_id))
              LEFT JOIN homework_submissions hs
                ON hs.lesson_id = l.id AND hs.student_id = s.id
                AND hs.owner_id IS l.owner_id
@@ -3475,9 +3513,11 @@ impl Db {
     }
 
     /// Отмечает, что напоминание за `hours_before` часов о ДЗ этого кабинета
-    /// отправлено. Повторная отметка ничего не меняет. Чужой урок или ученик —
-    /// ошибка `вне кабинета`, отметки нет.
-    pub async fn mark_homework_reminded(&self, lesson_id: i64, student_id: i64, hours_before: u64) -> Result<()> {
+    /// отправлено. Повторная отметка ничего не меняет. `true`, если отметка этого
+    /// кабинета записана сейчас; `false` — уже была, в том числе чужая строка с тем
+    /// же глобальным ключом. Чужой урок или ученик — ошибка `вне кабинета`,
+    /// отметки нет.
+    pub async fn mark_homework_reminded(&self, lesson_id: i64, student_id: i64, hours_before: u64) -> Result<bool> {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3500,7 +3540,7 @@ impl Db {
         if guard.fetch_optional(&self.pool).await?.is_none() {
             bail!("ученик вне кабинета: {student_id}");
         }
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT OR IGNORE INTO homework_reminders_sent
              (lesson_id, student_id, hours_before, owner_id)
              VALUES (?, ?, ?, ?)",
@@ -3511,7 +3551,7 @@ impl Db {
         .bind(owner)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Уроки этого кабинета с истёкшим сроком ДЗ для уведомления репетитора:
@@ -4452,7 +4492,13 @@ impl Db {
              JOIN students s
                ON s.id = l.student_id
                OR s.id IN (SELECT m.student_id FROM group_members m
-                           WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id)
+                           WHERE m.group_id = l.group_id AND m.owner_id IS l.owner_id
+                             AND EXISTS (SELECT 1 FROM students ms
+                                         WHERE ms.id = m.student_id
+                                           AND ms.owner_id IS l.owner_id)
+                             AND EXISTS (SELECT 1 FROM groups mg
+                                         WHERE mg.id = m.group_id
+                                           AND mg.owner_id IS l.owner_id))
              WHERE l.id = ? AND s.active = 1 AND (s.{filter}) AND (l.{filter})
              ORDER BY s.name, s.id"
         )))
@@ -5055,8 +5101,14 @@ impl Db {
              WHERE l.status = 'active' AND l.series_id IS NOT NULL
                AND (l.student_id = ?
                     OR l.group_id IN (SELECT m.group_id FROM group_members m
-                                     WHERE m.student_id = ?
-                                       AND m.owner_id IS l.owner_id))
+                                      WHERE m.student_id = ?
+                                        AND m.owner_id IS l.owner_id
+                                        AND EXISTS (SELECT 1 FROM students ms
+                                                    WHERE ms.id = m.student_id
+                                                      AND ms.owner_id IS l.owner_id)
+                                        AND EXISTS (SELECT 1 FROM groups mg
+                                                    WHERE mg.id = m.group_id
+                                                      AND mg.owner_id IS l.owner_id)))
                AND (s.id IS NOT NULL OR g.id IS NOT NULL)
                AND (l.{filter})
              GROUP BY l.series_id
@@ -16770,6 +16822,96 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Связка группы разрешает чтение и сдачу, только когда оба её конца
+    /// принадлежат владельцу урока: строка с чужим учеником или чужой группой
+    /// не открывает ни уроки ученика, ни получателей, ни сдачу на доске.
+    #[tokio::test]
+    async fn group_memberships_need_both_owned_endpoints() {
+        let (db, path) = test_db("membership-both-ends").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let s2: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 11")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO groups (id, name, owner_id) VALUES (100, 'Своя', 1), (200, 'Чужая', 2)",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        for (id, group, series, slot) in [
+            (1000_i64, 100_i64, 7_i64, at(10, 11)),
+            (2000, 200, 8, at(12, 13)),
+        ] {
+            sqlx::query(
+                "INSERT INTO lessons
+                     (id, group_id, starts_at, ends_at, series_id, status, owner_id)
+                 VALUES (?, ?, ?, ?, ?, 'active', 1)",
+            )
+            .bind(id)
+            .bind(group)
+            .bind(slot.start)
+            .bind(slot.end)
+            .bind(series)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+            db.scoped(1)
+                .add_homework(id, MaterialKind::Board, None, Some("Доска"), slot.start)
+                .await
+                .unwrap();
+        }
+        // Чужой ученик в своей группе и свой ученик в чужой группе; владелец
+        // обеих строк — кабинет 1, поэтому одного `owner_id` связки мало.
+        sqlx::query(
+            "INSERT INTO group_members (group_id, student_id, owner_id)
+             VALUES (100, ?, 1), (200, ?, 1)",
+        )
+        .bind(s2)
+        .bind(s1)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        // Чужой конец-ученик не открывает уроки и серии своего кабинета.
+        assert!(
+            db.scoped(1)
+                .student_lessons_from(s2, at(0, 1).start)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.scoped(1).student_series(s2).await.unwrap().is_empty());
+
+        // Чужой конец-группа не делает своего ученика получателем урока.
+        assert!(db.scoped(1).lesson_recipients(2000).await.unwrap().is_empty());
+        assert!(db.scoped(1).homework_status(2000).await.unwrap().is_empty());
+        // И не открывает сдачу на доске.
+        assert!(
+            !db.scoped(1)
+                .mark_submitted_once(2000, s1, at(12, 13).start)
+                .await
+                .unwrap()
+        );
+        let submitted: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM homework_submissions WHERE lesson_id = 2000")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(submitted, 0);
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Если хотя бы одна строка `regroup` не обновилась (чужой кабинет или
     /// исчезнувший урок), весь перенос откатывается как `Stale`: серия не
     /// остаётся наполовину перестроенной.
@@ -17616,6 +17758,75 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(submitted, 0);
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Повтор сдачи — «уже отмечено», только если строка сдачи принадлежит этому
+    /// кабинету. Строка с прежним владельцем (или без него) занимает глобальный
+    /// ключ: это конфликт, а не успешный повтор.
+    #[tokio::test]
+    async fn board_submission_duplicate_of_another_owner_is_a_collision() {
+        let (db, path) = test_db("board-duplicate-owner").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 10, Some(1), true).await;
+        let s1: i64 = sqlx::query_scalar("SELECT id FROM students WHERE user_id = 10")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let now = at(10, 11).start;
+        sqlx::query(
+            "INSERT INTO lessons (id, student_id, starts_at, ends_at, status, owner_id)
+             VALUES (1000, ?, ?, ?, 'active', 1)",
+        )
+        .bind(s1)
+        .bind(now)
+        .bind(at(10, 11).end)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.scoped(1)
+            .add_homework(1000, MaterialKind::Board, None, Some("Доска"), now)
+            .await
+            .unwrap();
+        // Строка прежнего писателя без владельца занимает глобальный ключ.
+        sqlx::query(
+            "INSERT INTO homework_submissions (lesson_id, student_id, submitted_at, owner_id)
+             VALUES (1000, ?, ?, NULL)",
+        )
+        .bind(s1)
+        .bind(now)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+        let err = db
+            .scoped(1)
+            .mark_submitted_once(1000, s1, now + TimeDelta::minutes(1))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("другому кабинету"), "{err}");
+
+        // Когда строка принадлежит кабинету, повтор остаётся «уже отмечено».
+        sqlx::query("UPDATE homework_submissions SET owner_id = 1 WHERE lesson_id = 1000")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            !db.scoped(1)
+                .mark_submitted_once(1000, s1, now + TimeDelta::minutes(2))
+                .await
+                .unwrap()
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM homework_submissions")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
 
         assert_no_fk_violations(&db).await;
         drop(db);

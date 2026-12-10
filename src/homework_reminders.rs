@@ -64,8 +64,15 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
                 continue;
             };
             // Сначала отметка, потом отправка: если база недоступна, лучше не отправить,
-            // чем слать одно и то же напоминание каждые 15 минут.
-            db.mark_homework_reminded(reminder.lesson_id, reminder.student_id, hours).await?;
+            // чем слать одно и то же напоминание каждые 15 минут. Отправляем, только
+            // если отметка этого кабинета действительно записана: чужая строка с тем
+            // же глобальным ключом не должна стать поводом для повторной отправки.
+            if !db
+                .mark_homework_reminded(reminder.lesson_id, reminder.student_id, hours)
+                .await?
+            {
+                continue;
+            }
             // Срок уже прошёл — текст «истёк». Сравниваем точно: num_hours() округляет
             // к нулю, и первые 59 минут просрочки дали бы left_hours == 0.
             let overdue = reminder.due <= now;
@@ -533,6 +540,73 @@ mod tests {
         tick(&bot, &configs, &db).await.unwrap();
         let rows = db.homework_reminders_due(now, 24).await.unwrap();
         assert_eq!(sent_hours(&rows, l), Some(3));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Отметка прежнего писателя без владельца не видна кабинету, но занимает
+    /// глобальный ключ. Напоминание не уходит: локальная отметка не записана,
+    /// поэтому каждый проход молчит, а не дублирует отправку.
+    #[tokio::test]
+    async fn mismatched_homework_mark_does_not_send() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let config = testing::config().with_behavior(|b| b.homework_reminders = vec![3, 24]);
+        let (db, path) = open("mismatched-hw-mark").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let ivan = pupil(&db, 10, "Иван").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let l = lesson(&db, Who::Student(ivan.id), now, 4).await;
+        db.add_homework(l, MaterialKind::Text, None, Some("ДЗ"), now).await.unwrap();
+        db.set_homework_due(l, Some(now + TimeDelta::hours(2))).await.unwrap();
+        db.exec_test_sql(&format!(
+            "INSERT INTO homework_reminders_sent (lesson_id, student_id, hours_before)
+             VALUES ({l}, {}, 3)",
+            ivan.id
+        ))
+        .await
+        .unwrap();
+
+        send_due(&bot, &config, &db.scoped(1)).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+        // Повторный проход не шлёт и не трогает чужую строку.
+        send_due(&bot, &config, &db.scoped(1)).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+        let rows = db.scoped(1).homework_reminders_due(now, 24).await.unwrap();
+        assert_eq!(sent_hours(&rows, l), None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// У просрочки знак уже правильный: без записанной отметки уведомление
+    /// репетитору не уходит, даже если глобальный ключ занят чужой строкой.
+    #[tokio::test]
+    async fn mismatched_overdue_mark_does_not_notify_tutor() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        // Список ученических окон пуст: проверяется только просрочка.
+        let config = testing::config();
+        let (db, path) = open("mismatched-overdue-mark").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let ivan = pupil(&db, 10, "Иван").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let l = lesson(&db, Who::Student(ivan.id), now, 2).await;
+        db.add_homework(l, MaterialKind::Text, None, Some("ДЗ"), now).await.unwrap();
+        db.set_homework_due(l, Some(now - TimeDelta::hours(1))).await.unwrap();
+        db.exec_test_sql(&format!(
+            "INSERT INTO homework_overdue_sent (lesson_id, sent_at)
+             VALUES ({l}, '2026-12-10 00:00:00')"
+        ))
+        .await
+        .unwrap();
+
+        send_due(&bot, &config, &db.scoped(1)).await.unwrap();
+        assert!(testing::sent(&log).is_empty());
+        let rows = db.scoped(1).homework_overdue_due(now).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!db.scoped(1).mark_homework_overdue(l, now).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

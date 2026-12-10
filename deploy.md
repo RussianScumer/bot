@@ -199,7 +199,7 @@ To announce a release, add a new entry at the top of `src/RELEASES.md` before me
 
 ## Rollback
 
-Every build is also tagged with the commit SHA. To roll back, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`.
+Every build is also tagged with the commit SHA. To roll back to a build whose database schema is compatible, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`. This image-only rollback is not valid across a release that changed keys: the old binary may refuse to start or read the migrated rows under the wrong owner, so restore the pre-upgrade backup first as described below.
 
 Migrations are forward-only and run automatically on startup. The multi-tutor releases rebuild tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`), and an older image cannot read the migrated database reliably. Take a database backup before every upgrade across such a release:
 
@@ -212,9 +212,11 @@ sqlite3 data/bot.db ".backup data/bot.db.before-<new-sha>"
 To roll back across a release that changed keys, stop the container and restore that pre-upgrade backup, keeping the `uploads/` folder:
 
 ```sh
+# stop on a failed restore; do not start the old image over a half-restored database
+set -e
 cd ~/bot
 docker compose stop bot
-cp data/bot.db.before-<new-sha> data/bot.db
+cp "data/bot.db.before-<new-sha>" data/bot.db
 # stale WAL files of the upgraded database must not be replayed
 rm -f data/bot.db-wal data/bot.db-shm
 # set the previous SHA in docker-compose.yml
