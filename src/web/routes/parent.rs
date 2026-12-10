@@ -1,11 +1,11 @@
 //! Родитель: чтение о своих детях — уроки, ДЗ, тесты, заметки и баннер оплат.
 //! Единственная запись родителя — загрузка чека (`routes::receipts`).
 use crate::{
+    config::Config,
     db::ViewerId,
     models::Student,
     service::{self, Refusal},
     web::{
-        AppState,
         auth::ParentCaller,
         dto::{local, LessonDto, PaymentsBanner, ViewerTz},
         error::ApiError,
@@ -17,7 +17,7 @@ use super::{
     people::{ChildDto, CommentDto},
     tests::AssignmentDto,
 };
-use axum::{Json, extract::State};
+use axum::Json;
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -63,10 +63,10 @@ pub struct FromQuery {
 
 /// Ребёнок должен быть привязан к вызывающему родителю и активен;
 /// чужой или несуществующий выглядит как 404.
-async fn child(state: &AppState, parent_id: i64, id: i64) -> Result<Student, ApiError> {
-    state
+async fn child(caller: &ParentCaller, id: i64) -> Result<Student, ApiError> {
+    caller
         .db
-        .children_of_parent(parent_id)
+        .children_of_parent(caller.parent.id)
         .await?
         .into_iter()
         .find(|s| s.id == id)
@@ -103,16 +103,13 @@ fn window_from(
 
 /// Окно уроков: `from` — дата в поясе зрителя; по умолчанию 30 дней назад
 /// от сегодняшнего дня зрителя. Далёкие даты отсекает `near_date`.
-fn window(state: &AppState, tz: Tz, from: Option<NaiveDate>) -> Result<DateTime<Utc>, ApiError> {
-    window_from(tz, state.config.now().with_timezone(&Utc), from)
+fn window(config: &Config, tz: Tz, from: Option<NaiveDate>) -> Result<DateTime<Utc>, ApiError> {
+    window_from(tz, config.now().with_timezone(&Utc), from)
 }
 
 /// Привязанные активные дети родителя, по имени.
-pub async fn children(
-    State(state): State<AppState>,
-    ParentCaller(parent): ParentCaller,
-) -> Result<Json<Children>, ApiError> {
-    let children = state.db.children_of_parent(parent.id).await?;
+pub async fn children(caller: ParentCaller) -> Result<Json<Children>, ApiError> {
+    let children = caller.db.children_of_parent(caller.parent.id).await?;
     Ok(Json(Children {
         children: children
             .iter()
@@ -123,52 +120,56 @@ pub async fn children(
 
 /// Занятия ребёнка с отметками посещаемости; групповые уроки тоже.
 pub async fn lessons(
-    State(state): State<AppState>,
-    ParentCaller(parent): ParentCaller,
+    caller: ParentCaller,
     ApiPath(id): ApiPath<i64>,
     ApiQuery(query): ApiQuery<FromQuery>,
 ) -> Result<Json<ParentLessons>, ApiError> {
-    let student = child(&state, parent.id, id).await?;
+    let student = child(&caller, id).await?;
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Parent(parent.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Parent(caller.parent.id),
     )
     .await?;
-    let from = window(&state, viewer.tz, query.from)?;
-    let lessons = state.db.student_lessons_from(student.id, from).await?;
+    let from = window(&caller.config, viewer.tz, query.from)?;
+    let lessons = caller.db.student_lessons_from(student.id, from).await?;
     let lessons =
-        LessonDto::load_all_in(viewer.tz, &state.config, &state.db, &lessons, Some(&student))
+        LessonDto::load_all_in(viewer.tz, &caller.config, &caller.db, &lessons, Some(&student))
             .await?;
     Ok(Json(ParentLessons { lessons }))
 }
 
 /// ДЗ ребёнка: уроки окна, у которых есть задание или его работы.
 pub async fn homework(
-    State(state): State<AppState>,
-    ParentCaller(parent): ParentCaller,
+    caller: ParentCaller,
     ApiPath(id): ApiPath<i64>,
     ApiQuery(query): ApiQuery<FromQuery>,
 ) -> Result<Json<ParentHomework>, ApiError> {
-    let student = child(&state, parent.id, id).await?;
+    let student = child(&caller, id).await?;
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Parent(parent.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Parent(caller.parent.id),
     )
     .await?;
-    let from = window(&state, viewer.tz, query.from)?;
-    let lessons = state.db.student_lessons_from(student.id, from).await?;
+    let from = window(&caller.config, viewer.tz, query.from)?;
+    let lessons = caller.db.student_lessons_from(student.id, from).await?;
     let mut items = Vec::new();
     for lesson in &lessons {
-        let homework = state.db.homework(lesson.id).await?;
-        let works = state.db.student_work_details(lesson.id, student.id).await?;
+        let homework = caller.db.homework(lesson.id).await?;
+        let works = caller.db.student_work_details(lesson.id, student.id).await?;
         if homework.is_empty() && works.is_empty() {
             continue;
         }
         items.push(HomeworkItem {
-            lesson: LessonDto::load_in(viewer.tz, &state.config, &state.db, lesson, Some(&student))
-                .await?,
+            lesson: LessonDto::load_in(
+                viewer.tz,
+                &caller.config,
+                &caller.db,
+                lesson,
+                Some(&student),
+            )
+            .await?,
             homework: homework.iter().map(|m| FileItem::new("homework", m)).collect(),
             works: works.iter().map(WorkItem::from).collect(),
         });
@@ -178,18 +179,17 @@ pub async fn homework(
 
 /// Тесты ребёнка: все назначения, новые сверху, с итогом и комментарием проверки.
 pub async fn tests(
-    State(state): State<AppState>,
-    ParentCaller(parent): ParentCaller,
+    caller: ParentCaller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<ParentTests>, ApiError> {
-    let student = child(&state, parent.id, id).await?;
+    let student = child(&caller, id).await?;
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Parent(parent.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Parent(caller.parent.id),
     )
     .await?;
-    let infos = state.db.assignments_for_student(student.id).await?;
+    let infos = caller.db.assignments_for_student(student.id).await?;
     Ok(Json(ParentTests {
         tests: infos
             .iter()
@@ -200,18 +200,17 @@ pub async fn tests(
 
 /// Лента заметок репетитора о ребёнке, новые сверху.
 pub async fn comments(
-    State(state): State<AppState>,
-    ParentCaller(parent): ParentCaller,
+    caller: ParentCaller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<ChildComments>, ApiError> {
-    let student = child(&state, parent.id, id).await?;
+    let student = child(&caller, id).await?;
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Parent(parent.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Parent(caller.parent.id),
     )
     .await?;
-    let comments = state.db.student_comments(student.id).await?;
+    let comments = caller.db.student_comments(student.id).await?;
     Ok(Json(ChildComments {
         comments: comments
             .iter()
@@ -223,19 +222,18 @@ pub async fn comments(
 /// Баннер оплат ребёнка: та же форма, что у ученика (`GET /api/my/payments`).
 /// `child()` до чтения: сервис баннер права не проверяет (item 11).
 pub async fn payments(
-    State(state): State<AppState>,
-    ParentCaller(parent): ParentCaller,
+    caller: ParentCaller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<PaymentsBanner>, ApiError> {
-    let student = child(&state, parent.id, id).await?;
+    let student = child(&caller, id).await?;
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Parent(parent.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Parent(caller.parent.id),
     )
     .await?;
-    let banner = service::payments::banner(&state.db, student.id).await?;
-    Ok(Json(PaymentsBanner::load_in(viewer.tz, &state.db, banner).await?))
+    let banner = service::payments::banner(&caller.db, student.id).await?;
+    Ok(Json(PaymentsBanner::load_in(viewer.tz, &caller.db, banner).await?))
 }
 
 #[cfg(test)]
@@ -248,7 +246,7 @@ mod tests {
             auth::{NO_AUTH, PARENT_ONLY, PARENT_READ_ONLY, STRANGER},
             dto::local,
             routes::auth::BAD_CREDENTIALS,
-            testing::{self, TUTOR_ID, book, iso, parent, student, tomorrow, upload_body},
+            testing::{self, TUTOR_ID, book, iso, parent, second_tutor, student, tomorrow, upload_body},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -893,6 +891,80 @@ mod tests {
             get(&app, &uri, Some(55)).await,
             (StatusCode::NOT_FOUND, err("Ученик не найден"))
         );
+    }
+
+    #[tokio::test]
+    async fn parent_a_cannot_read_b_child() {
+        let app = testing::app("parent-two-tutors-child").await;
+        let other = second_tutor(&app).await;
+        let a = app.state.db.scoped(TUTOR_ID);
+        let b = app.state.db.scoped(other);
+        let ivan = student(&a, 42, "Иван").await;
+        let olga = parent(&a, 55, "Ольга").await;
+        a.link_child(olga.id, ivan.id).await.unwrap();
+        let boy = student(&b, 77, "Чужой").await;
+        let vera = parent(&b, 66, "Вера").await;
+        b.link_child(vera.id, boy.id).await.unwrap();
+
+        let (_, body) = get(&app, "/api/parent/children", Some(55)).await;
+        assert_eq!(body, json!({"children": [{"id": ivan.id, "name": "Иван"}]}));
+        let (_, body) = get(&app, "/api/parent/children", Some(66)).await;
+        assert_eq!(body, json!({"children": [{"id": boy.id, "name": "Чужой"}]}));
+
+        // Чужой ребёнок неотличим от несуществующего на всех адресах.
+        for suffix in ["lessons", "homework", "tests", "comments"] {
+            let foreign = format!("/api/parent/children/{}/{}", boy.id, suffix);
+            let missing = format!("/api/parent/children/999999/{}", suffix);
+            assert_eq!(
+                get(&app, &foreign, Some(55)).await,
+                (StatusCode::NOT_FOUND, err("Ученик не найден")),
+                "{foreign}"
+            );
+            assert_eq!(
+                get(&app, &foreign, Some(55)).await,
+                get(&app, &missing, Some(55)).await,
+                "{foreign}"
+            );
+        }
+        assert_eq!(
+            get(&app, &format!("/api/parent/children/{}/lessons", boy.id), Some(66)).await.0,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn parent_a_cannot_read_b_payment() {
+        let app = testing::app("parent-two-tutors-payment").await;
+        let other = second_tutor(&app).await;
+        let a = app.state.db.scoped(TUTOR_ID);
+        let b = app.state.db.scoped(other);
+        let ivan = student(&a, 42, "Иван").await;
+        let olga = parent(&a, 55, "Ольга").await;
+        a.link_child(olga.id, ivan.id).await.unwrap();
+        let boy = student(&b, 77, "Чужой").await;
+        let vera = parent(&b, 66, "Вера").await;
+        b.link_child(vera.id, boy.id).await.unwrap();
+        let config_b = app.state.configs.get(&b).await.unwrap();
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let payment = b
+            .add_payment(boy.id, None, None, 1, 500, due, now_utc(&config_b))
+            .await
+            .unwrap();
+
+        // Связь ребёнка — граница платежа: чужой ребёнок отсекается до баннера.
+        let foreign = format!("/api/parent/children/{}/payments", boy.id);
+        let missing = "/api/parent/children/999999/payments";
+        assert_eq!(
+            get(&app, &foreign, Some(55)).await,
+            (StatusCode::NOT_FOUND, err("Ученик не найден"))
+        );
+        assert_eq!(
+            get(&app, &foreign, Some(55)).await,
+            get(&app, missing, Some(55)).await
+        );
+        let (status, body) = get(&app, &foreign, Some(66)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["payment"]["id"], payment.id);
     }
 
     #[test]

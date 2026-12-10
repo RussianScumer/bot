@@ -537,8 +537,14 @@ impl FromRequestParts<AppState> for StudentCaller {
     }
 }
 
-/// Только активный родитель.
-pub struct ParentCaller(pub Parent);
+/// Только активный родитель; несёт уже разрешённый кабинет, чтобы обработчики
+/// не читали `AppState.db`/`AppState.config`.
+pub struct ParentCaller {
+    pub parent: Parent,
+    pub tutor: i64,
+    pub config: Arc<Config>,
+    pub db: Db,
+}
 
 impl FromRequestParts<AppState> for ParentCaller {
     type Rejection = ApiError;
@@ -551,7 +557,12 @@ impl FromRequestParts<AppState> for ParentCaller {
             return Err(ApiError::Forbidden(STRANGER));
         };
         match tenant.role {
-            Role::Parent(parent) => Ok(ParentCaller(parent)),
+            Role::Parent(parent) => Ok(ParentCaller {
+                parent,
+                tutor: tenant.tutor,
+                config: tenant.config,
+                db: tenant.db,
+            }),
             Role::Tutor | Role::Student(_) => Err(ApiError::Forbidden(PARENT_ONLY)),
             Role::Stranger => unreachable!("Tenant не пропускает посторонних"),
         }
@@ -868,7 +879,7 @@ mod tests {
             )
             .route(
                 "/p",
-                get(|p: ParentCaller| async move { Json(json!({"id": p.0.user_id})) }),
+                get(|p: ParentCaller| async move { Json(json!({"id": p.parent.user_id})) }),
             )
             .with_state(state.clone());
         let err = |text: &str| json!({ "error": text });
