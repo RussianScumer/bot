@@ -1,11 +1,18 @@
-//! Вход в API: проверка подписи initData от Telegram и извлечение роли вызывающего.
+//! Вход в API: проверка подписи initData от Telegram и браузерной сессии, кабинет
+//! и роль вызывающего.
 use super::{AppState, error::ApiError};
-use crate::{bot::role::Role, db::Db, models::{Parent, Student}};
+use crate::{
+    bot::role::Role,
+    config::Config,
+    db::Db,
+    models::{Parent, Student},
+};
 use axum::{extract::FromRequestParts, http::request::Parts};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
 use rand::distr::{Alphanumeric, SampleString};
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -189,6 +196,17 @@ pub async fn issue_session(db: &Db, user_id: i64, now: DateTime<Utc>) -> anyhow:
     Ok(token)
 }
 
+/// Сессия в кабинете `tutor`; кабинет уже разрешён вызывающим. Тонкая обёртка
+/// над `issue_session`: новый только дескриптор кабинета.
+pub async fn issue_tenant_session(
+    db: &Db,
+    tutor: i64,
+    user_id: i64,
+    now: DateTime<Utc>,
+) -> anyhow::Result<String> {
+    issue_session(&db.scoped(tutor), user_id, now).await
+}
+
 /// Первое непустое значение cookie `session` из заголовков запроса.
 pub(crate) fn cookie_session(headers: &axum::http::HeaderMap) -> Option<String> {
     for value in headers.get_all(axum::http::header::COOKIE) {
@@ -236,11 +254,29 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
-/// Прошедший проверку вызывающий: личность и роль прочитаны из одного снимка
-/// базы, чтобы параллельная привязка Telegram не подменила аккаунт.
-struct Authenticated {
-    user: InitUser,
-    role: Role,
+/// Прошедший проверку вызывающий и кабинет, который его обслуживает. Живёт в
+/// `parts.extensions`: второй экстрактор той же заявки берёт готовое значение.
+#[derive(Clone)]
+pub(crate) struct Viewer {
+    pub user: InitUser,
+    /// `None` — кабинета нет (посторонний или приостановленный репетитор).
+    pub tutor: Option<i64>,
+    /// Конфиг кабинета; без кабинета — базовый конфиг `AppState` (как `AppContext::stranger`).
+    pub config: Arc<Config>,
+    /// Дескриптор кабинета; без кабинета — общий дескриптор `AppState`.
+    pub db: Db,
+    pub role: Role,
+}
+
+/// Кабинет, который обслуживает заявку. Единственное значение, из которого
+/// экстракторы строят вызывающего; `Role::Stranger` сюда не попадает.
+#[derive(Clone)]
+pub struct Tenant {
+    pub tutor: i64,
+    pub config: Arc<Config>,
+    pub db: Db,
+    pub user: InitUser,
+    pub role: Role,
 }
 
 /// Чем вызывающий доказал личность: проверенной подписью Telegram или
@@ -277,53 +313,97 @@ async fn credential(parts: &Parts, state: &AppState) -> Result<Credential, ApiEr
     Ok(Credential::Session(token))
 }
 
-/// Личность без чтения роли: проверенная подпись Telegram или владелец сессии
-/// одной строкой запроса. `Tutor` роль не использует, поэтому запрос ролей не
-/// может превратить его отказ в 500.
-async fn authenticate_user(parts: &Parts, state: &AppState) -> Result<InitUser, ApiError> {
-    match credential(parts, state).await? {
-        Credential::Telegram(user) => Ok(user),
+/// Проверяет credential и резолвит ровно один кабинет на заявку; значение
+/// запоминается в `parts.extensions`, поэтому два экстрактора одной заявки не
+/// прочитают два разных кабинета. Ничего не пишет: кабинет выводится правилом 5.
+pub(crate) async fn viewer_of(parts: &mut Parts, state: &AppState) -> Result<Viewer, ApiError> {
+    if let Some(viewer) = parts.extensions.get::<Viewer>() {
+        return Ok(viewer.clone());
+    }
+    let viewer = match credential(parts, state).await? {
+        Credential::Telegram(user) => {
+            let Some(tutor) = state.db.active_tutor(user.id).await? else {
+                return Ok(no_tutor(parts, state, user));
+            };
+            let db = state.db.scoped(tutor);
+            let config = state.configs.get(&db).await?;
+            let role = Role::of(&config, &db, user.id).await?;
+            // Кабинет без роли прав не даёт: та же ветка, что у `AppContext::resolve`.
+            if matches!(role, Role::Stranger) {
+                return Ok(no_tutor(parts, state, user));
+            }
+            Viewer { user, tutor: Some(tutor), config, db, role }
+        }
         Credential::Session(token) => {
-            let now = chrono::Utc::now().trunc_subsecs(0);
-            let Some(user) = state.db.session_owner(&session_hash(&token), now).await? else {
+            let now = Utc::now().trunc_subsecs(0);
+            let Some(snapshot) = state.db.session_viewer(&session_hash(&token), now).await? else {
                 return Err(ApiError::Unauthorized(NO_SESSION));
             };
-            Ok(InitUser {
-                id: user.id,
-                first_name: user.name,
+            let user = InitUser {
+                id: snapshot.user.id,
+                first_name: snapshot.user.name,
                 last_name: None,
-            })
+            };
+            // Сессию с сохранённым и уже не обслуживаемым кабинетом отзываем:
+            // откат к другому кабинету запрещён.
+            if snapshot.stored_tutor.is_some() && snapshot.tutor.is_none() {
+                return Err(ApiError::Unauthorized(NO_SESSION));
+            }
+            let Some(tutor) = snapshot.tutor else {
+                return Ok(no_tutor(parts, state, user));
+            };
+            let db = state.db.scoped(tutor);
+            let config = state.configs.get(&db).await?;
+            let role =
+                Role::from_records(&config, snapshot.user.id, snapshot.student, snapshot.parent);
+            // Обслуживаемый кабинет всегда даёт роль; иначе закрываемся.
+            if matches!(role, Role::Stranger) {
+                return Err(ApiError::Unauthorized(NO_SESSION));
+            }
+            Viewer { user, tutor: Some(tutor), config, db, role }
         }
-    }
+    };
+    parts.extensions.insert(viewer.clone());
+    Ok(viewer)
 }
 
-async fn authenticate(parts: &Parts, state: &AppState) -> Result<Authenticated, ApiError> {
-    match credential(parts, state).await? {
-        Credential::Telegram(user) => {
-            let role = Role::of(&state.config, &state.db, user.id).await?;
-            Ok(Authenticated { user, role })
-        }
-        Credential::Session(token) => {
-            let now = chrono::Utc::now().trunc_subsecs(0);
-            let Some(viewer) = state
-                .db
-                .session_viewer(&session_hash(&token), now)
-                .await?
-            else {
-                return Err(ApiError::Unauthorized(NO_SESSION));
-            };
-            let role =
-                Role::from_records(&state.config, viewer.user.id, viewer.student, viewer.parent);
-            Ok(Authenticated {
-                user: InitUser {
-                    id: viewer.user.id,
-                    first_name: viewer.user.name,
-                    last_name: None,
-                },
-                role,
-            })
-        }
-    }
+/// Сегодняшний путь постороннего: базовые конфиг и база, `Role::Stranger`.
+/// Значение тоже живёт в `parts.extensions`; `Tenant` из него не строится.
+fn no_tutor(parts: &mut Parts, state: &AppState, user: InitUser) -> Viewer {
+    let viewer = Viewer {
+        user,
+        tutor: None,
+        config: state.config.clone(),
+        db: state.db.clone(),
+        role: Role::Stranger,
+    };
+    parts.extensions.insert(viewer.clone());
+    viewer
+}
+
+/// Единственное место, где `Viewer` становится `Tenant`.
+pub(crate) async fn tenant_opt(
+    parts: &mut Parts,
+    state: &AppState,
+) -> Result<Option<Tenant>, ApiError> {
+    let viewer = viewer_of(parts, state).await?;
+    let Some(tutor) = viewer.tutor else {
+        return Ok(None);
+    };
+    Ok(Some(Tenant {
+        tutor,
+        config: viewer.config,
+        db: viewer.db,
+        user: viewer.user,
+        role: viewer.role,
+    }))
+}
+
+/// Кабинет вызывающего; без кабинета — `403 STRANGER`.
+pub(crate) async fn tenant_of(parts: &mut Parts, state: &AppState) -> Result<Tenant, ApiError> {
+    tenant_opt(parts, state)
+        .await?
+        .ok_or(ApiError::Forbidden(STRANGER))
 }
 
 /// Любой допустимый вызывающий: репетитор, активный ученик или активный родитель.
@@ -340,11 +420,10 @@ impl FromRequestParts<AppState> for Caller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Authenticated { user, role } = authenticate(parts, state).await?;
-        if matches!(role, Role::Stranger) {
+        let Some(tenant) = tenant_opt(parts, state).await? else {
             return Err(ApiError::Forbidden(STRANGER));
-        }
-        Ok(Caller { user, role })
+        };
+        Ok(Caller { user: tenant.user, role: tenant.role })
     }
 }
 
@@ -360,11 +439,14 @@ impl FromRequestParts<AppState> for Tutor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let user = authenticate_user(parts, state).await?;
-        if !state.config.is_admin(user.id) {
+        let Some(tenant) = tenant_opt(parts, state).await? else {
+            return Err(ApiError::Forbidden(TUTOR_ONLY));
+        };
+        // `is_admin` теперь означает «репетитор этого кабинета».
+        if !tenant.config.is_admin(tenant.user.id) {
             return Err(ApiError::Forbidden(TUTOR_ONLY));
         }
-        Ok(Tutor { user })
+        Ok(Tutor { user: tenant.user })
     }
 }
 
@@ -378,12 +460,13 @@ impl FromRequestParts<AppState> for StudentCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Authenticated { role, .. } = authenticate(parts, state).await?;
-        match role {
+        let Some(tenant) = tenant_opt(parts, state).await? else {
+            return Err(ApiError::Forbidden(STRANGER));
+        };
+        match tenant.role {
             Role::Student(student) => Ok(StudentCaller(student)),
-            Role::Tutor => Err(ApiError::Forbidden(STUDENT_ONLY)),
-            Role::Parent(_) => Err(ApiError::Forbidden(STUDENT_ONLY)),
-            Role::Stranger => Err(ApiError::Forbidden(STRANGER)),
+            Role::Tutor | Role::Parent(_) => Err(ApiError::Forbidden(STUDENT_ONLY)),
+            Role::Stranger => unreachable!("Tenant не пропускает посторонних"),
         }
     }
 }
@@ -398,11 +481,13 @@ impl FromRequestParts<AppState> for ParentCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Authenticated { role, .. } = authenticate(parts, state).await?;
-        match role {
+        let Some(tenant) = tenant_opt(parts, state).await? else {
+            return Err(ApiError::Forbidden(STRANGER));
+        };
+        match tenant.role {
             Role::Parent(parent) => Ok(ParentCaller(parent)),
             Role::Tutor | Role::Student(_) => Err(ApiError::Forbidden(PARENT_ONLY)),
-            Role::Stranger => Err(ApiError::Forbidden(STRANGER)),
+            Role::Stranger => unreachable!("Tenant не пропускает посторонних"),
         }
     }
 }
@@ -419,12 +504,25 @@ impl FromRequestParts<AppState> for ReceiptCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let Authenticated { role, .. } = authenticate(parts, state).await?;
-        if matches!(role, Role::Student(_) | Role::Parent(_)) {
-            Ok(ReceiptCaller(role))
+        let Some(tenant) = tenant_opt(parts, state).await? else {
+            return Err(ApiError::Forbidden(RECEIPT_UPLOAD_ONLY));
+        };
+        if matches!(tenant.role, Role::Student(_) | Role::Parent(_)) {
+            Ok(ReceiptCaller(tenant.role))
         } else {
             Err(ApiError::Forbidden(RECEIPT_UPLOAD_ONLY))
         }
+    }
+}
+
+impl FromRequestParts<AppState> for Tenant {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        tenant_of(parts, state).await
     }
 }
 
@@ -914,6 +1012,130 @@ mod tests {
             .unwrap()
             .into_parts()
             .0
+    }
+
+    fn tma_parts(user_id: i64) -> Parts {
+        Request::builder()
+            .uri("/api/me")
+            .header("authorization", format!("tma {}", testing::init_data(user_id)))
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    /// Сессия, выпущенная без кабинета, резолвится правилом 5 в том же снимке;
+    /// `tenant_of` отдаёт её кабинет, конфиг и роль.
+    #[tokio::test]
+    async fn legacy_session_without_tutor_falls_back() {
+        let app = testing::app("auth-legacy-session").await;
+        let state = &app.state;
+        let student = testing::student(&state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&state.config);
+        let token = issue_session(&state.db, 42, now).await.unwrap();
+
+        let viewer = state
+            .db
+            .session_viewer(&session_hash(&token), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, Some(TUTOR_ID));
+
+        let mut parts = cookie_parts(&token);
+        let tenant = tenant_of(&mut parts, state).await.unwrap();
+        assert_eq!(tenant.tutor, TUTOR_ID);
+        assert_eq!(tenant.db.tenant().unwrap(), TUTOR_ID);
+        assert_eq!(tenant.config.id, TUTOR_ID);
+        assert_eq!(tenant.user.id, 42);
+        let Role::Student(found) = tenant.role else {
+            panic!("the legacy session must be a student");
+        };
+        assert_eq!(found.id, student.id);
+    }
+
+    /// Сохранённый кабинет сессии, который больше не обслуживает пользователя,
+    /// отзывает сессию: откат к другому кабинету запрещён.
+    #[tokio::test]
+    async fn session_with_unserved_tutor_is_unauthorized() {
+        let app = testing::app("auth-unserved-session").await;
+        let state = &app.state;
+        state
+            .db
+            .upsert_user(&crate::models::User {
+                id: 777,
+                username: None,
+                name: "Гость".into(),
+            })
+            .await
+            .unwrap();
+        let now = crate::service::now_utc(&state.config);
+        let token = new_session_token();
+        state
+            .db
+            .scoped(TUTOR_ID)
+            .create_session(777, &session_hash(&token), now, now + TimeDelta::days(1))
+            .await
+            .unwrap();
+
+        let viewer = state
+            .db
+            .session_viewer(&session_hash(&token), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(viewer.stored_tutor, Some(TUTOR_ID));
+        assert_eq!(viewer.tutor, None);
+
+        let mut parts = cookie_parts(&token);
+        assert!(matches!(
+            Caller::from_request_parts(&mut parts, state).await,
+            Err(ApiError::Unauthorized(NO_SESSION))
+        ));
+        let (status, _, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&format!("session={token}")),
+            None,
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NO_SESSION })
+        );
+    }
+
+    /// tma-запрос резолвит кабинет один раз на заявку: второй экстрактор берёт
+    /// готовое значение, даже если членство исчезло между вызовами.
+    #[tokio::test]
+    async fn tma_request_uses_resolved_tutor() {
+        let app = testing::app("auth-tma-tutor").await;
+        let state = &app.state;
+        testing::student(&state.db, 42, "Маша").await;
+
+        let mut parts = tma_parts(42);
+        let tenant = tenant_of(&mut parts, state).await.unwrap();
+        assert_eq!(tenant.tutor, TUTOR_ID);
+        assert_eq!(tenant.db.tenant().unwrap(), TUTOR_ID);
+        assert_eq!(tenant.config.id, TUTOR_ID);
+        assert!(matches!(tenant.role, Role::Student(_)));
+
+        state.db.deactivate_student(42).await.unwrap();
+        // Тот же набор частей: значение из `parts.extensions`, а не новый резолв.
+        let again = tenant_of(&mut parts, state).await.unwrap();
+        assert_eq!(again.tutor, TUTOR_ID);
+        assert!(matches!(again.role, Role::Student(_)));
+
+        // Свежая заявка: членства больше нет — посторонний.
+        let mut fresh = tma_parts(42);
+        assert!(matches!(
+            tenant_of(&mut fresh, state).await,
+            Err(ApiError::Forbidden(STRANGER))
+        ));
     }
 
     /// Регрессия границы аутентификации: личность и роль сессии читаются одним

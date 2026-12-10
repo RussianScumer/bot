@@ -2,10 +2,9 @@
 use super::NOT_FOUND;
 use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
 use crate::{
-    bot::role::Role,
     invite,
     login_throttle,
-    models::User,
+    models::{TutorStatus, User},
     service::{self, Refusal},
     web_account,
     web_login::{self, WebLoginError},
@@ -32,16 +31,16 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> impl I
     )
 }
 
-/// Вход через Telegram Login Widget: подпись → роль → сессия в cookie; токен сессии также в JSON-теле.
+/// Вход через Telegram Login Widget: подпись → кабинет → сессия в cookie; токен сессии также в JSON-теле.
 pub async fn telegram(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<auth::WidgetBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = auth::validate_widget(&body, state.bot.token(), chrono::Utc::now().timestamp())
         .map_err(ApiError::Unauthorized)?;
-    if matches!(Role::of(&state.config, &state.db, user.id).await?, Role::Stranger) {
+    let Some(tutor) = state.db.active_tutor(user.id).await? else {
         return Err(ApiError::Forbidden(auth::STRANGER));
-    }
+    };
     state
         .db
         .upsert_user(&User {
@@ -50,7 +49,9 @@ pub async fn telegram(
             name: user.full_name(),
         })
         .await?;
-    let token = auth::issue_session(&state.db, user.id, service::now_utc(&state.config)).await?;
+    let token =
+        auth::issue_tenant_session(&state.db, tutor, user.id, service::now_utc(&state.config))
+            .await?;
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -73,6 +74,10 @@ pub async fn link(
         return Err(Refusal::NotFound(NOT_FOUND).into());
     }
     let now = service::now_utc(&state.config);
+    // Кабинет ссылки читается до обмена: сессия не должна открыться в чужом кабинете.
+    let Some(stored_tutor) = state.db.web_login_tutor(&body.token).await? else {
+        return Err(Refusal::NotFound("Ссылка не найдена").into());
+    };
     let user_id = match state.db.take_web_login(&body.token, now).await? {
         Ok(user_id) => user_id,
         Err(WebLoginError::NotFound) => {
@@ -85,7 +90,26 @@ pub async fn link(
             return Err(Refusal::Locked("Срок действия ссылки истёк").into());
         }
     };
-    let token = auth::issue_session(&state.db, user_id, now).await?;
+    // Ссылка с сохранённым кабинетом ведёт только в него; прежняя ссылка без
+    // кабинета резолвится правилом 5, как раньше.
+    let tutor = match stored_tutor {
+        Some(tutor) => {
+            let active = state
+                .db
+                .tutor_row(tutor)
+                .await?
+                .is_some_and(|row| row.status == TutorStatus::Active);
+            if !active {
+                return Err(ApiError::Forbidden(auth::STRANGER));
+            }
+            tutor
+        }
+        None => match state.db.active_tutor(user_id).await? {
+            Some(tutor) => tutor,
+            None => return Err(ApiError::Forbidden(auth::STRANGER)),
+        },
+    };
+    let token = auth::issue_tenant_session(&state.db, tutor, user_id, now).await?;
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -150,10 +174,12 @@ pub async fn password(
         return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
     }
     state.db.throttle_clear(&login_key).await?;
-    if matches!(Role::of(&state.config, &state.db, user_id).await?, Role::Stranger) {
+    let Some(tutor) = state.db.active_tutor(user_id).await? else {
         return Err(ApiError::Forbidden(auth::STRANGER));
-    }
-    let token = auth::issue_session(&state.db, user_id, service::now_utc(&state.config)).await?;
+    };
+    let token =
+        auth::issue_tenant_session(&state.db, tutor, user_id, service::now_utc(&state.config))
+            .await?;
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -186,16 +212,16 @@ pub struct ChangePasswordBody {
 /// `user:<id>`, длина и отличие нового пароля (не считаются неудачами), проверка
 /// текущего (неудача считается). Все прочие сессии пользователя отзываются.
 pub async fn change_password(
-    State(state): State<AppState>,
     caller: auth::Caller,
+    tenant: auth::Tenant,
     ApiJson(body): ApiJson<ChangePasswordBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let now = service::now_utc(&state.config);
-    let Some(hash) = state.db.web_password_hash(caller.user.id).await? else {
+    let now = service::now_utc(&tenant.config);
+    let Some(hash) = tenant.db.web_password_hash(caller.user.id).await? else {
         return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
     };
     let key = format!("user:{}", caller.user.id);
-    if let Some(retry_after) = state
+    if let Some(retry_after) = tenant
         .db
         .throttle_check(&key, login_throttle::MAX_LOGIN_FAILURES, now)
         .await?
@@ -213,13 +239,13 @@ pub async fn change_password(
         return Err(Refusal::Invalid(SAME_PASSWORD.to_string()).into());
     }
     if !web_account::verify_password(&body.current, &hash) {
-        state.db.throttle_record(&key, now).await?;
+        tenant.db.throttle_record(&key, now).await?;
         return Err(Refusal::Invalid(BAD_CURRENT.to_string()).into());
     }
-    state.db.throttle_clear(&key).await?;
+    tenant.db.throttle_clear(&key).await?;
     let new_hash = web_account::hash_password(&body.new)?;
     let token = auth::new_session_token();
-    let ok = state
+    let ok = tenant
         .db
         .change_web_password(
             caller.user.id,
@@ -523,6 +549,47 @@ mod tests {
         cookie.strip_prefix("session=").unwrap().split(';').next().unwrap().to_string()
     }
 
+    /// Кабинет, записанный в строке сессии.
+    async fn stored_session_tutor(app: &testing::TestApp, token: &str) -> Option<i64> {
+        let now = crate::service::now_utc(&app.state.config);
+        app.state
+            .db
+            .session_viewer(&auth::session_hash(token), now)
+            .await
+            .unwrap()
+            .unwrap()
+            .stored_tutor
+    }
+
+    #[tokio::test]
+    async fn session_stores_tutor() {
+        let app = testing::app("auth-session-stores-tutor").await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let id = TUTOR_ID.to_string();
+        let body = widget_body(
+            &[
+                ("auth_date", now.as_str()),
+                ("first_name", testing::FIRST_NAME),
+                ("id", id.as_str()),
+            ],
+            TOKEN,
+        );
+        let (status, headers, _) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram",
+            None,
+            Some("application/json"),
+            body.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stored_session_tutor(&app, &session_token(&headers)).await,
+            Some(TUTOR_ID)
+        );
+    }
+
     #[tokio::test]
     async fn widget_login_tutor() {
         let app = testing::app("auth-widget-tutor").await;
@@ -697,6 +764,36 @@ mod tests {
                 .await
                 .unwrap(),
             Some(42)
+        );
+    }
+
+    /// Вход ученика пишет в сессию кабинет ученика, а не id ученика.
+    #[tokio::test]
+    async fn widget_login_picks_active_tutor() {
+        let app = testing::app("auth-widget-picks-tutor").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let body = widget_body(
+            &[
+                ("auth_date", now.as_str()),
+                ("first_name", "Мария"),
+                ("id", "42"),
+            ],
+            TOKEN,
+        );
+        let (status, headers, _) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram",
+            None,
+            Some("application/json"),
+            body.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stored_session_tutor(&app, &session_token(&headers)).await,
+            Some(TUTOR_ID)
         );
     }
 
@@ -1110,6 +1207,11 @@ mod tests {
             auth::session_cookie(&new_token)
         );
         assert_ne!(new_token, old_token);
+        // Замена сессии пишется в кабинет вызывающего.
+        assert_eq!(
+            stored_session_tutor(&app, &new_token).await,
+            Some(TUTOR_ID)
+        );
 
         // Старая cookie умерла в той же транзакции, новая работает.
         let (status, _, bytes) = testing::call_cookie(
@@ -1496,6 +1598,25 @@ mod tests {
         assert_ne!(session_token(&headers), token);
     }
 
+    /// Вход по паролю пишет кабинет ученика из правила 5.
+    #[tokio::test]
+    async fn password_login_picks_active_tutor() {
+        let app = testing::app("auth-password-picks-tutor").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stored_session_tutor(&app, &session_token(&headers)).await,
+            Some(TUTOR_ID)
+        );
+    }
+
     #[tokio::test]
     async fn password_login_rejections() {
         let app = testing::app("auth-password-bad").await;
@@ -1872,6 +1993,20 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
 
+        // Прежняя ссылка без кабинета: сессия резолвится правилом 5 и пишется
+        // в кабинет ученика.
+        assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
+        let now = crate::service::now_utc(&app.state.config);
+        let viewer = app
+            .state
+            .db
+            .session_viewer(&auth::session_hash(&token), now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(viewer.stored_tutor, Some(TUTOR_ID));
+        assert_eq!(viewer.tutor, Some(TUTOR_ID));
+
         // Повторный обмен той же ссылки — отказ, без сессии.
         let (status, headers, bytes) = post_link(&app.router, &link_token).await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -1880,6 +2015,28 @@ mod tests {
             json!({ "error": "Ссылка уже использована" })
         );
         assert!(headers.get("set-cookie").is_none());
+    }
+
+    /// Ссылка, выданная кабинетом, открывает сессию в нём же.
+    #[tokio::test]
+    async fn link_login_reads_stored_tutor() {
+        let app = testing::app("auth-link-stored-tutor").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+        let now = crate::service::now_utc(&app.state.config);
+        let link_token = invite::new_token();
+        app.state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_login(&link_token, 42, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+
+        let (status, headers, _) = post_link(&app.router, &link_token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            stored_session_tutor(&app, &session_token(&headers)).await,
+            Some(TUTOR_ID)
+        );
     }
 
     #[tokio::test]

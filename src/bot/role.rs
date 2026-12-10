@@ -7,6 +7,7 @@ use crate::db::Db;
 use crate::models::{Parent, Student};
 use anyhow::Result;
 
+#[derive(Clone)]
 pub enum Role {
     /// Может всё.
     Tutor,

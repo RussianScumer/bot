@@ -1762,22 +1762,6 @@ mod tests {
             .await
         };
 
-        // Без активного кабинета (в том числе приостановленного) запись закрыта:
-        // общего запасного дескриптора у маршрута нет.
-        assert_eq!(
-            add(
-                id.to_string(),
-                Some(TUTOR_ID),
-                Some(json!({"text": "  Сделать на доске  "}))
-            )
-            .await,
-            (StatusCode::FORBIDDEN, err("Кабинет недоступен"))
-        );
-        assert_eq!(state.db.homework_count(id).await.unwrap(), 0);
-
-        // Настроенный кабинет: маршрут работает через его дескриптор, а не общий.
-        state.db.bootstrap_owner(TUTOR_ID).await.unwrap();
-
         // Описание обрезается и сохраняется обычным заданием на доске.
         assert_eq!(
             add(

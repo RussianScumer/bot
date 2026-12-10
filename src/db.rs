@@ -129,6 +129,10 @@ pub enum ViewerId {
 #[derive(Debug, Clone)]
 pub struct SessionViewer {
     pub user: User,
+    /// `sessions.tutor_id` как есть: `None` — сессия выпущена до привязки к кабинету.
+    pub stored_tutor: Option<i64>,
+    /// Кабинет, который сессию обслуживает; `None` — не обслуживается.
+    pub tutor: Option<i64>,
     pub student: Option<Student>,
     pub parent: Option<Parent>,
 }
@@ -285,9 +289,9 @@ const TENANT_TABLES: [&str; 29] = [
 
 // Общие запросы: не зависят от кабинета и никогда не зовут `tenant()`.
 // upsert_user, users, user_by_id, user_by_username, user_timezone, set_user_timezone,
-// viewer_timezone, init_viewer_timezone, create_session, session_user, session_owner,
+// viewer_timezone, init_viewer_timezone, create_session, session_user,
 // session_viewer, delete_session, web_*, create_telegram_link, accept_telegram_link,
-// take_web_login, upsert_device, devices_of_user, delete_device,
+// take_web_login, web_login_tutor, upsert_device, devices_of_user, delete_device,
 // throttle_check, throttle_record, throttle_clear.
 // `tutors_of_user`, `tutor_row`, `user_role`, `active_tutor`, `set_active_tutor` —
 // резолверы: читают членства только чтобы вернуть id кабинета, строк кабинета не отдают.
@@ -803,59 +807,9 @@ impl Db {
     /// выбор: он детерминированно получается заново.
     pub async fn active_tutor(&self, user_id: i64) -> Result<Option<i64>> {
         let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
-
-        // Свой кабинет проверяется первым и целиком в этой же транзакции.
-        let own: Option<TutorStatus> = sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
-            .bind(user_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some(status) = own {
-            tx.commit().await?;
-            return Ok((status == TutorStatus::Active).then_some(user_id));
-        }
-
-        let role: Option<UserRole> = sqlx::query_as(
-            "SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = ?",
-        )
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(role) = role else {
-            tx.commit().await?;
-            return Ok(None);
-        };
-        // Старая пара «ученик + родитель»: сохранённый кабинет важнее членств,
-        // но приостановленный не обслуживается.
-        if role.legacy_ambiguous {
-            if let Some(stored) = role.active_tutor_id {
-                let status: Option<TutorStatus> =
-                    sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
-                        .bind(stored)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                if status == Some(TutorStatus::Active) {
-                    tx.commit().await?;
-                    return Ok(Some(stored));
-                }
-            }
-        }
-        if role.role == Some(AccountRole::Tutor) {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        let memberships = tutors_of_user_on(&mut *tx, user_id).await?;
-        if let Some(stored) = role.active_tutor_id {
-            if memberships.contains(&stored) {
-                tx.commit().await?;
-                return Ok(Some(stored));
-            }
-        }
-        let Some(tutor) = memberships.first().copied() else {
-            tx.commit().await?;
-            return Ok(None);
-        };
+        let tutor = active_tutor_on(&mut *tx, user_id).await?;
         tx.commit().await?;
-        Ok(Some(tutor))
+        Ok(tutor)
     }
 
     /// Записывает активный кабинет пользователя. Принятие приглашения делает это
@@ -1082,6 +1036,8 @@ impl Db {
     }
 
     /// Сохраняет браузерную сессию: в базе только хеш токена, не сам токен.
+    /// Кабинет пишется из дескриптора, как в `create_web_login`: без кабинета
+    /// остаётся прежняя форма строки (`tutor_id IS NULL`).
     pub async fn create_session(
         &self,
         user_id: i64,
@@ -1090,10 +1046,12 @@ impl Db {
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(token_hash)
         .bind(user_id)
+        .bind(self.owner)
         .bind(now)
         .bind(expires_at)
         .execute(&self.pool)
@@ -1113,26 +1071,16 @@ impl Db {
         Ok(user_id)
     }
 
-    /// Владелец сессии, пока она не истекла, без записей роли: вызывающему,
-    /// которому роль не нужна, незачем читать её строки. `None` — сессия
-    /// неизвестна, истекла или её пользователь уже удалён.
-    pub async fn session_owner(
-        &self,
-        token_hash: &str,
-        now: DateTime<Utc>,
-    ) -> Result<Option<User>> {
-        let user = sqlx::query_as::<_, User>(SESSION_USER_SQL)
-            .bind(token_hash)
-            .bind(now)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(user)
-    }
-
-    /// Владелец сессии и его записи роли из одного снимка чтения. `BEGIN DEFERRED`
-    /// фиксирует снимок на первом чтении: параллельная привязка Telegram не может
-    /// подменить `users.id` или записи роли между запросами. `None` — сессия
-    /// неизвестна, истекла или её пользователь уже удалён.
+    /// Владелец сессии, кабинет, который её обслуживает, и записи роли из одного
+    /// снимка чтения. `BEGIN DEFERRED` фиксирует снимок на первом чтении:
+    /// параллельная привязка Telegram не может подменить `users.id`, записи роли
+    /// или кабинет между запросами. `None` — сессия неизвестна, истекла или её
+    /// пользователь уже удалён.
+    ///
+    /// Сессия с `tutor_id IS NULL` резолвится правилом 5 в том же снимке. Сессия
+    /// с сохранённым кабинетом обслуживается, только если он активен и
+    /// пользователь в нём состоит (свой кабинет — по строке `tutors`); иначе
+    /// `tutor = None` и откат к другому кабинету запрещён.
     pub async fn session_viewer(
         &self,
         token_hash: &str,
@@ -1147,10 +1095,39 @@ impl Db {
         let Some(user) = user else {
             return Ok(None);
         };
+        // Кабинет строки сессии читается в том же снимке, что и личность.
+        let stored_tutor: Option<i64> = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT tutor_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
+        )
+        .bind(token_hash)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let tutor = match stored_tutor {
+            Some(tutor) => {
+                let status: Option<TutorStatus> =
+                    sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
+                        .bind(tutor)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                // `tutors_of_user_on` не включает собственный кабинет пользователя.
+                let member = user.id == tutor
+                    || tutors_of_user_on(&mut *tx, user.id).await?.contains(&tutor);
+                (status == Some(TutorStatus::Active) && member).then_some(tutor)
+            }
+            None => active_tutor_on(&mut *tx, user.id).await?,
+        };
         let student = student_by_user_id(&mut *tx, user.id).await?;
         let parent = parent_by_user_id(&mut *tx, user.id).await?;
         tx.commit().await?;
-        Ok(Some(SessionViewer { user, student, parent }))
+        Ok(Some(SessionViewer {
+            user,
+            stored_tutor,
+            tutor,
+            student,
+            parent,
+        }))
     }
 
     /// Удаляет сессию при выходе; отсутствие строки — не ошибка.
@@ -1453,6 +1430,18 @@ impl Db {
         Ok(Ok(()))
     }
 
+    /// Кабинет одноразовой ссылки входа. `None` — строки нет; `Some(None)` — прежняя
+    /// ссылка без кабинета; `Some(Some(t))` — кабинет, в котором ссылку выдали.
+    /// Читается до обмена, чтобы вход не открывал сессию в чужом кабинете.
+    pub async fn web_login_tutor(&self, token: &str) -> Result<Option<Option<i64>>> {
+        let tutor =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT tutor_id FROM web_logins WHERE token = ?")
+                .bind(token)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(tutor)
+    }
+
     /// Обменивает ссылку входа на id пользователя и помечает её использованной.
     ///
     /// Внешний `Result` — сбой базы, внутренний — причина отказа. Как `accept_invite`:
@@ -1696,6 +1685,7 @@ impl Db {
 
     /// Смена пароля: новый хеш + отзыв всех сессий + новая сессия, одной BEGIN IMMEDIATE.
     /// false — у пользователя нет входа по паролю (ничего не меняется).
+    /// Замена пишется в кабинет дескриптора, как в `create_session`.
     pub async fn change_web_password(
         &self,
         user_id: i64,
@@ -1718,10 +1708,12 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         sqlx::query(
-            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(token_hash)
         .bind(user_id)
+        .bind(self.owner)
         .bind(now)
         .bind(expires_at)
         .execute(&mut *tx)
@@ -4716,6 +4708,53 @@ fn sole_active_tutor(tutors: &[(i64, TutorStatus)]) -> Option<i64> {
     }
 }
 
+/// Правило 5 в уже открытой транзакции вызывающего; выведенный выбор не
+/// записывается. Свой кабинет проверяется первым, затем сохранённый
+/// `active_tutor_id`, затем членства — по одному снимку базы.
+async fn active_tutor_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Option<i64>> {
+    // Свой кабинет проверяется первым и целиком в этом же снимке.
+    let own: Option<TutorStatus> = sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(status) = own {
+        return Ok((status == TutorStatus::Active).then_some(user_id));
+    }
+
+    let role: Option<UserRole> =
+        sqlx::query_as("SELECT role, legacy_ambiguous, active_tutor_id FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(role) = role else {
+        return Ok(None);
+    };
+    // Старая пара «ученик + родитель»: сохранённый кабинет важнее членств,
+    // но приостановленный не обслуживается.
+    if role.legacy_ambiguous {
+        if let Some(stored) = role.active_tutor_id {
+            let status: Option<TutorStatus> =
+                sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
+                    .bind(stored)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if status == Some(TutorStatus::Active) {
+                return Ok(Some(stored));
+            }
+        }
+    }
+    if role.role == Some(AccountRole::Tutor) {
+        return Ok(None);
+    }
+    let memberships = tutors_of_user_on(&mut *conn, user_id).await?;
+    if let Some(stored) = role.active_tutor_id {
+        if memberships.contains(&stored) {
+            return Ok(Some(stored));
+        }
+    }
+    Ok(memberships.first().copied())
+}
+
 /// `tutors_of_user` для произвольного соединения: список кабинетов и членства
 /// читаются одним вызовом в уже открытой транзакции вызывающего.
 async fn tutors_of_user_on(conn: &mut SqliteConnection, user_id: i64) -> Result<Vec<i64>> {
@@ -7009,8 +7048,8 @@ mod tests {
         assert_eq!(db.session_user("hash1", now).await.unwrap(), None);
         db.delete_session("hash1").await.unwrap();
 
-        // Строка пользователя пропала (защитная ветка authenticate): сессия ещё
-        // числится в базе, но пользователя по её id уже нет.
+        // Строка пользователя пропала (защитная ветка `session_viewer`): сессия
+        // ещё числится в базе, но пользователя по её id уже нет.
         db.create_session(1, "hash3", now, expires).await.unwrap();
         let mut conn = db.pool.acquire().await.unwrap();
         sqlx::query("PRAGMA foreign_keys = OFF")
@@ -7024,6 +7063,86 @@ mod tests {
         drop(conn);
         assert_eq!(db.session_user("hash3", now).await.unwrap(), Some(1));
         assert!(db.user_by_id(1).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn session_viewer_reports_stored_and_resolved_tutor() {
+        let (db, path) = test_db("session-viewer-tutor").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        db.add_student(42, "Маша", None).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+
+        // Дескриптор кабинета пишет кабинет; сессия его и показывает.
+        db.scoped(1)
+            .create_session(42, "bound", now, expires)
+            .await
+            .unwrap();
+        let viewer = db.session_viewer("bound", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, Some(1));
+        assert_eq!(viewer.tutor, Some(1));
+
+        // Общий дескриптор пишет прежнюю форму; кабинет выводится правилом 5.
+        db.create_session(42, "legacy", now, expires).await.unwrap();
+        let viewer = db.session_viewer("legacy", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, Some(1));
+
+        // Посторонний: сессия жива, кабинета нет.
+        db.upsert_user(&user(777, None, "Гость")).await.unwrap();
+        db.create_session(777, "stranger", now, expires).await.unwrap();
+        let viewer = db.session_viewer("stranger", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, None);
+        assert_eq!(viewer.tutor, None);
+
+        // Сохранённый кабинет, в котором пользователь не состоит: не обслуживается.
+        db.upsert_user(&user(888, None, "Чужой")).await.unwrap();
+        db.scoped(1)
+            .create_session(888, "foreign", now, expires)
+            .await
+            .unwrap();
+        let viewer = db.session_viewer("foreign", now).await.unwrap().unwrap();
+        assert_eq!(viewer.stored_tutor, Some(1));
+        assert_eq!(viewer.tutor, None);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn create_session_stores_tutor_from_handle() {
+        let (db, path) = test_db("session-tutor").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+
+        // Общий дескриптор пишет прежнюю форму строки: кабинета нет.
+        db.create_session(42, "plain", now, expires).await.unwrap();
+        let tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM sessions WHERE token_hash = 'plain'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tutor, None);
+
+        // Дескриптор кабинета записывает свой кабинет.
+        db.scoped(1)
+            .create_session(42, "scoped", now, expires)
+            .await
+            .unwrap();
+        let tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM sessions WHERE token_hash = 'scoped'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tutor, Some(1));
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -7188,6 +7307,32 @@ mod tests {
         // Обмен ссылки не изменился.
         assert_eq!(db.take_web_login("scoped", now).await.unwrap(), Ok(42));
         assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn web_login_tutor_reads_bound_and_legacy_rows() {
+        let (db, path) = test_db("web-login-read-tutor").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = web_login::expires_at(now);
+
+        // Прежняя ссылка без кабинета: строка есть, кабинет NULL.
+        db.create_web_login("plain", 42, now, expires).await.unwrap();
+        assert_eq!(db.web_login_tutor("plain").await.unwrap(), Some(None));
+
+        // Ссылка кабинета: кабинет читается как есть.
+        db.scoped(1)
+            .create_web_login("scoped", 42, now, expires)
+            .await
+            .unwrap();
+        assert_eq!(db.web_login_tutor("scoped").await.unwrap(), Some(Some(1)));
+
+        // Неизвестный токен — строки нет.
+        assert_eq!(db.web_login_tutor("unknown").await.unwrap(), None);
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -12963,6 +13108,37 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(db.session_user("h-999", now).await.unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn change_web_password_records_tutor() {
+        let (db, path) = test_db("change-password-tutor").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let _web = db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let new_hash = web_account::hash_password("новыйпароль").unwrap();
+
+        assert!(
+            db.scoped(1)
+                .change_web_password(-1, &new_hash, "h-new", now, expires)
+                .await
+                .unwrap()
+        );
+        let tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM sessions WHERE token_hash = 'h-new'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tutor, Some(1));
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);

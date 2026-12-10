@@ -283,6 +283,12 @@ mod tests {
         let app = testing::app("settings-race").await;
         let state = &app.state;
 
+        // Экстрактор `Tutor` резолвит конфиг кабинета на каждом запросе. Прогрев
+        // кэша до захвата write-lock: иначе первое сохранение застряло бы на
+        // чтении behavior ещё до записи, а тест держит write-lock как паузу
+        // после коммита.
+        state.configs.get(&state.db.scoped(TUTOR_ID)).await.unwrap();
+
         // Держим снимок конфига: первое сохранение после коммита
         // останавливается на обновлении памяти, пока тест не отпустит.
         let held = state.config.behavior.write().unwrap();

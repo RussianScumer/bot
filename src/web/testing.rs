@@ -92,6 +92,11 @@ async fn app_with_config(name: &str, api: url::Url, config: Config) -> TestApp {
     let db = Db::connect(&format!("sqlite://{}", db_path.display()))
         .await
         .unwrap();
+    // Обвязка сеет единственный активный кабинет `TUTOR_ID`: без него tma-запросы
+    // и прежние сессии без кабинета не резолвятся, а `sessions.tutor_id` не имеет
+    // внешнего ключа. Существующая строка пользователя не меняется; при её
+    // отсутствии вставляется «Мой кабинет».
+    db.bootstrap_owner(config.id).await.unwrap();
     let bot = Bot::new(TOKEN).set_api_url(api);
     let config = Arc::new(config);
     let state = AppState {
