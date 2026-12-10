@@ -238,6 +238,15 @@ function goToday(): void {
         <p v-if="agendaDay.lessons.length === 0" class="text-body-secondary mb-0">
           {{ week.lessons.length === 0 ? 'На этой неделе уроков нет' : 'В этот день уроков нет' }}
         </p>
+        <!-- Пустая неделя: приглашение — существующая вкладка «Ученики → Приглашение».
+             Ни текста-заглушки, ни ссылки, которую нельзя открыть, здесь нет. -->
+        <template v-if="week.lessons.length === 0">
+          <p class="text-body-secondary mt-2 mb-2">Пригласите ученика, чтобы начать работу с расписанием.</p>
+          <RouterLink
+            :to="{ name: 'students', query: { tab: 'invite' } }"
+            class="btn btn-outline-secondary"
+          >Пригласить ученика</RouterLink>
+        </template>
         <RouterLink
           v-for="l in agendaDay.lessons"
           :key="l.id"

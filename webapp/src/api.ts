@@ -6,13 +6,13 @@ import type {
   DurationChanged, DurationRequest, FileAdded, FileItem, FileSource, Group, HomeworkOverview,
   HomeworkStatus, Invite, Lesson, LessonCard, LessonTests, ManualBody, Me, Membership, Message,
   MoveCheck, MoveChecked, Moved, MoveRequest, MyLessons, MyTests, NewInvite, NewPayment,
-  NewStudent, NewWebParent, NewWebStudent, ParentChildren, ParentHomework, ParentLessons,
+  NewStudent, NewWebParent, NewWebStudent, NewWorkspace, ParentChildren, ParentHomework, ParentLessons,
   ParentTests, Parents, PasswordReset, Payment, PaymentDetails, PaymentPatch, PaymentsBanner,
   PaymentStats, PhoneBody, QrAdded, Receipt, ReceiptAdded, ResolveBody, ReviewBody, SavedTimezone,
   Slots, Student, StudentComment, StudentComments, StudentPaymentSettings,
   StudentPaymentSettingsPatch, StudentPayments, StreamUrl, Submission, TargetLessons, TelegramLink,
   TestBody, TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who,
-  WidgetUser, WorkItem,
+  WidgetUser, WorkItem, Workspace,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -110,6 +110,10 @@ export const api = {
   /** Привязка web-аккаунта к Telegram: одноразовая ссылка t.me для бота. */
   telegramLink: () => request<TelegramLink>('POST', '/auth/telegram/link'),
   logout: () => request<void>('POST', '/auth/logout'),
+
+  /** Кабинет репетитора: только подпись Telegram, тело без идентичности и роли. */
+  createWorkspace: (body: NewWorkspace) =>
+    request<Workspace>('POST', '/workspaces', body, undefined, true),
 
   // ученик
   my: () => request<MyLessons>('GET', '/my'),

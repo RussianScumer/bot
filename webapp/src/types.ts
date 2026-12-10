@@ -6,7 +6,7 @@ export type DateStr = string
 /** "YYYY-MM-DDTHH:MM:SS" */
 export type DateTimeStr = string
 
-export type Role = 'tutor' | 'student' | 'parent'
+export type Role = 'tutor' | 'student' | 'parent' | 'unregistered'
 
 export interface Me {
   role: Role
@@ -25,6 +25,8 @@ export interface Me {
   step_minutes: number
   lesson_minutes: number
   today: DateStr
+  /** `true` только у role = "unregistered": роль свободна и регистрация открыта. */
+  can_register?: boolean
 }
 
 /** Ответ PUT /api/me/timezone: сервер всегда присылает tz и today. */
@@ -677,6 +679,18 @@ export interface WidgetUser {
   photo_url?: string
   auth_date: number
   hash: string
+}
+
+/** Тело POST /api/workspaces: имя кабинета и часовой пояс. */
+export interface NewWorkspace {
+  name: string
+  timezone: string
+}
+
+/** Ответ POST /api/workspaces: id кабинета и признак первой записи. */
+export interface Workspace {
+  workspace_id: number
+  created: boolean
 }
 
 // Файлы (зеркало src/web/routes/files.rs).

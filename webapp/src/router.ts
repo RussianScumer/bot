@@ -22,6 +22,7 @@ import LessonTestsView from './views/LessonTestsView.vue'
 import MyTestsView from './views/MyTestsView.vue'
 import HomeworkView from './views/HomeworkView.vue'
 import LoginView from './views/LoginView.vue'
+import RegistrationView from './views/RegistrationView.vue'
 // Экраны с SurveyJS — отдельными кусками: библиотека тяжёлая, нужна не всем.
 const TestBuilderView = () => import('./views/TestBuilderView.vue')
 const TestTakeView = () => import('./views/TestTakeView.vue')
@@ -69,6 +70,7 @@ export const router = createRouter({
     { name: 'test-take', path: '/test/:assignmentId(\\d+)', component: TestTakeView },
     { name: 'login', path: '/login', component: LoginView, meta: { root: true } },
     { name: 'login-link', path: '/login/:token', component: LoginView, meta: { root: true } },
+    { name: 'registration', path: '/registration', component: RegistrationView, meta: { root: true } },
     { path: '/:pathMatch(.*)*', redirect: { name: 'home' } },
   ],
 })
@@ -82,11 +84,18 @@ const TUTOR_ONLY = ['parents', 'homework', 'payment-settings', 'settings']
 // Куда пускать родителя: «Мои дети», карточка ребёнка, read-only урок и результаты тестов.
 const PARENT_ROUTES = ['parent-children', 'parent-child', 'lesson', 'lesson-tests', 'test-take']
 
-// Роль решает, куда пускать: ученик — только своё, репетитор — всё, кроме ученицкого.
+// Роль решает, куда пускать: без роли — только экран её получения, ученик — только своё,
+// репетитор — всё, кроме ученицкого.
 router.beforeEach(async (to) => {
   const me = await useSessionStore().load()
   if (!me) return true // App.vue показывает экран входа или ошибку
-  const root = me.role === 'tutor' ? 'week' : me.role === 'parent' ? 'parent-children' : 'my'
+  const root = me.role === 'tutor' ? 'week'
+    : me.role === 'parent' ? 'parent-children'
+    : me.role === 'unregistered' ? 'registration'
+    : 'my'
+  // Одна роль: свободная роль видит только форму, занятая — только свои экраны.
+  if (me.role === 'unregistered') return to.name === 'registration' ? true : { name: 'registration', replace: true }
+  if (to.name === 'registration') return { name: root, replace: true }
   if (to.name === 'home' || to.name === 'login' || to.name === 'login-link') return { name: root, replace: true }
   if (me.role === 'student' && !STUDENT_ROUTES.includes(String(to.name))) return { name: 'my', replace: true }
   if (me.role === 'parent' && !PARENT_ROUTES.includes(String(to.name))) return { name: 'parent-children', replace: true }
