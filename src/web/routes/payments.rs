@@ -4,14 +4,13 @@ use crate::{
     models::{PaymentMode, ReminderRecipient},
     service::{self, Refusal, payments},
     web::{
-        AppState,
         auth::Tutor,
         dto::{ConsumptionDto, PaymentDto, PendingItem, SeriesDto},
         error::ApiError,
         extract::{ApiJson, ApiPath, ApiQuery, BAD_REQUEST, double_option, near_date},
     },
 };
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{Json, http::StatusCode};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
@@ -144,22 +143,20 @@ fn parse_month(s: &str) -> Option<(i32, u32)> {
 }
 
 pub async fn set_price(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<PriceBody>,
 ) -> Result<Json<PriceDto>, ApiError> {
     let price = body
         .price
         .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
-    let price = payments::set_price(&state.db, id, price).await??;
+    let price = payments::set_price(&tutor.db, id, price).await??;
     Ok(Json(PriceDto { price }))
 }
 
 /// Настройки оплаты ученика. Неактивного тоже касаются (как цена); ученика нет — 404.
 pub async fn set_settings(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<SettingsBody>,
 ) -> Result<Json<SettingsDto>, ApiError> {
@@ -168,47 +165,45 @@ pub async fn set_settings(
         group: body.group,
         recipient: body.recipient,
     };
-    let settings = payments::set_student_settings(&state.db, id, &patch).await??;
+    let settings = payments::set_student_settings(&tutor.db, id, &patch).await??;
     Ok(Json(settings.into()))
 }
 
 pub async fn list(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<StudentPayments>, ApiError> {
-    let Some(student) = state.db.student_by_id(id).await?.filter(|s| s.active) else {
+    let Some(student) = tutor.db.student_by_id(id).await?.filter(|s| s.active) else {
         return Err(Refusal::NotFound(service::people::STUDENT_GONE).into());
     };
-    let history = state.db.payments_for_student(student.id).await?;
+    let history = tutor.db.payments_for_student(student.id).await?;
     let mut payments = Vec::with_capacity(history.len());
     for p in &history {
-        payments.push(PaymentDto::load(&state.config, &state.db, p).await?);
+        payments.push(PaymentDto::load(&tutor.config, &tutor.db, p).await?);
     }
-    let series = payments::series(&state.config, &state.db, student.id).await?;
-    let settings = payments::student_settings(&state.db, student.id).await??;
-    let consumptions = payments::history(&state.db, student.id).await?;
-    let pending = payments::pending(&state.db, student.id).await?;
+    let series = payments::series(&tutor.config, &tutor.db, student.id).await?;
+    let settings = payments::student_settings(&tutor.db, student.id).await??;
+    let consumptions = payments::history(&tutor.db, student.id).await?;
+    let pending = payments::pending(&tutor.db, student.id).await?;
     Ok(Json(StudentPayments {
         price: student.price,
         payments,
         series: series.into_iter().map(SeriesDto::from).collect(),
         settings: settings.into(),
-        consumptions: consumptions.iter().map(|r| ConsumptionDto::new(&state.config, r)).collect(),
-        pending: pending.iter().map(|r| PendingItem::new(&state.config, r)).collect(),
+        consumptions: consumptions.iter().map(|r| ConsumptionDto::new(&tutor.config, r)).collect(),
+        pending: pending.iter().map(|r| PendingItem::new(&tutor.config, r)).collect(),
     }))
 }
 
 pub async fn create(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<NewPaymentBody>,
 ) -> Result<Json<PaymentDto>, ApiError> {
-    near_date(state.config.now().date_naive(), body.due)?;
+    near_date(tutor.config.now().date_naive(), body.due)?;
     let payment = payments::create(
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         id,
         body.series_id,
         body.lesson_id,
@@ -217,17 +212,16 @@ pub async fn create(
         body.due,
     )
     .await??;
-    Ok(Json(PaymentDto::load(&state.config, &state.db, &payment).await?))
+    Ok(Json(PaymentDto::load(&tutor.config, &tutor.db, &payment).await?))
 }
 
 pub async fn update(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<PatchBody>,
 ) -> Result<Json<PaymentDto>, ApiError> {
     if let Some(due) = body.due {
-        near_date(state.config.now().date_naive(), due)?;
+        near_date(tutor.config.now().date_naive(), due)?;
     }
     let patch = PaymentPatch {
         paid: body.paid,
@@ -235,47 +229,43 @@ pub async fn update(
         due: body.due,
         lessons: body.lessons,
     };
-    let payment = payments::update(&state.config, &state.db, id, &patch).await??;
-    Ok(Json(PaymentDto::load(&state.config, &state.db, &payment).await?))
+    let payment = payments::update(&tutor.config, &tutor.db, id, &patch).await??;
+    Ok(Json(PaymentDto::load(&tutor.config, &tutor.db, &payment).await?))
 }
 
 pub async fn remove(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    payments::remove(&state.config, &state.db, id).await??;
+    payments::remove(&tutor.config, &tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ручная правка остатка счёта ±1. Проверки (принадлежность, оплата, границы
 /// остатка) — в сервисе; ответ — строка журнала в форме истории списаний.
 pub async fn adjust(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<ManualBody>,
 ) -> Result<Json<ConsumptionDto>, ApiError> {
     let row =
-        payments::manual(&state.config, &state.db, id, body.payment_id, body.delta).await??;
-    Ok(Json(ConsumptionDto::new(&state.config, &row)))
+        payments::manual(&tutor.config, &tutor.db, id, body.payment_id, body.delta).await??;
+    Ok(Json(ConsumptionDto::new(&tutor.config, &row)))
 }
 
 /// Решение по pending-строке: «списать» или «простить». Только pending; FIFO при
 /// списании выбирается заново в сервисе. Ответ — та же строка журнала после решения.
 pub async fn resolve(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<ResolveBody>,
 ) -> Result<Json<ConsumptionDto>, ApiError> {
-    let row = payments::resolve(&state.db, id, body.decision).await??;
-    Ok(Json(ConsumptionDto::new(&state.config, &row)))
+    let row = payments::resolve(&tutor.db, id, body.decision).await??;
+    Ok(Json(ConsumptionDto::new(&tutor.config, &row)))
 }
 
 pub async fn stats(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiQuery(query): ApiQuery<StatsQuery>,
 ) -> Result<Json<StatsDto>, ApiError> {
     let raw = query
@@ -283,7 +273,7 @@ pub async fn stats(
         .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
     let (year, month) =
         parse_month(&raw).ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
-    let stats = payments::stats(&state.config, &state.db, year, month).await??;
+    let stats = payments::stats(&tutor.config, &tutor.db, year, month).await??;
     Ok(Json(StatsDto {
         month: format!("{year:04}-{month:02}"),
         paid_count: stats.paid_count,
@@ -300,7 +290,7 @@ mod tests {
         db::{Booking, UtcInterval},
         models::{ConsumptionReason, ReceiptRole, ReminderRecipient, Who},
         service::{
-            now_utc,
+            self, now_utc,
             payments::{
                 BAD_AMOUNT, BAD_DELTA, BAD_LESSONS, BAD_PRICE, BALANCE_EMPTY, BALANCE_FULL,
                 CONSUMPTION_GONE, LESSON_CANCELLED, LESSON_FOREIGN, LESSON_GONE, NO_BALANCE,
@@ -329,6 +319,68 @@ mod tests {
         body: Option<Value>,
     ) -> (StatusCode, Value) {
         testing::call(&app.router, method, uri, Some(TUTOR_ID), body).await
+    }
+
+    #[tokio::test]
+    async fn two_tutors_payments_are_404() {
+        let app = testing::app("payments-two-tutors").await;
+        let other = testing::second_tutor(&app).await;
+        let b = app.state.db.scoped(other);
+        let boy = student(&b, 77, "Чужой").await;
+        let config_b = app.state.configs.get(&b).await.unwrap();
+        let payment = service::payments::create(
+            &config_b,
+            &b,
+            boy.id,
+            None,
+            None,
+            1,
+            500,
+            now_utc(&config_b).date_naive(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let uri = format!("/api/students/{}/payments", boy.id);
+        let absent = "/api/students/999999/payments";
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            send(&app, Method::GET, absent, None).await
+        );
+        assert_eq!(
+            send(&app, Method::GET, &uri, None).await,
+            (StatusCode::NOT_FOUND, err("Ученика нет в списке"))
+        );
+
+        let update = format!("/api/payments/{}", payment.id);
+        assert_eq!(
+            send(&app, Method::PUT, &update, Some(json!({"amount": 1}))).await,
+            send(&app, Method::PUT, "/api/payments/999999", Some(json!({"amount": 1}))).await
+        );
+        assert_eq!(
+            send(&app, Method::PUT, &update, Some(json!({"amount": 1}))).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let price = format!("/api/students/{}/price", boy.id);
+        assert_eq!(
+            send(&app, Method::PUT, &price, Some(json!({"price": 100}))).await,
+            send(&app, Method::PUT, "/api/students/999999/price", Some(json!({"price": 100})))
+                .await
+        );
+        assert_eq!(
+            send(&app, Method::PUT, &price, Some(json!({"price": 100}))).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let (status, body) =
+            testing::call(&app.router, Method::GET, &uri, Some(other), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body["payments"].as_array().unwrap().iter().any(|p| p["id"] == payment.id),
+            "{body}"
+        );
     }
 
     fn due() -> NaiveDate {

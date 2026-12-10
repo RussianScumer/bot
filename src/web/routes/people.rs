@@ -199,24 +199,11 @@ pub struct CommentBody {
     text: String,
 }
 
-/// Кабинет настроенного администратора для новых строк: после старта это его
-/// `tutors.id`, а без строки кабинета (тесты, старые вызовы) — прежний общий
-/// дескриптор.
-pub(super) async fn cabinet_db(state: &AppState, tutor: &Tutor) -> Result<Db, ApiError> {
-    match state.db.active_tutor(tutor.user.id).await? {
-        Some(owner) => Ok(state.db.scoped(owner)),
-        None => Ok(state.db.clone()),
-    }
-}
-
-pub async fn students(
-    State(state): State<AppState>,
-    _tutor: Tutor,
-) -> Result<Json<Vec<StudentDto>>, ApiError> {
-    let students = state.db.active_students().await?;
+pub async fn students(tutor: Tutor) -> Result<Json<Vec<StudentDto>>, ApiError> {
+    let students = tutor.db.active_students().await?;
     let mut out = Vec::with_capacity(students.len());
     for student in &students {
-        out.push(StudentDto::load(&state.db, student).await?);
+        out.push(StudentDto::load(&tutor.db, student).await?);
     }
     Ok(Json(out))
 }
@@ -226,151 +213,136 @@ pub async fn add_student(
     tutor: Tutor,
     ApiJson(body): ApiJson<AddStudentBody>,
 ) -> Result<Json<AddedDto>, ApiError> {
-    let db = cabinet_db(&state, &tutor).await?;
     let added = people::add_student(
         &state.bot,
-        &db,
+        &tutor.db,
         &body.user,
         body.name.as_deref(),
         &tutor.user.full_name(),
     )
     .await??;
     Ok(Json(AddedDto {
-        student: StudentDto::load(&db, &added.student).await?,
+        student: StudentDto::load(&tutor.db, &added.student).await?,
         delivered: added.delivered,
     }))
 }
 
 pub async fn remove_student(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    people::remove_student(&state.db, id).await??;
+    people::remove_student(&tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Создаёт ученика без Telegram: вход по телефону, пароль в ответе один раз.
 pub async fn add_web_student(
-    State(state): State<AppState>,
     tutor: Tutor,
     ApiJson(body): ApiJson<WebStudentBody>,
 ) -> Result<Json<WebStudentDto>, ApiError> {
-    let db = cabinet_db(&state, &tutor).await?;
-    let web = people::create_web_student(&db, &body.name, &body.phone, body.note.as_deref())
+    let web = people::create_web_student(&tutor.db, &body.name, &body.phone, body.note.as_deref())
         .await??;
     Ok(Json(WebStudentDto {
-        student: StudentDto::load(&db, &web.student).await?,
+        student: StudentDto::load(&tutor.db, &web.student).await?,
         password: web.password,
     }))
 }
 
 /// Новый пароль входа ученика без Telegram; id — `students.id`, как у удаления.
 pub async fn reset_password(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<PasswordDto>, ApiError> {
-    let password = people::reset_password(&state.db, id).await??;
+    let password = people::reset_password(&tutor.db, id).await??;
     Ok(Json(PasswordDto { password }))
 }
 
-pub async fn parents(
-    State(state): State<AppState>,
-    _tutor: Tutor,
-) -> Result<Json<Parents>, ApiError> {
-    let parents = state.db.active_parents().await?;
+pub async fn parents(tutor: Tutor) -> Result<Json<Parents>, ApiError> {
+    let parents = tutor.db.active_parents().await?;
     let mut out = Vec::with_capacity(parents.len());
     for parent in &parents {
-        out.push(ParentDto::load(&state.db, parent).await?);
+        out.push(ParentDto::load(&tutor.db, parent).await?);
     }
     Ok(Json(Parents { parents: out }))
 }
 
 /// Создаёт родителя без Telegram: вход по телефону, пароль в ответе один раз.
 pub async fn add_web_parent(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<WebParentBody>,
 ) -> Result<(StatusCode, Json<WebParentDto>), ApiError> {
-    let web = people::create_web_parent(&state.db, &body.name, &body.phone).await??;
+    let web = people::create_web_parent(&tutor.db, &body.name, &body.phone).await??;
     Ok((
         StatusCode::CREATED,
         Json(WebParentDto {
-            parent: ParentDto::load(&state.db, &web.parent).await?,
+            parent: ParentDto::load(&tutor.db, &web.parent).await?,
             password: web.password,
         }),
     ))
 }
 
 pub async fn remove_parent(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    people::remove_parent(&state.db, id).await??;
+    people::remove_parent(&tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Новый пароль входа родителя без Telegram; id — `parents.id`, как у удаления.
 pub async fn reset_parent_password(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<PasswordDto>, ApiError> {
-    let password = people::reset_parent_password(&state.db, id).await??;
+    let password = people::reset_parent_password(&tutor.db, id).await??;
     Ok(Json(PasswordDto { password }))
 }
 
 pub async fn link_child(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath((parent_id, student_id)): ApiPath<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    people::set_child(&state.db, parent_id, student_id, true).await??;
+    people::set_child(&tutor.db, parent_id, student_id, true).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn unlink_child(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath((parent_id, student_id)): ApiPath<(i64, i64)>,
 ) -> Result<StatusCode, ApiError> {
-    people::set_child(&state.db, parent_id, student_id, false).await??;
+    people::set_child(&tutor.db, parent_id, student_id, false).await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn add_comment(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<CommentBody>,
 ) -> Result<(StatusCode, Json<CommentDto>), ApiError> {
     let comment =
-        people::add_comment(&state.bot, &state.config, &state.db, id, &body.text).await??;
-    Ok((StatusCode::CREATED, Json(CommentDto::new(&state.config, &comment))))
+        people::add_comment(&state.bot, &tutor.config, &tutor.db, id, &body.text).await??;
+    Ok((StatusCode::CREATED, Json(CommentDto::new(&tutor.config, &comment))))
 }
 
 pub async fn student_comments(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<Comments>, ApiError> {
-    let Some(_student) = state.db.student_by_id(id).await?.filter(|s| s.active) else {
+    let Some(_student) = tutor.db.student_by_id(id).await?.filter(|s| s.active) else {
         return Err(Refusal::NotFound(people::STUDENT_GONE).into());
     };
-    let comments = state.db.student_comments(id).await?;
+    let comments = tutor.db.student_comments(id).await?;
     Ok(Json(Comments {
-        comments: comments.iter().map(|c| CommentDto::new(&state.config, c)).collect(),
+        comments: comments.iter().map(|c| CommentDto::new(&tutor.config, c)).collect(),
     }))
 }
 
 pub async fn delete_comment(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    if !state.db.delete_student_comment(id).await? {
+    if !tutor.db.delete_student_comment(id).await? {
         return Err(Refusal::NotFound("Комментарий не найден").into());
     }
     Ok(StatusCode::NO_CONTENT)
@@ -378,13 +350,13 @@ pub async fn delete_comment(
 
 pub async fn create_invite(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<InviteBody>,
 ) -> Result<Json<InviteDto>, ApiError> {
     let invite = people::create_invite(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         &body.name,
         body.note.as_deref(),
     )
@@ -395,41 +367,36 @@ pub async fn create_invite(
     }))
 }
 
-pub async fn groups(
-    State(state): State<AppState>,
-    _tutor: Tutor,
-) -> Result<Json<Vec<GroupDto>>, ApiError> {
-    let groups = state.db.groups().await?;
+pub async fn groups(tutor: Tutor) -> Result<Json<Vec<GroupDto>>, ApiError> {
+    let groups = tutor.db.groups().await?;
     let mut out = Vec::with_capacity(groups.len());
     for group in &groups {
-        out.push(GroupDto::load(&state.db, group).await?);
+        out.push(GroupDto::load(&tutor.db, group).await?);
     }
     Ok(Json(out))
 }
 
 pub async fn add_group(
-    State(state): State<AppState>,
     tutor: Tutor,
     ApiJson(body): ApiJson<GroupBody>,
 ) -> Result<Json<GroupDto>, ApiError> {
     if body.name.trim().is_empty() {
         return Err(Refusal::Invalid(NO_GROUP_NAME.to_string()).into());
     }
-    let db = cabinet_db(&state, &tutor).await?;
-    let group = db.upsert_group(&body.name).await?;
-    Ok(Json(GroupDto::load(&db, &group).await?))
+    let group = tutor.db.upsert_group(&body.name).await?;
+    Ok(Json(GroupDto::load(&tutor.db, &group).await?))
 }
 
 pub async fn set_member(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath((group_id, student_id)): ApiPath<(i64, i64)>,
     ApiJson(body): ApiJson<MemberBody>,
 ) -> Result<Json<MemberDto>, ApiError> {
     let done = people::set_member(
         &state.bot,
-        &state.config,
-        &state.db,
+        &tutor.config,
+        &tutor.db,
         group_id,
         student_id,
         body.member,
@@ -442,46 +409,42 @@ pub async fn set_member(
 }
 
 pub async fn set_stream_url(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<StreamBody>,
 ) -> Result<Json<StreamDto>, ApiError> {
-    let url = people::set_stream_url(&state.db, body.who.into(), body.url.as_deref()).await??;
+    let url = people::set_stream_url(&tutor.db, body.who.into(), body.url.as_deref()).await??;
     Ok(Json(StreamDto { url }))
 }
 
 pub async fn set_board_url(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<StreamBody>,
 ) -> Result<Json<StreamDto>, ApiError> {
-    let url = people::set_board_url(&state.db, body.who.into(), body.url.as_deref()).await??;
+    let url = people::set_board_url(&tutor.db, body.who.into(), body.url.as_deref()).await??;
     Ok(Json(StreamDto { url }))
 }
 
 pub async fn set_student_lesson_minutes(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<LessonMinutesBody>,
 ) -> Result<Json<LessonMinutesDto>, ApiError> {
     let minutes = body
         .lesson_minutes
         .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
-    let minutes = people::set_student_lesson_minutes(&state.db, id, minutes).await??;
+    let minutes = people::set_student_lesson_minutes(&tutor.db, id, minutes).await??;
     Ok(Json(LessonMinutesDto { lesson_minutes: minutes }))
 }
 
 pub async fn set_group_lesson_minutes(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<LessonMinutesBody>,
 ) -> Result<Json<LessonMinutesDto>, ApiError> {
     let minutes = body
         .lesson_minutes
         .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
-    let minutes = people::set_group_lesson_minutes(&state.db, id, minutes).await??;
+    let minutes = people::set_group_lesson_minutes(&tutor.db, id, minutes).await??;
     Ok(Json(LessonMinutesDto { lesson_minutes: minutes }))
 }
 
@@ -517,6 +480,68 @@ mod tests {
         body: Option<Value>,
     ) -> (StatusCode, Value) {
         testing::call(&app.router, method, uri, Some(TUTOR_ID), body).await
+    }
+
+    /// Чужой id отвечает как несуществующий: тот же статус и то же тело.
+    async fn same_404(app: &testing::TestApp, method: Method, foreign: &str, absent: &str) {
+        let foreign =
+            testing::call(&app.router, method.clone(), foreign, Some(TUTOR_ID), None).await;
+        let absent = testing::call(&app.router, method, absent, Some(TUTOR_ID), None).await;
+        assert_eq!(foreign.0, StatusCode::NOT_FOUND, "{foreign:?}");
+        assert_eq!(foreign, absent);
+    }
+
+    #[tokio::test]
+    async fn two_tutors_people_are_404() {
+        let app = testing::app("people-two-tutors").await;
+        let other = testing::second_tutor(&app).await;
+        let b = app.state.db.scoped(other);
+        let boy = student(&b, 77, "Чужой").await;
+        let mom = parent(&b, 88, "Чужой родитель").await;
+
+        let (status, list) = send(&app, Method::GET, "/api/students", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.as_array().unwrap().iter().all(|s| s["id"] != boy.id), "{list}");
+        let (status, list) =
+            testing::call(&app.router, Method::GET, "/api/students", Some(other), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.as_array().unwrap().iter().any(|s| s["id"] == boy.id), "{list}");
+
+        let (status, list) = send(&app, Method::GET, "/api/parents", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            list["parents"].as_array().unwrap().iter().all(|p| p["id"] != mom.id),
+            "{list}"
+        );
+        let (status, list) =
+            testing::call(&app.router, Method::GET, "/api/parents", Some(other), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            list["parents"].as_array().unwrap().iter().any(|p| p["id"] == mom.id),
+            "{list}"
+        );
+
+        same_404(
+            &app,
+            Method::GET,
+            &format!("/api/students/{}/comments", boy.id),
+            "/api/students/999999/comments",
+        )
+        .await;
+        same_404(
+            &app,
+            Method::DELETE,
+            &format!("/api/students/{}", boy.id),
+            "/api/students/999999",
+        )
+        .await;
+        same_404(
+            &app,
+            Method::DELETE,
+            &format!("/api/parents/{}", mom.id),
+            "/api/parents/999999",
+        )
+        .await;
     }
 
     #[tokio::test]

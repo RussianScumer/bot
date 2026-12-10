@@ -329,6 +329,26 @@ pub async fn parent(db: &Db, user_id: i64, name: &str) -> Parent {
         .value
 }
 
+/// Второй активный кабинет для проверок изоляции маршрутов: пользователь 2 и
+/// его строка `tutors`. После вызова запись через общий `state.db` неоднозначна
+/// (два активных кабинета): строки создавайте через `.scoped(TUTOR_ID)` /
+/// `.scoped(OTHER_TUTOR_ID)`.
+pub const OTHER_TUTOR_ID: i64 = 2;
+
+pub async fn second_tutor(app: &TestApp) -> i64 {
+    app.state
+        .db
+        .exec_test_sql(
+            "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Борис');
+             INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Кабинет Бориса', 'active',
+                     '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+        )
+        .await
+        .unwrap();
+    OTHER_TUTOR_ID
+}
+
 pub fn tomorrow(config: &Config, h: u32) -> NaiveDateTime {
     config
         .now()
