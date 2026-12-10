@@ -199,6 +199,16 @@ pub struct CommentBody {
     text: String,
 }
 
+/// Кабинет настроенного администратора для новых строк: после старта это его
+/// `tutors.id`, а без строки кабинета (тесты, старые вызовы) — прежний общий
+/// дескриптор.
+async fn cabinet_db(state: &AppState, tutor: &Tutor) -> Result<Db, ApiError> {
+    match state.db.active_tutor(tutor.user.id).await? {
+        Some(owner) => Ok(state.db.scoped(owner)),
+        None => Ok(state.db.clone()),
+    }
+}
+
 pub async fn students(
     State(state): State<AppState>,
     _tutor: Tutor,
@@ -216,16 +226,17 @@ pub async fn add_student(
     tutor: Tutor,
     ApiJson(body): ApiJson<AddStudentBody>,
 ) -> Result<Json<AddedDto>, ApiError> {
+    let db = cabinet_db(&state, &tutor).await?;
     let added = people::add_student(
         &state.bot,
-        &state.db,
+        &db,
         &body.user,
         body.name.as_deref(),
         &tutor.user.full_name(),
     )
     .await??;
     Ok(Json(AddedDto {
-        student: StudentDto::load(&state.db, &added.student).await?,
+        student: StudentDto::load(&db, &added.student).await?,
         delivered: added.delivered,
     }))
 }
@@ -242,13 +253,14 @@ pub async fn remove_student(
 /// Создаёт ученика без Telegram: вход по телефону, пароль в ответе один раз.
 pub async fn add_web_student(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<WebStudentBody>,
 ) -> Result<Json<WebStudentDto>, ApiError> {
-    let web = people::create_web_student(&state.db, &body.name, &body.phone, body.note.as_deref())
+    let db = cabinet_db(&state, &tutor).await?;
+    let web = people::create_web_student(&db, &body.name, &body.phone, body.note.as_deref())
         .await??;
     Ok(Json(WebStudentDto {
-        student: StudentDto::load(&state.db, &web.student).await?,
+        student: StudentDto::load(&db, &web.student).await?,
         password: web.password,
     }))
 }
@@ -397,14 +409,15 @@ pub async fn groups(
 
 pub async fn add_group(
     State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<GroupBody>,
 ) -> Result<Json<GroupDto>, ApiError> {
     if body.name.trim().is_empty() {
         return Err(Refusal::Invalid(NO_GROUP_NAME.to_string()).into());
     }
-    let group = state.db.upsert_group(&body.name).await?;
-    Ok(Json(GroupDto::load(&state.db, &group).await?))
+    let db = cabinet_db(&state, &tutor).await?;
+    let group = db.upsert_group(&body.name).await?;
+    Ok(Json(GroupDto::load(&db, &group).await?))
 }
 
 pub async fn set_member(

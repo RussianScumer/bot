@@ -880,7 +880,7 @@ impl Db {
     ) -> Result<Student> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         ensure_role_or_fail(&mut *tx, user_id, AccountRole::Student).await?;
-        let student = add_student(&mut *tx, user_id, name, note).await?;
+        let student = add_student(&mut *tx, user_id, name, note, self.owner).await?;
         tx.commit().await?;
         Ok(student)
     }
@@ -990,7 +990,14 @@ impl Db {
             return Ok(Err(InviteError::Used));
         }
         ensure_role_or_fail(&mut *tx, user_id, AccountRole::Student).await?;
-        let student = add_student(&mut *tx, user_id, &invite.name, invite.note.as_deref()).await?;
+        let student = add_student(
+            &mut *tx,
+            user_id,
+            &invite.name,
+            invite.note.as_deref(),
+            self.owner,
+        )
+        .await?;
         // Ручка с кабинетом выбирает его в той же транзакции: ответ и уведомление
         // не могут разойтись с записанным членством. Без кабинета (старые вызовы,
         // тесты) выбор не пишется — прежняя форма.
@@ -1580,7 +1587,7 @@ impl Db {
             .execute(&mut *tx)
             .await?;
         ensure_role_or_fail(&mut *tx, user_id, AccountRole::Student).await?;
-        let student = add_student(&mut *tx, user_id, name, note).await?;
+        let student = add_student(&mut *tx, user_id, name, note, self.owner).await?;
 
         let password = web_account::new_password();
         let password_hash = web_account::hash_password(&password)?;
@@ -3250,6 +3257,7 @@ impl Db {
     }
 
     /// Находит группу по имени без учёта регистра или создаёт её. Имя обрезается по краям.
+    /// Новая группа записывается за кабинетом дескриптора; существующая не меняет владельца.
     pub async fn upsert_group(&self, name: &str) -> Result<Group> {
         let name = name.trim();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -3266,9 +3274,11 @@ impl Db {
             return Ok(group);
         }
         let group = sqlx::query_as::<_, Group>(
-            "INSERT INTO groups (name) VALUES (?) RETURNING id, name, lesson_minutes",
+            "INSERT INTO groups (name, owner_id) VALUES (?, ?)
+             RETURNING id, name, lesson_minutes",
         )
         .bind(name)
+        .bind(self.owner)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -4675,27 +4685,32 @@ async fn ensure_role_or_fail(
 }
 
 /// `Db::add_student` для любого executor: и пула, и открытой транзакции.
+/// `owner` — кабинет создателя: строка получает его при вставке, а при повторном
+/// добавлении владелец не меняется, даже если добавил другой кабинет.
 async fn add_student<'e, E>(
     executor: E,
     user_id: i64,
     name: &str,
     note: Option<&str>,
+    owner: Option<i64>,
 ) -> Result<Student>
 where
     E: Executor<'e, Database = Sqlite>,
 {
     let student = sqlx::query_as::<_, Student>(
-        "INSERT INTO students (user_id, name, note) VALUES (?, ?, ?)
+        "INSERT INTO students (user_id, name, note, owner_id) VALUES (?, ?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE
              SET name = excluded.name,
                  note = COALESCE(excluded.note, students.note),
-                 active = 1
+                 active = 1,
+                 owner_id = COALESCE(students.owner_id, excluded.owner_id)
          RETURNING id, user_id, name, note, active, price, lesson_minutes,
                    payment_mode_individual, payment_mode_group, payment_reminder_recipient",
     )
     .bind(user_id)
     .bind(name)
     .bind(note)
+    .bind(owner)
     .fetch_one(executor)
     .await?;
     Ok(student)
@@ -11215,6 +11230,77 @@ mod tests {
         seed_tutor(&db, 2, "Второй", "suspended").await;
         assert!(!first.can_manage_board(Who::Student(student)).await.unwrap());
         assert_eq!(first.board_url(Who::Student(student)).await.unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Созданные строки записываются за кабинетом: при втором кабинете ссылка
+    /// на доску нового ученика или группы остаётся доступной создателю.
+    #[tokio::test]
+    async fn created_rows_keep_owner_for_board() {
+        let (db, path) = test_db("board-created-owner").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, None, "Иван")).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        db.upsert_user(&user(12, None, "Оля")).await.unwrap();
+        let first = db.scoped(1);
+        let second = db.scoped(2);
+
+        let student = first.add_student(10, "Иван", None).await.unwrap();
+        let group = first.upsert_group("Python").await.unwrap();
+        let web = first
+            .create_web_student("Пётр", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Ученик по приглашению тоже принадлежит принявшему его кабинету.
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO invites (token, name, kind, created_at, expires_at, owner_id)
+             VALUES ('invited', 'Оля', 'student', ?, ?, 1)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::days(1))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let invited = first
+            .accept_invite("invited", 12, now)
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+
+        for id in [student.id, web.student.id, invited.id] {
+            let owner: Option<i64> =
+                sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&db.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(owner, Some(1), "student {id}");
+            assert!(first.can_manage_board(Who::Student(id)).await.unwrap());
+            assert!(!second.can_manage_board(Who::Student(id)).await.unwrap());
+        }
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM groups WHERE id = ?")
+            .bind(group.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(1));
+        assert!(first.can_manage_board(Who::Group(group.id)).await.unwrap());
+        assert!(!second.can_manage_board(Who::Group(group.id)).await.unwrap());
+
+        // Повторное добавление другим кабинетом не забирает строку у создателя.
+        let again = second.add_student(10, "Иван", None).await.unwrap();
+        assert_eq!(again.id, student.id);
+        let owner: Option<i64> = sqlx::query_scalar("SELECT owner_id FROM students WHERE id = ?")
+            .bind(student.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, Some(1));
         let _ = std::fs::remove_file(&path);
     }
 
