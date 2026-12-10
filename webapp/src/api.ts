@@ -432,26 +432,37 @@ interface Downloaded {
   filename: string
 }
 
-/** Имя из Content-Disposition: сначала RFC 5987 (filename*), затем quoted filename. */
+/** Имя из Content-Disposition: сначала RFC 5987 (filename*), затем quoted filename.
+ *  Пустой параметр именем не считается, и в quoted-строке понимаем экранирование
+ *  кавычки и обратной косой черты по RFC 6266: иначе имя обрезается на \". */
 function dispositionFilename(header: string | null): string | null {
   if (header === null) return null
   const utf8 = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header)
   if (utf8 !== null) {
     try {
-      return decodeURIComponent(utf8[1].trim())
+      const name = decodeURIComponent(utf8[1].trim()).trim()
+      if (name) return name
     } catch {
       // битое процентное кодирование — пробуем обычный filename
     }
   }
-  const quoted = /filename\s*=\s*"([^"]*)"/i.exec(header)
-  return quoted === null ? null : quoted[1]
+  const quoted = /filename\s*=\s*"((?:[^"\\]|\\.)*)"/i.exec(header)
+  if (quoted === null) return null
+  const name = quoted[1].replace(/\\(.)/g, '$1').trim()
+  return name || null
+}
+
+/** Хвост после последней точки — уже расширение, в том числе длинное или не-ASCII:
+ *  такое имя не дополняем. Пустой хвост и «5. задание» расширением не считаем. */
+function hasExtension(name: string): boolean {
+  return /\.[^\s./\\]+$/u.test(name)
 }
 
 /** PDF без расширения в имени получает .pdf: строки Telegram часто без типа файла. */
 function pdfExtension(name: string, type: string): string {
   const mime = type.split(';')[0].trim().toLowerCase()
   if (mime !== 'application/pdf') return name
-  return /\.[A-Za-z0-9]{1,8}$/.test(name) ? name : `${name}.pdf`
+  return hasExtension(name) ? name : `${name}.pdf`
 }
 
 /** Скачивание файла по пути /api с подписью: имя берём из заголовка, затем запасное. */
@@ -464,7 +475,8 @@ async function downloadPath(path: string, fallback?: string | null): Promise<Dow
   }
   if (!res.ok) throw await responseError(res)
   const blob = await res.blob()
-  const name = dispositionFilename(res.headers.get('Content-Disposition')) ?? fallback ?? 'файл'
+  const name = dispositionFilename(res.headers.get('Content-Disposition'))
+    ?? (fallback?.trim() || 'файл')
   return { blob, filename: pdfExtension(name, blob.type) }
 }
 
@@ -521,12 +533,13 @@ export async function saveLessonArchive(lessonId: number, source: FileSource): P
   saveBlob((await downloadPath(path)).blob, 'файлы урока.zip')
 }
 
-/** Что можно показать во вкладке: медиа везде, PDF — только вне Telegram,
- *  где вкладка остаётся живым предпросмотром. Документы в Mini App сразу
+/** Что можно показать во вкладке: медиа и обычный текст — везде, PDF — только вне
+ *  Telegram, где вкладка остаётся живым предпросмотром. Документы в Mini App сразу
  *  скачиваются: blob: ссылка не несёт имени, и Telegram придумывает случайное. */
 function previewInTab(blob: Blob): boolean {
   const mime = blob.type.split(';')[0].trim().toLowerCase()
   if (mime.startsWith('image/') || mime.startsWith('audio/') || mime.startsWith('video/')) return true
+  if (mime === 'text/plain') return true
   return mime === 'application/pdf' && !inTelegram()
 }
 
