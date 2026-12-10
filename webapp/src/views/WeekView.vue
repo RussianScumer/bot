@@ -21,9 +21,12 @@ const error = ref<string | null>(null)
 const heading = ref<HTMLHeadingElement | null>(null)
 // Одноразовая метка «фокус после регистрации»: снимаем её на монтировании, до
 // первого запроса, чтобы поздний ответ или уход со страницы не переносили фокус
-// на другой экран и не оставляли метку в записи истории.
-let focusHeadingOnce = window.history.state?.focusWeekHeading === true
-if (focusHeadingOnce) {
+// на другой экран и не оставляли метку в записи истории. Фокус обещан только
+// исходному адресу регистрации: смена недели или маршрута до ответа отменяет его.
+let pendingFocusPath: string | null = window.history.state?.focusWeekHeading === true
+  ? route.fullPath
+  : null
+if (pendingFocusPath !== null) {
   window.history.replaceState({ ...window.history.state, focusWeekHeading: false }, '')
 }
 // Выбранный день календаря; при загрузке другой недели выбирается заново.
@@ -41,6 +44,12 @@ const param = () => {
 // Номер запроса: медленный ответ про старую неделю не затирает новый.
 let seq = 0
 
+// Смена маршрута или недели отменяет ещё не выполненный фокус: он относится
+// к экрану, на который пришла регистрация, а не к следующему.
+watch(() => route.fullPath, (path) => {
+  if (pendingFocusPath !== null && path !== pendingFocusPath) pendingFocusPath = null
+})
+
 // День по умолчанию: на текущей неделе — сегодня, на прошедшей или будущей —
 // первый день с уроками, пустая неделя — понедельник.
 function defaultSelection(w: Week): DateStr {
@@ -55,6 +64,10 @@ function defaultSelection(w: Week): DateStr {
 
 async function load(): Promise<void> {
   const my = ++seq
+  const target = route.fullPath
+  // Фокус после регистрации — только этому адресу; уход на другую неделю
+  // отменяет его до запроса, даже если пользователь успеет вернуться.
+  if (pendingFocusPath !== null && pendingFocusPath !== target) pendingFocusPath = null
   error.value = null
   try {
     const w = await api.week(param())
@@ -65,10 +78,10 @@ async function load(): Promise<void> {
       selected.value = defaultSelection(w)
     }
     // После регистрации курсор переходит на заголовок расписания; обычный вход
-    // на «Неделю» фокус не двигает. Метка снята на монтировании, поэтому фокус
-    // здесь двигается ровно один раз и только при живом компоненте.
-    if (focusHeadingOnce) {
-      focusHeadingOnce = false
+    // на «Неделю» фокус не двигает. Ответ относится к тому же маршруту, а метка
+    // снимается до await, поэтому фокус не достанется следующей загрузке.
+    if (pendingFocusPath === target) {
+      pendingFocusPath = null
       await nextTick()
       heading.value?.focus()
     }
