@@ -97,6 +97,9 @@ async fn main() -> anyhow::Result<()> {
             configs: configs.clone(),
             db: db.clone(),
             bot: bot.clone(),
+            // Самостоятельная регистрация кабинета выключена до слайса 9: там
+            // литерал заменит чтение `PUBLIC_REGISTRATION`.
+            registration_open: false,
         }));
     } else {
         log::info!("WEBAPP_URL не задан, веб-приложение выключено");

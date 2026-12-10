@@ -798,6 +798,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn widget_login_stays_closed_with_flag_on() {
+        let app = testing::app_with_registration("auth-widget-flag-on").await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let body = widget_body(
+            &[
+                ("auth_date", now.as_str()),
+                ("first_name", testing::FIRST_NAME),
+                ("id", "777"),
+            ],
+            TOKEN,
+        );
+        let (status, headers, bytes) = testing::call_cookie(
+            &app.router,
+            Method::POST,
+            "/api/auth/telegram",
+            None,
+            Some("application/json"),
+            body.to_string().into_bytes(),
+        )
+        .await;
+
+        // Виджет — вход на сайт: открытый флаг не делает его регистрацией.
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert!(app.state.db.user_by_id(777).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn widget_stranger() {
         let app = testing::app("auth-widget-stranger").await;
         let state = &app.state;
@@ -1925,6 +1957,7 @@ mod tests {
             config,
             db: app.state.db.clone(),
             bot: app.state.bot.clone(),
+            registration_open: false,
         });
 
         let (status, headers, bytes) =
@@ -2170,6 +2203,7 @@ mod tests {
             config,
             db: app.state.db.clone(),
             bot: app.state.bot.clone(),
+            registration_open: false,
         });
         testing::student(&app.state.db, 42, "Маша").await;
         let token = web_login_token(&app, 42).await;

@@ -24,6 +24,10 @@ pub struct AppState {
     pub configs: Arc<Configs>,
     pub db: Db,
     pub bot: Bot,
+    /// Открыта ли самостоятельная регистрация кабинета. Здесь всегда `false`:
+    /// флаг `PUBLIC_REGISTRATION` подключит слайс 9. Единственный потребитель —
+    /// `/api/me` для вошедшего по подписи Telegram без кабинета.
+    pub registration_open: bool,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -115,6 +119,7 @@ mod tests {
             config,
             db,
             bot,
+            registration_open: false,
         };
         (router(state), db_path, dir)
     }

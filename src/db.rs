@@ -292,9 +292,11 @@ const TENANT_TABLES: [&str; 29] = [
 // viewer_timezone, init_viewer_timezone, create_session, session_user,
 // session_viewer, delete_session, web_*, create_telegram_link, accept_telegram_link,
 // take_web_login, web_login_tutor, upsert_device, devices_of_user, delete_device,
-// throttle_check, throttle_record, throttle_clear.
+// throttle_check, throttle_record, throttle_clear, can_register.
 // `tutors_of_user`, `tutor_row`, `user_role`, `active_tutor`, `set_active_tutor` —
 // резолверы: читают членства только чтобы вернуть id кабинета, строк кабинета не отдают.
+// `can_register` читает `students`/`parents` без `owner_id` намеренно: членство в
+// любом кабинете запрещает новую роль (почему — в его doc-комментарии).
 // `invite_scope` и `active_tutors` — маршрутизация приглашения и список кабинетов:
 // тоже без строк кабинета.
 // Всё остальное, что читает или пишет таблицу из TENANT_TABLES, со слайса 6 начинается
@@ -711,6 +713,34 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(role)
+    }
+
+    /// Может ли пользователь начать свой кабинет: роли нет, старой пары
+    /// «ученик + родитель» нет, строки кабинета нет (любого статуса) и нет ни одной
+    /// строки ученика или родителя — в любом кабинете и независимо от `active`.
+    ///
+    /// Общий запрос: отвечает одним битом о личности и строк кабинетов не отдаёт,
+    /// поэтому намеренно читает `students`/`parents` без `owner_id`: членство где
+    /// угодно запрещает новую роль. Слайс 6 не должен добавлять сюда `tenant()` —
+    /// иначе проверка начнёт отказывать на общем дескрипторе.
+    ///
+    /// Решение только о показе: право создать кабинет проверяет
+    /// `register_tutor` (слайс 9) заново, в своей транзакции.
+    pub async fn can_register(&self, user_id: i64) -> Result<bool> {
+        let free: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT role IS NULL AND legacy_ambiguous = 0
+                              FROM users WHERE id = ?), 1)
+                AND NOT EXISTS (SELECT 1 FROM tutors WHERE id = ?)
+                AND NOT EXISTS (SELECT 1 FROM students WHERE user_id = ?)
+                AND NOT EXISTS (SELECT 1 FROM parents WHERE user_id = ?)",
+        )
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(free != 0)
     }
 
     /// Строка кабинета по id, включая приостановленный: обслуживание решает
@@ -10457,6 +10487,79 @@ mod tests {
         assert!(db.tutors_of_user(10).await.unwrap().is_empty());
         assert_eq!(db.active_tutor(10).await.unwrap(), None);
         assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn can_register_frees_a_stranger() {
+        let (db, path) = test_db("register-stranger").await;
+        // Строки `users` ещё нет — роль тоже свободна.
+        assert!(db.can_register(777).await.unwrap());
+        db.upsert_user(&user(777, None, "Анна")).await.unwrap();
+        assert!(db.can_register(777).await.unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn can_register_refuses_a_member_even_inactive() {
+        let (db, path) = test_db("register-member").await;
+        pupil(&db, 10, "Иван").await;
+        assert!(!db.can_register(10).await.unwrap());
+        // Неактивное членство тоже занимает роль.
+        db.deactivate_student(10).await.unwrap();
+        assert!(!db.can_register(10).await.unwrap());
+
+        db.upsert_user(&user(20, None, "Ольга")).await.unwrap();
+        add_parent(&db.pool, 20, "Ольга", Utc::now().trunc_subsecs(0))
+            .await
+            .unwrap();
+        assert!(!db.can_register(20).await.unwrap());
+
+        // Членство в другом кабинете запрещает роль так же, как в единственном.
+        seed_tutor(&db, 2, "Второй", "active").await;
+        seed_student_row(&db, 11, Some(2), true).await;
+        assert!(!db.can_register(11).await.unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn can_register_refuses_ambiguous_and_roleless_rows() {
+        let (db, path) = test_db("register-rows").await;
+        pupil(&db, 10, "Иван").await;
+        sqlx::query("UPDATE users SET legacy_ambiguous = 1 WHERE id = ?")
+            .bind(10)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(!db.can_register(10).await.unwrap());
+
+        // Старый писатель мог оставить строку без роли: сама строка уже запрещает.
+        pupil(&db, 11, "Пётр").await;
+        sqlx::query("UPDATE users SET role = NULL WHERE id = ?")
+            .bind(11)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(!db.can_register(11).await.unwrap());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn can_register_refuses_a_tutor_any_status() {
+        let (db, path) = test_db("register-tutor").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        assert!(!db.can_register(1).await.unwrap());
+        // Приостановленный кабинет тоже занимает id.
+        seed_tutor(&db, 2, "Второй", "suspended").await;
+        assert!(!db.can_register(2).await.unwrap());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

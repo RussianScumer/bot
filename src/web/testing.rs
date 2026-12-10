@@ -76,16 +76,34 @@ pub async fn app_with_limit(name: &str, lesson_file_max_mb: u64) -> TestApp {
         name,
         url::Url::parse("http://127.0.0.1:9/").unwrap(),
         config,
+        false,
     )
     .await
 }
 
 /// То же, но Bot API по адресу `api`.
 pub async fn app_with_api(name: &str, api: url::Url) -> TestApp {
-    app_with_config(name, api, config()).await
+    app_with_config(name, api, config(), false).await
 }
 
-async fn app_with_config(name: &str, api: url::Url, config: Config) -> TestApp {
+/// Приложение с открытой регистрацией: так проверяется состояние «вошёл по
+/// подписи Telegram, кабинета ещё нет».
+pub async fn app_with_registration(name: &str) -> TestApp {
+    app_with_config(
+        name,
+        url::Url::parse("http://127.0.0.1:9/").unwrap(),
+        config(),
+        true,
+    )
+    .await
+}
+
+async fn app_with_config(
+    name: &str,
+    api: url::Url,
+    config: Config,
+    registration_open: bool,
+) -> TestApp {
     let db_path =
         std::env::temp_dir().join(format!("bot-test-webapi-{name}-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
@@ -104,6 +122,7 @@ async fn app_with_config(name: &str, api: url::Url, config: Config) -> TestApp {
         config,
         db,
         bot,
+        registration_open,
     };
     let router = super::router(state.clone());
     TestApp {

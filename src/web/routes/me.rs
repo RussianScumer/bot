@@ -1,10 +1,11 @@
 //! `GET /api/me`: кто вызывает и настройки расписания.
 use crate::{
     bot::role::Role,
+    config::Config,
     db::ViewerId,
     web::{
         AppState,
-        auth::Caller,
+        auth::{Caller, STRANGER, Viewer},
         dto::{ViewerTz, local},
         error::ApiError,
         extract::ApiJson,
@@ -31,40 +32,71 @@ pub struct Me {
     step_minutes: u64,
     lesson_minutes: u64,
     today: NaiveDate,
+    /// `true` только в ответе `role = "unregistered"`: роль свободна и
+    /// регистрация открыта. У остальных ролей поля нет.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    can_register: Option<bool>,
 }
 
+/// `GET /api/me`: роль и настройки расписания вызывающего. Кабинет не нужен
+/// только подтверждённой подписи Telegram при открытой регистрации — так
+/// Mini App узнаёт, что можно завести кабинет (слайс 9).
 pub async fn me(
     State(state): State<AppState>,
-    caller: Caller,
+    viewer: Viewer,
 ) -> Result<Json<Me>, ApiError> {
-    let behavior = state.config.behavior();
-    let Caller { user, role } = caller;
+    let Viewer { user, tutor, config, db, role, signed_init_data } = viewer;
+    let behavior = config.behavior();
+    if tutor.is_none() {
+        // Регистрацию предлагаем только личности, доказанной подписью Telegram:
+        // регистрация на сайте вне области работ.
+        if signed_init_data && state.registration_open && state.db.can_register(user.id).await? {
+            return Ok(Json(Me {
+                role: "unregistered",
+                name: user.full_name(),
+                id: user.id,
+                login: db.login_by_user_id(user.id).await?,
+                tz: behavior.timezone.name(),
+                tz_set: false,
+                work_start: behavior.day_start.format("%H:%M").to_string(),
+                work_end: behavior.day_end.format("%H:%M").to_string(),
+                step_minutes: behavior.step_minutes,
+                lesson_minutes: behavior.lesson_minutes,
+                today: today(&config, behavior.timezone),
+                can_register: Some(true),
+            }));
+        }
+        // Всё остальное — сегодняшний ответ постороннему.
+        return Err(ApiError::Forbidden(STRANGER));
+    }
     let (role, name, tz, tz_set) = match role {
         Role::Tutor => ("tutor", user.full_name(), behavior.timezone, false),
         Role::Student(student) => {
             let viewer =
-                ViewerTz::load(&state.db, behavior.timezone, ViewerId::Student(student.id)).await?;
+                ViewerTz::load(&db, behavior.timezone, ViewerId::Student(student.id)).await?;
             ("student", student.name, viewer.tz, viewer.stored)
         }
         Role::Parent(parent) => {
             let viewer =
-                ViewerTz::load(&state.db, behavior.timezone, ViewerId::Parent(parent.id)).await?;
+                ViewerTz::load(&db, behavior.timezone, ViewerId::Parent(parent.id)).await?;
             ("parent", parent.name, viewer.tz, viewer.stored)
         }
-        Role::Stranger => unreachable!("Caller не пропускает посторонних"),
+        // `viewer_of` не отдаёт кабинет без роли, но `me` вызывают и напрямую.
+        Role::Stranger => return Err(ApiError::Forbidden(STRANGER)),
     };
     Ok(Json(Me {
         role,
         name,
         id: user.id,
-        login: state.db.login_by_user_id(user.id).await?,
+        login: db.login_by_user_id(user.id).await?,
         tz: tz.name(),
         tz_set,
         work_start: behavior.day_start.format("%H:%M").to_string(),
         work_end: behavior.day_end.format("%H:%M").to_string(),
         step_minutes: behavior.step_minutes,
         lesson_minutes: behavior.lesson_minutes,
-        today: today(&state, tz),
+        today: today(&config, tz),
+        can_register: None,
     }))
 }
 
@@ -74,8 +106,8 @@ fn date_in(tz: Tz, at: chrono::DateTime<Utc>) -> NaiveDate {
 }
 
 /// Today's date in `tz` at the same instant as the config clock.
-fn today(state: &AppState, tz: Tz) -> NaiveDate {
-    date_in(tz, state.config.now().with_timezone(&Utc))
+fn today(config: &Config, tz: Tz) -> NaiveDate {
+    date_in(tz, config.now().with_timezone(&Utc))
 }
 
 /// Body of `PUT /api/me/timezone`.
@@ -116,7 +148,7 @@ pub async fn set_timezone(
     };
     Ok(Json(TzDto {
         tz: tz.name(),
-        today: today(&state, tz),
+        today: today(&state.config, tz),
     }))
 }
 
@@ -125,9 +157,9 @@ mod tests {
     use super::{TzBody, date_in, me, set_timezone};
     use crate::{
         bot::role::Role,
-        models::User,
+        models::{AppSettings, User},
         web::{
-            auth::{BAD_AUTH, Caller, InitUser, NO_AUTH, STRANGER},
+            auth::{BAD_AUTH, Caller, InitUser, NO_AUTH, STRANGER, Viewer},
             extract::{ApiJson, BAD_REQUEST},
             testing::{self, TUTOR_ID},
         },
@@ -533,9 +565,13 @@ mod tests {
         let before = now(&app);
         let response = me(
             State(app.state.clone()),
-            Caller {
+            Viewer {
                 user: caller_user.clone(),
+                tutor: Some(TUTOR_ID),
+                config: app.state.config.clone(),
+                db: app.state.db.scoped(TUTOR_ID),
                 role: Role::Student(student.clone()),
+                signed_init_data: false,
             },
         )
         .await
@@ -573,6 +609,138 @@ mod tests {
             app.state.db.user_timezone(42).await.unwrap().as_deref(),
             Some("Asia/Vladivostok")
         );
+    }
+
+    #[tokio::test]
+    async fn me_unregistered_with_flag_on() {
+        let app = testing::app_with_registration("me-unregistered").await;
+        let before = now(&app);
+        let (status, body) = get_me(&app, Some(777)).await;
+        let after = now(&app);
+        assert_eq!(status, StatusCode::OK);
+        assert_shape(
+            &body,
+            &json!({
+                "role": "unregistered", "name": "Анна Петрова", "id": 777, "login": null,
+                "tz": "UTC", "tz_set": false,
+                "work_start": "09:00", "work_end": "21:00",
+                "step_minutes": 60, "lesson_minutes": 60,
+                "can_register": true,
+            }),
+            chrono_tz::UTC,
+            before,
+            after,
+        );
+        // Ответ ничего не пишет: ни роли, ни кабинета.
+        assert!(app.state.db.user_by_id(777).await.unwrap().is_none());
+        assert!(app.state.db.tutor_row(777).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn me_stranger_403_with_flag_off() {
+        let app = testing::app("me-flag-off").await;
+        assert_eq!(
+            get_me(&app, Some(777)).await,
+            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+        );
+    }
+
+    #[tokio::test]
+    async fn me_inactive_member_cannot_register() {
+        let app = testing::app_with_registration("me-inactive").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+        testing::parent(&app.state.db, 55, "Ольга").await;
+        app.state.db.deactivate_student(42).await.unwrap();
+        app.state.db.deactivate_parent(55).await.unwrap();
+
+        // Неактивное членство кабинета не даёт, но роль уже занята.
+        assert_eq!(
+            get_me(&app, Some(42)).await,
+            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+        );
+        assert_eq!(
+            get_me(&app, Some(55)).await,
+            (StatusCode::FORBIDDEN, json!({ "error": STRANGER }))
+        );
+    }
+
+    #[tokio::test]
+    async fn me_active_role_has_no_can_register() {
+        let app = testing::app_with_registration("me-roles").await;
+        testing::student(&app.state.db, 42, "Маша").await;
+
+        let (status, body) = get_me(&app, Some(42)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "student");
+        assert!(body.get("can_register").is_none());
+
+        let (status, body) = get_me(&app, Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["role"], "tutor");
+        assert!(body.get("can_register").is_none());
+    }
+
+    #[tokio::test]
+    async fn me_browser_session_stays_closed_with_flag_on() {
+        let app = testing::app_with_registration("me-session").await;
+        // Строка пользователя нужна сессии; роли и кабинета у него нет.
+        app.state
+            .db
+            .upsert_user(&User {
+                id: 777,
+                username: None,
+                name: "Анна Петрова".into(),
+            })
+            .await
+            .unwrap();
+        let at = Utc::now().trunc_subsecs(0);
+        let token = crate::web::auth::issue_session(&app.state.db, 777, at)
+            .await
+            .unwrap();
+        let (status, headers, bytes) = testing::call_cookie(
+            &app.router,
+            Method::GET,
+            "/api/me",
+            Some(&format!("session={token}")),
+            None,
+            Vec::new(),
+        )
+        .await;
+
+        // Регистрация на сайте вне области работ: сессия остаётся посторонней.
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(headers.get("set-cookie").is_none());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+    }
+
+    #[tokio::test]
+    async fn me_uses_tenant_behavior() {
+        let app = testing::app("me-tenant-behavior").await;
+        // Настройки кабинета читаются из его строки, а не из базового конфига.
+        app.state
+            .db
+            .scoped(TUTOR_ID)
+            .ensure_app_settings(&AppSettings {
+                digest_time: None,
+                timezone: "UTC".into(),
+                work_start: "10:00".into(),
+                work_end: "21:00".into(),
+                step_minutes: 60,
+                lesson_minutes: 60,
+                // Пустые списки строка настроек не принимает: значения как у env.
+                reminder_minutes: "5".into(),
+                payment_reminder_days: "1".into(),
+                homework_reminder_hours: "3".into(),
+            })
+            .await
+            .unwrap();
+
+        let (status, body) = get_me(&app, Some(TUTOR_ID)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["work_start"], "10:00");
     }
 
     #[tokio::test]

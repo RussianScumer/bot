@@ -256,8 +256,9 @@ impl FromRequestParts<AppState> for ClientIp {
 
 /// Прошедший проверку вызывающий и кабинет, который его обслуживает. Живёт в
 /// `parts.extensions`: второй экстрактор той же заявки берёт готовое значение.
+/// Публичный, потому что `routes::me` принимает его параметром обработчика.
 #[derive(Clone)]
-pub(crate) struct Viewer {
+pub struct Viewer {
     pub user: InitUser,
     /// `None` — кабинета нет (посторонний или приостановленный репетитор).
     pub tutor: Option<i64>,
@@ -266,6 +267,21 @@ pub(crate) struct Viewer {
     /// Дескриптор кабинета; без кабинета — общий дескриптор `AppState`.
     pub db: Db,
     pub role: Role,
+    /// `true` — личность подтверждена подписью initData (`tma`), `false` —
+    /// браузерной сессией. Только подписи Telegram можно предложить регистрацию:
+    /// регистрация на сайте вне области работ.
+    pub signed_init_data: bool,
+}
+
+impl FromRequestParts<AppState> for Viewer {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        viewer_of(parts, state).await
+    }
 }
 
 /// Кабинет, который обслуживает заявку. Единственное значение, из которого
@@ -323,16 +339,16 @@ pub(crate) async fn viewer_of(parts: &mut Parts, state: &AppState) -> Result<Vie
     let viewer = match credential(parts, state).await? {
         Credential::Telegram(user) => {
             let Some(tutor) = state.db.active_tutor(user.id).await? else {
-                return Ok(no_tutor(parts, state, user));
+                return Ok(no_tutor(parts, state, user, true));
             };
             let db = state.db.scoped(tutor);
             let config = state.configs.get(&db).await?;
             let role = Role::of(&config, &db, user.id).await?;
             // Кабинет без роли прав не даёт: та же ветка, что у `AppContext::resolve`.
             if matches!(role, Role::Stranger) {
-                return Ok(no_tutor(parts, state, user));
+                return Ok(no_tutor(parts, state, user, true));
             }
-            Viewer { user, tutor: Some(tutor), config, db, role }
+            Viewer { user, tutor: Some(tutor), config, db, role, signed_init_data: true }
         }
         Credential::Session(token) => {
             let now = Utc::now().trunc_subsecs(0);
@@ -350,7 +366,7 @@ pub(crate) async fn viewer_of(parts: &mut Parts, state: &AppState) -> Result<Vie
                 return Err(ApiError::Unauthorized(NO_SESSION));
             }
             let Some(tutor) = snapshot.tutor else {
-                return Ok(no_tutor(parts, state, user));
+                return Ok(no_tutor(parts, state, user, false));
             };
             let db = state.db.scoped(tutor);
             let config = state.configs.get(&db).await?;
@@ -360,7 +376,7 @@ pub(crate) async fn viewer_of(parts: &mut Parts, state: &AppState) -> Result<Vie
             if matches!(role, Role::Stranger) {
                 return Err(ApiError::Unauthorized(NO_SESSION));
             }
-            Viewer { user, tutor: Some(tutor), config, db, role }
+            Viewer { user, tutor: Some(tutor), config, db, role, signed_init_data: false }
         }
     };
     parts.extensions.insert(viewer.clone());
@@ -369,13 +385,19 @@ pub(crate) async fn viewer_of(parts: &mut Parts, state: &AppState) -> Result<Vie
 
 /// Сегодняшний путь постороннего: базовые конфиг и база, `Role::Stranger`.
 /// Значение тоже живёт в `parts.extensions`; `Tenant` из него не строится.
-fn no_tutor(parts: &mut Parts, state: &AppState, user: InitUser) -> Viewer {
+fn no_tutor(
+    parts: &mut Parts,
+    state: &AppState,
+    user: InitUser,
+    signed_init_data: bool,
+) -> Viewer {
     let viewer = Viewer {
         user,
         tutor: None,
         config: state.config.clone(),
         db: state.db.clone(),
         role: Role::Stranger,
+        signed_init_data,
     };
     parts.extensions.insert(viewer.clone());
     viewer
