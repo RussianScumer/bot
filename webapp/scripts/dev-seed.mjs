@@ -76,6 +76,8 @@ function call(method, path, body) { return callAs(adminId, 'Tutor', method, path
 const dbUrl = process.env.DATABASE_URL ?? env.DATABASE_URL ?? 'sqlite://bot.db'
 const dbPath = resolve(root, dbUrl.replace(/^sqlite:\/\//, '').split('?')[0])
 const db = new DatabaseSync(dbPath)
+const tutor = db.prepare('SELECT id FROM tutors WHERE id = ?').get(adminId)
+if (!tutor) throw new Error('нет кабинета ADMIN_ID: сначала поднимите бэкенд (make dev)')
 const students = [
   { id: 900001, name: 'Иван Dev' },
   { id: 900002, name: 'Мария Dev' },
@@ -86,11 +88,12 @@ for (const s of [...students, parent]) {
     .run(s.id, s.name)
 }
 // Родитель — напрямую в SQLite, как add_parent: боевые пути (/inviteparent, POST /api/parents)
-// не дают родителя с положительным Telegram id, пригодным для initData.
+// не дают родителя с положительным Telegram id, пригодным для initData. Строка принадлежит
+// кабинету репетитора (owner_id = ADMIN_ID): чтения людей и посещаемости фильтруют по владельцу.
 const parentRow = db.prepare(
-  'INSERT INTO parents (user_id, name, created_at) VALUES (?, ?, ?) ' +
-  'ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, active = 1 RETURNING id',
-).get(parent.id, parent.name, stamp(new Date()))
+  'INSERT INTO parents (user_id, name, created_at, owner_id) VALUES (?, ?, ?, ?) ' +
+  'ON CONFLICT(owner_id, user_id) DO UPDATE SET name = excluded.name, active = 1 RETURNING id',
+).get(parent.id, parent.name, stamp(new Date()), adminId)
 
 const added = []
 for (const s of students) {
@@ -106,8 +109,8 @@ for (const s of added) {
 console.log(`Group: Dev группа (groups.id ${group.id}) with both students`)
 
 for (const s of added) {
-  db.prepare('INSERT INTO parent_students (parent_id, student_id) VALUES (?, ?) ON CONFLICT DO NOTHING')
-    .run(parentRow.id, s.id)
+  db.prepare('INSERT INTO parent_students (parent_id, student_id, owner_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING')
+    .run(parentRow.id, s.id, adminId)
 }
 // Прошедшие уроки — напрямую в SQLite: API записи отказывает на прошлое время,
 // а посещаемость ставится только у прошедших уроков. Id 900001–900003 зарезервированы
@@ -120,10 +123,10 @@ const lessons = [
 ]
 for (const l of lessons) {
   db.prepare(
-    'INSERT INTO lessons (id, student_id, group_id, starts_at, ends_at) VALUES (?, ?, ?, ?, ?) ' +
+    'INSERT INTO lessons (id, student_id, group_id, starts_at, ends_at, owner_id) VALUES (?, ?, ?, ?, ?, ?) ' +
     'ON CONFLICT(id) DO UPDATE SET student_id = excluded.student_id, group_id = excluded.group_id, ' +
-    'starts_at = excluded.starts_at, ends_at = excluded.ends_at, status = \'active\'',
-  ).run(l.id, l.student_id, l.group_id, utcStamp(l.daysAgo, 15), utcStamp(l.daysAgo, 16))
+    'starts_at = excluded.starts_at, ends_at = excluded.ends_at, owner_id = excluded.owner_id, status = \'active\'',
+  ).run(l.id, l.student_id, l.group_id, utcStamp(l.daysAgo, 15), utcStamp(l.daysAgo, 16), adminId)
 }
 db.close()
 console.log(`Parent: ${parent.name} (parents.id ${parentRow.id}, telegram id ${parent.id}) with both students`)
