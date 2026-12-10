@@ -344,6 +344,36 @@ const TENANT_TABLES: [&str; 29] = [
 // кабинет (`role_records`, `session_viewer`).
 // `register_tutor` — глобальная запись провижининга: намеренно не зовёт `tenant()`
 // и пишет `users`/`tutors`/настройки нового кабинета одной транзакцией `BEGIN IMMEDIATE`.
+
+/// INSERT строки настроек без перезаписи существующей. Один SQL для пула
+/// (`ensure_app_settings`) и открытой транзакции (`register_tutor`): вставка
+/// нового кабинета и старт прежнего не расходятся.
+async fn insert_app_settings<'e, E>(executor: E, owner: Option<i64>, seed: &AppSettings) -> Result<()>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    sqlx::query(
+        "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
+             step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
+             homework_reminder_hours)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(owner)
+    .bind(&seed.digest_time)
+    .bind(&seed.timezone)
+    .bind(&seed.work_start)
+    .bind(&seed.work_end)
+    .bind(seed.step_minutes)
+    .bind(seed.lesson_minutes)
+    .bind(&seed.reminder_minutes)
+    .bind(&seed.payment_reminder_days)
+    .bind(&seed.homework_reminder_hours)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -959,25 +989,7 @@ impl Db {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
-            "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
-                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
-                 homework_reminder_hours)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(user_id)
-        .bind(&seed.digest_time)
-        .bind(&seed.timezone)
-        .bind(&seed.work_start)
-        .bind(&seed.work_end)
-        .bind(seed.step_minutes)
-        .bind(seed.lesson_minutes)
-        .bind(&seed.reminder_minutes)
-        .bind(&seed.payment_reminder_days)
-        .bind(&seed.homework_reminder_hours)
-        .execute(&mut *tx)
-        .await?;
+        insert_app_settings(&mut *tx, Some(user_id), seed).await?;
         sqlx::query("INSERT INTO payment_settings (owner_id) VALUES (?) ON CONFLICT DO NOTHING")
             .bind(user_id)
             .execute(&mut *tx)
@@ -5923,25 +5935,7 @@ impl Db {
     /// старта.
     pub async fn ensure_app_settings(&self, seed: &AppSettings) -> Result<AppSettings> {
         let owner = self.people_owner().await?;
-        sqlx::query(
-            "INSERT INTO app_settings (owner_id, digest_time, timezone, work_start, work_end,
-                 step_minutes, lesson_minutes, reminder_minutes, payment_reminder_days,
-                 homework_reminder_hours)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(owner)
-        .bind(&seed.digest_time)
-        .bind(&seed.timezone)
-        .bind(&seed.work_start)
-        .bind(&seed.work_end)
-        .bind(seed.step_minutes)
-        .bind(seed.lesson_minutes)
-        .bind(&seed.reminder_minutes)
-        .bind(&seed.payment_reminder_days)
-        .bind(&seed.homework_reminder_hours)
-        .execute(&self.pool)
-        .await?;
+        insert_app_settings(&self.pool, owner, seed).await?;
         // После INSERT строка обязана быть; fetch_one вернёт ошибку, если её нет.
         let filter = people_filter(owner);
         let mut query = sqlx::query_as::<_, AppSettings>(sqlx::AssertSqlSafe(format!(
@@ -14145,6 +14139,11 @@ mod tests {
             .await
             .unwrap();
         db.scoped(1).set_payment_phone(Some("+1")).await.unwrap();
+        // Полный снимок первого кабинета: новая запись не меняет ни одной колонки.
+        let first_settings = app_settings_rows(&db).await;
+        let first_payment = payment_settings_rows(&db).await;
+        assert_eq!(first_settings.len(), 1);
+        assert_eq!(first_payment.len(), 1);
 
         let workspace = db
             .register_tutor(42, "Иван", "Кабинет Ивана", &signup_seed("Asia/Vladivostok"))
@@ -14155,8 +14154,10 @@ mod tests {
 
         let settings = app_settings_rows(&db).await;
         assert_eq!(settings.len(), 2);
-        let first = settings.iter().find(|row| row.0 == Some(1)).unwrap();
-        assert_eq!(first.2, "Europe/Moscow");
+        assert_eq!(
+            settings.iter().find(|row| row.0 == Some(1)).unwrap(),
+            &first_settings[0]
+        );
         let second = settings.iter().find(|row| row.0 == Some(42)).unwrap();
         assert_eq!(second.2, "Asia/Vladivostok");
 
@@ -14168,7 +14169,12 @@ mod tests {
             db.scoped(42).payment_settings().await.unwrap(),
             PaymentSettings::default()
         );
-        assert_eq!(payment_settings_rows(&db).await.len(), 2);
+        let payments = payment_settings_rows(&db).await;
+        assert_eq!(payments.len(), 2);
+        assert_eq!(
+            payments.iter().find(|row| row.0 == Some(1)).unwrap(),
+            &first_payment[0]
+        );
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM payment_settings WHERE owner_id IN (1, 42)"

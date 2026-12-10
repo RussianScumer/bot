@@ -674,19 +674,21 @@ pub enum SignupRefusal {
 }
 
 impl SignupRefusal {
-    /// Текст отказа пользователю.
+    /// Текст отказа пользователю. Для 403-отказов берётся из `forbidden_text()`:
+    /// один источник и для ответа, и для проверки ветки.
     pub fn text(&self) -> String {
         match self {
-            SignupRefusal::ExistingRole => "У вас уже есть роль в сервисе".to_string(),
-            SignupRefusal::LegacyAmbiguous => {
-                "Учётную запись нужно проверить в поддержке".to_string()
-            }
-            SignupRefusal::Membership => "Вы уже записаны к репетитору".to_string(),
-            SignupRefusal::Suspended => "Кабинет приостановлен. Напишите поддержке".to_string(),
             SignupRefusal::InvalidName => {
                 "Название кабинета — от 1 до 80 символов".to_string()
             }
             SignupRefusal::InvalidTimezone(text) => text.clone(),
+            SignupRefusal::ExistingRole
+            | SignupRefusal::LegacyAmbiguous
+            | SignupRefusal::Membership
+            | SignupRefusal::Suspended => self
+                .forbidden_text()
+                .expect("403-отказ обязан иметь текст")
+                .to_string(),
         }
     }
 

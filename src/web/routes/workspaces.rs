@@ -1,15 +1,21 @@
 //! `POST /api/workspaces`: создание кабинета репетитора по подписи Telegram.
 //!
-//! Принимается только `initData` (не браузерная сессия и не Bearer). Флаг
-//! `registration_open` в проде ещё литерал `false`: самостоятельная регистрация
-//! закрыта до аудита двух кабинетов (слайс 11), открывают её только тесты через
-//! `web::testing::app_with_registration`.
+//! Принимается только `initData` (не браузерная сессия и не Bearer). Credential
+//! и закрытый флаг проверяются до разбора тела, а кабинет и его настройки не
+//! читаются: повтор уже зарегистрированного не зависит от нечитаемого
+//! `app_settings`. Флаг `registration_open` в проде ещё литерал `false`:
+//! самостоятельная регистрация закрыта до аудита двух кабинетов (слайс 11),
+//! открывают её только тесты через `web::testing::app_with_registration`.
 use crate::{
     registration,
     service::Refusal,
-    web::{AppState, auth::Viewer, error::ApiError, extract::ApiJson},
+    web::{AppState, auth::SignupUser, error::ApiError, extract::ApiJson},
 };
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::{FromRequest, Request, State},
+    http::StatusCode,
+};
 use serde::{Deserialize, Serialize};
 
 /// Регистрация закрыта флагом.
@@ -32,21 +38,24 @@ pub struct WorkspaceDto {
 /// Создаёт кабинет и отвечает `201` впервые и `200` при повторе владельца.
 pub async fn create(
     State(state): State<AppState>,
-    viewer: Viewer,
-    ApiJson(body): ApiJson<WorkspaceBody>,
+    signup: SignupUser,
+    request: Request,
 ) -> Result<(StatusCode, Json<WorkspaceDto>), ApiError> {
     if !state.registration_open {
         return Err(ApiError::Forbidden(REGISTRATION_CLOSED));
     }
-    if !viewer.signed_init_data {
+    if !signup.signed_init_data {
         return Err(ApiError::Unauthorized(TELEGRAM_ONLY));
     }
+    // Тело читается только после credential и флага: без этого закрытый флаг с
+    // битым телом отвечал бы 400, а не 403.
+    let ApiJson(body) = ApiJson::<WorkspaceBody>::from_request(request, &state).await?;
     let seed = state.config.behavior().to_row();
-    let user_name = viewer.user.full_name();
+    let user_name = signup.user.full_name();
     // Общая база: провижининг нового кабинета — глобальная запись личности.
     let workspace = registration::register_tutor(
         &state.db,
-        viewer.user.id,
+        signup.user.id,
         &user_name,
         &body.name,
         &body.timezone,
@@ -82,13 +91,18 @@ mod tests {
         config::BehaviorSettings,
         models::{AccountRole, PaymentSettings, TutorStatus, User},
         web::{
-            auth::{NO_AUTH, issue_session},
+            auth::{BAD_AUTH, NO_AUTH, issue_session},
+            extract::BAD_REQUEST,
             testing,
         },
     };
-    use axum::http::{Method, StatusCode};
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode},
+    };
     use chrono::Utc;
     use serde_json::{Value, json};
+    use tower::ServiceExt;
 
     async fn post_workspace(
         app: &testing::TestApp,
@@ -118,6 +132,40 @@ mod tests {
             serde_json::from_slice(&bytes).unwrap()
         };
         (status, value)
+    }
+
+    /// Запрос с явным credential и сырым телом: проверки порядка «credential →
+    /// тело» и подписи, которую нельзя собрать через `testing::call`.
+    async fn post_raw(
+        app: &testing::TestApp,
+        authorization: Option<&str>,
+        cookie: Option<&str>,
+        body: &[u8],
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/workspaces")
+            .header("content-type", "application/json");
+        if let Some(value) = authorization {
+            request = request.header("authorization", value);
+        }
+        if let Some(value) = cookie {
+            request = request.header("cookie", value);
+        }
+        let response = app
+            .router
+            .clone()
+            .oneshot(request.body(Body::from(body.to_vec())).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (parts.status, value)
     }
 
     async fn count(app: &testing::TestApp, sql: &str) -> i64 {
@@ -210,6 +258,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_endpoint_retry_ignores_unreadable_settings() {
+        let app = testing::app_with_registration("workspace-retry-settings").await;
+        use_stored_lists(&app);
+        let body = json!({"name": "Кабинет Ивана", "timezone": "Europe/Moscow"});
+        let (status, _) = post_workspace(&app, Some(777), body).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // Настройки кабинета стали нечитаемыми для `Configs::get`: повтор не
+        // должен их читать, иначе он падает 500 вместо идемпотентного 200.
+        app.state
+            .db
+            .exec_test_sql("UPDATE app_settings SET reminder_minutes = '' WHERE owner_id = 777")
+            .await
+            .unwrap();
+
+        let (status, body) = post_workspace(
+            &app,
+            Some(777),
+            json!({"name": "Другой", "timezone": "Asia/Vladivostok"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"workspace_id": 777, "created": false}));
+        let tutor = app.state.db.tutor_row(777).await.unwrap().unwrap();
+        assert_eq!(tutor.name, "Кабинет Ивана");
+        assert_eq!(
+            count(&app, "SELECT COUNT(*) FROM app_settings WHERE owner_id = 777").await,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn workspace_endpoint_flag_off_403() {
         let app = testing::app("workspace-flag-off").await;
         let (status, body) = post_workspace(
@@ -222,6 +302,15 @@ mod tests {
         assert_eq!(body, json!({"error": REGISTRATION_CLOSED}));
         assert!(app.state.db.tutor_row(777).await.unwrap().is_none());
         assert!(app.state.db.user_by_id(777).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_endpoint_flag_off_before_body() {
+        let app = testing::app("workspace-flag-off-body").await;
+        let tma = format!("tma {}", testing::init_data(777));
+        let (status, body) = post_raw(&app, Some(&tma), None, b"{").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({"error": REGISTRATION_CLOSED}));
     }
 
     #[tokio::test]
@@ -250,6 +339,73 @@ mod tests {
         let (status, body) = post_workspace(&app, None, body).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body, json!({"error": NO_AUTH}));
+    }
+
+    #[tokio::test]
+    async fn workspace_endpoint_telegram_only_for_web_sessions() {
+        let app = testing::app_with_registration("workspace-web-session").await;
+        app.state
+            .db
+            .upsert_user(&User {
+                id: 500,
+                username: None,
+                name: "Без кабинета".into(),
+            })
+            .await
+            .unwrap();
+        let token = issue_session(&app.state.db, 500, Utc::now()).await.unwrap();
+        let body = json!({"name": "Кабинет", "timezone": "Europe/Moscow"}).to_string();
+
+        // Bearer и cookie проходят проверку сессии, но не подпись Telegram.
+        let (status, value) =
+            post_raw(&app, Some(&format!("Bearer {token}")), None, body.as_bytes()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(value, json!({"error": TELEGRAM_ONLY}));
+        let (status, value) =
+            post_raw(&app, None, Some(&format!("session={token}")), body.as_bytes()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(value, json!({"error": TELEGRAM_ONLY}));
+        assert!(app.state.db.tutor_row(500).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_endpoint_tampered_initdata_401() {
+        let app = testing::app_with_registration("workspace-tampered").await;
+        let data = testing::init_data(777);
+        let tampered = data.replacen("auth_date=", "auth_date=9", 1);
+        assert_ne!(tampered, data);
+        let tma = format!("tma {tampered}");
+        let body = json!({"name": "Кабинет", "timezone": "Europe/Moscow"}).to_string();
+
+        let (status, value) = post_raw(&app, Some(&tma), None, body.as_bytes()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(value, json!({"error": BAD_AUTH}));
+        assert!(app.state.db.user_by_id(777).await.unwrap().is_none());
+        assert!(app.state.db.tutor_row(777).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_endpoint_checks_credential_before_body() {
+        let app = testing::app_with_registration("workspace-body-order").await;
+
+        // Без credential — 401, а не разбор тела.
+        let (status, body) = post_raw(&app, None, None, b"{").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, json!({"error": NO_AUTH}));
+
+        // Подпись проверяется до тела.
+        let data = testing::init_data(777);
+        let tma = format!("tma {}", data.replacen("auth_date=", "auth_date=9", 1));
+        let (status, body) = post_raw(&app, Some(&tma), None, b"{").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, json!({"error": BAD_AUTH}));
+
+        // С валидной подписью битое тело — обычный 400 разбора.
+        let tma = format!("tma {}", testing::init_data(777));
+        let (status, body) = post_raw(&app, Some(&tma), None, b"{").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"error": BAD_REQUEST}));
+        assert!(app.state.db.user_by_id(777).await.unwrap().is_none());
     }
 
     #[tokio::test]

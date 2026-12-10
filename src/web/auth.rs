@@ -435,6 +435,49 @@ fn no_tutor(
     viewer
 }
 
+/// Личность, доказанная credential, без разрешения кабинета и чтения его
+/// настроек. Нужна регистрации: она обслуживает и пользователя без кабинета, и
+/// повтор уже созданного, у которого строка `app_settings` может быть нечитаема.
+pub struct SignupUser {
+    pub user: InitUser,
+    pub signed_init_data: bool,
+}
+
+impl FromRequestParts<AppState> for SignupUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        match credential(parts, state).await? {
+            Credential::Telegram(user) => {
+                Ok(SignupUser { user, signed_init_data: true })
+            }
+            Credential::Session(token) => {
+                let token_hash = session_hash(&token);
+                let now = Utc::now().trunc_subsecs(0);
+                let Some(snapshot) = state.db.session_viewer(&token_hash, now).await? else {
+                    return Err(ApiError::Unauthorized(NO_SESSION));
+                };
+                // Как у `Viewer`: сессию с сохранённым и уже не обслуживаемым
+                // кабинетом отзываем, не откатываясь к другому.
+                if snapshot.stored_tutor.is_some() && snapshot.tutor.is_none() {
+                    return Err(ApiError::Unauthorized(NO_SESSION));
+                }
+                Ok(SignupUser {
+                    user: InitUser {
+                        id: snapshot.user.id,
+                        first_name: snapshot.user.name,
+                        last_name: None,
+                    },
+                    signed_init_data: false,
+                })
+            }
+        }
+    }
+}
+
 /// Единственное место, где `Viewer` становится `Tenant`.
 pub(crate) async fn tenant_opt(
     parts: &mut Parts,
