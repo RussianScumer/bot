@@ -5353,19 +5353,19 @@ impl Db {
     }
 
     /// Отмечает, что напоминание за `days_before` дней о счёте отправлено.
-    /// `true` — отметку записал этот вызов, `false` — своя отметка уже была.
-    /// Чужой счёт — `счёт вне кабинета`. Проверка счёта и отметка идут под одним
-    /// write-lock. Строку того же глобального ключа, оставшуюся от другого
-    /// владельца (переиспользованный id счёта), вызов переписывает на владельца
-    /// счёта: неверная отметка не должна навсегда блокировать напоминание.
+    /// `true` — отметку записал этот вызов, `false` — отметка за этот срок уже
+    /// есть. Чужой счёт — `счёт вне кабинета`. Проверка счёта и отметка идут под
+    /// одним write-lock. Существующая строка глобального ключа считается
+    /// доставкой, даже если её владелец другой (переиспользованный id счёта):
+    /// вызов ничего не меняет и возвращает `false`, повторно не отправляя.
     pub async fn mark_payment_reminded(&self, payment_id: i64, days_before: u64) -> Result<bool> {
         let owner = self.people_owner().await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if !owned_row_on(&mut *tx, "payments", payment_id, owner).await? {
             bail!("счёт вне кабинета: {payment_id}");
         }
-        let existing: Option<Option<i64>> = sqlx::query_scalar(
-            "SELECT owner_id FROM payment_reminders_sent
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM payment_reminders_sent
              WHERE payment_id = ? AND days_before = ?",
         )
         .bind(payment_id)
@@ -5373,19 +5373,7 @@ impl Db {
         .fetch_optional(&mut *tx)
         .await?;
         let recorded = match existing {
-            Some(row_owner) if row_owner == owner => false,
-            Some(_) => {
-                sqlx::query(
-                    "UPDATE payment_reminders_sent SET owner_id = ?
-                     WHERE payment_id = ? AND days_before = ?",
-                )
-                .bind(owner)
-                .bind(payment_id)
-                .bind(days_before as i64)
-                .execute(&mut *tx)
-                .await?;
-                true
-            }
+            Some(_) => false,
             None => {
                 sqlx::query(
                     "INSERT INTO payment_reminders_sent (payment_id, days_before, owner_id)
@@ -20761,12 +20749,13 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Неверная отметка напоминания (владелец не совпадает со счётом) не должна
-    /// навсегда блокировать напоминание: вызов исправляет её и возвращает true.
+    /// Существующая отметка напоминания с чужим владельцем (переиспользованный
+    /// id счёта) могла уже означать доставку: вызов не отправляет повторно,
+    /// возвращает false и не меняет строку.
     #[tokio::test]
-    async fn wrong_owner_payment_reminder_mark_does_not_block() {
+    async fn foreign_owner_payment_reminder_mark_skips_without_mutation() {
         use chrono::SubsecRound;
-        let (db, path) = test_db("reminder-mark-repair").await;
+        let (db, path) = test_db("reminder-mark-foreign").await;
         let due = NaiveDate::from_ymd_opt(2026, 11, 15).unwrap();
         seed_tutor(&db, 1, "Первый", "active").await;
         seed_tutor(&db, 2, "Второй", "active").await;
@@ -20791,7 +20780,8 @@ mod tests {
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].sent_days, None);
 
-        assert!(db.scoped(1).mark_payment_reminded(payment.id, 3).await.unwrap());
+        // Доставка могла уже состояться: не отправляем и не переписываем строку.
+        assert!(!db.scoped(1).mark_payment_reminded(payment.id, 3).await.unwrap());
         assert_eq!(
             db.scalar_test_sql(&format!(
                 "SELECT owner_id FROM payment_reminders_sent
@@ -20800,12 +20790,22 @@ mod tests {
             ))
             .await
             .unwrap(),
-            1
+            2
         );
         assert!(!db.scoped(1).mark_payment_reminded(payment.id, 3).await.unwrap());
         let after = db.scoped(1).unpaid_payments_due(today, 3).await.unwrap();
         assert_eq!(after.len(), 1);
-        assert_eq!(after[0].sent_days, Some(3));
+        // Чужая строка по-прежнему не видна в `sent_days`, но и новой не появилось.
+        assert_eq!(after[0].sent_days, None);
+        assert_eq!(
+            db.scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM payment_reminders_sent WHERE payment_id = {}",
+                payment.id
+            ))
+            .await
+            .unwrap(),
+            1
+        );
 
         assert_no_fk_violations(&db).await;
         drop(db);

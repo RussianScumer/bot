@@ -334,7 +334,9 @@ struct CachedConfig {
 }
 
 impl Configs {
-    /// Кэш с fallback из текущего снимка `base` (env/старт в обычном запуске).
+    /// Кэш с fallback из текущего снимка `base`; только для тестов — старт
+    /// передаёт env-снимок через `with_fallback`.
+    #[cfg(test)]
     pub fn new(base: Arc<Config>) -> Configs {
         let fallback = base.behavior();
         Configs::with_fallback(base, fallback)
