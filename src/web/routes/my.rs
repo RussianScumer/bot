@@ -29,73 +29,82 @@ pub struct Message {
     message: &'static str,
 }
 
-pub async fn lessons(
-    State(state): State<AppState>,
-    StudentCaller(student): StudentCaller,
-) -> Result<Json<MyLessons>, ApiError> {
+pub async fn lessons(caller: StudentCaller) -> Result<Json<MyLessons>, ApiError> {
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Student(student.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Student(caller.student.id),
     )
     .await?;
-    let lessons = state
+    let lessons = caller
         .db
-        .student_lessons_from(student.id, now_utc(&state.config))
+        .student_lessons_from(caller.student.id, now_utc(&caller.config))
         .await?;
-    let lessons =
-        LessonDto::load_all_in(viewer.tz, &state.config, &state.db, &lessons, Some(&student))
-            .await?;
+    let lessons = LessonDto::load_all_in(
+        viewer.tz,
+        &caller.config,
+        &caller.db,
+        &lessons,
+        Some(&caller.student),
+    )
+    .await?;
     Ok(Json(MyLessons { lessons }))
 }
 
 /// Один урок ученика в любом статусе и в любое время: прошедший или идущий
 /// урок тоже открывается. Чужой урок выглядит как 404, чтобы не раскрывать его.
 pub async fn lesson(
-    State(state): State<AppState>,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<LessonDto>, ApiError> {
-    let Some(lesson) = state.db.lesson(id).await? else {
+    let Some(lesson) = caller.db.lesson(id).await? else {
         return Err(Refusal::NotFound("Урок не найден").into());
     };
-    if !state.db.lesson_recipients(id).await?.contains(&student.user_id) {
+    if !caller.db.lesson_recipients(id).await?.contains(&caller.student.user_id) {
         return Err(Refusal::NotFound("Урок не найден").into());
     }
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Student(student.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Student(caller.student.id),
     )
     .await?;
-    let dto = LessonDto::load_in(viewer.tz, &state.config, &state.db, &lesson, Some(&student))
-        .await?;
+    let dto = LessonDto::load_in(
+        viewer.tz,
+        &caller.config,
+        &caller.db,
+        &lesson,
+        Some(&caller.student),
+    )
+    .await?;
     Ok(Json(dto))
 }
 
 /// Баннер оплат ученика: последний неоплаченный счёт, реквизиты и «чек отправлен».
-pub async fn payments(
-    State(state): State<AppState>,
-    StudentCaller(student): StudentCaller,
-) -> Result<Json<PaymentsBanner>, ApiError> {
+pub async fn payments(caller: StudentCaller) -> Result<Json<PaymentsBanner>, ApiError> {
     let viewer = ViewerTz::load(
-        &state.db,
-        state.config.behavior().timezone,
-        ViewerId::Student(student.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Student(caller.student.id),
     )
     .await?;
-    let banner = service::payments::banner(&state.db, student.id).await?;
-    Ok(Json(PaymentsBanner::load_in(viewer.tz, &state.db, banner).await?))
+    let banner = service::payments::banner(&caller.db, caller.student.id).await?;
+    Ok(Json(PaymentsBanner::load_in(viewer.tz, &caller.db, banner).await?))
 }
 
 pub async fn cant_come(
     State(state): State<AppState>,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(lesson_id): ApiPath<i64>,
 ) -> Result<Json<Message>, ApiError> {
-    let reply =
-        service::lessons::cant_come(&state.bot, &state.config, &state.db, &student, lesson_id)
-            .await??;
+    let reply = service::lessons::cant_come(
+        &state.bot,
+        &caller.config,
+        &caller.db,
+        &caller.student,
+        lesson_id,
+    )
+    .await??;
     Ok(Json(Message {
         message: reply.message,
     }))
@@ -112,16 +121,15 @@ pub async fn send_materials(
         Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
-    let reply =
-        service::lessons::send_materials(
-            &state.bot,
-            &state.config,
-            &state.db,
-            caller.user.id,
-            student,
-            lesson_id,
-        )
-        .await??;
+    let reply = service::lessons::send_materials(
+        &state.bot,
+        &caller.config,
+        &caller.db,
+        caller.user.id,
+        student,
+        lesson_id,
+    )
+    .await??;
     Ok(Json(Message {
         message: reply.message,
     }))
@@ -138,41 +146,40 @@ pub async fn send_homework(
         Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
-    let reply =
-        service::homework::send_homework(
-            &state.bot,
-            &state.config,
-            &state.db,
-            caller.user.id,
-            student,
-            lesson_id,
-        )
-        .await??;
+    let reply = service::homework::send_homework(
+        &state.bot,
+        &caller.config,
+        &caller.db,
+        caller.user.id,
+        student,
+        lesson_id,
+    )
+    .await??;
     Ok(Json(Message {
         message: reply.message,
     }))
 }
 
 pub async fn submit_homework(
-    State(state): State<AppState>,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(lesson_id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::homework::start_submission(&state.config, &state.db, &student, lesson_id).await??;
+    service::homework::start_submission(&caller.config, &caller.db, &caller.student, lesson_id)
+        .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ученик отмечает сдачу задания на доске; повтор отвечает «Уже отмечено».
 pub async fn submit_board(
     State(state): State<AppState>,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(lesson_id): ApiPath<i64>,
 ) -> Result<Json<Message>, ApiError> {
     let reply = service::homework::submit_on_board(
         &state.bot,
-        &state.config,
-        &state.db,
-        &student,
+        &caller.config,
+        &caller.db,
+        &caller.student,
         lesson_id,
     )
     .await??;
@@ -190,15 +197,20 @@ pub async fn finish_homework(
 ) -> Result<Response, ApiError> {
     match &caller.role {
         Role::Tutor => {
-            service::homework::finish_homework(&state.bot, &state.config, &state.db, lesson_id)
-                .await??;
+            service::homework::finish_homework(
+                &state.bot,
+                &caller.config,
+                &caller.db,
+                lesson_id,
+            )
+            .await??;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Role::Student(student) => {
             let reply = service::homework::finish_submission(
                 &state.bot,
-                &state.config,
-                &state.db,
+                &caller.config,
+                &caller.db,
                 student,
                 lesson_id,
             )
@@ -224,16 +236,15 @@ pub async fn send_works(
         Role::Parent(_) => return Err(ApiError::Forbidden(auth::PARENT_READ_ONLY)),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
-    let reply =
-        service::homework::send_works(
-            &state.bot,
-            &state.config,
-            &state.db,
-            caller.user.id,
-            student,
-            lesson_id,
-        )
-        .await??;
+    let reply = service::homework::send_works(
+        &state.bot,
+        &caller.config,
+        &caller.db,
+        caller.user.id,
+        student,
+        lesson_id,
+    )
+    .await??;
     Ok(Json(Message {
         message: reply.message,
     }))
@@ -248,7 +259,7 @@ mod tests {
         web::{
             auth::{NO_AUTH, PARENT_READ_ONLY, STRANGER, STUDENT_ONLY},
             dto::local,
-            testing::{self, TUTOR_ID, book, iso, student, tomorrow},
+            testing::{self, book_for, second_tutor, TUTOR_ID, book, iso, student, tomorrow},
         },
     };
     use axum::http::{Method, StatusCode};
@@ -1140,5 +1151,112 @@ mod tests {
             get(Some(55)).await,
             (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}))
         );
+    }
+
+    fn listed_lessons(body: &Value) -> Vec<i64> {
+        body["lessons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|lesson| lesson["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn student_a_cannot_read_b_lesson() {
+        let app = testing::app("my-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let a = app.state.db.scoped(TUTOR_ID);
+        let b = app.state.db.scoped(other);
+        let ivan = student(&a, 42, "Иван").await;
+        let peter = student(&b, 77, "Пётр").await;
+        let start = tomorrow(&app.state.config, 10);
+        let a_lesson = book_for(&app, TUTOR_ID, Who::Student(ivan.id), start).await;
+        let b_lesson =
+            book_for(&app, other, Who::Student(peter.id), start + TimeDelta::hours(2)).await;
+
+        let (_, body) =
+            testing::call(&app.router, Method::GET, "/api/my", Some(42), None).await;
+        assert_eq!(listed_lessons(&body), [a_lesson]);
+        let (_, body) =
+            testing::call(&app.router, Method::GET, "/api/my", Some(77), None).await;
+        assert_eq!(listed_lessons(&body), [b_lesson]);
+
+        let not_found = (StatusCode::NOT_FOUND, json!({"error": "Урок не найден"}));
+        assert_eq!(
+            testing::call(
+                &app.router,
+                Method::GET,
+                &format!("/api/my/lessons/{b_lesson}"),
+                Some(42),
+                None,
+            )
+            .await,
+            not_found
+        );
+        assert_eq!(
+            testing::call(
+                &app.router,
+                Method::GET,
+                "/api/my/lessons/999999",
+                Some(42),
+                None,
+            )
+            .await,
+            not_found
+        );
+
+        let config_a = app.state.configs.get(&a).await.unwrap();
+        let config_b = app.state.configs.get(&b).await.unwrap();
+        let due = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let a_payment = a
+            .add_payment(ivan.id, None, None, 1, 1000, due, now_utc(&config_a))
+            .await
+            .unwrap();
+        let b_payment = b
+            .add_payment(peter.id, None, None, 1, 500, due, now_utc(&config_b))
+            .await
+            .unwrap();
+        let (_, body) = testing::call(
+            &app.router,
+            Method::GET,
+            "/api/my/payments",
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(body["payment"]["id"], a_payment.id);
+        let (_, body) = testing::call(
+            &app.router,
+            Method::GET,
+            "/api/my/payments",
+            Some(77),
+            None,
+        )
+        .await;
+        assert_eq!(body["payment"]["id"], b_payment.id);
+    }
+
+    #[tokio::test]
+    async fn user_with_two_memberships_uses_active_tutor() {
+        let app = testing::app("my-two-memberships").await;
+        let other = second_tutor(&app).await;
+        let a = app.state.db.scoped(TUTOR_ID);
+        let b = app.state.db.scoped(other);
+        let first = student(&a, 44, "Оба").await;
+        let second = student(&b, 44, "Оба").await;
+        let start = tomorrow(&app.state.config, 10);
+        let a_lesson = book_for(&app, TUTOR_ID, Who::Student(first.id), start).await;
+        let b_lesson = book_for(&app, other, Who::Student(second.id), start).await;
+
+        app.state.db.set_active_tutor(44, other).await.unwrap();
+        let (_, body) =
+            testing::call(&app.router, Method::GET, "/api/my", Some(44), None).await;
+        assert_eq!(listed_lessons(&body), [b_lesson]);
+
+        app.state.db.set_active_tutor(44, TUTOR_ID).await.unwrap();
+        let (_, body) =
+            testing::call(&app.router, Method::GET, "/api/my", Some(44), None).await;
+        assert_eq!(listed_lessons(&body), [a_lesson]);
     }
 }

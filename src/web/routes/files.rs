@@ -8,7 +8,7 @@ use crate::{
     storage,
     web::{
         AppState,
-        auth::{self, Caller, StudentCaller, Tenant, Tutor},
+        auth::{self, Caller, StudentCaller, Tutor},
         error::ApiError,
         extract::{ApiJson, ApiPath},
     },
@@ -296,17 +296,16 @@ pub async fn upload_homework(
 
 /// Загрузка файла работы: черновик сдачи этого урока у ученика.
 pub async fn upload_work(
-    tenant: Tenant,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(id): ApiPath<i64>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let (filename, mime, mut stored, caption) =
-        parse_lesson_upload(&tenant.config, multipart).await?;
+        parse_lesson_upload(&caller.config, multipart).await?;
     let id = service::homework::add_work_file(
-        &tenant.config,
-        &tenant.db,
-        &student,
+        &caller.config,
+        &caller.db,
+        &caller.student,
         id,
         &filename,
         &mime,
@@ -353,8 +352,7 @@ pub async fn text_homework(
 
 /// Текстовая работа из браузера.
 pub async fn text_work(
-    tenant: Tenant,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<TextBody>,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
@@ -362,8 +360,14 @@ pub async fn text_work(
     if text.is_empty() {
         return Err(ApiError::BadRequest("Неверный запрос".into()));
     }
-    let id =
-        service::homework::add_work_text(&tenant.config, &tenant.db, &student, id, text).await??;
+    let id = service::homework::add_work_text(
+        &caller.config,
+        &caller.db,
+        &caller.student,
+        id,
+        text,
+    )
+    .await??;
     Ok((StatusCode::CREATED, Json(Added { id, url: None })))
 }
 
@@ -387,11 +391,11 @@ pub async fn clear_materials(
 
 /// Удаляет работы ученика у урока вместе с файлами на диске.
 pub async fn clear_works(
-    tenant: Tenant,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<StatusCode, ApiError> {
-    service::homework::clear_student_works(&tenant.config, &tenant.db, &student, id).await??;
+    service::homework::clear_student_works(&caller.config, &caller.db, &caller.student, id)
+        .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 

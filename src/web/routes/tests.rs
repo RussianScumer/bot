@@ -8,7 +8,7 @@ use crate::{
     storage,
     web::{
         AppState,
-        auth::{self, Caller, StudentCaller, Tenant, Tutor},
+        auth::{self, Caller, StudentCaller, Tutor},
         dto::{local, LessonDto, ViewerTz, WhoDto},
         error::ApiError,
         extract::{ApiJson, ApiPath, ApiQuery},
@@ -475,16 +475,15 @@ pub async fn unassign(
 }
 
 pub async fn my_tests(
-    tenant: Tenant,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
 ) -> Result<Json<MyTests>, ApiError> {
     let viewer = ViewerTz::load(
-        &tenant.db,
-        tenant.config.behavior().timezone,
-        ViewerId::Student(student.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Student(caller.student.id),
     )
     .await?;
-    let infos = tenant.db.assignments_for_student(student.id).await?;
+    let infos = caller.db.assignments_for_student(caller.student.id).await?;
     Ok(Json(MyTests {
         tests: infos
             .iter()
@@ -495,8 +494,7 @@ pub async fn my_tests(
 
 pub async fn submit(
     State(state): State<AppState>,
-    tenant: Tenant,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(id): ApiPath<i64>,
     ApiJson(body): ApiJson<SubmitBody>,
 ) -> Result<Json<SubmissionDto>, ApiError> {
@@ -504,21 +502,26 @@ pub async fn submit(
     // fallible read after it, a failed read never leaves a stored submission
     // unrendered, and 409/422 keep their status.
     let viewer = ViewerTz::load(
-        &tenant.db,
-        tenant.config.behavior().timezone,
-        ViewerId::Student(student.id),
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Student(caller.student.id),
     )
     .await?;
-    let submission =
-        service::tests::submit(&state.bot, &tenant.config, &tenant.db, &student, id, body.answers)
-            .await??;
+    let submission = service::tests::submit(
+        &state.bot,
+        &caller.config,
+        &caller.db,
+        &caller.student,
+        id,
+        body.answers,
+    )
+    .await??;
     Ok(Json(SubmissionDto::new_in(viewer.tz, &submission)?))
 }
 
 /// Загрузка файла ответа: multipart с полями `question` и `file`.
 pub async fn upload(
-    tenant: Tenant,
-    StudentCaller(student): StudentCaller,
+    caller: StudentCaller,
     ApiPath(id): ApiPath<i64>,
     mut multipart: Multipart,
 ) -> Result<Json<UploadResult>, ApiError> {
@@ -543,9 +546,9 @@ pub async fn upload(
         return Err(bad());
     };
     let upload = service::tests::upload(
-        &tenant.config,
-        &tenant.db,
-        &student,
+        &caller.config,
+        &caller.db,
+        &caller.student,
         id,
         &question,
         &filename,
