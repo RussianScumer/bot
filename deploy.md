@@ -25,8 +25,8 @@ schedule settings live in the database and are edited in the web app, see below.
 | `HTTP_ADDR` | no | `0.0.0.0:8080` |
 | `WEBAPP_DIR` | no | `/app/webapp` |
 | `UPLOADS_DIR` | no | `uploads` (the image sets `/data/uploads`) |
-| `LESSON_FILE_MAX_MB` | no | `50` MiB per browser upload for lesson materials, homework, and student work |
 | `PUBLIC_REGISTRATION` | no | `false` (closed): tutor self-registration in the bot and Mini App; production stays closed in this rollout |
+| `LESSON_FILE_MAX_MB` | no | `50` MiB per browser upload for lesson materials, homework, and student work |
 
 Attachments above Telegram’s 20 MB download limit need to be uploaded through the
 site. The sender can upload the original in place from the lesson page. Students
@@ -214,6 +214,53 @@ docker compose ps              # status
 docker compose restart         # restart; data in ./data persists
 ```
 
+## Backup before an upgrade
+
+Run this once on the server, in `~/bot`, before changing the production image. Run from an account
+that can write `~/bot/data`; the host needs `docker compose`, `sqlite3` and `tar`, plus free space
+for a database copy and the uploads archive. `~/bot/data` is the `./data:/data` volume from
+`docker-compose.yml`; all paths below are host paths, so no extra volume mount is needed.
+
+The bot is the only writer. The script stops it, checks the live database and the copy, takes the
+database and uploads at the same stopped moment, checks the archive, and fails at the first error.
+Set `new_sha` to the full 40-character commit SHA of the image being deployed; the script rejects a
+placeholder, a short SHA or anything that is not a plain commit id.
+
+```sh
+set -euo pipefail
+cd ~/bot
+
+new_sha='<new-sha>'   # full 40-character commit SHA of the image being deployed
+[[ "$new_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "new_sha must be a full 40-character lowercase commit SHA" >&2; exit 1; }
+
+for tool in docker sqlite3 tar; do
+  command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
+done
+docker compose version >/dev/null
+
+db='data/bot.db'
+uploads='data/uploads'
+db_backup="data/bot.db.before-$new_sha"
+uploads_backup="data/uploads.before-$new_sha.tgz"
+[[ -f "$db" && -d "$uploads" ]] || { echo "missing $db or $uploads under $(pwd)" >&2; exit 1; }
+
+# Stop the writer so the database and uploads describe the same moment.
+docker compose stop bot
+
+sqlite3 "$db" 'PRAGMA integrity_check;' | grep -qx ok
+sqlite3 "$db" ".backup '$db_backup'"
+sqlite3 "$db_backup" 'PRAGMA integrity_check;' | grep -qx ok
+
+tar -C data -czf "$uploads_backup" uploads
+tar -tzf "$uploads_backup" >/dev/null
+
+ls -l "$db_backup" "$uploads_backup"
+```
+
+Run it before pushing the commit that triggers the deploy. The bot stays stopped until the new
+image starts; if the deploy will not run immediately, start the current image again with
+`docker compose up -d`. Do not change the image tag until both files exist and both checks passed.
+
 ## Multi-tutor rollout
 
 This release makes one deployment safe for several tutor workspaces in one database. Registration
@@ -228,14 +275,10 @@ Preconditions:
   bootstrap/role regressions (`bootstrap_adopts_nothing_after_a_second_tutor_is_registered`,
   `bootstrap_refuses_a_foreign_admin_id`, `register_refuses_a_legacy_role_after_upgrade`).
 
-Before the first start on the new schema, back up the database and uploads. Replace `<new-sha>`
-with the deployed commit:
-
-```sh
-cd ~/bot
-sqlite3 data/bot.db ".backup data/bot.db.before-<new-sha>"
-tar -C data -czf data/uploads.before-<new-sha>.tgz uploads
-```
+Before the first start on the new schema, run the canonical
+[backup procedure](#backup-before-an-upgrade) with `new_sha` set to the deployed commit. Run it
+before pushing the commit that triggers the deploy, because it stops the bot; the deploy workflow
+then starts the new image. Do not continue until both files exist and both checks passed.
 
 Deploy the image normally (see Deploying). On start the embedded migrations run and
 `Db::bootstrap_owner(ADMIN_ID)` recognizes the existing admin: the same `ADMIN_ID` owns the
@@ -275,48 +318,102 @@ first rollback to try.
 
 Every build is also tagged with the commit SHA. To roll back to a build whose database schema is compatible, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`. This image-only rollback is not valid across a release that changed keys: the old binary may refuse to start or read the migrated rows under the wrong owner, so restore the pre-upgrade database and uploads first as described below.
 
-Migrations are forward-only and run automatically on startup. The multi-tutor releases rebuild tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`, `payment_settings`), and an older image cannot read the migrated database reliably. Take a database and uploads backup before every upgrade across such a release. Replace `<new-sha>` with the new commit:
+Migrations are forward-only and run automatically on startup. The multi-tutor releases rebuild
+tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`,
+`payment_settings`), and an older image cannot read the migrated database reliably. Run the
+[backup procedure](#backup-before-an-upgrade) before every upgrade across such a release; it
+verifies both files and stops the writer.
+
+To roll back across a release that changed keys, restore **both** snapshots from the same backup
+run. The database and the uploads archive must carry the same `<new-sha>`; a pair from different
+moments can leave rows without files or files without rows. The script below stops the container,
+stages both snapshots under `data/` (the same filesystem as the live files), verifies the database
+copy and the archive, preserves the current database (with `-wal`/`-shm`) and uploads folder, and
+only then swaps the verified files in. It fails before replacing anything if a file or check is
+missing. Run from an account that can write `~/bot/data`; the final ownership step needs `sudo`
+because the container runs as uid 10001, and the host needs `docker compose`, `sqlite3` and `tar`.
+
+Set `new_sha` to the deployed commit whose backup you are restoring and `previous_sha` to the full
+40-character commit SHA of the image you are returning to:
 
 ```sh
+set -euo pipefail
 cd ~/bot
-docker compose ps
-sqlite3 data/bot.db ".backup data/bot.db.before-<new-sha>"
-tar -C data -czf data/uploads.before-<new-sha>.tgz uploads
-```
 
-To roll back across a release that changed keys, stop the container and restore that pre-upgrade database **and** the uploads snapshot:
+new_sha='<new-sha>'             # deployed commit whose backup is being restored
+previous_sha='<previous-sha>'   # image to return to
+for sha in "$new_sha" "$previous_sha"; do
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "each SHA must be a full 40-character lowercase commit SHA" >&2; exit 1; }
+done
+[[ "$previous_sha" != "$new_sha" ]] || { echo "previous_sha must differ from new_sha" >&2; exit 1; }
 
-```sh
-# stop on a failed restore; do not start any image over a half-restored database
-set -e
-cd ~/bot
+for tool in docker sqlite3 tar; do
+  command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
+done
+
+db='data/bot.db'
+uploads='data/uploads'
+db_backup="data/bot.db.before-$new_sha"
+uploads_backup="data/uploads.before-$new_sha.tgz"
+[[ -f "$db_backup" && -f "$uploads_backup" ]] || { echo "missing $db_backup or $uploads_backup" >&2; exit 1; }
+
+# Fail before stopping if the previous image is not available locally. A private GHCR package
+# needs the server login from the one-time setup above.
+previous_image="ghcr.io/russianscumer/bot:$previous_sha"
+docker image inspect "$previous_image" >/dev/null 2>&1 || docker pull "$previous_image"
+
+# Stage both snapshots on the same filesystem and verify them before touching the live files.
+stage=$(mktemp -d data/restore.XXXXXX)
+saved=$(mktemp -d data/rollback.XXXXXX)
+
 docker compose stop bot
-cp "data/bot.db.before-<new-sha>" data/bot.db
-# stale WAL files of the upgraded database must not be replayed
-rm -f data/bot.db-wal data/bot.db-shm
-rm -rf data/uploads
-tar -C data -xzf data/uploads.before-<new-sha>.tgz
+
+cp "$db_backup" "$stage/bot.db"
+sqlite3 "$stage/bot.db" 'PRAGMA integrity_check;' | grep -qx ok
+tar -tzf "$uploads_backup" >/dev/null
+tar -C "$stage" -xzf "$uploads_backup"
+[[ -d "$stage/uploads" ]] || { echo "uploads archive did not contain uploads/" >&2; exit 1; }
+sudo chown -R 10001:10001 "$stage/bot.db" "$stage/uploads"
+
+# Preserve the current files, including the upgraded database's WAL/SHM, then install the staged
+# snapshots. Nothing is deleted.
+[[ -f "$db" && -d "$uploads" ]] || { echo "missing live $db or $uploads" >&2; exit 1; }
+mv "$db" "$saved/bot.db"
+[[ ! -e "${db}-wal" ]] || mv "${db}-wal" "$saved/bot.db-wal"
+[[ ! -e "${db}-shm" ]] || mv "${db}-shm" "$saved/bot.db-shm"
+mv "$uploads" "$saved/uploads"
+mv "$stage/bot.db" "$db"
+mv "$stage/uploads" "$uploads"
+rmdir "$stage"
+[[ -f "$db" && -d "$uploads" ]] || { echo "restore did not install both snapshots" >&2; exit 1; }
+
+echo "current files preserved in $saved"
 ```
 
-Restoring the uploads snapshot makes the files match the restored database exactly. Uploads are
-additive, so keeping the current `uploads/` folder is also safe, but files uploaded after the
-snapshot would then have no rows pointing at them; restoring the snapshot drops them together with
-those rows.
+Keep `$saved` until the previous image has started and the data has been checked. It contains the
+upgraded database with its WAL/SHM files and the uploads folder that were live before the restore.
+Do not keep the live `uploads/` as a shortcut instead of the snapshot: a rollback restores the
+database and uploads as one pair, and files written after the snapshot are not part of that pair.
 
-The container is still stopped: the restored database has the old schema, so the current image must not start against it. Set `image:` in `~/bot/docker-compose.yml` to the previous build's commit SHA (`<previous-sha>`), then verify the resolved image with:
-
-```sh
-docker compose config | grep 'image:'
-# must print ...:<previous-sha>; stop if it names <new-sha> or latest
-```
-
-Start the previous image only after that check, as a separate step:
+The container is still stopped: the restored database has the old schema, so the current image must
+not start against it. Set `image:` in `~/bot/docker-compose.yml` to
+`ghcr.io/russianscumer/bot:<previous-sha>` (the server copy only; do not commit it), then verify the
+resolved image and start it:
 
 ```sh
+set -euo pipefail
+cd ~/bot
+previous_sha='<previous-sha>'
+[[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "previous_sha must be a full 40-character lowercase commit SHA" >&2; exit 1; }
+previous_image="ghcr.io/russianscumer/bot:$previous_sha"
+docker compose config --images | grep -Fxq "$previous_image" \
+  || { echo "compose does not select $previous_image; stop" >&2; exit 1; }
 docker compose up -d
 ```
 
-Without restoring the pre-upgrade database and uploads, rolling back past a key-changing migration is unsupported: the old binary may refuse to start or read the rows under the wrong owner. An old image must never start against the migrated database without that restore.
+Without restoring the pre-upgrade database and uploads, rolling back past a key-changing migration
+is unsupported: the old binary may refuse to start or read the rows under the wrong owner. An old
+image must never start against the migrated database without that restore.
 
 ## Notes
 

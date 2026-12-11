@@ -77,22 +77,23 @@ not deleted.
 The rollout keeps registration closed in production. One release, one schema: migrations are
 forward-only, and an old image must not start against the migrated database.
 
-Before the first start on the new schema, back up the database and uploads. Name the files
-`data/bot.db.before-<new-sha>` and `data/uploads.before-<new-sha>.tgz`, where `<new-sha>` is the
-deployed commit. If registration alone must be disabled, remove `PUBLIC_REGISTRATION` or set it to
-`0` and recreate the container (`docker compose up -d`); existing tutors keep working and no data
-restore is needed.
+Before the first start on the new schema, run the fail-fast backup procedure in `deploy.md`. It
+writes `data/bot.db.before-<new-sha>` and `data/uploads.before-<new-sha>.tgz`, where `<new-sha>` is
+the deployed commit, at the same stopped moment and verifies both files. If registration alone must
+be disabled, remove `PUBLIC_REGISTRATION` or set it to `0` and recreate the container
+(`docker compose up -d`); existing tutors keep working and no data restore is needed.
 
-A hard rollback across the schema change restores the pre-upgrade database **and** the uploads
-snapshot, then runs the previous image after verifying its tag. See `deploy.md` for the exact
-commands, the `set -e` and WAL handling, the image-tag check, and the verification steps.
+A hard rollback across the schema change restores the pre-upgrade database **and** the matching
+uploads snapshot, then runs the previous image after verifying its tag. See `deploy.md` for the
+exact commands, the staged restore, WAL handling, ownership fix, image-tag check and verification
+steps.
 
 ## PostgreSQL later
 
-PostgreSQL is a future deployment choice, not part of this rollout. The port is confined to the
-scoped-`Db` boundary: the rest of the code should keep addressing a scoped handle rather than raw
-SQLite. There is no second database, no per-tutor database files or uploads folders, and no dual
-write now.
+PostgreSQL is deferred until after this rollout; it is not a deployment choice for this release.
+The port stays confined to the scoped-`Db` boundary: the rest of the code keeps addressing a scoped
+handle rather than raw SQLite. There is no second database, no per-tutor database files or uploads
+folders, and no dual write now.
 
 ## Out of scope
 
