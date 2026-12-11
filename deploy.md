@@ -154,7 +154,7 @@ with the bot username from `GET /api/auth/info` — there is nothing else to con
 
 Without Docker:
 
-```sh
+```bash
 cargo test
 cargo build --release
 ./target/release/bot   # reads .env from the current directory
@@ -162,7 +162,7 @@ cargo build --release
 
 With Docker:
 
-```sh
+```bash
 docker build -t bot:local .
 mkdir -p data && sudo chown 10001:10001 data
 docker run --rm --env-file .env -v "$PWD/data:/data" bot:local
@@ -172,18 +172,18 @@ docker run --rm --env-file .env -v "$PWD/data:/data" bot:local
 
 1. Install Docker and the compose plugin on the VPS. Add the deploy user to the `docker` group.
 2. Create the bot directory and copy the compose file:
-   ```sh
+   ```bash
    ssh user@host 'mkdir -p ~/bot/data && sudo chown 10001:10001 ~/bot/data'
    scp docker-compose.yml user@host:~/bot/
    ```
 3. Create `~/bot/.env` on the server with `TELOXIDE_TOKEN`, `ADMIN_ID` and any optional settings. Do not set `DATABASE_URL`; the image already points it at `/data`. Never commit this file.
 4. Optional: move the existing database so no data is lost:
-   ```sh
+   ```bash
    scp bot.db user@host:~/bot/data/bot.db
    ssh user@host 'sudo chown 10001:10001 ~/bot/data/bot.db'
    ```
 5. Create a deploy key and authorize it on the server:
-   ```sh
+   ```bash
    ssh-keygen -t ed25519 -f deploy_key -N ""
    ssh-copy-id -i deploy_key.pub user@host
    ```
@@ -192,22 +192,32 @@ docker run --rm --env-file .env -v "$PWD/data:/data" bot:local
    - `SSH_USER` — the deploy user
    - `SSH_KEY` — the contents of `deploy_key` (private key)
 7. GHCR packages are private by default. After the first successful build, either make the package public (GitHub → Packages → bot → Package settings) or log in on the server with a personal access token that has `read:packages`:
-   ```sh
+   ```bash
    echo <PAT> | docker login ghcr.io -u <github-user> --password-stdin
    ```
 
 ## Deploying
 
-Push to `master` (or run the workflow manually via `workflow_dispatch`):
+Deploy through the workflow: push to `master`, or run it manually with `workflow_dispatch`. Run the
+[backup procedure](#backup-before-an-upgrade) **immediately before** either action, with `new_sha`
+set to the commit the workflow will build; the procedure stops the bot, and the workflow then starts
+the new image. Push:
 
-```sh
+```bash
 git push origin master
+gh run watch
+```
+
+Or trigger the workflow by hand:
+
+```bash
+gh workflow run deploy.yml
 gh run watch
 ```
 
 On the server:
 
-```sh
+```bash
 cd ~/bot
 docker compose logs -f bot     # follow logs
 docker compose ps              # status
@@ -216,50 +226,77 @@ docker compose restart         # restart; data in ./data persists
 
 ## Backup before an upgrade
 
-Run this once on the server, in `~/bot`, before changing the production image. Run from an account
-that can write `~/bot/data`; the host needs `docker compose`, `sqlite3` and `tar`, plus free space
-for a database copy and the uploads archive. `~/bot/data` is the `./data:/data` volume from
+Run this once on the server, in `~/bot`, immediately before the deploy action (push or manual
+workflow), and before changing the production image. Run from an account that can write
+`~/bot/data`; the host needs `docker compose`, `sqlite3`, `tar`, `sha256sum` and `date`, plus free
+space for a database copy and the uploads archive. `~/bot/data` is the `./data:/data` volume from
 `docker-compose.yml`; all paths below are host paths, so no extra volume mount is needed.
 
-The bot is the only writer. The script stops it, checks the live database and the copy, takes the
-database and uploads at the same stopped moment, checks the archive, and fails at the first error.
-Set `new_sha` to the full 40-character commit SHA of the image being deployed; the script rejects a
-placeholder, a short SHA or anything that is not a plain commit id.
+The snippets here and in [Rollback](#rollback) are **Bash** and must run under `bash` (an
+interactive shell, or a block fed to `bash -s`), not under `sh`/dash: they use `[[ ]]`,
+`pipefail` and `sha256sum -c`. Set `new_sha` to the full 40-character commit SHA of the image being
+deployed; the script rejects a placeholder, a short SHA or anything that is not a plain commit id.
 
-```sh
+The bot is the only writer. The script stops it, checks the live database, writes the database copy,
+the uploads archive and a checksum manifest into a fresh staging directory while the bot is stopped,
+verifies all three, and publishes them as one backup directory with a single atomic rename. A run
+that fails leaves no published backup: `data/backups/<sha>.*` either holds the complete verified
+pair or does not exist. A completed backup is never overwritten; every run gets a new UTC run id, so
+a fresh backup can always be taken after writes resume. A killed run may leave
+`data/backups/.staging.*`; that directory is not a backup and can be removed.
+
+```bash
 set -euo pipefail
 cd ~/bot
 
 new_sha='<new-sha>'   # full 40-character commit SHA of the image being deployed
 [[ "$new_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "new_sha must be a full 40-character lowercase commit SHA" >&2; exit 1; }
 
-for tool in docker sqlite3 tar; do
+for tool in docker sqlite3 tar sha256sum date; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
 docker compose version >/dev/null
 
 db='data/bot.db'
 uploads='data/uploads'
-db_backup="data/bot.db.before-$new_sha"
-uploads_backup="data/uploads.before-$new_sha.tgz"
+backup_root='data/backups'
+run_id=$(date -u +%Y%m%dT%H%M%SZ)
+final="$backup_root/$new_sha.$run_id"
 [[ -f "$db" && -d "$uploads" ]] || { echo "missing $db or $uploads under $(pwd)" >&2; exit 1; }
+[[ ! -e "$final" ]] || { echo "$final already exists; rerun to get a new run id" >&2; exit 1; }
+mkdir -p "$backup_root"
+
+stage=$(mktemp -d "$backup_root/.staging.XXXXXX")
+trap '[[ -z "${stage:-}" ]] || rm -rf "$stage"' EXIT
 
 # Stop the writer so the database and uploads describe the same moment.
 docker compose stop bot
 
 sqlite3 "$db" 'PRAGMA integrity_check;' | grep -qx ok
-sqlite3 "$db" ".backup '$db_backup'"
-sqlite3 "$db_backup" 'PRAGMA integrity_check;' | grep -qx ok
+sqlite3 "$db" ".backup '$stage/bot.db'"
+sqlite3 "$stage/bot.db" 'PRAGMA integrity_check;' | grep -qx ok
 
-tar -C data -czf "$uploads_backup" uploads
-tar -tzf "$uploads_backup" >/dev/null
+tar -C data -czf "$stage/uploads.tgz" uploads
+tar -tzf "$stage/uploads.tgz" >/dev/null
 
-ls -l "$db_backup" "$uploads_backup"
+# Manifest/checksums for the pair; verified in staging and again after publishing.
+( cd "$stage" && sha256sum bot.db uploads.tgz > SHA256SUMS && sha256sum -c SHA256SUMS )
+
+# Publish the complete directory with one atomic rename; never merge into an existing backup.
+mv -T "$stage" "$final"
+stage=''
+( cd "$final" && sha256sum -c SHA256SUMS )
+
+ls -l "$final"
+echo "backup ready: $final"
 ```
 
-Run it before pushing the commit that triggers the deploy. The bot stays stopped until the new
-image starts; if the deploy will not run immediately, start the current image again with
-`docker compose up -d`. Do not change the image tag until both files exist and both checks passed.
+Run it before pushing the commit or starting the manual workflow that triggers the deploy. The bot
+stays stopped until the new image starts; if the deploy will not run immediately, start the current
+image again with `docker compose up -d`. Do not change the image tag until the printed backup
+directory holds `bot.db`, `uploads.tgz` and `SHA256SUMS`, and `sha256sum -c` passes. If you restart
+the current image, writes resume and that backup is stale: run the procedure again before the
+deploy, so the restored pair describes the moment immediately before the upgrade.
 
 ## Multi-tutor rollout
 
@@ -277,8 +314,10 @@ Preconditions:
 
 Before the first start on the new schema, run the canonical
 [backup procedure](#backup-before-an-upgrade) with `new_sha` set to the deployed commit. Run it
-before pushing the commit that triggers the deploy, because it stops the bot; the deploy workflow
-then starts the new image. Do not continue until both files exist and both checks passed.
+immediately before the push or the manual workflow dispatch that triggers the deploy, because it
+stops the bot; the deploy workflow then starts the new image. Do not continue until the printed
+backup directory holds `bot.db`, `uploads.tgz` and `SHA256SUMS`, and the manifest verifies. If the
+bot is restarted and writes resume, take a fresh backup before the deploy.
 
 Deploy the image normally (see Deploying). On start the embedded migrations run and
 `Db::bootstrap_owner(ADMIN_ID)` recognizes the existing admin: the same `ADMIN_ID` owns the
@@ -322,40 +361,49 @@ Migrations are forward-only and run automatically on startup. The multi-tutor re
 tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`,
 `payment_settings`), and an older image cannot read the migrated database reliably. Run the
 [backup procedure](#backup-before-an-upgrade) before every upgrade across such a release; it
-verifies both files and stops the writer.
+verifies the manifest and stops the writer.
 
 To roll back across a release that changed keys, restore **both** snapshots from the same backup
-run. The database and the uploads archive must carry the same `<new-sha>`; a pair from different
-moments can leave rows without files or files without rows. The script below stops the container,
-stages both snapshots under `data/` (the same filesystem as the live files), verifies the database
-copy and the archive, preserves the current database (with `-wal`/`-shm`) and uploads folder, and
-only then swaps the verified files in. It fails before replacing anything if a file or check is
-missing. Run from an account that can write `~/bot/data`; the final ownership step needs `sudo`
-because the container runs as uid 10001, and the host needs `docker compose`, `sqlite3` and `tar`.
+directory, the one printed by the run immediately before the deploy. That directory holds `bot.db`,
+`uploads.tgz` and `SHA256SUMS`; a directory without all three is rejected as an incomplete pair, and
+the checksums are verified before the container is stopped or any live file is touched. The script
+then stages the database and uploads under `data/` (the same filesystem as the live files), verifies
+the staged copy, preserves the current database (with `-wal`/`-shm`) and uploads folder, and only
+then swaps the verified files in. It validates `sudo` before moving a live path and uses it for the
+live moves, because `data/uploads` is owned by the container's uid/gid 10001. It fails before
+replacing anything if a file, a checksum, a check or the privilege is missing.
 
-Set `new_sha` to the deployed commit whose backup you are restoring and `previous_sha` to the full
+Run from an account that can read the backup directory and use Docker; the host needs `docker
+compose`, `sqlite3`, `tar`, `sha256sum` and `sudo`. The restore uses `sudo` for every write inside
+`~/bot/data`, including creating the staging directories and moving the 10001-owned `uploads/`, so
+the account needs `sudo` rather than ownership of the volume. The snippet is **Bash** and must run
+under `bash`, not `sh`/dash. Set `backup` to the printed directory, and `previous_sha` to the full
 40-character commit SHA of the image you are returning to:
 
-```sh
+```bash
 set -euo pipefail
 cd ~/bot
 
-new_sha='<new-sha>'             # deployed commit whose backup is being restored
-previous_sha='<previous-sha>'   # image to return to
-for sha in "$new_sha" "$previous_sha"; do
-  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "each SHA must be a full 40-character lowercase commit SHA" >&2; exit 1; }
+backup='data/backups/<new-sha>.<run-id>'   # directory printed by the backup run
+previous_sha='<previous-sha>'              # image to return to
+[[ "$backup" == data/backups/* && ! -L "$backup" ]] || { echo "backup must be a directory under data/backups" >&2; exit 1; }
+[[ -d "$backup" ]] || { echo "missing backup directory: $backup" >&2; exit 1; }
+for f in bot.db uploads.tgz SHA256SUMS; do
+  [[ -f "$backup/$f" ]] || { echo "incomplete backup: missing $backup/$f" >&2; exit 1; }
 done
-[[ "$previous_sha" != "$new_sha" ]] || { echo "previous_sha must differ from new_sha" >&2; exit 1; }
+[[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "previous_sha must be a full 40-character lowercase commit SHA" >&2; exit 1; }
 
-for tool in docker sqlite3 tar; do
+for tool in docker sqlite3 tar sha256sum sudo; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
 done
 
+# Reject a damaged, mismatched or incomplete pair and validate sudo before stopping anything.
+( cd "$backup" && sha256sum -c SHA256SUMS )
+tar -tzf "$backup/uploads.tgz" | grep '^uploads/' >/dev/null || { echo "uploads archive did not contain uploads/" >&2; exit 1; }
+sudo -v
+
 db='data/bot.db'
 uploads='data/uploads'
-db_backup="data/bot.db.before-$new_sha"
-uploads_backup="data/uploads.before-$new_sha.tgz"
-[[ -f "$db_backup" && -f "$uploads_backup" ]] || { echo "missing $db_backup or $uploads_backup" >&2; exit 1; }
 
 # Fail before stopping if the previous image is not available locally. A private GHCR package
 # needs the server login from the one-time setup above.
@@ -363,28 +411,31 @@ previous_image="ghcr.io/russianscumer/bot:$previous_sha"
 docker image inspect "$previous_image" >/dev/null 2>&1 || docker pull "$previous_image"
 
 # Stage both snapshots on the same filesystem and verify them before touching the live files.
-stage=$(mktemp -d data/restore.XXXXXX)
-saved=$(mktemp -d data/rollback.XXXXXX)
+stage=$(sudo mktemp -d "$PWD/data/restore.XXXXXX")
+saved=$(sudo mktemp -d "$PWD/data/rollback.XXXXXX")
+sudo chown "$(id -u):$(id -g)" "$stage" "$saved"
+echo "current files will be preserved in $saved"
 
 docker compose stop bot
 
-cp "$db_backup" "$stage/bot.db"
+cp "$backup/bot.db" "$stage/bot.db"
 sqlite3 "$stage/bot.db" 'PRAGMA integrity_check;' | grep -qx ok
-tar -tzf "$uploads_backup" >/dev/null
-tar -C "$stage" -xzf "$uploads_backup"
+tar -tzf "$backup/uploads.tgz" >/dev/null
+tar -C "$stage" -xzf "$backup/uploads.tgz"
 [[ -d "$stage/uploads" ]] || { echo "uploads archive did not contain uploads/" >&2; exit 1; }
 sudo chown -R 10001:10001 "$stage/bot.db" "$stage/uploads"
 
 # Preserve the current files, including the upgraded database's WAL/SHM, then install the staged
-# snapshots. Nothing is deleted.
+# snapshots. Nothing is deleted. The moves run as root because data/uploads is owned by 10001:10001.
 [[ -f "$db" && -d "$uploads" ]] || { echo "missing live $db or $uploads" >&2; exit 1; }
-mv "$db" "$saved/bot.db"
-[[ ! -e "${db}-wal" ]] || mv "${db}-wal" "$saved/bot.db-wal"
-[[ ! -e "${db}-shm" ]] || mv "${db}-shm" "$saved/bot.db-shm"
-mv "$uploads" "$saved/uploads"
-mv "$stage/bot.db" "$db"
-mv "$stage/uploads" "$uploads"
-rmdir "$stage"
+sudo -v
+sudo mv "$db" "$saved/bot.db"
+[[ ! -e "${db}-wal" ]] || sudo mv "${db}-wal" "$saved/bot.db-wal"
+[[ ! -e "${db}-shm" ]] || sudo mv "${db}-shm" "$saved/bot.db-shm"
+sudo mv "$uploads" "$saved/uploads"
+sudo mv "$stage/bot.db" "$db"
+sudo mv "$stage/uploads" "$uploads"
+sudo rmdir "$stage"
 [[ -f "$db" && -d "$uploads" ]] || { echo "restore did not install both snapshots" >&2; exit 1; }
 
 echo "current files preserved in $saved"
@@ -400,7 +451,7 @@ not start against it. Set `image:` in `~/bot/docker-compose.yml` to
 `ghcr.io/russianscumer/bot:<previous-sha>` (the server copy only; do not commit it), then verify the
 resolved image and start it:
 
-```sh
+```bash
 set -euo pipefail
 cd ~/bot
 previous_sha='<previous-sha>'

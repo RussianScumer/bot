@@ -77,16 +77,19 @@ not deleted.
 The rollout keeps registration closed in production. One release, one schema: migrations are
 forward-only, and an old image must not start against the migrated database.
 
-Before the first start on the new schema, run the fail-fast backup procedure in `deploy.md`. It
-writes `data/bot.db.before-<new-sha>` and `data/uploads.before-<new-sha>.tgz`, where `<new-sha>` is
-the deployed commit, at the same stopped moment and verifies both files. If registration alone must
-be disabled, remove `PUBLIC_REGISTRATION` or set it to `0` and recreate the container
-(`docker compose up -d`); existing tutors keep working and no data restore is needed.
+Before the first start on the new schema, immediately before the push or manual workflow that
+starts the new image, run the fail-fast backup procedure in `deploy.md`. It publishes one verified
+directory per run, `data/backups/<new-sha>.<run-id>/`, holding the database copy, the uploads
+archive and a `SHA256SUMS` manifest taken at the same stopped moment; a completed backup is never
+overwritten and a run that fails publishes nothing. If the bot is restarted and writes resume, take
+a fresh backup before the deploy. If registration alone must be disabled, remove
+`PUBLIC_REGISTRATION` or set it to `0` and recreate the container (`docker compose up -d`);
+existing tutors keep working and no data restore is needed.
 
 A hard rollback across the schema change restores the pre-upgrade database **and** the matching
-uploads snapshot, then runs the previous image after verifying its tag. See `deploy.md` for the
-exact commands, the staged restore, WAL handling, ownership fix, image-tag check and verification
-steps.
+uploads snapshot from one backup directory after verifying its manifest, then runs the previous
+image after verifying its tag. See `deploy.md` for the exact commands, the staged restore, WAL
+handling, ownership fix, image-tag check and verification steps.
 
 ## PostgreSQL later
 
