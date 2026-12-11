@@ -625,6 +625,9 @@ pub struct SignupDraft {
     pub name: Option<String>,
     pub timezone: Option<String>,
     pub stage: SignupStage,
+    /// Сообщение, чьи кнопки принадлежат этому шагу: нажатие из другого
+    /// сообщения не двигает черновик.
+    pub prompt_message_id: Option<i64>,
 }
 
 /// Состояние кабинета: активный обслуживается, приостановленный — нет.

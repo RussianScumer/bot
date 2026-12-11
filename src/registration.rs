@@ -4,7 +4,8 @@
 //! Личность доказывает вызывающий (подпись `initData` или бот); модуль не
 //! проверяет `initData`, не создаёт вход по паролю и не решает, открыта ли
 //! регистрация. Это единственный провижинер кабинета, поэтому SQL и транзакция
-//! живут в `Db::register_tutor`, а здесь только проверки и вызов.
+//! живут в `Db::register_tutor` (и его варианте для черновика чата), а здесь
+//! только проверки и вызов.
 use crate::{
     config::parse_zone,
     db::Db,
@@ -31,6 +32,29 @@ pub fn workspace_zone(raw: &str) -> Result<Tz, SignupRefusal> {
         .map_err(|err| SignupRefusal::InvalidTimezone(err.to_string()))
 }
 
+/// Разобранные и проверенные значения кабинета.
+struct Prepared {
+    name: String,
+    user_name: String,
+    seed: AppSettings,
+}
+
+/// Проверяет имя и пояс, подставляет пояс в настройки и имя пользователя.
+fn prepare(
+    user_name: &str,
+    workspace_name: &str,
+    timezone: &str,
+    seed: &AppSettings,
+) -> Result<Prepared, SignupRefusal> {
+    let name = self::workspace_name(workspace_name)?;
+    let zone = workspace_zone(timezone)?;
+    let mut seed = seed.clone();
+    seed.timezone = zone.name().to_string();
+    let trimmed = user_name.trim();
+    let user_name = if trimmed.is_empty() { name.clone() } else { trimmed.to_string() };
+    Ok(Prepared { name, user_name, seed })
+}
+
 /// Создаёт кабинет репетитора: проверяет запрос, подставляет часовой пояс в
 /// настройки и зовёт атомарную запись `Db::register_tutor`. Пустое имя
 /// пользователя заменяется названием кабинета.
@@ -42,19 +66,38 @@ pub async fn register_tutor(
     timezone: &str,
     seed: &AppSettings,
 ) -> Result<Result<Workspace, SignupRefusal>> {
-    let name = match self::workspace_name(workspace_name) {
-        Ok(name) => name,
+    let prepared = match prepare(user_name, workspace_name, timezone, seed) {
+        Ok(prepared) => prepared,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let zone = match workspace_zone(timezone) {
-        Ok(zone) => zone,
-        Err(refusal) => return Ok(Err(refusal)),
+    db.register_tutor(user_id, &prepared.user_name, &prepared.name, &prepared.seed)
+        .await
+}
+
+/// Создаёт кабинет из подтверждения чата: те же проверки, но `Db` под блокировкой
+/// своей транзакции проверяет, что черновик всё ещё на шаге подтверждения, свеж
+/// и принадлежит нажатому сообщению. `None` — черновик устарел, записи не было.
+pub async fn register_tutor_from_draft(
+    db: &Db,
+    user_id: i64,
+    user_name: &str,
+    workspace_name: &str,
+    timezone: &str,
+    seed: &AppSettings,
+    prompt_message_id: Option<i64>,
+) -> Result<Option<Result<Workspace, SignupRefusal>>> {
+    let prepared = match prepare(user_name, workspace_name, timezone, seed) {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Ok(Some(Err(refusal))),
     };
-    let mut seed = seed.clone();
-    seed.timezone = zone.name().to_string();
-    let trimmed = user_name.trim();
-    let user_name = if trimmed.is_empty() { name.as_str() } else { trimmed };
-    db.register_tutor(user_id, user_name, &name, &seed).await
+    db.register_tutor_from_draft(
+        user_id,
+        &prepared.user_name,
+        &prepared.name,
+        &prepared.seed,
+        prompt_message_id,
+    )
+    .await
 }
 
 #[cfg(test)]
