@@ -18,8 +18,9 @@ pub struct AppContext {
     pub base: Arc<Config>,
     pub configs: Arc<Configs>,
     pub db: Db,
-    /// Самостоятельная регистрация кабинетов в чате; в проде `false` до аудита
-    /// двух кабинетов (слайс 11), тесты включают builder’ом.
+    /// Самостоятельная регистрация кабинетов в чате: значение `PUBLIC_REGISTRATION`,
+    /// прочитанное один раз на старте. По умолчанию закрыто, старт передаёт флаг
+    /// builder’ом, тесты — литералом.
     pub registration_open: bool,
 }
 
@@ -40,9 +41,8 @@ impl AppContext {
         }
     }
 
-    /// Включает мастер регистрации: только тесты этого слайса и будущий
-    /// `PUBLIC_REGISTRATION` из слайса 11.
-    #[cfg(test)]
+    /// Включает мастер регистрации: старт передаёт `config::public_registration()`,
+    /// тесты — литерал.
     pub fn with_registration(mut self, open: bool) -> AppContext {
         self.registration_open = open;
         self
@@ -261,7 +261,7 @@ mod tests {
         let base = Arc::new(config());
         let ctx = AppContext::new(base.clone(), Arc::new(Configs::new(base.clone())), db.clone());
 
-        // В проде флаг закрыт; включить его может только тест.
+        // В проде флаг закрыт по умолчанию; включить его может старт или тест.
         assert!(!ctx.registration_open);
         assert!(ctx.with_registration(true).registration_open);
 

@@ -578,6 +578,26 @@ fn read_optional(name: &str) -> Result<Option<String>> {
     }
 }
 
+/// Флаг самостоятельной регистрации кабинетов: `PUBLIC_REGISTRATION`.
+/// Не задан или пуст — закрыто; открывает только явное `1` или `true`.
+/// Одно значение на процесс: `main` передаёт его и боту, и вебу.
+pub fn public_registration() -> Result<bool> {
+    parse_public_registration(read_optional("PUBLIC_REGISTRATION")?.as_deref())
+}
+
+fn parse_public_registration(value: Option<&str>) -> Result<bool> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(false);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => bail!(
+            "PUBLIC_REGISTRATION должен быть 1 или 0 (true или false), а получено «{value}»"
+        ),
+    }
+}
+
 /// Адрес веб-приложения: только https, иначе Telegram его не откроет.
 fn parse_webapp_url(value: &str) -> Result<Url> {
     let url: Url = parse_value("WEBAPP_URL", value, "адресом вида https://app.example.ru")?;
@@ -652,6 +672,30 @@ mod tests {
         assert_eq!(parse_minutes_list("24,,3"), None);
         assert_eq!(parse_minutes_list("24,0"), None);
         assert_eq!(parse_minutes_list("час"), None);
+    }
+
+    #[test]
+    fn public_registration_is_closed_by_default() {
+        assert!(!parse_public_registration(None).unwrap());
+        assert!(!parse_public_registration(Some("")).unwrap());
+        assert!(!parse_public_registration(Some("  ")).unwrap());
+        assert!(!parse_public_registration(Some("0")).unwrap());
+        assert!(!parse_public_registration(Some("false")).unwrap());
+    }
+
+    #[test]
+    fn public_registration_opens_on_explicit_true() {
+        assert!(parse_public_registration(Some("1")).unwrap());
+        assert!(parse_public_registration(Some("true")).unwrap());
+        assert!(parse_public_registration(Some(" TRUE ")).unwrap());
+    }
+
+    #[test]
+    fn public_registration_rejects_unknown_values() {
+        assert_eq!(
+            parse_public_registration(Some("yes")).unwrap_err().to_string(),
+            "PUBLIC_REGISTRATION должен быть 1 или 0 (true или false), а получено «yes»"
+        );
     }
 
     #[test]

@@ -24,10 +24,10 @@ pub struct AppState {
     pub configs: Arc<Configs>,
     pub db: Db,
     pub bot: Bot,
-    /// Открыта ли самостоятельная регистрация кабинета. В проде литерал
-    /// `false` держится до аудита двух кабинетов (слайс 11); открывают флаг
-    /// только тесты через `web::testing::app_with_registration`. Потребители —
-    /// `/api/me` и `POST /api/workspaces`.
+    /// Открыта ли самостоятельная регистрация кабинета: одно значение
+    /// `PUBLIC_REGISTRATION`, прочитанное на старте, по умолчанию закрыто.
+    /// Тесты открывают флаг через `web::testing::app_with_registration`.
+    /// Потребители — `/api/me` и `POST /api/workspaces`.
     pub registration_open: bool,
 }
 

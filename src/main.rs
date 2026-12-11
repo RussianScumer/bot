@@ -45,6 +45,9 @@ async fn main() -> anyhow::Result<()> {
     log::info!("Starting bot...");
 
     let config = Arc::new(Config::from_env()?);
+    // Один флаг на процесс: мастер в боте и Mini App читают одно значение.
+    // По умолчанию закрыт; открывает только явный PUBLIC_REGISTRATION.
+    let registration_open = config::public_registration()?;
     let db = Db::connect(&config.database_url).await?;
     // Все прежние строки и первый кабинет: до настроек, jobs, веба и диспетчера.
     db.bootstrap_owner(config.id).await?;
@@ -56,7 +59,8 @@ async fn main() -> anyhow::Result<()> {
     // Fallback — снимок env до `set_behavior`: настройки прежнего кабинета не
     // должны становиться умолчанием для кабинета без строки настроек.
     let configs = Arc::new(Configs::with_fallback(config.clone(), seed));
-    let ctx = AppContext::new(config.clone(), configs.clone(), db.clone());
+    let ctx = AppContext::new(config.clone(), configs.clone(), db.clone())
+        .with_registration(registration_open);
     // Push не критичен для работы: любая ошибка только логируется, бот продолжает без него.
     push::init(config.fcm_service_account.as_deref(), db.clone());
     // Свой адрес Bot API (TELOXIDE_API_URL): локальная разработка без Telegram
@@ -101,11 +105,7 @@ async fn main() -> anyhow::Result<()> {
             configs: configs.clone(),
             db: db.clone(),
             bot: bot.clone(),
-            // Самостоятельная регистрация кабинета закрыта до аудита двух
-            // кабинетов (слайс 11): там литерал заменит чтение
-            // `PUBLIC_REGISTRATION`. Тесты открывают флаг через
-            // `web::testing::app_with_registration`; чтения env здесь намеренно нет.
-            registration_open: false,
+            registration_open,
         }));
     } else {
         log::info!("WEBAPP_URL не задан, веб-приложение выключено");

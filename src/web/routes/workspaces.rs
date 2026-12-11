@@ -3,9 +3,9 @@
 //! Принимается только `initData` (не браузерная сессия и не Bearer). Credential
 //! и закрытый флаг проверяются до разбора тела, а кабинет и его настройки не
 //! читаются: повтор уже зарегистрированного не зависит от нечитаемого
-//! `app_settings`. Флаг `registration_open` в проде ещё литерал `false`:
-//! самостоятельная регистрация закрыта до аудита двух кабинетов (слайс 11),
-//! открывают её только тесты через `web::testing::app_with_registration`.
+//! `app_settings`. Флаг `registration_open` — одно значение `PUBLIC_REGISTRATION`,
+//! прочитанное на старте; по умолчанию закрыто, тесты открывают его через
+//! `web::testing::app_with_registration`.
 use crate::{
     registration,
     service::Refusal,
