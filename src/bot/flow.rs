@@ -1201,4 +1201,47 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[tokio::test]
+    async fn second_tutor_callback_cannot_touch_a_foreign_lesson() {
+        let (db, path) = open("two-tutor-callback").await;
+        seed_tutor(&db).await;
+        db.exec_test_sql(
+            "INSERT INTO users (id, name) VALUES (2, 'Второй');
+             INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (2, 'Второй', 'active', '2026-12-10 10:00:00', '2026-12-10 10:00:00')",
+        )
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ivan = student(&db.scoped(1), 10, "Иван").await;
+        let id = past_lesson(&db.scoped(1), &ivan).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        on_callback(
+            bot,
+            query(2, &format!("at:{id}:attended"), true),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+
+        let log = log.lock().unwrap();
+        // Репетитору сначала отвечают на нажатие, затем показывают отказ.
+        assert!(log.iter().any(|(method, _)| method == "answer"));
+        let edited = log
+            .iter()
+            .find(|(method, _)| method == "edit")
+            .expect("карточка урока должна быть перерисована");
+        assert_eq!(edited.1["text"], "Урок не найден");
+        drop(log);
+        assert_eq!(
+            db.scoped(1).lesson(id).await.unwrap().unwrap().attendance,
+            None
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
 }

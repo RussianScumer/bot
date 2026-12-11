@@ -42,7 +42,7 @@ pub enum Command {
     Students,
     /// Удалить ученика: @username или id
     DelStudent(String),
-    /// Список пользователей писавших боту
+    /// Ученики и родители кабинета
     Users,
     /// Ссылка приглашение для ученика: имя, комментарий
     Invite(String),
@@ -409,7 +409,7 @@ pub async fn answer(
             bot.send_message(msg.chat.id, text).await?;
         }
         Command::Users => {
-            let text = match db.users().await {
+            let text = match db.people().await {
                 Ok(users) => users_text(&users),
                 Err(err) => {
                     log::error!("Не удалось получить список пользователей: {err:#}");
@@ -1075,7 +1075,7 @@ fn parent_line(parent: &Parent, children: &[String], login: Option<&str>) -> Str
 
 fn users_text(users: &[User]) -> String {
     if users.is_empty() {
-        return "Пока никто не писал боту".to_string();
+        return "В кабинете пока нет учеников и родителей".to_string();
     }
     users
         .iter()
@@ -1602,6 +1602,18 @@ mod tests {
     /// Кабинет 1, как на старте: `tutors` и строку `users` создаёт bootstrap.
     async fn seed_tutor(db: &Db) {
         db.bootstrap_owner(testing::TUTOR_ID).await.unwrap();
+    }
+
+    /// Второй активный кабинет вместе со своей строкой `users`: `tutors.id`
+    /// ссылается на `users.id`, bootstrap создаёт только первый.
+    async fn add_tutor(db: &Db, id: i64, name: &str) {
+        db.exec_test_sql(&format!(
+            "INSERT INTO users (id, name) VALUES ({id}, '{name}');
+             INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES ({id}, '{name}', 'active', '2026-12-10 10:00:00', '2026-12-10 10:00:00')"
+        ))
+        .await
+        .unwrap();
     }
 
     async fn open(name: &str) -> (Db, std::path::PathBuf) {
@@ -3021,6 +3033,63 @@ mod tests {
         assert!(db.invite_by_token("missing").await.unwrap().is_none());
         assert!(db.student_by_user_id(777).await.unwrap().is_none());
         assert!(db.parent_by_user_id(777).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn users_text_empty_workspace() {
+        assert_eq!(
+            users_text(&[]),
+            "В кабинете пока нет учеников и родителей"
+        );
+    }
+
+    #[tokio::test]
+    async fn users_lists_only_the_callers_people() {
+        let (db, path) = open("users-scope").await;
+        seed_tutor(&db).await;
+        add_tutor(&db, 2, "Второй").await;
+        testing::student(&db.scoped(1), 42, "Иван").await;
+        testing::parent(&db.scoped(1), 55, "Ольга").await;
+        testing::student(&db.scoped(2), 66, "Мария").await;
+
+        let base = Arc::new(config());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        answer(
+            bot.clone(),
+            text_message(1, "/users"),
+            Command::Users,
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        answer(
+            bot,
+            text_message(2, "/users"),
+            Command::Users,
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+
+        let sent = testing::sent(&log);
+        let text_for = |chat: i64| {
+            sent.iter()
+                .find(|(id, _)| *id == chat)
+                .map(|(_, text)| text.as_str())
+                .unwrap()
+        };
+        let first = text_for(1);
+        assert!(first.contains("Иван"), "{first}");
+        assert!(first.contains("Ольга"), "{first}");
+        assert!(!first.contains("Мария"), "{first}");
+        let second = text_for(2);
+        assert!(second.contains("Мария"), "{second}");
+        assert!(!second.contains("Иван"), "{second}");
+        assert!(!second.contains("Ольга"), "{second}");
 
         drop(db);
         let _ = std::fs::remove_file(&path);

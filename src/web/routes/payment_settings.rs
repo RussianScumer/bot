@@ -4,7 +4,6 @@ use crate::{
     service::{Refusal, payments},
     storage,
     web::{
-        AppState,
         auth::{Caller, Tutor},
         dto::PaymentDetailsDto,
         error::ApiError,
@@ -14,7 +13,7 @@ use crate::{
 use axum::{
     Json,
     body::Body,
-    extract::{Multipart, State},
+    extract::Multipart,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -38,59 +37,48 @@ pub struct QrDto {
 }
 
 /// Реквизиты оплаты: телефон и адрес QR; видны любому авторизованному.
-pub async fn details(
-    State(state): State<AppState>,
-    _caller: Caller,
-) -> Result<Json<PaymentDetailsDto>, ApiError> {
-    Ok(Json(payments::details(&state.db).await?.into()))
+pub async fn details(caller: Caller) -> Result<Json<PaymentDetailsDto>, ApiError> {
+    Ok(Json(payments::details(&caller.db).await?.into()))
 }
 
 /// Телефон: обрезку и «пустой — null» делает сервис, маршрут передаёт как есть.
 pub async fn set_phone(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     ApiJson(body): ApiJson<PhoneBody>,
 ) -> Result<Json<PaymentDetailsDto>, ApiError> {
     let phone = body
         .phone
         .ok_or_else(|| ApiError::BadRequest(BAD_REQUEST.to_string()))?;
-    let details = payments::set_phone(&state.db, phone.as_deref()).await?;
+    let details = payments::set_phone(&tutor.db, phone.as_deref()).await?;
     Ok(Json(details.into()))
 }
 
 /// Загрузка QR: только картинка, заменяет старый файл (проверки и жизнь
 /// файла — в сервисе). Подпись `text`, если прислали, игнорируется.
 pub async fn upload_qr(
-    State(state): State<AppState>,
-    _tutor: Tutor,
+    tutor: Tutor,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<QrDto>), ApiError> {
     let (filename, mime, bytes, _caption) = parse_upload(multipart).await?;
     let details =
-        payments::set_qr(&state.config, &state.db, &filename, &mime, &bytes).await??;
+        payments::set_qr(&tutor.config, &tutor.db, &filename, &mime, &bytes).await??;
     Ok((StatusCode::CREATED, Json(QrDto { qr_url: details.qr_url })))
 }
 
 /// Убирает QR из строки и с диска; идемпотентно. Телефон не трогает.
-pub async fn remove_qr(
-    State(state): State<AppState>,
-    _tutor: Tutor,
-) -> Result<StatusCode, ApiError> {
-    payments::remove_qr(&state.config, &state.db).await?;
+pub async fn remove_qr(tutor: Tutor) -> Result<StatusCode, ApiError> {
+    payments::remove_qr(&tutor.config, &tutor.db).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// Отдача QR-файла: потоком с диска, любому авторизованному.
 /// Нет QR или файла на диске — 404 «Файл не найден» (образец files::download).
-pub async fn download_qr(
-    State(state): State<AppState>,
-    _caller: Caller,
-) -> Result<Response, ApiError> {
-    let settings = state.db.payment_settings().await?;
+pub async fn download_qr(caller: Caller) -> Result<Response, ApiError> {
+    let settings = caller.db.payment_settings().await?;
     let Some(name) = settings.qr_path else {
         return Err(Refusal::NotFound("Файл не найден").into());
     };
-    let path = storage::path(&state.config.uploads_dir, &name);
+    let path = storage::path(&caller.config.uploads_dir, &name);
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| Refusal::NotFound("Файл не найден"))?;
@@ -122,7 +110,7 @@ mod tests {
         storage,
         web::{
             auth::{NO_AUTH, STRANGER, TUTOR_ONLY},
-            testing::{self, TUTOR_ID, parent, student, upload_body},
+            testing::{self, OTHER_TUTOR_ID, TUTOR_ID, parent, second_tutor, student, upload_body},
         },
     };
     use axum::{
@@ -566,6 +554,90 @@ mod tests {
         assert_eq!(
             testing::call(&app.router, Method::DELETE, QR, Some(TUTOR_ID), None).await,
             (StatusCode::NO_CONTENT, Value::Null)
+        );
+    }
+
+    /// Реквизиты каждого кабинета читаются и меняются только в нём: второй
+    /// репетитор не видит телефон и QR первого, а его удаление чужой файл не
+    /// трогает.
+    #[tokio::test]
+    async fn two_tutors_payment_settings_are_separate() {
+        let app = testing::app("payment-settings-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let uri = "/api/payment-settings";
+
+        assert_eq!(
+            put(&app, uri, Some(TUTOR_ID), json!({"phone": "+7 111"})).await,
+            (StatusCode::OK, json!({"phone": "+7 111", "qr_url": null}))
+        );
+        assert_eq!(
+            get(&app, uri, Some(other)).await,
+            (StatusCode::OK, json!({"phone": null, "qr_url": null}))
+        );
+        assert_eq!(
+            put(&app, uri, Some(other), json!({"phone": "+7 222"})).await,
+            (StatusCode::OK, json!({"phone": "+7 222", "qr_url": null}))
+        );
+        assert_eq!(
+            get(&app, uri, Some(TUTOR_ID)).await,
+            (StatusCode::OK, json!({"phone": "+7 111", "qr_url": null}))
+        );
+
+        // Ученик второго кабинета читает реквизиты своего кабинета.
+        student(&app.state.db.scoped(other), 66, "Маша").await;
+        assert_eq!(
+            get(&app, uri, Some(66)).await,
+            (StatusCode::OK, json!({"phone": "+7 222", "qr_url": null}))
+        );
+
+        assert_eq!(
+            upload(
+                &app,
+                QR,
+                Some(TUTOR_ID),
+                upload_body("qr.png", "image/png", b"qr-one", None)
+            )
+            .await,
+            (StatusCode::CREATED, json!({"qr_url": QR}))
+        );
+        assert_eq!(
+            download(&app, QR, Some(TUTOR_ID)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            download(&app, QR, Some(other)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            testing::call(&app.router, Method::DELETE, QR, Some(other), None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            download(&app, QR, Some(TUTOR_ID)).await.0,
+            StatusCode::OK
+        );
+
+        assert_eq!(
+            app.state
+                .db
+                .scoped(TUTOR_ID)
+                .payment_settings()
+                .await
+                .unwrap()
+                .phone,
+            Some("+7 111".to_string())
+        );
+        assert_eq!(
+            app.state
+                .db
+                .scoped(OTHER_TUTOR_ID)
+                .payment_settings()
+                .await
+                .unwrap()
+                .phone,
+            Some("+7 222".to_string())
         );
     }
 }

@@ -854,11 +854,34 @@ impl Db {
         Ok(Some(tz))
     }
 
+    /// Снимок всех личностей для тестов: production-чтения людей идут через
+    /// `people()`, а глобальный список `users` остаётся только идентичностью.
+    #[cfg(test)]
     pub async fn users(&self) -> Result<Vec<User>> {
         let users = sqlx::query_as::<_, User>("SELECT id, username, name FROM users ORDER BY name")
             .fetch_all(&self.pool)
             .await?;
         Ok(users)
+    }
+
+    /// Люди кабинета для `/users`: ученики и родители, по одной строке на человека.
+    /// Членства — данные кабинета, поэтому фильтр берёт `people_owner()`; глобальная
+    /// таблица `users` даёт только имя и username. Строки не удаляются, поэтому
+    /// бывшие ученики и родители тоже видны.
+    pub async fn people(&self) -> Result<Vec<User>> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let sql = format!(
+            "SELECT u.id, u.username, u.name FROM users u
+             WHERE u.id IN (SELECT user_id FROM students WHERE {filter})
+                OR u.id IN (SELECT user_id FROM parents WHERE {filter})
+             ORDER BY u.name, u.id"
+        );
+        let mut query = sqlx::query_as::<_, User>(sqlx::AssertSqlSafe(sql));
+        if let Some(owner) = owner {
+            query = query.bind(owner).bind(owner);
+        }
+        Ok(query.fetch_all(&self.pool).await?)
     }
 
     pub async fn user_by_id(&self, id: i64) -> Result<Option<User>> {
@@ -17098,6 +17121,51 @@ mod tests {
             [own_parent.user_id]
         );
         assert!(db.scoped(2).parents_of_student(own.id).await.unwrap().is_empty());
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `/users` показывает только людей этого кабинета: общий человек виден в
+    /// каждом своём кабинете один раз, чужой не виден, а база с несколькими
+    /// кабинетами без явного владельца отказывает вместо угадывания.
+    #[tokio::test]
+    async fn people_lists_only_the_workspaces_members() {
+        let (db, path) = test_db("people-list").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.upsert_user(&user(10, Some("ivan"), "Иван"))
+            .await
+            .unwrap();
+        db.scoped(1).add_student(10, "Иван", None).await.unwrap();
+        db.scoped(2).add_student(10, "Иван", None).await.unwrap();
+        db.upsert_user(&user(11, None, "Пётр")).await.unwrap();
+        db.scoped(2).add_student(11, "Пётр", None).await.unwrap();
+        db.upsert_user(&user(12, None, "Без")).await.unwrap();
+        db.scoped(1)
+            .create_web_parent("Ольга", "+7 (999) 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        db.scoped(2)
+            .create_web_parent("Нина", "+7 (999) 123-45-68")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let names = |people: Vec<User>| people.into_iter().map(|u| u.name).collect::<Vec<_>>();
+        let first = db.scoped(1).people().await.unwrap();
+        assert_eq!(names(first.clone()), ["Иван", "Ольга"]);
+        assert_eq!(first[0].username, Some("ivan".to_string()));
+        assert_eq!(
+            names(db.scoped(2).people().await.unwrap()),
+            ["Иван", "Нина", "Пётр"]
+        );
+        assert_eq!(first.iter().filter(|u| u.id == 10).count(), 1);
+
+        let err = db.people().await.unwrap_err();
+        assert!(err.to_string().contains("несколько кабинетов"), "{err}");
         assert_no_fk_violations(&db).await;
 
         drop(db);

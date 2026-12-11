@@ -124,23 +124,20 @@ pub struct TzDto {
 }
 
 pub async fn set_timezone(
-    State(state): State<AppState>,
     caller: Caller,
     ApiJson(body): ApiJson<TzBody>,
 ) -> Result<Json<TzDto>, ApiError> {
     let requested = crate::config::parse_zone("TIMEZONE", &body.tz)
         .map_err(|_| ApiError::BadRequest("Неверный часовой пояс".into()))?;
-    let behavior = state.config.behavior();
-    let Caller { role, .. } = caller;
+    let Caller { role, config, db, .. } = caller;
+    let behavior = config.behavior();
     let tz = match role {
         Role::Tutor => behavior.timezone,
-        Role::Student(student) => state
-            .db
+        Role::Student(student) => db
             .init_viewer_timezone(ViewerId::Student(student.id), requested)
             .await?
             .unwrap_or(behavior.timezone),
-        Role::Parent(parent) => state
-            .db
+        Role::Parent(parent) => db
             .init_viewer_timezone(ViewerId::Parent(parent.id), requested)
             .await?
             .unwrap_or(behavior.timezone),
@@ -148,7 +145,7 @@ pub async fn set_timezone(
     };
     Ok(Json(TzDto {
         tz: tz.name(),
-        today: today(&state.config, tz),
+        today: today(&config, tz),
     }))
 }
 
@@ -157,11 +154,12 @@ mod tests {
     use super::{TzBody, date_in, me, set_timezone};
     use crate::{
         bot::role::Role,
+        config::BehaviorSettings,
         models::{AppSettings, User},
         web::{
             auth::{BAD_AUTH, Caller, InitUser, NO_AUTH, STRANGER, Viewer},
             extract::{ApiJson, BAD_REQUEST},
-            testing::{self, TUTOR_ID},
+            testing::{self, TUTOR_ID, second_tutor},
         },
     };
     use axum::{
@@ -584,7 +582,6 @@ mod tests {
 
         let before = now(&app);
         let response = set_timezone(
-            State(app.state.clone()),
             Caller {
                 user: caller_user,
                 role: Role::Student(student),
@@ -765,5 +762,44 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body, json!({ "error": BAD_AUTH }));
+    }
+
+    /// `PUT /api/me/timezone` отвечает зоной кабинета вызывающего: второй
+    /// репетитор не получает зону первого и наоборот.
+    #[tokio::test]
+    async fn set_timezone_uses_the_callers_workspace() {
+        let app = testing::app("me-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let behavior = BehaviorSettings {
+            timezone: chrono_tz::Asia::Vladivostok,
+            reminders: vec![1440],
+            payment_reminders: vec![3],
+            homework_reminders: vec![24],
+            ..BehaviorSettings::test_default()
+        };
+        app.state
+            .configs
+            .save(
+                &app.state.db.scoped(other),
+                other,
+                &behavior.to_row(),
+                behavior,
+            )
+            .await
+            .unwrap();
+
+        let before = now(&app);
+        let (status, body) = put_tz(&app, Some(other), json!({"tz": "Europe/Moscow"})).await;
+        let after = now(&app);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tz"], "Asia/Vladivostok");
+        assert_today(&body["today"], chrono_tz::Asia::Vladivostok, before, after);
+
+        let before = now(&app);
+        let (status, body) = put_tz(&app, Some(TUTOR_ID), json!({"tz": "Europe/Moscow"})).await;
+        let after = now(&app);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tz"], "UTC");
+        assert_today(&body["today"], chrono_tz::UTC, before, after);
     }
 }
