@@ -364,9 +364,12 @@ tables and change per-tutor keys (`students`, `parents`, `groups`, `material_dra
 verifies the manifest and stops the writer.
 
 To roll back across a release that changed keys, restore **both** snapshots from the same backup
-directory, the one printed by the run immediately before the deploy. That directory holds `bot.db`,
-`uploads.tgz` and `SHA256SUMS`; a directory without all three is rejected as an incomplete pair, and
-the checksums are verified before the container is stopped or any live file is touched. The script
+directory, the one printed by the run immediately before the deploy. The script accepts only the
+published `data/backups/<sha>.<run-id>/` name, so a `data/backups/.staging.*` directory is not a
+backup. That directory must hold `bot.db`, `uploads.tgz` and `SHA256SUMS`; a missing file is rejected
+as an incomplete pair. `SHA256SUMS` must contain exactly one checksum line for `bot.db` and one for
+`uploads.tgz`, with no other lines. All of these checks and the checksum verification run before the
+container is stopped or any live file is touched. The script
 then stages the database and uploads under `data/` (the same filesystem as the live files), verifies
 the staged copy, preserves the current database (with `-wal`/`-shm`) and uploads folder, and only
 then swaps the verified files in. It validates `sudo` before moving a live path and uses it for the
@@ -386,7 +389,7 @@ cd ~/bot
 
 backup='data/backups/<new-sha>.<run-id>'   # directory printed by the backup run
 previous_sha='<previous-sha>'              # image to return to
-[[ "$backup" == data/backups/* && ! -L "$backup" ]] || { echo "backup must be a directory under data/backups" >&2; exit 1; }
+[[ "$backup" =~ ^data/backups/[0-9a-f]{40}\.[0-9]{8}T[0-9]{6}Z$ && ! -L "$backup" ]] || { echo "backup must be the published data/backups/<sha>.<run-id> directory" >&2; exit 1; }
 [[ -d "$backup" ]] || { echo "missing backup directory: $backup" >&2; exit 1; }
 for f in bot.db uploads.tgz SHA256SUMS; do
   [[ -f "$backup/$f" ]] || { echo "incomplete backup: missing $backup/$f" >&2; exit 1; }
@@ -398,6 +401,12 @@ for tool in docker sqlite3 tar sha256sum sudo; do
 done
 
 # Reject a damaged, mismatched or incomplete pair and validate sudo before stopping anything.
+manifest="$backup/SHA256SUMS"
+[[ "$(wc -l < "$manifest")" -eq 2 ]] || { echo "SHA256SUMS must contain exactly 2 checksum lines" >&2; exit 1; }
+for name in bot.db uploads.tgz; do
+  count=$(grep -cE "^[0-9a-f]{64} [ *]?${name//./\\.}$" "$manifest" || true)
+  [[ "$count" -eq 1 ]] || { echo "SHA256SUMS must contain exactly one checksum line for $name" >&2; exit 1; }
+done
 ( cd "$backup" && sha256sum -c SHA256SUMS )
 tar -tzf "$backup/uploads.tgz" | grep '^uploads/' >/dev/null || { echo "uploads archive did not contain uploads/" >&2; exit 1; }
 sudo -v
