@@ -611,4 +611,67 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[tokio::test]
+    async fn two_tutors_get_their_own_homework_reminders() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("two-tutors-homework").await;
+        testing::two_tutors(&db, 1, 2).await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        let ivan = pupil(&db.scoped(1), 10, "Иван").await;
+        let lesson1 = lesson(&db.scoped(1), Who::Student(ivan.id), now, 2).await;
+        db.scoped(1)
+            .add_homework(lesson1, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.scoped(1)
+            .set_homework_due(lesson1, Some(now + TimeDelta::hours(1)))
+            .await
+            .unwrap();
+
+        let maria = pupil(&db.scoped(2), 20, "Мария").await;
+        let lesson2 = lesson(&db.scoped(2), Who::Student(maria.id), now, 2).await;
+        db.scoped(2)
+            .add_homework(lesson2, MaterialKind::Text, None, Some("ДЗ"), now)
+            .await
+            .unwrap();
+        db.scoped(2)
+            .set_homework_due(lesson2, Some(now + TimeDelta::hours(1)))
+            .await
+            .unwrap();
+
+        tick(&bot, &configs, &db).await.unwrap();
+        let sent = testing::sent(&log);
+        assert_eq!(
+            sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+
+        let rows1 = db.scoped(1).homework_reminders_due(now, 24).await.unwrap();
+        assert_eq!(rows1.len(), 1, "{rows1:?}");
+        assert_eq!(rows1[0].lesson_id, lesson1);
+        assert_eq!(sent_hours(&rows1, lesson1), Some(3));
+        let rows2 = db.scoped(2).homework_reminders_due(now, 24).await.unwrap();
+        assert_eq!(rows2.len(), 1, "{rows2:?}");
+        assert_eq!(rows2[0].lesson_id, lesson2);
+        assert_eq!(sent_hours(&rows2, lesson2), Some(3));
+
+        // Повторный проход: отметки у каждого кабинета уже стоят.
+        tick(&bot, &configs, &db).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 2);
+        assert_eq!(
+            db.scoped(1).homework_reminders_due(now, 24).await.unwrap()[0].sent_hours,
+            Some(3)
+        );
+        assert_eq!(
+            db.scoped(2).homework_reminders_due(now, 24).await.unwrap()[0].sent_hours,
+            Some(3)
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
 }

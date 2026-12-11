@@ -67,8 +67,7 @@ pub async fn announce(bot: Bot, configs: Arc<Configs>, db: Db) {
 }
 
 /// Один проход по кабинетам. Ошибка кабинета логируется и не мешает другим;
-/// ошибка списка кабинетов — общая; отказ гейта не ставит отметку `releases_sent`,
-/// поэтому после него рассылка следующего запуска идёт заново.
+/// ошибка списка кабинетов — общая.
 pub(crate) async fn announce_once(bot: &Bot, configs: &Configs, db: &Db) -> anyhow::Result<()> {
     for scope in jobs::scopes(configs, db).await? {
         if let Err(err) = send_newest(bot, &scope.config, &scope.db).await {
@@ -196,34 +195,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn announce_once_refuses_two_tutors_without_marking() {
+    async fn announce_once_marks_each_tutor() {
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
         let configs = Configs::new(Arc::new(testing::config()));
         let (db, path) = open("two-tutors").await;
-        db.bootstrap_owner(1).await.unwrap();
-        db.exec_test_sql(
-            "INSERT INTO users (id, name) VALUES (2, 'Второй');
-             INSERT INTO tutors (id, name, status, created_at, activated_at)
-             VALUES (2, 'Второй', 'active', '2026-12-10 10:00:00', '2026-12-10 10:00:00');",
-        )
-        .await
-        .unwrap();
+        testing::two_tutors(&db, 1, 2).await;
+        testing::student(&db.scoped(1), 10, "Иван").await;
+        testing::student(&db.scoped(2), 20, "Мария").await;
 
-        // Два кабинета: гейт закрыт, отметка версии не тратится, сообщений нет.
         announce_once(&bot, &configs, &db).await.unwrap();
-        assert!(testing::sent(&log).is_empty());
+        // Репетитор, затем его ученики; кабинеты по id.
+        let sent = testing::sent(&log);
+        assert_eq!(
+            sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(),
+            vec![1, 10, 2, 20]
+        );
+        // Отметка версии — у каждого кабинета своя.
+        for owner in [1, 2] {
+            assert_eq!(
+                db.scalar_test_sql(&format!(
+                    "SELECT COUNT(*) FROM releases_sent WHERE owner_id = {owner}"
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+        }
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM releases_sent").await.unwrap(),
+            2
+        );
 
-        // Второй кабинет удалён: следующий запуск рассылает новости —
-        // значит, отказ отметку не съел. Получатель — репетитор рассылающего кабинета.
-        db.exec_test_sql("DELETE FROM tutors WHERE id = 2").await.unwrap();
+        // Повторный запуск: обе отметки уже стоят, сообщений нет.
         announce_once(&bot, &configs, &db).await.unwrap();
-        assert_eq!(testing::sent(&log).len(), 1);
-        assert_eq!(testing::sent(&log)[0].0, testing::TUTOR_ID);
-
-        // Отметка потреблена: третий запуск молчит.
-        announce_once(&bot, &configs, &db).await.unwrap();
-        assert_eq!(testing::sent(&log).len(), 1);
+        assert_eq!(testing::sent(&log).len(), 4);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

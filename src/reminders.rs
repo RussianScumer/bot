@@ -539,4 +539,37 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[tokio::test]
+    async fn two_tutors_get_their_own_reminders() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("two-tutors-reminders").await;
+        testing::two_tutors(&db, 1, 2).await;
+        let start = Utc::now().trunc_subsecs(0) + TimeDelta::minutes(10);
+        let ivan = pupil(&db.scoped(1), 10, "Иван").await;
+        let maria = pupil(&db.scoped(2), 20, "Мария").await;
+        lesson(&db.scoped(1), Who::Student(ivan.id), start.naive_utc()).await;
+        lesson(&db.scoped(2), Who::Student(maria.id), start.naive_utc()).await;
+
+        tick(&bot, &configs, &db).await.unwrap();
+        // Каждый кабинет шлёт своё: ученику, затем репетитору; кабинеты по id.
+        let sent = testing::sent(&log);
+        assert_eq!(
+            sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(),
+            vec![10, 1, 20, 2]
+        );
+        assert!(sent[1].1.contains("Иван"));
+        assert!(!sent[1].1.contains("Мария"));
+        assert!(sent[3].1.contains("Мария"));
+        assert!(!sent[3].1.contains("Иван"));
+
+        // Повторный проход: оба напоминания уже отмечены своим кабинетом.
+        tick(&bot, &configs, &db).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 4);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
 }

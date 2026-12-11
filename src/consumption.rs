@@ -452,7 +452,7 @@ mod tests {
 
     #[tokio::test]
     async fn tick_consumes_for_the_only_tutor() {
-        // Единственный кабинет: тик идёт через общий гейт и пишет в его базу.
+        // Единственный кабинет: тик обслуживает его и пишет в его базу.
         let bot = Bot::new(testing::TOKEN)
             .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
         let configs = Configs::new(Arc::new(testing::config()));
@@ -473,6 +473,74 @@ mod tests {
         // Повторный проход (перезапуск): пары со строкой журнала уже нет в выборке.
         tick(&bot, &configs, &db).await.unwrap();
         assert_eq!(db.consumptions_for_student(ivan.id).await.unwrap().len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn two_tutors_consume_their_own_lessons() {
+        let bot = Bot::new(testing::TOKEN)
+            .set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("two-tutors-consume").await;
+        testing::two_tutors(&db, 1, 2).await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        let ivan = pupil(&db.scoped(1), 10, "Иван").await;
+        let package1 = paid(&db.scoped(1), ivan.id, 1, now - TimeDelta::hours(1)).await;
+        let lesson1 = lesson(&db.scoped(1), Who::Student(ivan.id), now, -2).await;
+        db.scoped(1)
+            .set_attendance(lesson1, Some(Attendance::Attended))
+            .await
+            .unwrap();
+
+        let maria = pupil(&db.scoped(2), 20, "Мария").await;
+        let package2 = paid(&db.scoped(2), maria.id, 1, now - TimeDelta::hours(1)).await;
+        let lesson2 = lesson(&db.scoped(2), Who::Student(maria.id), now, -2).await;
+        db.scoped(2)
+            .set_attendance(lesson2, Some(Attendance::Attended))
+            .await
+            .unwrap();
+
+        tick(&bot, &configs, &db).await.unwrap();
+        let row = db
+            .scoped(1)
+            .consumption_for_lesson(lesson1, ivan.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.payment_id, package1.id);
+        assert!(db
+            .scoped(2)
+            .consumption_for_lesson(lesson1, ivan.id)
+            .await
+            .unwrap()
+            .is_none());
+        let row = db
+            .scoped(2)
+            .consumption_for_lesson(lesson2, maria.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.payment_id, package2.id);
+        assert!(db
+            .scoped(1)
+            .consumption_for_lesson(lesson2, maria.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Повторный проход: у каждого кабинета ровно одна строка журнала.
+        tick(&bot, &configs, &db).await.unwrap();
+        assert_eq!(
+            db.scoped(1).consumptions_for_student(ivan.id).await.unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.scoped(2).consumptions_for_student(maria.id).await.unwrap().len(),
+            1
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

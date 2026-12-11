@@ -664,4 +664,45 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[tokio::test]
+    async fn two_tutors_get_their_own_payment_reminders() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("two-tutors-payremind").await;
+        testing::two_tutors(&db, 1, 2).await;
+        db.scoped(1).set_payment_phone(Some("+7 111")).await.unwrap();
+        db.scoped(2).set_payment_phone(Some("+7 222")).await.unwrap();
+        let today = Utc::now().date_naive();
+        let now = Utc::now().trunc_subsecs(0);
+        let ivan = pupil(&db.scoped(1), 10, "Иван").await;
+        let maria = pupil(&db.scoped(2), 20, "Мария").await;
+        db.scoped(1)
+            .add_payment(ivan.id, None, None, 2, 3000, today + TimeDelta::days(1), now)
+            .await
+            .unwrap();
+        db.scoped(2)
+            .add_payment(maria.id, None, None, 2, 3000, today + TimeDelta::days(1), now)
+            .await
+            .unwrap();
+
+        tick(&bot, &configs, &db).await.unwrap();
+        let sent = testing::sent(&log);
+        assert_eq!(
+            sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(),
+            vec![10, 20]
+        );
+        assert!(sent[0].1.contains("+7 111"));
+        assert!(!sent[0].1.contains("+7 222"));
+        assert!(sent[1].1.contains("+7 222"));
+        assert!(!sent[1].1.contains("+7 111"));
+
+        // Повторный проход: оба счёта отмечены своим кабинетом.
+        tick(&bot, &configs, &db).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
 }

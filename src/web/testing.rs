@@ -357,6 +357,35 @@ pub async fn second_tutor(app: &TestApp) -> i64 {
     OTHER_TUTOR_ID
 }
 
+/// Два активных кабинета с рабочими настройками: у обоих непустые списки окон,
+/// иначе `Configs::get` читает пустую колонку как ошибку и `jobs::scopes`
+/// пропускает кабинет. `tutors.id` ссылается на `users.id`, поэтому второй
+/// кабинет вставляется вместе со своей строкой `users`.
+pub async fn two_tutors(db: &Db, first: i64, second: i64) -> i64 {
+    db.bootstrap_owner(first).await.unwrap();
+    db.exec_test_sql(&format!(
+        "INSERT INTO users (id, username, name) VALUES ({second}, NULL, 'Второй кабинет');
+         INSERT INTO tutors (id, name, status, created_at, activated_at)
+         VALUES ({second}, 'Второй кабинет', 'active',
+                 '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')"
+    ))
+    .await
+    .unwrap();
+    let seed = BehaviorSettings {
+        reminders: vec![5, 30, 1440],
+        payment_reminders: vec![1, 3],
+        homework_reminders: vec![3, 24],
+        ..BehaviorSettings::test_default()
+    };
+    for tutor in [first, second] {
+        db.scoped(tutor)
+            .ensure_app_settings(&seed.to_row())
+            .await
+            .unwrap();
+    }
+    second
+}
+
 pub fn tomorrow(config: &Config, h: u32) -> NaiveDateTime {
     config
         .now()

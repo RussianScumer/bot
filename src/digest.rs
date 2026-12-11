@@ -648,4 +648,77 @@ mod tests {
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
+
+    #[tokio::test]
+    async fn two_tutors_get_their_own_digest() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("two-tutors-digest").await;
+        testing::two_tutors(&db, 1, 2).await;
+        // Публикуем снимок в обход проверки строки: `day_end == at == 00:00`
+        // делает сводку «про завтра» в любой час, а сохранённая строка требует
+        // `day_start < day_end`.
+        let behavior = BehaviorSettings {
+            digest_time: Some(t("00:00")),
+            day_end: t("00:00"),
+            reminders: vec![5, 30, 1440],
+            payment_reminders: vec![1, 3],
+            homework_reminders: vec![3, 24],
+            ..BehaviorSettings::test_default()
+        };
+        configs.store(1, behavior.clone());
+        configs.store(2, behavior);
+        let today = Utc::now().date_naive();
+        let tomorrow = today + TimeDelta::days(1);
+
+        let ivan = pupil(&db.scoped(1), 10, "Иван").await;
+        lesson(
+            &db.scoped(1),
+            Who::Student(ivan.id),
+            tomorrow.and_hms_opt(10, 0, 0).unwrap(),
+        )
+        .await;
+        let maria = pupil(&db.scoped(2), 20, "Мария").await;
+        lesson(
+            &db.scoped(2),
+            Who::Student(maria.id),
+            tomorrow.and_hms_opt(10, 0, 0).unwrap(),
+        )
+        .await;
+
+        tick(&bot, &configs, &db).await.unwrap();
+        let sent = testing::sent(&log);
+        assert_eq!(
+            sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(sent[0].1.contains("Иван"));
+        assert!(!sent[0].1.contains("Мария"));
+        assert!(sent[1].1.contains("Мария"));
+        assert!(!sent[1].1.contains("Иван"));
+
+        // Повторный проход: отметка дня у каждого кабинета уже стоит.
+        tick(&bot, &configs, &db).await.unwrap();
+        assert_eq!(testing::sent(&log).len(), 2);
+        // Отметки — по строке на кабинет за день запуска, а не за день сводки.
+        for owner in [1, 2] {
+            assert_eq!(
+                db.scalar_test_sql(&format!(
+                    "SELECT COUNT(*) FROM digests_sent WHERE owner_id = {owner} AND day = '{}'",
+                    today.format("%Y-%m-%d")
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+        }
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM digests_sent").await.unwrap(),
+            2
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
 }
