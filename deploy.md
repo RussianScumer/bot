@@ -402,12 +402,12 @@ done
 
 # Reject a damaged, mismatched or incomplete pair and validate sudo before stopping anything.
 manifest="$backup/SHA256SUMS"
-[[ "$(wc -l < "$manifest")" -eq 2 ]] || { echo "SHA256SUMS must contain exactly 2 checksum lines" >&2; exit 1; }
+[[ "$(awk 'END { print NR }' "$manifest")" -eq 2 ]] || { echo "SHA256SUMS must contain exactly 2 checksum lines" >&2; exit 1; }
 for name in bot.db uploads.tgz; do
   count=$(grep -cE "^[0-9a-f]{64} [ *]?${name//./\\.}$" "$manifest" || true)
   [[ "$count" -eq 1 ]] || { echo "SHA256SUMS must contain exactly one checksum line for $name" >&2; exit 1; }
 done
-( cd "$backup" && sha256sum -c SHA256SUMS )
+( cd "$backup" && sha256sum --strict -c SHA256SUMS )
 tar -tzf "$backup/uploads.tgz" | grep '^uploads/' >/dev/null || { echo "uploads archive did not contain uploads/" >&2; exit 1; }
 sudo -v
 
