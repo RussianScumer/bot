@@ -266,9 +266,10 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// Сохранённая прежней версией строка сверх нового предела загружается,
-    /// её задача честно ошибается, а соседний кабинет продолжает получать
-    /// напоминания: чтение и тик не падают на старой строке.
+    /// Сохранённая прежней версией строка с окном, не помещающимся в календарь,
+    /// загружается, её задача честно ошибается на checked-сложении, а соседний
+    /// кабинет продолжает получать напоминания: чтение и тик не падают на
+    /// старой строке.
     #[tokio::test]
     async fn legacy_oversize_row_does_not_stop_other_tutors() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -276,8 +277,11 @@ mod tests {
         let configs = Configs::new(Arc::new(testing::config()));
         let (db, path) = open("legacy-oversize-tick").await;
         testing::two_tutors(&db, 1, 2).await;
+        // Окно сверх нового предела, которое действительно ломает checked-арифметику:
+        // в TimeDelta такое число минут помещается, а прибавление к текущему времени
+        // выходит за пределы DateTime. `MAX_REMINDER_MINUTES + 1` считалось бы штатно.
         let legacy = BehaviorSettings {
-            reminders: vec![crate::config::MAX_REMINDER_MINUTES + 1],
+            reminders: vec![1_000_000_000_000],
             payment_reminders: vec![3],
             homework_reminders: vec![24],
             ..BehaviorSettings::test_default()
@@ -294,8 +298,20 @@ mod tests {
             legacy.reminders
         );
 
-        let maria = pupil(&db.scoped(2), 20, "Мария").await;
+        let legacy_config = configs.get(&db.scoped(1)).await.unwrap();
+        let err = send_due(&bot, &legacy_config, &db.scoped(1))
+            .await
+            .expect_err("окно из сохранённой строки должно ронять задачу кабинета");
+        assert!(
+            err.to_string().contains("выходит за допустимое время"),
+            "ожидался отказ checked-сложения времени, а не другое: {err:#}"
+        );
+
+        // У обоих кабинетов есть урок в окне: без ошибки первый тоже отправил бы.
         let start = Utc::now().trunc_subsecs(0) + TimeDelta::minutes(20);
+        let ivan = pupil(&db.scoped(1), 10, "Иван").await;
+        lesson(&db.scoped(1), Who::Student(ivan.id), start.naive_utc()).await;
+        let maria = pupil(&db.scoped(2), 20, "Мария").await;
         lesson(&db.scoped(2), Who::Student(maria.id), start.naive_utc()).await;
 
         // Тик общий: ошибка окна первого кабинета логируется, второй шлёт.
@@ -303,7 +319,8 @@ mod tests {
         let sent = testing::sent(&log);
         assert_eq!(
             sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(),
-            vec![20, 2]
+            vec![20, 2],
+            "сломанный кабинет ничего не шлёт, соседний доставляет как обычно"
         );
 
         drop(db);

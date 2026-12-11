@@ -308,6 +308,12 @@ pub async fn answer(
     }
 
     match cmd {
+        // В группе `/start` с любым payload (приглашение, `weblogin`, `link_`)
+        // не разбираем: принятие добавило бы участника, ответ назвал бы его имя,
+        // а ссылка входа и привязка — учётные данные. Токен остаётся нетронутым.
+        Command::Start(_) if !msg.chat.is_private() => {
+            bot.send_message(msg.chat.id, GROUP_START).await?;
+        }
         // `/start <токен>` приходит, когда человек открыл ссылку-приглашение
         // или нажал «Войти через бота» на экране входа (`weblogin`).
         Command::Start(token) if !token.trim().is_empty() => {
@@ -324,11 +330,6 @@ pub async fn answer(
                 join(&bot, &ctx, role, &msg, token).await
             };
             bot.send_message(msg.chat.id, text).await?;
-        }
-        // В группе /start не показывает роль, имя и кнопки кабинета: их увидели
-        // бы посторонние, а нажатия привели бы к правке группового сообщения.
-        Command::Start(_) if !msg.chat.is_private() => {
-            bot.send_message(msg.chat.id, GROUP_START).await?;
         }
         Command::Start(_) => {
             // Кнопка приложения — только в личке и только тем, кому есть что в нём открыть.
@@ -1922,6 +1923,69 @@ mod tests {
         let log = log.lock().unwrap();
         let body = log.last().unwrap();
         assert!(body["reply_markup"].to_string().contains("➕ Записать"));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `/start <токен>` в группе — не приглашение: payload не разбирается,
+    /// приглашение не тратится, имя ученика в группу не уходит. В личке та же
+    /// ссылка работает как обычно.
+    #[tokio::test]
+    async fn group_start_payload_does_not_accept_invite() {
+        let (db, path) = open("group-start-invite").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let now = base.now().with_timezone(&Utc);
+        let token = invite::new_token();
+        db.create_invite(
+            &token,
+            "Маша",
+            None,
+            InviteKind::Student,
+            now,
+            invite::expires_at(now),
+        )
+        .await
+        .unwrap();
+
+        // Группа: фиксированный текст, без имени и кнопок; токен не тронут.
+        answer(
+            bot.clone(),
+            group_message(42, -100, &format!("/start {token}")),
+            Command::Start(token.clone()),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        let sent = testing::sent(&log);
+        assert_eq!(sent, vec![(-100, GROUP_START.to_string())]);
+        assert!(db.student_by_user_id(42).await.unwrap().is_none());
+        assert_eq!(
+            db.invite_scope(&token).await.unwrap().unwrap().2,
+            None,
+            "групповой /start не должен тратить приглашение"
+        );
+        assert!(!log.lock().unwrap()[0].to_string().contains("Маша"));
+
+        // Личка: та же ссылка принимается, ученик и уведомление на месте.
+        answer(
+            bot,
+            text_message(42, &format!("/start {token}")),
+            Command::Start(token.clone()),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        let sent = testing::sent(&log);
+        assert_eq!(sent[0], (-100, GROUP_START.to_string()));
+        let last = sent.last().unwrap();
+        assert_eq!(last.0, 42);
+        assert!(last.1.starts_with("Готово, Маша, вы в списке учеников"));
+        assert!(db.student_by_user_id(42).await.unwrap().unwrap().active);
+        assert_eq!(db.invite_scope(&token).await.unwrap().unwrap().2, Some(42));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
