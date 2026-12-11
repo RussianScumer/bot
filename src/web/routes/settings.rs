@@ -605,6 +605,27 @@ mod tests {
                 "HOMEWORK_REMINDER_HOURS должен быть списком чисел больше нуля через запятую, а получено «3,24,0»",
             ),
             (
+                changed(
+                    "reminder_minutes",
+                    json!([crate::config::MAX_REMINDER_MINUTES + 1]),
+                ),
+                "REMINDER_MINUTES должен содержать значения не больше 43200 минут, а получено 43201",
+            ),
+            (
+                changed(
+                    "payment_reminder_days",
+                    json!([crate::config::MAX_PAYMENT_REMINDER_DAYS + 1]),
+                ),
+                "PAYMENT_REMINDER_DAYS должен содержать значения не больше 365 дней, а получено 366",
+            ),
+            (
+                changed(
+                    "homework_reminder_hours",
+                    json!([crate::config::MAX_HOMEWORK_REMINDER_HOURS + 1]),
+                ),
+                "HOMEWORK_REMINDER_HOURS должен содержать значения не больше 720 часов, а получено 721",
+            ),
+            (
                 changed("step_minutes", json!(u64::MAX)),
                 "STEP_MINUTES не помещается в настройки",
             ),

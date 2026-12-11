@@ -152,6 +152,11 @@ pub fn parse_link(text: &str) -> Option<Url> {
 pub async fn find_user(db: &Db, who: &StudentRef<'_>) -> Result<Result<User, Refusal>> {
     let user = match who {
         StudentRef::Username(username) => db.user_by_username(username).await?,
+        // Отрицательные id — синтетические web-аккаунты: в Telegram их нет.
+        // Такой id не должен находиться поиском «кто писал боту».
+        StudentRef::Id(id) if *id <= 0 => {
+            return Ok(Err(Refusal::Invalid(BAD_USER.to_string())));
+        }
         StudentRef::Id(id) => db.user_by_id(*id).await?,
     };
     match user {
@@ -694,6 +699,37 @@ mod tests {
                 .unwrap()
                 .unwrap_err(),
             Refusal::Invalid("Укажите @username или числовой id".to_string())
+        );
+
+        // Синтетический web-id не ищется как Telegram-пользователь, а
+        // положительный Telegram id по-прежнему работает.
+        let web = create_web_student(&db, "Маша", "+7 999 123-45-67", None)
+            .await
+            .unwrap()
+            .unwrap();
+        for id in [web.student.user_id, 0] {
+            assert_eq!(
+                find_user(&db, &StudentRef::Id(id))
+                    .await
+                    .unwrap()
+                    .unwrap_err(),
+                Refusal::Invalid("Укажите @username или числовой id".to_string())
+            );
+        }
+        assert_eq!(
+            add_student(&bot, &db, "-1", None, "Репетитор")
+                .await
+                .unwrap()
+                .unwrap_err(),
+            Refusal::Invalid("Укажите @username или числовой id".to_string())
+        );
+        assert_eq!(
+            find_user(&db, &StudentRef::Id(1001))
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            1001
         );
 
         let added = add_student(&bot, &db, "@ivan", None, "Репетитор")

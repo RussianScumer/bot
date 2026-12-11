@@ -51,18 +51,21 @@ pub async fn me(
         // Регистрацию предлагаем только личности, доказанной подписью Telegram:
         // регистрация на сайте вне области работ.
         if signed_init_data && state.registration_open && state.db.can_register(user.id).await? {
+            // У вызывающего ещё нет кабинета: умолчания — снимок env/старта, а не
+            // настройки прежнего кабинета, записанные в базовый `config`.
+            let defaults = state.configs.fallback();
             return Ok(Json(Me {
                 role: "unregistered",
                 name: user.full_name(),
                 id: user.id,
                 login: db.login_by_user_id(user.id).await?,
-                tz: behavior.timezone.name(),
+                tz: defaults.timezone.name(),
                 tz_set: false,
-                work_start: behavior.day_start.format("%H:%M").to_string(),
-                work_end: behavior.day_end.format("%H:%M").to_string(),
-                step_minutes: behavior.step_minutes,
-                lesson_minutes: behavior.lesson_minutes,
-                today: today(&config, behavior.timezone),
+                work_start: defaults.day_start.format("%H:%M").to_string(),
+                work_end: defaults.day_end.format("%H:%M").to_string(),
+                step_minutes: defaults.step_minutes,
+                lesson_minutes: defaults.lesson_minutes,
+                today: today(&config, defaults.timezone),
                 can_register: Some(true),
             }));
         }
@@ -635,6 +638,38 @@ mod tests {
         // Ответ ничего не пишет: ни роли, ни кабинета.
         assert!(app.state.db.user_by_id(777).await.unwrap().is_none());
         assert!(app.state.db.tutor_row(777).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn me_unregistered_uses_env_defaults_not_stored_base() {
+        let app = testing::app_with_registration("me-env-defaults").await;
+        // Настройки прежнего кабинета в базовом конфиге отличаются от env-умолчания,
+        // зафиксированного кэшем при старте.
+        app.state.config.set_behavior(BehaviorSettings {
+            timezone: chrono_tz::Europe::Moscow,
+            day_start: chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            day_end: chrono::NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
+            step_minutes: 30,
+            lesson_minutes: 45,
+            ..BehaviorSettings::test_default()
+        });
+        let before = now(&app);
+        let (status, body) = get_me(&app, Some(777)).await;
+        let after = now(&app);
+        assert_eq!(status, StatusCode::OK);
+        assert_shape(
+            &body,
+            &json!({
+                "role": "unregistered", "name": "Анна Петрова", "id": 777, "login": null,
+                "tz": "UTC", "tz_set": false,
+                "work_start": "09:00", "work_end": "21:00",
+                "step_minutes": 60, "lesson_minutes": 60,
+                "can_register": true,
+            }),
+            chrono_tz::UTC,
+            before,
+            after,
+        );
     }
 
     #[tokio::test]

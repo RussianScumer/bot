@@ -98,6 +98,27 @@ pub async fn app_with_registration(name: &str) -> TestApp {
     .await
 }
 
+/// То же, но env-умолчания уже непустые: seed нового кабинета должен читаться
+/// обратно `Configs::get`, как в бою с дефолтными списками напоминаний.
+pub async fn app_with_registration_lists(name: &str) -> TestApp {
+    let config = Config {
+        behavior: RwLock::new(BehaviorSettings {
+            reminders: vec![5, 30, 1440],
+            payment_reminders: vec![1, 3],
+            homework_reminders: vec![3, 24],
+            ..BehaviorSettings::test_default()
+        }),
+        ..config()
+    };
+    app_with_config(
+        name,
+        url::Url::parse("http://127.0.0.1:9/").unwrap(),
+        config,
+        true,
+    )
+    .await
+}
+
 async fn app_with_config(
     name: &str,
     api: url::Url,

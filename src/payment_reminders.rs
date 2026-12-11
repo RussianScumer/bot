@@ -125,9 +125,14 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
 /// близкое) уже ушло. Просроченные счета (`left_days < 0`) попадают в самое
 /// маленькое окно.
 fn due_reminder(days: &[u64], left_days: i64, sent_days: Option<i64>) -> Option<u64> {
-    let due = *days.iter().find(|&&d| left_days <= d as i64)?;
+    // Значение вне i64 заведомо больше любого оставшегося срока: такое окно не
+    // срабатывает, а не превращается в отрицательное сравнение.
+    let due = *days
+        .iter()
+        .find(|&&d| i64::try_from(d).is_ok_and(|d| left_days <= d))?;
+    let due_i64 = i64::try_from(due).ok()?;
     match sent_days {
-        Some(sent) if sent <= due as i64 => None,
+        Some(sent) if sent <= due_i64 => None,
         _ => Some(due),
     }
 }
@@ -199,6 +204,23 @@ mod tests {
         assert_eq!(due(1, Some(3)), Some(1));
         assert_eq!(due(0, Some(1)), None);
         assert_eq!(due(-5, Some(1)), None);
+    }
+
+    #[test]
+    fn extreme_window_does_not_panic() {
+        assert_eq!(due_reminder(&[u64::MAX], 0, None), None);
+        assert_eq!(due_reminder(&[1, u64::MAX], 2, None), None);
+    }
+
+    #[tokio::test]
+    async fn extreme_max_days_is_an_error_not_a_panic() {
+        let (db, path) = open("extreme-days").await;
+        let today = Utc::now().date_naive();
+
+        assert!(db.unpaid_payments_due(today, u64::MAX).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -82,6 +82,13 @@ impl Command {
         )
     }
 
+    /// Команды, чей ответ содержит учётные данные или данные кабинета: в группе
+    /// их увидели бы посторонние. `/my` репетитора показывает уроки учеников,
+    /// поэтому ему тоже нужен личный чат; у ученика и родителя это свои данные.
+    pub fn needs_private_chat(&self, role: &Role) -> bool {
+        self.is_tutor_only() || matches!((self, role), (Command::My, Role::Tutor))
+    }
+
     /// Команды, доступные всем: всё, кроме команд репетитора.
     pub fn public_commands() -> Vec<BotCommand> {
         Command::bot_commands()
@@ -212,6 +219,10 @@ pub(super) const CHILDREN_HINT: &str = "Это команда для родит�
 
 /// Кнопка, открывающая веб-приложение.
 const OPEN_WEBAPP: &str = "Открыть приложение";
+/// Ответ на команду с данными кабинета в группе: их увидели бы посторонние.
+const PRIVATE_CHAT: &str = "Эта команда работает только в личном чате с ботом";
+/// Ответ на `/start weblogin` в группе: ссылка входа — учётные данные.
+const WEB_LOGIN_PRIVATE: &str = "Ссылку для входа можно получить только в личном чате с ботом";
 
 /// Добавляет под экраном кнопку веб-приложения, если оно включено и уместно.
 pub(super) fn with_webapp(mut screen: flow::Screen, url: Option<&Url>) -> flow::Screen {
@@ -279,6 +290,13 @@ pub async fn answer(
     let config = current.config;
     let db = current.db;
     let role = current.role;
+
+    // Учётные данные и данные кабинета не отвечаем в группу: там их прочитают
+    // посторонние. Публичные команды (/start, /help, /my ученика) работают везде.
+    if !msg.chat.is_private() && cmd.needs_private_chat(&role) {
+        bot.send_message(msg.chat.id, PRIVATE_CHAT).await?;
+        return Ok(());
+    }
 
     let is_tutor = matches!(role, Role::Tutor);
     if cmd.is_tutor_only() && !is_tutor {
@@ -809,6 +827,11 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
 async fn web_login_reply(config: &Config, db: &Db, msg: &Message) -> Option<String> {
     const FAILED: &str = "Не удалось создать ссылку для входа, попробуйте ещё раз позже";
     let site_url = config.site_url.as_ref()?;
+    // Ссылка входа — учётные данные: в группе её прочитали бы посторонние,
+    // поэтому токен даже не создаём.
+    if !msg.chat.is_private() {
+        return Some(WEB_LOGIN_PRIVATE.to_string());
+    }
     let Some(user) = &msg.from else {
         return Some(FAILED.to_string());
     };
@@ -1048,7 +1071,7 @@ async fn parents_list(db: &Db) -> String {
                 Vec::new()
             }
         };
-        let login = match db.login_by_user_id(parent.user_id).await {
+        let login = match db.login_for_tutor(parent.user_id).await {
             Ok(login) => login,
             Err(err) => {
                 log::error!("Не удалось получить вход родителя {}: {err:#}", parent.id);
@@ -1331,6 +1354,34 @@ mod tests {
             .map(|c| c.command)
             .collect();
         assert_eq!(names, ["/help", "/children"]);
+    }
+
+    #[test]
+    fn tutor_commands_need_a_private_chat() {
+        for cmd in [
+            Command::Add,
+            Command::AddGroup(String::new()),
+            Command::Week,
+            Command::Homework,
+            Command::AddStudent(String::new()),
+            Command::Students,
+            Command::DelStudent(String::new()),
+            Command::Users,
+            Command::Invite(String::new()),
+            Command::InvitePhone(String::new()),
+            Command::InviteParent(String::new()),
+            Command::ParentPhone(String::new()),
+            Command::Parents,
+            Command::DelParent(String::new()),
+        ] {
+            assert!(cmd.needs_private_chat(&Role::Tutor));
+        }
+        // /my репетитора показывает уроки учеников, а публичные команды — нет.
+        assert!(Command::My.needs_private_chat(&Role::Tutor));
+        assert!(!Command::My.needs_private_chat(&Role::Stranger));
+        assert!(!Command::Help.needs_private_chat(&Role::Tutor));
+        assert!(!Command::Start(String::new()).needs_private_chat(&Role::Tutor));
+        assert!(!Command::Children.needs_private_chat(&Role::Tutor));
     }
 
     #[test]
@@ -1640,6 +1691,18 @@ mod tests {
         .unwrap()
     }
 
+    /// То же сообщение в группе: отправитель репетитор, но ответ увидят все.
+    fn group_message(user_id: i64, chat_id: i64, text: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "message_id": 1,
+            "from": {"id": user_id, "is_bot": false, "first_name": "Репетитор"},
+            "chat": {"id": chat_id, "type": "group", "title": "Группа"},
+            "date": 0,
+            "text": text,
+        }))
+        .unwrap()
+    }
+
     /// Как `answer`: каждый, кто пишет боту, сохраняется в users до обработки.
     async fn user(db: &Db, id: i64, name: &str) {
         db.upsert_user(&User {
@@ -1764,6 +1827,95 @@ mod tests {
         let msg = text_message(1, "/start weblogin");
         // None — сигнал обработчику звать join (неизвестное приглашение).
         assert_eq!(web_login_reply(&config, &db, &msg).await, None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn weblogin_in_group_creates_no_token() {
+        let (db, path) = open("weblogin-group").await;
+        seed_tutor(&db).await;
+        let config = config();
+        let msg = group_message(1, -100, "/start weblogin");
+
+        let text = web_login_reply(&config, &db.scoped(1), &msg).await.unwrap();
+        assert_eq!(text, WEB_LOGIN_PRIVATE);
+        // Токен не создан: в группе нечего перехватывать.
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM web_logins")
+                .await
+                .unwrap(),
+            0
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_chat_gets_no_tenant_data_or_credentials() {
+        let (db, path) = open("group-guard").await;
+        seed_tutor(&db).await;
+        testing::student(&db.scoped(1), 42, "Иван").await;
+        let base = Arc::new(config());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        let commands = [
+            Command::Users,
+            Command::Parents,
+            Command::Students,
+            Command::Invite("Маша".to_string()),
+            Command::ParentPhone("Ольга, +7 999 123-45-67".to_string()),
+        ];
+        for cmd in commands {
+            answer(
+                bot.clone(),
+                group_message(1, -100, "/команда"),
+                cmd,
+                ctx(&base, &db),
+            )
+            .await
+            .unwrap();
+        }
+        // Публичная команда в группе по-прежнему работает.
+        answer(
+            bot,
+            group_message(1, -100, "/help"),
+            Command::Help,
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+
+        let sent = testing::sent(&log);
+        assert_eq!(sent.len(), 6);
+        for (_, text) in &sent[..5] {
+            assert_eq!(text, PRIVATE_CHAT);
+        }
+        assert!(sent[5].1.contains("/start"), "{}", sent[5].1);
+        assert!(!sent.iter().any(|(_, text)| text.contains("Иван")));
+
+        // Обработчики не дошли до записи: ни приглашения, ни пароля родителя.
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM invites")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM web_accounts")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM parents")
+                .await
+                .unwrap(),
+            0
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -2363,6 +2515,30 @@ mod tests {
         // Порядок по имени: Ольга раньше Петра.
         assert_eq!(lines[0], "Ольга — 55; дети: нет");
         assert_eq!(lines[1], "Пётр — -1; дети: Маша; вход: 79990000001");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn parents_list_login_stays_with_its_workspace() {
+        let (db, path) = open("parents-login-scope").await;
+        seed_tutor(&db).await;
+        add_tutor(&db, 2, "Второй").await;
+        let web = db
+            .scoped(1)
+            .create_web_parent("Ольга", "+7 999 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        // Тот же человек — родитель и во втором кабинете, но вход выдан первым.
+        testing::parent(&db.scoped(2), web.parent.user_id, "Ольга").await;
+
+        let own = parents_list(&db.scoped(1)).await;
+        assert!(own.contains(&format!("вход: {}", web.login)), "{own}");
+        let other = parents_list(&db.scoped(2)).await;
+        assert!(other.contains("Ольга"), "{other}");
+        assert!(!other.contains("вход:"), "{other}");
 
         drop(db);
         let _ = std::fs::remove_file(&path);

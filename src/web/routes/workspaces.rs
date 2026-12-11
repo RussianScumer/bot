@@ -50,7 +50,9 @@ pub async fn create(
     // Тело читается только после credential и флага: без этого закрытый флаг с
     // битым телом отвечал бы 400, а не 403.
     let ApiJson(body) = ApiJson::<WorkspaceBody>::from_request(request, &state).await?;
-    let seed = state.config.behavior().to_row();
+    // Новый кабинет получает умолчания env/старта: настройки прежнего кабинета
+    // в базовом `config` не должны становиться его seed.
+    let seed = state.configs.fallback().to_row();
     let user_name = signup.user.full_name();
     // Общая база: провижининг нового кабинета — глобальная запись личности.
     let workspace = registration::register_tutor(
@@ -172,22 +174,9 @@ mod tests {
         app.state.db.scalar_test_sql(sql).await.unwrap()
     }
 
-    /// Тестовая обвязка держит пустые списки напоминаний, а строка настроек их
-    /// не читает обратно; для регистрации нужен снимок, как у env, иначе
-    /// повторный вызов не сможет прочитать настройки нового кабинета.
-    fn use_stored_lists(app: &testing::TestApp) {
-        app.state.config.set_behavior(BehaviorSettings {
-            reminders: vec![5, 30, 1440],
-            payment_reminders: vec![1, 3],
-            homework_reminders: vec![3, 24],
-            ..BehaviorSettings::test_default()
-        });
-    }
-
     #[tokio::test]
     async fn workspace_endpoint_201_then_200() {
-        let app = testing::app_with_registration("workspace-create").await;
-        use_stored_lists(&app);
+        let app = testing::app_with_registration_lists("workspace-create").await;
         let (status, body) = post_workspace(
             &app,
             Some(777),
@@ -258,9 +247,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_seed_uses_env_defaults_not_stored_base() {
+        let app = testing::app_with_registration_lists("workspace-env-defaults").await;
+        // Настройки прежнего кабинета в базовом конфиге отличаются от env-умолчания,
+        // зафиксированного кэшем при старте.
+        app.state.config.set_behavior(BehaviorSettings {
+            timezone: chrono_tz::Europe::Moscow,
+            day_start: chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            day_end: chrono::NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
+            step_minutes: 30,
+            lesson_minutes: 45,
+            reminders: vec![60],
+            payment_reminders: vec![7],
+            homework_reminders: vec![12],
+            ..BehaviorSettings::test_default()
+        });
+
+        let (status, body) = post_workspace(
+            &app,
+            Some(777),
+            json!({"name": "Кабинет", "timezone": "Asia/Vladivostok"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body, json!({"workspace_id": 777, "created": true}));
+
+        let mut expected = app.state.configs.fallback().to_row();
+        expected.timezone = "Asia/Vladivostok".to_string();
+        assert_eq!(
+            app.state.db.scoped(777).app_settings().await.unwrap().unwrap(),
+            expected
+        );
+        // Списки — env-умолчания, а не 60/7/12 прежнего кабинета.
+        assert_eq!(expected.reminder_minutes, "5,30,1440");
+        assert_eq!(expected.payment_reminder_days, "1,3");
+        assert_eq!(expected.homework_reminder_hours, "3,24");
+    }
+
+    #[tokio::test]
     async fn workspace_endpoint_retry_ignores_unreadable_settings() {
-        let app = testing::app_with_registration("workspace-retry-settings").await;
-        use_stored_lists(&app);
+        let app = testing::app_with_registration_lists("workspace-retry-settings").await;
         let body = json!({"name": "Кабинет Ивана", "timezone": "Europe/Moscow"});
         let (status, _) = post_workspace(&app, Some(777), body).await;
         assert_eq!(status, StatusCode::CREATED);
@@ -458,8 +484,7 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_endpoint_suspended_403() {
-        let app = testing::app_with_registration("workspace-suspended").await;
-        use_stored_lists(&app);
+        let app = testing::app_with_registration_lists("workspace-suspended").await;
         let body = json!({"name": "Кабинет", "timezone": "Europe/Moscow"});
         let (status, _) = post_workspace(&app, Some(777), body.clone()).await;
         assert_eq!(status, StatusCode::CREATED);

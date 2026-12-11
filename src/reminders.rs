@@ -55,9 +55,11 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
     };
     let now = behavior.now();
     let now_utc = now.with_timezone(&Utc);
-    let lessons = db
-        .upcoming_lessons(now_utc, now_utc + TimeDelta::minutes(longest as i64))
-        .await?;
+    let window = reminder_window(longest)?;
+    let until = now_utc.checked_add_signed(window).ok_or_else(|| {
+        anyhow::anyhow!("окно REMINDER_MINUTES выходит за допустимое время: {longest}")
+    })?;
+    let lessons = db.upcoming_lessons(now_utc, until).await?;
 
     for lesson in lessons {
         let left = lesson.starts_at - now_utc;
@@ -151,11 +153,20 @@ fn join_row(url: Option<&str>, label: &str) -> Option<Vec<teloxide::types::Inlin
 fn due_reminder(reminders: &[u64], left: TimeDelta, sent_min: Option<i64>) -> Option<u64> {
     let due = *reminders
         .iter()
-        .find(|&&minutes| left <= TimeDelta::minutes(minutes as i64))?;
+        .find(|&&minutes| reminder_window(minutes).is_ok_and(|window| left <= window))?;
     match sent_min {
-        Some(sent) if sent <= due as i64 => None,
+        Some(sent) if i64::try_from(due).is_ok_and(|due| sent <= due) => None,
         _ => Some(due),
     }
+}
+
+/// Окно списка в `TimeDelta` без паники на старых или подменённых настройках:
+/// значение, не помещающееся в `i64`, — ошибка кабинета, а не паника тика.
+fn reminder_window(minutes: u64) -> Result<TimeDelta> {
+    let minutes = i64::try_from(minutes)
+        .map_err(|_| anyhow::anyhow!("REMINDER_MINUTES не помещается в длительность: {minutes}"))?;
+    TimeDelta::try_minutes(minutes)
+        .ok_or_else(|| anyhow::anyhow!("REMINDER_MINUTES слишком велик: {minutes}"))
 }
 
 /// Когда урок: «через 5 минут, в 17:00», «завтра в 17:00», «вторник, 3.11 в 17:00».
@@ -228,6 +239,31 @@ mod tests {
         assert_eq!(due(10, Some(30)), None);
         assert_eq!(due(5, Some(30)), Some(5));
         assert_eq!(due(1, Some(5)), None);
+    }
+
+    #[test]
+    fn extreme_list_value_does_not_panic() {
+        assert_eq!(
+            due_reminder(&[u64::MAX], TimeDelta::minutes(5), None),
+            None
+        );
+        assert!(reminder_window(u64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn huge_reminder_setting_is_an_error_not_a_panic() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log).await);
+        let config = testing::config().with_behavior(|behavior| {
+            behavior.reminders = vec![u64::MAX];
+        });
+        let (db, path) = open("huge-reminder").await;
+        db.bootstrap_owner(1).await.unwrap();
+
+        assert!(send_due(&bot, &config, &db.scoped(1)).await.is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

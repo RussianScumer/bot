@@ -12,7 +12,7 @@ use crate::models::{
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
 use crate::web_login::{self, WebLoginError};
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, NaiveDate, SubsecRound, TimeDelta, Utc};
 use chrono_tz::Tz;
 use sqlx::{
@@ -2649,6 +2649,21 @@ impl Db {
         Ok(login)
     }
 
+    /// Логин для карточки человека в этом кабинете: вход виден только кабинету,
+    /// который его выдал. `None` — входа нет, он принадлежит другому кабинету
+    /// или прежней строке без владельца (fail closed).
+    pub async fn login_for_tutor(&self, user_id: i64) -> Result<Option<String>> {
+        let owner = self.people_owner().await?;
+        let login = sqlx::query_scalar(
+            "SELECT login FROM web_accounts WHERE user_id = ? AND tutor_id IS ?",
+        )
+        .bind(user_id)
+        .bind(owner)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(login)
+    }
+
     /// Активные ученики кабинета дескриптора, по имени.
     pub async fn active_students(&self) -> Result<Vec<Student>> {
         let owner = self.people_owner().await?;
@@ -4229,6 +4244,13 @@ impl Db {
         now: DateTime<Utc>,
         max_hours: u64,
     ) -> Result<Vec<HomeworkReminder>> {
+        let hours = i64::try_from(max_hours)
+            .map_err(|_| anyhow!("HOMEWORK_REMINDER_HOURS не помещается в длительность: {max_hours}"))?;
+        let window = TimeDelta::try_hours(hours)
+            .ok_or_else(|| anyhow!("HOMEWORK_REMINDER_HOURS слишком велик: {max_hours}"))?;
+        let until = now.checked_add_signed(window).ok_or_else(|| {
+            anyhow!("окно HOMEWORK_REMINDER_HOURS выходит за допустимое время: {max_hours}")
+        })?;
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut query = sqlx::query_as::<_, HomeworkReminder>(sqlx::AssertSqlSafe(format!(
@@ -4256,7 +4278,7 @@ impl Db {
                AND (l.{filter}) AND (s.{filter})
              ORDER BY l.homework_due, l.id, s.name, s.id"
         )))
-        .bind(now + TimeDelta::hours(max_hours as i64));
+        .bind(until);
         if let Some(owner) = owner {
             query = query.bind(owner).bind(owner);
         }
@@ -6071,6 +6093,13 @@ impl Db {
         today: NaiveDate,
         max_days: u64,
     ) -> Result<Vec<PaymentReminder>> {
+        let days = i64::try_from(max_days)
+            .map_err(|_| anyhow!("PAYMENT_REMINDER_DAYS не помещается в длительность: {max_days}"))?;
+        let window = TimeDelta::try_days(days)
+            .ok_or_else(|| anyhow!("PAYMENT_REMINDER_DAYS слишком велик: {max_days}"))?;
+        let until = today.checked_add_signed(window).ok_or_else(|| {
+            anyhow!("окно PAYMENT_REMINDER_DAYS выходит за допустимое время: {max_days}")
+        })?;
         let owner = self.people_owner().await?;
         let sql = format!(
             "SELECT p.*, s.user_id,
@@ -6083,7 +6112,7 @@ impl Db {
             people_filter(owner)
         );
         let mut query = sqlx::query_as::<_, PaymentReminder>(sqlx::AssertSqlSafe(sql))
-            .bind(today + TimeDelta::days(max_days as i64));
+            .bind(until);
         if let Some(owner) = owner {
             query = query.bind(owner);
         }
@@ -20177,6 +20206,59 @@ mod tests {
         assert_eq!(db.web_account_by_login("70000000000").await.unwrap(), None);
         db.upsert_user(&user(1, None, "Иван")).await.unwrap();
         assert_eq!(db.login_by_user_id(1).await.unwrap(), None);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn login_for_tutor_is_pinned_to_issuer() {
+        let (db, path) = open_web("login-pinned").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let web = db
+            .scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            db.scoped(1)
+                .login_for_tutor(web.student.user_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(web.login.as_str())
+        );
+        assert_eq!(
+            db.scoped(2)
+                .login_for_tutor(web.student.user_id)
+                .await
+                .unwrap(),
+            None
+        );
+        // Свой вход (для /api/me) остаётся глобальным.
+        assert_eq!(
+            db.login_by_user_id(web.student.user_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(web.login.as_str())
+        );
+
+        // Прежняя строка без владельца кабинету не показывается.
+        db.exec_test_sql("UPDATE web_accounts SET tutor_id = NULL")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.scoped(1)
+                .login_for_tutor(web.student.user_id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_no_fk_violations(&db).await;
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }

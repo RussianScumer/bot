@@ -452,7 +452,9 @@ async fn confirm(
     if draft.name.is_none() || draft.timezone.is_none() {
         return Ok(Reply::Ack);
     }
-    let seed = ctx.base.behavior().to_row();
+    // Умолчания env/старта: настройки прежнего кабинета в базовом конфиге не
+    // должны становиться seed нового.
+    let seed = ctx.configs.fallback().to_row();
     match provision_draft(
         &ctx.db,
         user_id,
@@ -1079,6 +1081,69 @@ mod tests {
             db.tutor_row(testing::TUTOR_ID).await.unwrap().unwrap().name,
             tutor_before.name
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn confirm_seed_uses_env_defaults_not_stored_base() {
+        let (db, path) = open("wizard-env-defaults").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 777,
+            username: None,
+            name: "Анна Петрова".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        // Настройки прежнего кабинета в базовом конфиге отличаются от env-умолчания,
+        // зафиксированного кэшем при старте.
+        base.set_behavior(crate::config::BehaviorSettings {
+            timezone: chrono_tz::Europe::Moscow,
+            day_start: chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            day_end: chrono::NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
+            step_minutes: 30,
+            lesson_minutes: 45,
+            reminders: vec![60],
+            payment_reminders: vec![7],
+            homework_reminders: vec![12],
+            ..crate::config::BehaviorSettings::test_default()
+        });
+
+        edited(
+            handle(&ctx, 777, "Анна Петрова", SignupStep::Start, None, Some(1))
+                .await
+                .unwrap(),
+        );
+        let revision = live_revision(&db, 777).await;
+        text_step(&ctx, 777, "Иван Петров").await.unwrap();
+        text_step(&ctx, 777, "Asia/Vladivostok").await.unwrap();
+        edited(
+            handle(
+                &ctx,
+                777,
+                "Анна Петрова",
+                SignupStep::Confirm,
+                Some(revision),
+                Some(1),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let mut expected = ctx.configs.fallback().to_row();
+        expected.timezone = "Asia/Vladivostok".to_string();
+        assert_eq!(
+            db.scoped(777).app_settings().await.unwrap().unwrap(),
+            expected
+        );
+        // Списки — env-умолчания, а не 60/7/12 прежнего кабинета.
+        assert_eq!(expected.reminder_minutes, "1440");
+        assert_eq!(expected.payment_reminder_days, "3");
+        assert_eq!(expected.homework_reminder_hours, "24");
 
         drop(db);
         let _ = std::fs::remove_file(&path);

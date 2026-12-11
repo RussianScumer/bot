@@ -137,7 +137,7 @@ impl ParentDto {
             id: parent.id,
             user_id: parent.user_id,
             name: parent.name.clone(),
-            login: db.login_by_user_id(parent.user_id).await?,
+            login: db.login_for_tutor(parent.user_id).await?,
             children: children
                 .iter()
                 .map(|s| ChildDto { id: s.id, name: s.name.clone() })
@@ -489,6 +489,48 @@ mod tests {
         let absent = testing::call(&app.router, method, absent, Some(TUTOR_ID), None).await;
         assert_eq!(foreign.0, StatusCode::NOT_FOUND, "{foreign:?}");
         assert_eq!(foreign, absent);
+    }
+
+    #[tokio::test]
+    async fn shared_student_login_stays_with_its_workspace() {
+        let app = testing::app("people-shared-login").await;
+        let other = testing::second_tutor(&app).await;
+        let web = app
+            .state
+            .db
+            .scoped(TUTOR_ID)
+            .create_web_student("Маша", None, "+7 999 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        // Тот же человек — ученик второго кабинета, но вход выдан первым.
+        app.state
+            .db
+            .scoped(other)
+            .add_student(web.student.user_id, "Маша", None)
+            .await
+            .unwrap();
+
+        let (status, list) = send(&app, Method::GET, "/api/students", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let own = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["user_id"] == web.student.user_id)
+            .unwrap();
+        assert_eq!(own["login"], web.login);
+
+        let (status, list) =
+            testing::call(&app.router, Method::GET, "/api/students", Some(other), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let shared = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["user_id"] == web.student.user_id)
+            .unwrap();
+        assert_eq!(shared["login"], Value::Null);
     }
 
     #[tokio::test]

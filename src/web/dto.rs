@@ -422,7 +422,7 @@ impl StudentDto {
             note: student.note.clone(),
             stream_url: db.stream_url(Who::Student(student.id)).await?,
             board_url: db.board_url(Who::Student(student.id)).await?,
-            login: db.login_by_user_id(student.user_id).await?,
+            login: db.login_for_tutor(student.user_id).await?,
             price: student.price,
             lesson_minutes: student.lesson_minutes,
             payment: db

@@ -35,6 +35,12 @@ pub struct BehaviorSettings {
     pub lesson_minutes: u64,
 }
 
+/// Верхняя граница окон напоминаний. Значение сверх неё не имеет смысла: больше
+/// горизонта планирования и близко к переполнению арифметики окна.
+pub(crate) const MAX_REMINDER_MINUTES: u64 = 30 * 24 * 60;
+pub(crate) const MAX_PAYMENT_REMINDER_DAYS: u64 = 365;
+pub(crate) const MAX_HOMEWORK_REMINDER_HOURS: u64 = 30 * 24;
+
 pub struct Config {
     /// Снимок поведенческих настроек. Поле публично только ради тестовых литералов:
     /// в обычном коде читать через `behavior()`, писать через `set_behavior`/`update_behavior`.
@@ -357,6 +363,12 @@ impl Configs {
         }
     }
 
+    /// Снимок env/старта: умолчание для кабинета без строки настроек и для
+    /// самостоятельной регистрации, независимо от настроек прежнего кабинета.
+    pub(crate) fn fallback(&self) -> BehaviorSettings {
+        self.fallback.clone()
+    }
+
     /// Конфиг кабинета, которому принадлежит `db`; без кабинета — ошибка `tenant()`.
     pub async fn get(&self, db: &Db) -> Result<Arc<Config>> {
         let tutor = db.tenant()?;
@@ -482,6 +494,33 @@ pub(crate) fn validate_behavior(s: &BehaviorSettings) -> Result<()> {
     }
     if s.lesson_minutes == 0 {
         bail!("LESSON_MINUTES должен быть больше нуля");
+    }
+    check_list_max(
+        "REMINDER_MINUTES",
+        "минут",
+        &s.reminders,
+        MAX_REMINDER_MINUTES,
+    )?;
+    check_list_max(
+        "PAYMENT_REMINDER_DAYS",
+        "дней",
+        &s.payment_reminders,
+        MAX_PAYMENT_REMINDER_DAYS,
+    )?;
+    check_list_max(
+        "HOMEWORK_REMINDER_HOURS",
+        "часов",
+        &s.homework_reminders,
+        MAX_HOMEWORK_REMINDER_HOURS,
+    )?;
+    Ok(())
+}
+
+/// Список окон не должен содержать значений сверх разумного горизонта: такие
+/// значения переполняют сложение времени в фоновых задачах.
+fn check_list_max(field: &str, unit: &str, values: &[u64], max: u64) -> Result<()> {
+    if let Some(&value) = values.iter().find(|&&value| value > max) {
+        bail!("{field} должен содержать значения не больше {max} {unit}, а получено {value}");
     }
     Ok(())
 }
@@ -1026,6 +1065,49 @@ mod tests {
         assert_eq!(settings.reminders, vec![5, 30, 1440]);
         assert_eq!(settings.payment_reminders, vec![1, 3]);
         assert_eq!(settings.homework_reminders, vec![3, 24]);
+    }
+
+    #[test]
+    fn reminder_lists_have_a_sensible_maximum() {
+        let mut row = sample_row();
+        row.reminder_minutes = (MAX_REMINDER_MINUTES + 1).to_string();
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            format!(
+                "REMINDER_MINUTES должен содержать значения не больше \
+                 {MAX_REMINDER_MINUTES} минут, а получено {}",
+                MAX_REMINDER_MINUTES + 1
+            )
+        );
+
+        let mut row = sample_row();
+        row.payment_reminder_days = (MAX_PAYMENT_REMINDER_DAYS + 1).to_string();
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            format!(
+                "PAYMENT_REMINDER_DAYS должен содержать значения не больше \
+                 {MAX_PAYMENT_REMINDER_DAYS} дней, а получено {}",
+                MAX_PAYMENT_REMINDER_DAYS + 1
+            )
+        );
+
+        let mut row = sample_row();
+        row.homework_reminder_hours = (MAX_HOMEWORK_REMINDER_HOURS + 1).to_string();
+        assert_eq!(
+            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            format!(
+                "HOMEWORK_REMINDER_HOURS должен содержать значения не больше \
+                 {MAX_HOMEWORK_REMINDER_HOURS} часов, а получено {}",
+                MAX_HOMEWORK_REMINDER_HOURS + 1
+            )
+        );
+
+        // Граница включительна, и тот же валидатор стоит у env и у API.
+        let mut at_max = BehaviorSettings::test_default();
+        at_max.reminders = vec![MAX_REMINDER_MINUTES];
+        at_max.payment_reminders = vec![MAX_PAYMENT_REMINDER_DAYS];
+        at_max.homework_reminders = vec![MAX_HOMEWORK_REMINDER_HOURS];
+        assert!(validate_behavior(&at_max).is_ok());
     }
 
     #[test]

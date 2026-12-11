@@ -126,9 +126,14 @@ async fn send_due(bot: &Bot, config: &Config, db: &Db) -> Result<()> {
 /// `None`, если ещё не попало ни в одно окно или это напоминание (или более близкое)
 /// уже ушло. Просроченные (`left_hours < 0`) попадают в самое маленькое окно.
 fn due_reminder(hours: &[u64], left_hours: i64, sent_hours: Option<i64>) -> Option<u64> {
-    let due = *hours.iter().find(|&&h| left_hours <= h as i64)?;
+    // Значение вне i64 заведомо больше любого оставшегося срока: такое окно не
+    // срабатывает, а не превращается в отрицательное сравнение.
+    let due = *hours
+        .iter()
+        .find(|&&h| i64::try_from(h).is_ok_and(|h| left_hours <= h))?;
+    let due_i64 = i64::try_from(due).ok()?;
     match sent_hours {
-        Some(sent) if sent <= due as i64 => None,
+        Some(sent) if sent <= due_i64 => None,
         _ => Some(due),
     }
 }
@@ -201,6 +206,26 @@ mod tests {
         assert_eq!(due(2, Some(3)), None);
         assert_eq!(due(0, Some(3)), None);
         assert_eq!(due(-5, Some(3)), None);
+    }
+
+    #[test]
+    fn extreme_window_does_not_panic() {
+        assert_eq!(due_reminder(&[u64::MAX], 0, None), None);
+        assert_eq!(due_reminder(&[1, u64::MAX], 2, None), None);
+    }
+
+    #[tokio::test]
+    async fn extreme_max_hours_is_an_error_not_a_panic() {
+        let (db, path) = open("extreme-hours").await;
+
+        assert!(
+            db.homework_reminders_due(Utc::now().trunc_subsecs(0), u64::MAX)
+                .await
+                .is_err()
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
