@@ -79,14 +79,31 @@ pub fn signup_welcome(config: &Config) -> Screen {
             "Стать репетитором",
             Action::Signup {
                 step: SignupStep::Start,
+                revision: None,
             },
         )]]),
     );
     with_webapp(screen, config.webapp_url.as_ref())
 }
 
+/// Одноразовая ревизия попытки: 16 hex-цифр, которые несут все кнопки черновика.
+fn fresh_revision() -> u64 {
+    rand::random()
+}
+
+/// Та же ревизия в виде, в котором её хранит база и `callback_data`.
+fn revision_hex(revision: u64) -> String {
+    format!("{revision:016x}")
+}
+
+/// Ревизия живого черновика из базы; `None` — строка прежней версии.
+fn draft_revision(draft: &SignupDraft) -> Option<u64> {
+    let revision = draft.revision.as_deref()?;
+    u64::from_str_radix(revision, 16).ok()
+}
+
 /// Шаг имени: предложенное из профиля имя можно оставить или заменить сообщением.
-fn name_screen(name: Option<&str>) -> Screen {
+fn name_screen(revision: u64, name: Option<&str>) -> Screen {
     match name {
         Some(name) => Screen::new(
             format!(
@@ -98,12 +115,14 @@ fn name_screen(name: Option<&str>) -> Screen {
                     "Оставить",
                     Action::Signup {
                         step: SignupStep::KeepName,
+                        revision: Some(revision),
                     },
                 ),
                 button(
                     "Отмена",
                     Action::Signup {
                         step: SignupStep::Cancel,
+                        revision: Some(revision),
                     },
                 ),
             ]]),
@@ -114,6 +133,7 @@ fn name_screen(name: Option<&str>) -> Screen {
                 "Отмена",
                 Action::Signup {
                     step: SignupStep::Cancel,
+                    revision: Some(revision),
                 },
             )]]),
         ),
@@ -121,7 +141,7 @@ fn name_screen(name: Option<&str>) -> Screen {
 }
 
 /// Шаг часового пояса: текущий по умолчанию, пять городов и ручной ввод.
-fn zone_screen(ctx: &AppContext, name: &str) -> Screen {
+fn zone_screen(ctx: &AppContext, revision: u64, name: &str) -> Screen {
     let default = ctx.base.behavior().timezone.name().to_string();
     let mut rows: Vec<Vec<_>> = ZONES
         .iter()
@@ -131,6 +151,7 @@ fn zone_screen(ctx: &AppContext, name: &str) -> Screen {
                 *label,
                 Action::Signup {
                     step: SignupStep::Zone(index as u8),
+                    revision: Some(revision),
                 },
             )
         })
@@ -142,12 +163,14 @@ fn zone_screen(ctx: &AppContext, name: &str) -> Screen {
         "Оставить",
         Action::Signup {
             step: SignupStep::KeepZone,
+            revision: Some(revision),
         },
     )]);
     rows.push(vec![button(
         "Отмена",
         Action::Signup {
             step: SignupStep::Cancel,
+            revision: Some(revision),
         },
     )]);
     Screen::new(
@@ -163,7 +186,7 @@ fn zone_screen(ctx: &AppContext, name: &str) -> Screen {
 }
 
 /// Подтверждение: что будет создано и одна роль у аккаунта.
-fn confirm_screen(name: &str, zone: &str) -> Screen {
+fn confirm_screen(revision: u64, name: &str, zone: &str) -> Screen {
     Screen::new(
         format!(
             "Создать кабинет «{name}»?\n\
@@ -176,12 +199,14 @@ fn confirm_screen(name: &str, zone: &str) -> Screen {
                 "Создать кабинет",
                 Action::Signup {
                     step: SignupStep::Confirm,
+                    revision: Some(revision),
                 },
             )],
             vec![button(
                 "Отмена",
                 Action::Signup {
                     step: SignupStep::Cancel,
+                    revision: Some(revision),
                 },
             )],
         ]),
@@ -207,15 +232,15 @@ async fn success_screen(ctx: &AppContext, user_id: i64, created: bool) -> Result
 }
 
 /// Экран текущего шага живого черновика; без нужного поля — просроченный.
-fn current_screen(ctx: &AppContext, draft: &SignupDraft) -> Screen {
+fn current_screen(ctx: &AppContext, draft: &SignupDraft, revision: u64) -> Screen {
     match draft.stage {
-        SignupStage::Name => name_screen(draft.name.as_deref()),
+        SignupStage::Name => name_screen(revision, draft.name.as_deref()),
         SignupStage::Timezone => match draft.name.as_deref() {
-            Some(name) => zone_screen(ctx, name),
+            Some(name) => zone_screen(ctx, revision, name),
             None => Screen::new(STALE, none()),
         },
         SignupStage::Confirm => match (draft.name.as_deref(), draft.timezone.as_deref()) {
-            (Some(name), Some(zone)) => confirm_screen(name, zone),
+            (Some(name), Some(zone)) => confirm_screen(revision, name, zone),
             _ => Screen::new(STALE, none()),
         },
     }
@@ -231,32 +256,37 @@ async fn stale(ctx: &AppContext, user_id: i64) -> Result<Screen> {
     })
 }
 
-/// Живой черновик, чьему сообщению принадлежит нажатая кнопка. `None` — черновика
-/// нет, он истёк, шаг сменился или кнопка из другого сообщения: старое нажатие
-/// не двигает новый черновик.
+/// Живой черновик, чьей попытке и сообщению принадлежит нажатая кнопка. `None` —
+/// черновика нет, он истёк, это другая ревизия, шаг сменился или кнопка из
+/// другого сообщения: старое нажатие не двигает новый черновик.
 async fn live_draft(
     ctx: &AppContext,
     user_id: i64,
-    prompt_message_id: Option<i64>,
+    prompt_message_id: i64,
+    revision: u64,
 ) -> Result<Option<SignupDraft>> {
+    let revision = revision_hex(revision);
     let draft = ctx.db.signup_draft(user_id, now()).await?;
-    Ok(draft.filter(|draft| draft.prompt_message_id == prompt_message_id))
+    Ok(draft.filter(|draft| {
+        draft.prompt_message_id == Some(prompt_message_id)
+            && draft.revision.as_deref() == Some(revision.as_str())
+    }))
 }
 
 /// Подсказка из профиля не проходит проверку имени: просим своё, «Отмена» остаётся.
-fn invalid_name_screen() -> Screen {
+fn invalid_name_screen(revision: u64) -> Screen {
     Screen::new(
         format!("{NAME_ERROR}\nПришлите другое имя одним сообщением."),
-        name_screen(None).keyboard,
+        name_screen(revision, None).keyboard,
     )
 }
 
-/// «Стать репетитором»: проверяет право и начинает черновик с именем из профиля.
+/// «Стать репетитором»: проверяет право и начинает попытку с новой ревизией.
 async fn start(
     ctx: &AppContext,
     user_id: i64,
     telegram_name: &str,
-    prompt_message_id: Option<i64>,
+    prompt_message_id: i64,
 ) -> Result<Screen> {
     match ctx.db.tutor_row(user_id).await? {
         Some(tutor) => {
@@ -272,15 +302,22 @@ async fn start(
     }
     let telegram_name = telegram_name.trim();
     let name = (!telegram_name.is_empty()).then_some(telegram_name);
+    let revision = fresh_revision();
     let now = now();
     if !ctx
         .db
-        .start_signup_draft(user_id, name, prompt_message_id, expiry(now))
+        .start_signup_draft(
+            user_id,
+            name,
+            prompt_message_id,
+            &revision_hex(revision),
+            expiry(now),
+        )
         .await?
     {
         return Ok(Screen::new("Начните заново: /start", none()));
     }
-    Ok(name_screen(name))
+    Ok(name_screen(revision, name))
 }
 
 /// «Оставить» на шаге имени: берёт имя из профиля и переходит к часовому поясу.
@@ -288,31 +325,32 @@ async fn start(
 async fn keep_name(
     ctx: &AppContext,
     user_id: i64,
-    prompt_message_id: Option<i64>,
+    prompt_message_id: i64,
+    revision: u64,
 ) -> Result<Screen> {
     let now = now();
-    let draft = match live_draft(ctx, user_id, prompt_message_id).await? {
+    let draft = match live_draft(ctx, user_id, prompt_message_id, revision).await? {
         Some(draft) => draft,
         None => return stale(ctx, user_id).await,
     };
     if draft.stage != SignupStage::Name {
-        return Ok(current_screen(ctx, &draft));
+        return Ok(current_screen(ctx, &draft, revision));
     }
     let Some(raw) = draft.name.as_deref() else {
-        return Ok(name_screen(None));
+        return Ok(name_screen(revision, None));
     };
     let name = match workspace_name(raw) {
         Ok(name) => name,
-        Err(_) => return Ok(invalid_name_screen()),
+        Err(_) => return Ok(invalid_name_screen(revision)),
     };
     if !ctx
         .db
-        .set_signup_name(user_id, &name, now, expiry(now))
+        .set_signup_name(user_id, &revision_hex(revision), &name, now, expiry(now))
         .await?
     {
         return stale(ctx, user_id).await;
     }
-    Ok(zone_screen(ctx, &name))
+    Ok(zone_screen(ctx, revision, &name))
 }
 
 /// Город из кнопки (`index`) или «Оставить» (`None`): переходит к подтверждению.
@@ -320,15 +358,16 @@ async fn choose_zone(
     ctx: &AppContext,
     user_id: i64,
     index: Option<u8>,
-    prompt_message_id: Option<i64>,
+    prompt_message_id: i64,
+    revision: u64,
 ) -> Result<Screen> {
     let now = now();
-    let draft = match live_draft(ctx, user_id, prompt_message_id).await? {
+    let draft = match live_draft(ctx, user_id, prompt_message_id, revision).await? {
         Some(draft) => draft,
         None => return stale(ctx, user_id).await,
     };
     if draft.stage != SignupStage::Timezone {
-        return Ok(current_screen(ctx, &draft));
+        return Ok(current_screen(ctx, &draft, revision));
     }
     let Some(name) = draft.name.as_deref() else {
         return Ok(Screen::new(STALE, none()));
@@ -342,47 +381,50 @@ async fn choose_zone(
     };
     if !ctx
         .db
-        .set_signup_timezone(user_id, &zone, now, expiry(now))
+        .set_signup_timezone(user_id, &revision_hex(revision), &zone, now, expiry(now))
         .await?
     {
         return stale(ctx, user_id).await;
     }
-    Ok(confirm_screen(name, &zone))
+    Ok(confirm_screen(revision, name, &zone))
 }
 
-/// «Создать кабинет»: общий провижинер; отказ удаляет черновик, повтор идемпотентен.
-/// Живость черновика проверяется ещё раз под блокировкой самой транзакции.
+/// «Создать кабинет»: общий провижинер; отказ удаляет черновик этой попытки,
+/// повтор идемпотентен. Живость, ревизия и значения черновика проверяются ещё
+/// раз под блокировкой самой транзакции.
 async fn confirm(
     ctx: &AppContext,
     user_id: i64,
     telegram_name: &str,
-    prompt_message_id: Option<i64>,
+    prompt_message_id: i64,
+    revision: u64,
 ) -> Result<Screen> {
-    let draft = match live_draft(ctx, user_id, prompt_message_id).await? {
+    let draft = match live_draft(ctx, user_id, prompt_message_id, revision).await? {
         Some(draft) => draft,
         None => return stale(ctx, user_id).await,
     };
     if draft.stage != SignupStage::Confirm {
-        return Ok(current_screen(ctx, &draft));
+        return Ok(current_screen(ctx, &draft, revision));
     }
-    let (Some(name), Some(zone)) = (draft.name.as_deref(), draft.timezone.as_deref()) else {
+    if draft.name.is_none() || draft.timezone.is_none() {
         return Ok(Screen::new(STALE, none()));
-    };
+    }
     let seed = ctx.base.behavior().to_row();
     match provision_draft(
         &ctx.db,
         user_id,
         telegram_name,
-        name,
-        zone,
         &seed,
         prompt_message_id,
+        &revision_hex(revision),
     )
     .await?
     {
         Some(Ok(workspace)) => success_screen(ctx, user_id, workspace.created).await,
         Some(Err(refusal)) => {
-            ctx.db.end_signup_draft(user_id).await?;
+            ctx.db
+                .end_signup_draft(user_id, &revision_hex(revision))
+                .await?;
             Ok(Screen::new(refusal.text(), none()))
         }
         // Отмена или новое начало получили блокировку первыми: не трогаем
@@ -391,33 +433,58 @@ async fn confirm(
     }
 }
 
-/// Один шаг мастера. `callback_data` даёт только шаг и индекс города, а
-/// `prompt_message_id` — сообщение нажатой кнопки: состояние читается из
-/// черновика, поэтому подделанное или старое нажатие не создаёт кабинет и не
-/// отменяет новый черновик.
+/// Один шаг мастера. `callback_data` даёт шаг, индекс города и ревизию попытки,
+/// а `prompt_message_id` — личное сообщение нажатой кнопки: состояние читается
+/// из черновика, поэтому подделанное, старое или присланное без личного
+/// сообщения нажатие не создаёт кабинет и не отменяет новый черновик.
 async fn handle(
     ctx: &AppContext,
     user_id: i64,
     telegram_name: &str,
     step: SignupStep,
+    revision: Option<u64>,
     prompt_message_id: Option<i64>,
 ) -> Result<Screen> {
     if !ctx.registration_open {
         return Ok(Screen::new(CLOSED, none()));
     }
+    // Кнопки без личного сообщения не двигают мастер; старый черновик без
+    // привязки (NULL из прежней версии) сюда же не подходит.
+    let Some(prompt_message_id) = prompt_message_id else {
+        return Ok(Screen::new(STALE, none()));
+    };
+    if matches!(step, SignupStep::Start) {
+        return start(ctx, user_id, telegram_name, prompt_message_id).await;
+    }
+    // Все остальные кнопки несут ревизию попытки; у старой кнопки её нет.
+    let Some(revision) = revision else {
+        return Ok(Screen::new(STALE, none()));
+    };
     match step {
-        SignupStep::Start => start(ctx, user_id, telegram_name, prompt_message_id).await,
-        SignupStep::KeepName => keep_name(ctx, user_id, prompt_message_id).await,
-        SignupStep::Zone(index) => choose_zone(ctx, user_id, Some(index), prompt_message_id).await,
-        SignupStep::KeepZone => choose_zone(ctx, user_id, None, prompt_message_id).await,
-        SignupStep::Confirm => confirm(ctx, user_id, telegram_name, prompt_message_id).await,
-        SignupStep::Cancel => match live_draft(ctx, user_id, prompt_message_id).await? {
-            Some(_) => {
-                ctx.db.end_signup_draft(user_id).await?;
-                Ok(Screen::new(CANCELLED, none()))
+        SignupStep::Start => unreachable!("начало разобрано выше"),
+        SignupStep::KeepName => {
+            keep_name(ctx, user_id, prompt_message_id, revision).await
+        }
+        SignupStep::Zone(index) => {
+            choose_zone(ctx, user_id, Some(index), prompt_message_id, revision).await
+        }
+        SignupStep::KeepZone => {
+            choose_zone(ctx, user_id, None, prompt_message_id, revision).await
+        }
+        SignupStep::Confirm => {
+            confirm(ctx, user_id, telegram_name, prompt_message_id, revision).await
+        }
+        SignupStep::Cancel => {
+            match live_draft(ctx, user_id, prompt_message_id, revision).await? {
+                Some(_) => {
+                    ctx.db
+                        .end_signup_draft(user_id, &revision_hex(revision))
+                        .await?;
+                    Ok(Screen::new(CANCELLED, none()))
+                }
+                None => stale(ctx, user_id).await,
             }
-            None => stale(ctx, user_id).await,
-        },
+        }
     }
 }
 
@@ -427,6 +494,7 @@ pub async fn on_callback(
     q: &CallbackQuery,
     ctx: &AppContext,
     step: SignupStep,
+    revision: Option<u64>,
 ) -> ResponseResult<()> {
     let user_id = q.from.id.0 as i64;
     let user = User {
@@ -445,12 +513,19 @@ pub async fn on_callback(
         .as_ref()
         .filter(|message| message.chat().id == ChatId(user_id))
         .map(|message| message.id().0 as i64);
-    let screen = handle(ctx, user_id, &q.from.full_name(), step, prompt_message_id)
-        .await
-        .unwrap_or_else(|err| {
-            log::error!("Не удалось обработать шаг регистрации {user_id}: {err:#}");
-            Screen::new(FAILED, none())
-        });
+    let screen = handle(
+        ctx,
+        user_id,
+        &q.from.full_name(),
+        step,
+        revision,
+        prompt_message_id,
+    )
+    .await
+    .unwrap_or_else(|err| {
+        log::error!("Не удалось обработать шаг регистрации {user_id}: {err:#}");
+        Screen::new(FAILED, none())
+    });
     // Экран шага заменяет нажатое сообщение и уносит старые кнопки; группа
     // получает ответ только в личку отправителя.
     match &q.message {
@@ -458,82 +533,132 @@ pub async fn on_callback(
             flow::edit(bot, message.chat().id, message.id(), screen).await
         }
         _ => {
-            let has_buttons = !screen.keyboard.inline_keyboard.is_empty();
-            let sent = bot
-                .send_message(ChatId(user_id), screen.text)
+            bot.send_message(ChatId(user_id), screen.text)
                 .reply_markup(screen.keyboard)
                 .await?;
-            // Экран без кнопок не становится новым шагом: живой остаётся прежний.
-            if has_buttons {
-                if let Err(err) = ctx
-                    .db
-                    .set_signup_prompt(user_id, sent.id.0 as i64, now())
-                    .await
-                {
-                    log::warn!(
-                        "Не удалось привязать шаг регистрации {user_id} к сообщению: {err:#}"
-                    );
-                }
-            }
             Ok(())
+        }
+    }
+}
+
+/// Экран текстового шага и, если на нём есть кнопки, привязка к ревизии,
+/// которая его произвела, и ожидаемому шагу.
+struct TextReply {
+    screen: Screen,
+    prompt: Option<(String, SignupStage)>,
+}
+
+impl TextReply {
+    /// Ответ без кнопок: прежние живые кнопки остаются.
+    fn plain(screen: Screen) -> TextReply {
+        TextReply {
+            screen,
+            prompt: None,
+        }
+    }
+
+    /// Экран нового шага: его кнопки принадлежат этой ревизии и этому шагу.
+    fn step(screen: Screen, revision: u64, stage: SignupStage) -> TextReply {
+        TextReply {
+            screen,
+            prompt: Some((revision_hex(revision), stage)),
         }
     }
 }
 
 /// Текстовый ответ на шаг мастера; `None` — живого черновика нет, дальше обычная
 /// подсказка постороннего.
-async fn text_step(ctx: &AppContext, user_id: i64, text: &str) -> Result<Option<Screen>> {
+async fn text_step(ctx: &AppContext, user_id: i64, text: &str) -> Result<Option<TextReply>> {
     let now = now();
     let draft = match ctx.db.signup_draft(user_id, now).await? {
         Some(draft) => draft,
         None => return Ok(None),
     };
+    // Строка прежней версии без ревизии или привязки не участвует в мастере.
+    let Some(revision) = draft_revision(&draft) else {
+        return Ok(Some(TextReply::plain(Screen::new(STALE, none()))));
+    };
+    if draft.prompt_message_id.is_none() {
+        return Ok(Some(TextReply::plain(Screen::new(STALE, none()))));
+    }
     let text = text.trim();
     if text.is_empty() {
-        return Ok(Some(Screen::new("Пришлите ответ текстом", none())));
+        return Ok(Some(TextReply::plain(Screen::new(
+            "Пришлите ответ текстом",
+            none(),
+        ))));
     }
     // `to_lowercase` складывает и кириллицу; `eq_ignore_ascii_case` — нет.
     if text.to_lowercase() == CANCEL_WORD {
-        ctx.db.end_signup_draft(user_id).await?;
-        return Ok(Some(Screen::new(CANCELLED, none())));
+        let ended = ctx
+            .db
+            .end_signup_draft(user_id, &revision_hex(revision))
+            .await?;
+        let screen = if ended {
+            Screen::new(CANCELLED, none())
+        } else {
+            stale(ctx, user_id).await?
+        };
+        return Ok(Some(TextReply::plain(screen)));
     }
-    let screen = match draft.stage {
+    let reply = match draft.stage {
         SignupStage::Name => match workspace_name(text) {
-            Err(_) => Screen::new(NAME_ERROR, none()),
+            Err(_) => TextReply::plain(Screen::new(NAME_ERROR, none())),
             Ok(name) => {
                 if !ctx
                     .db
-                    .set_signup_name(user_id, &name, now, expiry(now))
+                    .set_signup_name(user_id, &revision_hex(revision), &name, now, expiry(now))
                     .await?
                 {
-                    stale(ctx, user_id).await?
+                    TextReply::plain(stale(ctx, user_id).await?)
                 } else {
-                    zone_screen(ctx, &name)
+                    TextReply::step(
+                        zone_screen(ctx, revision, &name),
+                        revision,
+                        SignupStage::Timezone,
+                    )
                 }
             }
         },
         SignupStage::Timezone => match workspace_zone(text) {
-            Err(refusal) => Screen::new(refusal.text(), none()),
+            Err(refusal) => TextReply::plain(Screen::new(refusal.text(), none())),
             Ok(zone) => {
                 let zone = zone.name();
                 if !ctx
                     .db
-                    .set_signup_timezone(user_id, zone, now, expiry(now))
+                    .set_signup_timezone(
+                        user_id,
+                        &revision_hex(revision),
+                        zone,
+                        now,
+                        expiry(now),
+                    )
                     .await?
                 {
-                    stale(ctx, user_id).await?
+                    TextReply::plain(stale(ctx, user_id).await?)
                 } else {
-                    confirm_screen(draft.name.as_deref().unwrap_or_default(), zone)
+                    match draft.name.as_deref() {
+                        Some(name) => TextReply::step(
+                            confirm_screen(revision, name, zone),
+                            revision,
+                            SignupStage::Confirm,
+                        ),
+                        None => TextReply::plain(Screen::new(STALE, none())),
+                    }
                 }
             }
         },
         // Лишнее сообщение на подтверждении повторяет экран, но не создаёт кабинет.
         SignupStage::Confirm => match (draft.name.as_deref(), draft.timezone.as_deref()) {
-            (Some(name), Some(zone)) => confirm_screen(name, zone),
-            _ => Screen::new(STALE, none()),
+            (Some(name), Some(zone)) => TextReply::step(
+                confirm_screen(revision, name, zone),
+                revision,
+                SignupStage::Confirm,
+            ),
+            _ => TextReply::plain(Screen::new(STALE, none())),
         },
     };
-    Ok(Some(screen))
+    Ok(Some(reply))
 }
 
 /// Сообщение постороннего в личке: если у него живой черновик, оно принадлежит
@@ -554,26 +679,25 @@ pub async fn on_text(
         return Ok(false);
     };
     let user_id = from.id.0 as i64;
-    let screen = match text_step(ctx, user_id, text).await {
-        Ok(Some(screen)) => screen,
+    let reply = match text_step(ctx, user_id, text).await {
+        Ok(Some(reply)) => reply,
         Ok(None) => return Ok(false),
         Err(err) => {
             log::error!("Не удалось обработать шаг регистрации {user_id}: {err:#}");
-            Screen::new(FAILED, none())
+            TextReply::plain(Screen::new(FAILED, none()))
         }
     };
-    let has_buttons = !screen.keyboard.inline_keyboard.is_empty();
     let sent = bot
-        .send_message(msg.chat.id, screen.text)
-        .reply_markup(screen.keyboard)
+        .send_message(msg.chat.id, reply.screen.text)
+        .reply_markup(reply.screen.keyboard)
         .await?;
-    // Новый экран с кнопками — новые живые кнопки: кнопки прежнего сообщения
-    // больше не двигают черновик. Экран без кнопок (ошибка ввода) оставляет
-    // прежний шаг живым, а после отмены строки уже нет.
-    if has_buttons {
+    // Новый экран с кнопками — новые живые кнопки: привязка идёт только к той
+    // ревизии, что произвела экран, и к ожидаемому шагу; запоздавшая отправка
+    // не привяжется к новой попытке. Экран без кнопок оставляет прежний шаг.
+    if let Some((revision, stage)) = reply.prompt {
         if let Err(err) = ctx
             .db
-            .set_signup_prompt(user_id, sent.id.0 as i64, now())
+            .set_signup_prompt(user_id, &revision, stage, sent.id.0 as i64, now())
             .await
         {
             log::warn!("Не удалось привязать шаг регистрации {user_id} к сообщению: {err:#}");
@@ -649,6 +773,12 @@ mod tests {
             .collect()
     }
 
+    /// Ревизия живого черновика в тесте: так кнопки продолжают ту же попытку.
+    async fn live_revision(db: &Db, user_id: i64) -> u64 {
+        let draft = db.signup_draft(user_id, now()).await.unwrap().unwrap();
+        draft_revision(&draft).unwrap()
+    }
+
     #[tokio::test]
     async fn registration_wizard_saves_name_and_timezone() {
         let (db, path) = open("wizard").await;
@@ -677,42 +807,62 @@ mod tests {
         );
 
         let ctx = ctx(&base, &db);
-        let screen = handle(&ctx, 777, "Анна Петрова", SignupStep::Start, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            777,
+            "Анна Петрова",
+            SignupStep::Start,
+            None,
+            Some(1),
+        )
+        .await
+        .unwrap();
         let draft = db.signup_draft(777, now()).await.unwrap().unwrap();
         assert_eq!(draft.stage, SignupStage::Name);
         assert_eq!(draft.name.as_deref(), Some("Анна Петрова"));
+        let revision = draft_revision(&draft).unwrap();
+        let rev = revision_hex(revision);
         assert!(screen.text.contains("Имя для учеников: Анна Петрова"));
-        assert!(buttons(&screen).contains(&("Оставить".to_string(), "rg:n".to_string())));
-        assert!(buttons(&screen).contains(&("Отмена".to_string(), "rg:x".to_string())));
+        assert!(buttons(&screen).contains(&("Оставить".to_string(), format!("rg:n:{rev}"))));
+        assert!(buttons(&screen).contains(&("Отмена".to_string(), format!("rg:x:{rev}"))));
 
-        let screen = text_step(&ctx, 777, "Иван Петров").await.unwrap().unwrap();
+        let screen = text_step(&ctx, 777, "Иван Петров")
+            .await
+            .unwrap()
+            .unwrap()
+            .screen;
         let draft = db.signup_draft(777, now()).await.unwrap().unwrap();
         assert_eq!(draft.stage, SignupStage::Timezone);
         assert_eq!(draft.name.as_deref(), Some("Иван Петров"));
+        assert_eq!(draft_revision(&draft), Some(revision));
         assert!(screen.text.contains("Часовой пояс"));
         let keys = buttons(&screen);
         for index in 0..ZONES.len() {
             assert!(
-                keys.contains(&(ZONES[index].0.to_string(), format!("rg:z:{index}"))),
+                keys.contains(&(
+                    ZONES[index].0.to_string(),
+                    format!("rg:z:{index}:{rev}")
+                )),
                 "{keys:?}"
             );
         }
-        assert!(keys.contains(&("Оставить".to_string(), "rg:k".to_string())));
-        assert!(keys.contains(&("Отмена".to_string(), "rg:x".to_string())));
+        assert!(keys.contains(&("Оставить".to_string(), format!("rg:k:{rev}"))));
+        assert!(keys.contains(&("Отмена".to_string(), format!("rg:x:{rev}"))));
 
         let screen = text_step(&ctx, 777, "Asia/Vladivostok")
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .screen;
         let draft = db.signup_draft(777, now()).await.unwrap().unwrap();
         assert_eq!(draft.stage, SignupStage::Confirm);
         assert_eq!(draft.timezone.as_deref(), Some("Asia/Vladivostok"));
         assert!(screen.text.contains("Создать кабинет «Иван Петров»"));
         assert!(screen.text.contains("Владивосток · Asia/Vladivostok"));
-        assert!(buttons(&screen).contains(&("Создать кабинет".to_string(), "rg:c".to_string())));
-        assert!(buttons(&screen).contains(&("Отмена".to_string(), "rg:x".to_string())));
+        assert!(
+            buttons(&screen).contains(&("Создать кабинет".to_string(), format!("rg:c:{rev}")))
+        );
+        assert!(buttons(&screen).contains(&("Отмена".to_string(), format!("rg:x:{rev}"))));
 
         let before = db
             .scoped(testing::TUTOR_ID)
@@ -728,9 +878,16 @@ mod tests {
             .phone;
         let tutor_before = db.tutor_row(testing::TUTOR_ID).await.unwrap().unwrap();
 
-        let screen = handle(&ctx, 777, "Анна Петрова", SignupStep::Confirm, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            777,
+            "Анна Петрова",
+            SignupStep::Confirm,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert!(
             screen.text.starts_with("Кабинет «Иван Петров» создан."),
             "{}",
@@ -804,18 +961,33 @@ mod tests {
         .unwrap();
         let base = Arc::new(config());
         let ctx = ctx(&base, &db);
-        handle(&ctx, 777, "Анна Петрова", SignupStep::Start, Some(1))
+        handle(&ctx, 777, "Анна Петрова", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
+        let revision = live_revision(&db, 777).await;
         text_step(&ctx, 777, "Иван Петров").await.unwrap();
         text_step(&ctx, 777, "Asia/Vladivostok").await.unwrap();
-        handle(&ctx, 777, "Анна Петрова", SignupStep::Confirm, Some(1))
-            .await
-            .unwrap();
+        handle(
+            &ctx,
+            777,
+            "Анна Петрова",
+            SignupStep::Confirm,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
 
-        let screen = handle(&ctx, 777, "Анна Петрова", SignupStep::Confirm, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            777,
+            "Анна Петрова",
+            SignupStep::Confirm,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert!(
             screen.text.starts_with("Кабинет «Иван Петров» уже создан."),
             "{}",
@@ -851,16 +1023,26 @@ mod tests {
         .unwrap();
         let base = Arc::new(config());
         let ctx = ctx(&base, &db);
-        handle(&ctx, 778, "Пётр", SignupStep::Start, Some(1))
+        handle(&ctx, 778, "Пётр", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
+        let revision = live_revision(&db, 778).await;
         text_step(&ctx, 778, "Иван Петров").await.unwrap();
         text_step(&ctx, 778, "Asia/Vladivostok").await.unwrap();
-        db.end_signup_draft(778).await.unwrap();
-
-        let screen = handle(&ctx, 778, "Пётр", SignupStep::Confirm, Some(1))
+        db.end_signup_draft(778, &revision_hex(revision))
             .await
             .unwrap();
+
+        let screen = handle(
+            &ctx,
+            778,
+            "Пётр",
+            SignupStep::Confirm,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert_eq!(screen.text, STALE);
         assert!(db.tutor_row(778).await.unwrap().is_none());
 
@@ -881,17 +1063,25 @@ mod tests {
         .unwrap();
         let base = Arc::new(config());
         let ctx = ctx(&base, &db);
-        handle(&ctx, 779, "Ольга", SignupStep::Start, Some(1))
+        handle(&ctx, 779, "Ольга", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
+        let revision = live_revision(&db, 779).await;
         text_step(&ctx, 779, "Иван Петров").await.unwrap();
         text_step(&ctx, 779, "Asia/Vladivostok").await.unwrap();
         // Между шагами принято приглашение ученика: роль уже есть.
         testing::student(&db, 779, "Маша").await;
 
-        let screen = handle(&ctx, 779, "Ольга", SignupStep::Confirm, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            779,
+            "Ольга",
+            SignupStep::Confirm,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert_eq!(screen.text, SignupRefusal::ExistingRole.text());
         assert!(db.tutor_row(779).await.unwrap().is_none());
         assert!(db.signup_draft(779, now()).await.unwrap().is_none());
@@ -913,27 +1103,46 @@ mod tests {
         .unwrap();
         let base = Arc::new(config());
         let ctx = ctx(&base, &db);
-        handle(&ctx, 780, "Иван", SignupStep::Start, Some(1))
+        handle(&ctx, 780, "Иван", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
+        let revision = live_revision(&db, 780).await;
 
-        let screen = handle(&ctx, 780, "Иван", SignupStep::Cancel, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            780,
+            "Иван",
+            SignupStep::Cancel,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert!(screen.text.starts_with("Регистрация отменена"));
         assert!(db.signup_draft(780, now()).await.unwrap().is_none());
         // После отмены подтверждение из старого сообщения ничего не создаёт.
-        let screen = handle(&ctx, 780, "Иван", SignupStep::Confirm, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            780,
+            "Иван",
+            SignupStep::Confirm,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert_eq!(screen.text, STALE);
         assert!(db.tutor_row(780).await.unwrap().is_none());
 
         // Слово «отмена» в чате делает то же самое.
-        handle(&ctx, 780, "Иван", SignupStep::Start, Some(1))
+        handle(&ctx, 780, "Иван", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
-        let screen = text_step(&ctx, 780, "Отмена").await.unwrap().unwrap();
+        let screen = text_step(&ctx, 780, "Отмена")
+            .await
+            .unwrap()
+            .unwrap()
+            .screen;
         assert!(screen.text.starts_with("Регистрация отменена"));
         assert!(db.signup_draft(780, now()).await.unwrap().is_none());
 
@@ -949,7 +1158,7 @@ mod tests {
         let base = Arc::new(config());
         let ctx = ctx(&base, &db);
 
-        let screen = handle(&ctx, 781, "Маша", SignupStep::Start, Some(1))
+        let screen = handle(&ctx, 781, "Маша", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
         assert_eq!(screen.text, SignupRefusal::ExistingRole.text());
@@ -998,31 +1207,152 @@ mod tests {
         let ctx = ctx(&base, &db);
 
         // Старый мастер дошёл до подтверждения с кнопками сообщения 1.
-        handle(&ctx, 782, "Пётр", SignupStep::Start, Some(1))
+        handle(&ctx, 782, "Пётр", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
+        let old = live_revision(&db, 782).await;
         text_step(&ctx, 782, "Иван Петров").await.unwrap();
         text_step(&ctx, 782, "Asia/Vladivostok").await.unwrap();
 
         // Новый мастер начат кнопкой другого сообщения.
-        handle(&ctx, 782, "Пётр", SignupStep::Start, Some(2))
+        handle(&ctx, 782, "Пётр", SignupStep::Start, None, Some(2))
             .await
             .unwrap();
+        let new = live_revision(&db, 782).await;
+        assert_ne!(old, new);
 
-        let screen = handle(&ctx, 782, "Пётр", SignupStep::Confirm, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            782,
+            "Пётр",
+            SignupStep::Confirm,
+            Some(old),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert_eq!(screen.text, STALE);
         assert_eq!(
             db.signup_draft(782, now()).await.unwrap().unwrap().stage,
             SignupStage::Name
         );
-        let screen = handle(&ctx, 782, "Пётр", SignupStep::Cancel, Some(1))
+        let screen = handle(&ctx, 782, "Пётр", SignupStep::Cancel, Some(old), Some(1))
             .await
             .unwrap();
         assert_eq!(screen.text, STALE);
         assert!(db.signup_draft(782, now()).await.unwrap().is_some());
         assert!(db.tutor_row(782).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Повторное «Стать репетитором» из того же сообщения начинает новую
+    /// ревизию: кнопки прежней попытки на этом сообщении больше не действуют.
+    #[tokio::test]
+    async fn replayed_start_same_prompt_gets_a_fresh_revision() {
+        let (db, path) = open("wizard-replayed-start").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 785,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+
+        handle(&ctx, 785, "Пётр", SignupStep::Start, None, Some(1))
+            .await
+            .unwrap();
+        let old = live_revision(&db, 785).await;
+        text_step(&ctx, 785, "Иван Петров").await.unwrap();
+        text_step(&ctx, 785, "Asia/Vladivostok").await.unwrap();
+
+        // Запоздавшее нажатие начала из того же сообщения перетирает черновик.
+        handle(&ctx, 785, "Пётр", SignupStep::Start, None, Some(1))
+            .await
+            .unwrap();
+        let new = live_revision(&db, 785).await;
+        assert_ne!(old, new);
+        assert_eq!(
+            db.signup_draft(785, now()).await.unwrap().unwrap().stage,
+            SignupStage::Name
+        );
+
+        // Подтверждение и отмена прежней ревизии на том же сообщении — stale.
+        let screen = handle(
+            &ctx,
+            785,
+            "Пётр",
+            SignupStep::Confirm,
+            Some(old),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(screen.text, STALE);
+        let screen = handle(&ctx, 785, "Пётр", SignupStep::Cancel, Some(old), Some(1))
+            .await
+            .unwrap();
+        assert_eq!(screen.text, STALE);
+        let draft = db.signup_draft(785, now()).await.unwrap().unwrap();
+        assert_eq!(draft.stage, SignupStage::Name);
+        assert_eq!(draft_revision(&draft), Some(new));
+        assert!(db.tutor_row(785).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Кнопка без личного сообщения (или с NULL из прежней версии) не двигает
+    /// мастер и не создаёт кабинет.
+    #[tokio::test]
+    async fn callback_without_private_prompt_is_stale() {
+        let (db, path) = open("wizard-no-prompt").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 786,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+
+        let screen = handle(&ctx, 786, "Пётр", SignupStep::Start, None, None)
+            .await
+            .unwrap();
+        assert_eq!(screen.text, STALE);
+        assert!(db.signup_draft(786, now()).await.unwrap().is_none());
+
+        // Строка прежней версии: привязки и ревизии нет.
+        let now = now();
+        db.start_signup_draft(786, Some("Старое"), 1, "0000000000000001", expiry(now))
+            .await
+            .unwrap();
+        db.exec_test_sql(
+            "UPDATE signup_drafts
+                SET stage = 'confirm', timezone = 'Europe/Moscow',
+                    prompt_message_id = NULL, revision = NULL
+              WHERE user_id = 786",
+        )
+        .await
+        .unwrap();
+        let screen = handle(
+            &ctx,
+            786,
+            "Пётр",
+            SignupStep::Confirm,
+            Some(1),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(screen.text, STALE);
+        assert!(db.tutor_row(786).await.unwrap().is_none());
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -1045,20 +1375,37 @@ mod tests {
         let base = Arc::new(config());
         let ctx = ctx(&base, &db);
 
-        let screen = handle(&ctx, 783, &long, SignupStep::Start, Some(1))
+        let screen = handle(&ctx, 783, &long, SignupStep::Start, None, Some(1))
             .await
             .unwrap();
+        let revision = live_revision(&db, 783).await;
         assert!(screen.text.contains(&long));
-        let screen = handle(&ctx, 783, &long, SignupStep::KeepName, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            783,
+            &long,
+            SignupStep::KeepName,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert!(screen.text.starts_with(NAME_ERROR), "{}", screen.text);
+        // «Отмена» на экране ошибки несёт ту же ревизию.
+        assert!(buttons(&screen).contains(&(
+            "Отмена".to_string(),
+            format!("rg:x:{}", revision_hex(revision))
+        )));
         assert_eq!(
             db.signup_draft(783, now()).await.unwrap().unwrap().stage,
             SignupStage::Name
         );
 
-        let screen = text_step(&ctx, 783, "Иван Петров").await.unwrap().unwrap();
+        let screen = text_step(&ctx, 783, "Иван Петров")
+            .await
+            .unwrap()
+            .unwrap()
+            .screen;
         assert!(screen.text.contains("Часовой пояс"));
         assert_eq!(
             db.signup_draft(783, now())
@@ -1089,9 +1436,10 @@ mod tests {
         .unwrap();
         let base = Arc::new(config());
         let ctx = ctx(&base, &db);
-        handle(&ctx, 784, "Иван", SignupStep::Start, Some(1))
+        handle(&ctx, 784, "Иван", SignupStep::Start, None, Some(1))
             .await
             .unwrap();
+        let revision = live_revision(&db, 784).await;
         text_step(&ctx, 784, "Черновик из чата").await.unwrap();
         text_step(&ctx, 784, "Europe/Moscow").await.unwrap();
 
@@ -1109,9 +1457,16 @@ mod tests {
         .unwrap();
         assert!(workspace.created);
 
-        let screen = handle(&ctx, 784, "Иван", SignupStep::Confirm, Some(1))
-            .await
-            .unwrap();
+        let screen = handle(
+            &ctx,
+            784,
+            "Иван",
+            SignupStep::Confirm,
+            Some(revision),
+            Some(1),
+        )
+        .await
+        .unwrap();
         assert!(
             screen
                 .text

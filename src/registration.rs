@@ -74,30 +74,20 @@ pub async fn register_tutor(
         .await
 }
 
-/// Создаёт кабинет из подтверждения чата: те же проверки, но `Db` под блокировкой
-/// своей транзакции проверяет, что черновик всё ещё на шаге подтверждения, свеж
-/// и принадлежит нажатому сообщению. `None` — черновик устарел, записи не было.
+/// Создаёт кабинет из подтверждения чата: `Db` под блокировкой своей транзакции
+/// проверяет ревизию попытки, шаг подтверждения, свежий срок и сообщение, чья
+/// кнопка нажата, и берёт имя с часовым поясом из этой же строки. `None` —
+/// черновик устарел, записи не было.
 pub async fn register_tutor_from_draft(
     db: &Db,
     user_id: i64,
     user_name: &str,
-    workspace_name: &str,
-    timezone: &str,
     seed: &AppSettings,
-    prompt_message_id: Option<i64>,
+    prompt_message_id: i64,
+    revision: &str,
 ) -> Result<Option<Result<Workspace, SignupRefusal>>> {
-    let prepared = match prepare(user_name, workspace_name, timezone, seed) {
-        Ok(prepared) => prepared,
-        Err(refusal) => return Ok(Some(Err(refusal))),
-    };
-    db.register_tutor_from_draft(
-        user_id,
-        &prepared.user_name,
-        &prepared.name,
-        &prepared.seed,
-        prompt_message_id,
-    )
-    .await
+    db.register_tutor_from_draft(user_id, user_name, seed, prompt_message_id, revision)
+        .await
 }
 
 #[cfg(test)]

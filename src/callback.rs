@@ -171,8 +171,12 @@ pub enum Action {
     ToggleMember { group_id: i64, student_id: i64 },
     /// Бросить текущий диалог.
     Abort,
-    /// Регистрация кабинета: CTA и шаги мастера.
-    Signup { step: SignupStep },
+    /// Регистрация кабинета: CTA и шаги мастера. `revision` — одноразовая
+    /// ревизия попытки; у кнопки начала её ещё нет.
+    Signup {
+        step: SignupStep,
+        revision: Option<u64>,
+    },
 }
 
 /// Шаг мастера регистрации. В строке — одна буква и, для города, индекс.
@@ -376,17 +380,31 @@ impl fmt::Display for Action {
                 write!(f, "at:{lesson_id}:{mark}")
             }
             Action::Abort => write!(f, "x"),
-            Action::Signup { step: SignupStep::Zone(index) } => write!(f, "rg:z:{index}"),
-            Action::Signup { step } => {
+            Action::Signup {
+                step: SignupStep::Start,
+                ..
+            } => write!(f, "rg:s"),
+            Action::Signup {
+                step: SignupStep::Zone(index),
+                revision: Some(revision),
+            } => write!(f, "rg:z:{index}:{revision:016x}"),
+            Action::Signup {
+                step: SignupStep::Zone(index),
+                revision: None,
+            } => write!(f, "rg:z:{index}"),
+            Action::Signup { step, revision } => {
                 let letter = match step {
-                    SignupStep::Start => "s",
+                    SignupStep::Start => unreachable!("начало разобрано выше"),
                     SignupStep::KeepName => "n",
                     SignupStep::Zone(_) => unreachable!("город разобран выше"),
                     SignupStep::KeepZone => "k",
                     SignupStep::Confirm => "c",
                     SignupStep::Cancel => "x",
                 };
-                write!(f, "rg:{letter}")
+                match revision {
+                    Some(revision) => write!(f, "rg:{letter}:{revision:016x}"),
+                    None => write!(f, "rg:{letter}"),
+                }
             }
         }
     }
@@ -569,18 +587,26 @@ impl FromStr for Action {
                 },
             },
             ["x"] => Action::Abort,
+            ["rg", "s"] => Action::Signup {
+                step: SignupStep::Start,
+                revision: None,
+            },
+            ["rg", "s", ..] => return Err(ParseActionError::WrongFieldCount),
             ["rg", "z", index] => Action::Signup {
                 step: SignupStep::Zone(number(index)?),
+                revision: None,
+            },
+            ["rg", "z", index, revision] => Action::Signup {
+                step: SignupStep::Zone(number(index)?),
+                revision: Some(signup_revision(revision)?),
             },
             ["rg", letter] => Action::Signup {
-                step: match *letter {
-                    "s" => SignupStep::Start,
-                    "n" => SignupStep::KeepName,
-                    "k" => SignupStep::KeepZone,
-                    "c" => SignupStep::Confirm,
-                    "x" => SignupStep::Cancel,
-                    _ => return Err(ParseActionError::BadFlag),
-                },
+                step: signup_step(letter)?,
+                revision: None,
+            },
+            ["rg", letter, revision] => Action::Signup {
+                step: signup_step(letter)?,
+                revision: Some(signup_revision(revision)?),
             },
             [prefix, ..] if PREFIXES.contains(prefix) => {
                 return Err(ParseActionError::WrongFieldCount);
@@ -642,6 +668,25 @@ fn flag(s: &str) -> Result<bool, ParseActionError> {
         "1" => Ok(true),
         _ => Err(ParseActionError::BadFlag),
     }
+}
+
+/// Шаг мастера по букве `callback_data`; `z` разбирается отдельно из-за индекса.
+fn signup_step(letter: &str) -> Result<SignupStep, ParseActionError> {
+    match letter {
+        "n" => Ok(SignupStep::KeepName),
+        "k" => Ok(SignupStep::KeepZone),
+        "c" => Ok(SignupStep::Confirm),
+        "x" => Ok(SignupStep::Cancel),
+        _ => Err(ParseActionError::BadFlag),
+    }
+}
+
+/// Ревизия попытки — ровно 16 hex-цифр: у старой кнопки поля нет, и она не подходит.
+fn signup_revision(s: &str) -> Result<u64, ParseActionError> {
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ParseActionError::BadNumber);
+    }
+    u64::from_str_radix(s, 16).map_err(|_| ParseActionError::BadNumber)
 }
 
 #[cfg(test)]
@@ -909,24 +954,31 @@ mod tests {
             Action::ClearHomeworkDue { lesson_id: i64::MAX },
             Action::Signup {
                 step: SignupStep::Start,
+                revision: None,
             },
             Action::Signup {
                 step: SignupStep::KeepName,
+                revision: Some(0x2a),
             },
             Action::Signup {
                 step: SignupStep::Zone(0),
+                revision: Some(0x2a),
             },
             Action::Signup {
                 step: SignupStep::Zone(u8::MAX),
+                revision: Some(0x2a),
             },
             Action::Signup {
                 step: SignupStep::KeepZone,
+                revision: Some(0x2a),
             },
             Action::Signup {
                 step: SignupStep::Confirm,
+                revision: Some(0x2a),
             },
             Action::Signup {
                 step: SignupStep::Cancel,
+                revision: Some(0x2a),
             },
         ]
     }
@@ -956,10 +1008,25 @@ mod tests {
         assert_eq!(Action::Abort.to_string(), "x");
         assert_eq!(
             Action::Signup {
-                step: SignupStep::Zone(3)
+                step: SignupStep::Zone(3),
+                revision: Some(0x2a),
             }
             .to_string(),
-            "rg:z:3"
+            "rg:z:3:000000000000002a"
+        );
+        assert_eq!(
+            "rg:z:3".parse::<Action>(),
+            Ok(Action::Signup {
+                step: SignupStep::Zone(3),
+                revision: None,
+            })
+        );
+        assert_eq!(
+            "rg:n:000000000000002a".parse::<Action>(),
+            Ok(Action::Signup {
+                step: SignupStep::KeepName,
+                revision: Some(0x2a),
+            })
         );
         assert_eq!(
             Action::PickStudent {
@@ -1282,6 +1349,39 @@ mod tests {
         for data in ["at:7:yes", "at:7:Attended", "at:7:1", "at:7:attended "] {
             assert_eq!(rejected(data), ParseActionError::BadFlag, "{data}");
         }
+    }
+
+    #[test]
+    fn signup_revision_is_exactly_sixteen_hex_digits() {
+        // Старая кнопка без ревизии разбирается, но обработчик её отклонит.
+        assert_eq!(
+            "rg:c".parse::<Action>(),
+            Ok(Action::Signup {
+                step: SignupStep::Confirm,
+                revision: None,
+            })
+        );
+        assert_eq!(
+            "rg:x:00000000000000ff".parse::<Action>(),
+            Ok(Action::Signup {
+                step: SignupStep::Cancel,
+                revision: Some(0xff),
+            })
+        );
+        for data in [
+            "rg:n:2a",
+            "rg:n:000000000000000",
+            "rg:n:00000000000000000",
+            "rg:n:00000000000000zz",
+            "rg:z:3:2a",
+        ] {
+            assert_eq!(rejected(data), ParseActionError::BadNumber, "{data}");
+        }
+        // У начала ревизии нет: лишнее поле — не та кнопка.
+        assert_eq!(
+            rejected("rg:s:000000000000002a"),
+            ParseActionError::WrongFieldCount
+        );
     }
 
     #[test]

@@ -69,8 +69,8 @@ pub async fn on_callback(
         }
     };
     // Мастер регистрации решает сам: роль ещё посторонний, кабинета нет.
-    if let Action::Signup { step } = action {
-        return super::registration::on_callback(&bot, &q, &ctx, step).await;
+    if let Action::Signup { step, revision } = action {
+        return super::registration::on_callback(&bot, &q, &ctx, step, revision).await;
     }
     let current = match ctx.resolve(Some(&q.from)).await {
         Ok(current) => current,

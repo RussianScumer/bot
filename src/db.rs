@@ -351,8 +351,8 @@ const TENANT_TABLES: [&str; 29] = [
 // кабинет (`role_records`, `session_viewer`).
 // `register_tutor` — глобальная запись провижининга: намеренно не зовёт `tenant()`
 // и пишет `users`/`tutors`/настройки нового кабинета одной транзакцией `BEGIN IMMEDIATE`.
-// `register_tutor_from_draft` — тот же провижининг, но проверяет живой черновик
-// под блокировкой своей транзакции.
+// `register_tutor_from_draft` — тот же провижининг, но под блокировкой своей
+// транзакции проверяет ревизию, шаг и срок черновика и берёт имя с поясом из него.
 // `start_signup_draft`, `signup_draft`, `set_signup_name`, `set_signup_timezone`,
 // `set_signup_prompt` и `end_signup_draft` — глобальные чтения и записи черновика
 // диалога регистрации: намеренно не зовут `tenant()` и строк кабинета не держат.
@@ -940,25 +940,26 @@ impl Db {
     }
 
     /// Создаёт кабинет из подтверждённого черновика чата: та же транзакция
-    /// `BEGIN IMMEDIATE`, но под её блокировкой проверяются шаг `confirm`, свежий
-    /// срок и сообщение, чья кнопка нажата. Отмена или новое начало, успевшие
-    /// раньше блокировки, выигрывают; подтверждение из старого сообщения ничего
-    /// не создаёт. `None` — черновик уже не тот, записи не было.
+    /// `BEGIN IMMEDIATE`, но под её блокировкой читается сам черновик — шаг
+    /// `confirm`, свежий срок, сообщение и ревизия нажатой кнопки. Имя и часовой
+    /// пояс берутся из этой же прочитанной строки, а не из текста до блокировки.
+    /// Новое начало, отмена или старое сообщение, успевшие раньше, выигрывают.
+    /// `None` — черновик уже не тот, записи не было.
     pub async fn register_tutor_from_draft(
         &self,
         user_id: i64,
         user_name: &str,
-        workspace_name: &str,
         seed: &AppSettings,
-        prompt_message_id: Option<i64>,
+        prompt_message_id: i64,
+        revision: &str,
     ) -> Result<Option<Result<Workspace, SignupRefusal>>> {
         match self
             .provision(
                 user_id,
                 user_name,
-                workspace_name,
+                "",
                 seed,
-                Some(prompt_message_id),
+                Some((prompt_message_id, revision)),
             )
             .await?
         {
@@ -973,27 +974,40 @@ impl Db {
         user_name: &str,
         workspace_name: &str,
         seed: &AppSettings,
-        draft_prompt: Option<Option<i64>>,
+        draft: Option<(i64, &str)>,
     ) -> Result<Provision> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Время после блокировки: срок черновика проверяется тогда, когда
         // транзакция действительно получила ход, а не до ожидания.
         let now = Utc::now().trunc_subsecs(0);
-        if let Some(prompt) = draft_prompt {
-            let live: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM signup_drafts
-                   WHERE user_id = ? AND stage = 'confirm' AND expires_at > ?
-                     AND prompt_message_id IS ?)",
+        let mut workspace_name = workspace_name.to_string();
+        let mut seed = seed.clone();
+        if let Some((prompt_message_id, revision)) = draft {
+            // Снимок попытки читается один раз под блокировкой: имя и пояс ниже
+            // пишутся ровно из этой строки, а не из значений, прочитанных до неё.
+            let persisted: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT name, timezone FROM signup_drafts
+                   WHERE user_id = ? AND revision = ? AND stage = 'confirm'
+                     AND expires_at > ? AND prompt_message_id = ?",
             )
             .bind(user_id)
+            .bind(revision)
             .bind(now)
-            .bind(prompt)
-            .fetch_one(&mut *tx)
+            .bind(prompt_message_id)
+            .fetch_optional(&mut *tx)
             .await?;
-            if live == 0 {
+            let Some((Some(name), Some(timezone))) = persisted else {
                 return Ok(Provision::Stale);
-            }
+            };
+            workspace_name = name;
+            seed.timezone = timezone;
         }
+        let user_name = user_name.trim();
+        let user_name = if user_name.is_empty() {
+            workspace_name.as_str()
+        } else {
+            user_name
+        };
 
         let status: Option<TutorStatus> =
             sqlx::query_scalar("SELECT status FROM tutors WHERE id = ?")
@@ -1063,12 +1077,12 @@ impl Db {
              VALUES (?, ?, 'active', ?, ?)",
         )
         .bind(user_id)
-        .bind(workspace_name)
+        .bind(&workspace_name)
         .bind(now)
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        insert_app_settings(&mut *tx, Some(user_id), seed).await?;
+        insert_app_settings(&mut *tx, Some(user_id), &seed).await?;
         sqlx::query("INSERT INTO payment_settings (owner_id) VALUES (?) ON CONFLICT DO NOTHING")
             .bind(user_id)
             .execute(&mut *tx)
@@ -1085,28 +1099,32 @@ impl Db {
 
     /// Начинает черновик регистрации: одна строка на пользователя, новая попытка
     /// перезаписывает старую и снова начинает с шага имени. `prompt_message_id` —
-    /// сообщение с кнопкой «Стать репетитором»: его нажатия принадлежат черновику.
-    /// Срок проверяет вызывающий: `false` — строки `users` нет, писать не о ком.
+    /// личное сообщение с нажатой кнопкой начала; `revision` — одноразовый номер
+    /// попытки, который несут все её кнопки. Срок проверяет вызывающий: `false` —
+    /// строки `users` нет, писать не о ком.
     pub async fn start_signup_draft(
         &self,
         user_id: i64,
         name: Option<&str>,
-        prompt_message_id: Option<i64>,
+        prompt_message_id: i64,
+        revision: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<bool> {
         let result = sqlx::query(
-            "INSERT INTO signup_drafts (user_id, name, timezone, stage, expires_at, prompt_message_id)
-             SELECT ?, ?, NULL, 'name', ?, ?
+            "INSERT INTO signup_drafts (user_id, name, timezone, stage, expires_at, prompt_message_id, revision)
+             SELECT ?, ?, NULL, 'name', ?, ?, ?
              WHERE EXISTS (SELECT 1 FROM users WHERE id = ?)
              ON CONFLICT(user_id) DO UPDATE SET
                  name = excluded.name, timezone = NULL, stage = 'name',
                  expires_at = excluded.expires_at,
-                 prompt_message_id = excluded.prompt_message_id",
+                 prompt_message_id = excluded.prompt_message_id,
+                 revision = excluded.revision",
         )
         .bind(user_id)
         .bind(name)
         .bind(expires_at)
         .bind(prompt_message_id)
+        .bind(revision)
         .bind(user_id)
         .execute(&self.pool)
         .await?;
@@ -1121,7 +1139,7 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<Option<SignupDraft>> {
         let draft = sqlx::query_as::<_, SignupDraft>(
-            "SELECT name, timezone, stage, prompt_message_id FROM signup_drafts
+            "SELECT name, timezone, stage, prompt_message_id, revision FROM signup_drafts
              WHERE user_id = ? AND expires_at > ?",
         )
         .bind(user_id)
@@ -1132,22 +1150,25 @@ impl Db {
     }
 
     /// Сохраняет имя кабинета и переводит черновик на шаг часового пояса.
-    /// `stage` в условии делает старое нажатие «Оставить» на шаге имени повтором
-    /// без записи: `false` — черновика нет, он истёк или шаг уже другой.
+    /// Ревизия и `stage` в условии делают старое нажатие «Оставить» на шаге
+    /// имени повтором без записи: `false` — черновика нет, он истёк, это другая
+    /// попытка или шаг уже другой.
     pub async fn set_signup_name(
         &self,
         user_id: i64,
+        revision: &str,
         name: &str,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE signup_drafts SET name = ?, stage = 'timezone', expires_at = ?
-             WHERE user_id = ? AND stage = 'name' AND expires_at > ?",
+             WHERE user_id = ? AND revision = ? AND stage = 'name' AND expires_at > ?",
         )
         .bind(name)
         .bind(expires_at)
         .bind(user_id)
+        .bind(revision)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -1155,21 +1176,23 @@ impl Db {
     }
 
     /// Сохраняет часовой пояс и переводит черновик на подтверждение; та же
-    /// защита шага и срока, что у `set_signup_name`.
+    /// защита ревизии, шага и срока, что у `set_signup_name`.
     pub async fn set_signup_timezone(
         &self,
         user_id: i64,
+        revision: &str,
         timezone: &str,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE signup_drafts SET timezone = ?, stage = 'confirm', expires_at = ?
-             WHERE user_id = ? AND stage = 'timezone' AND expires_at > ?",
+             WHERE user_id = ? AND revision = ? AND stage = 'timezone' AND expires_at > ?",
         )
         .bind(timezone)
         .bind(expires_at)
         .bind(user_id)
+        .bind(revision)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -1177,33 +1200,40 @@ impl Db {
     }
 
     /// Привязывает живые кнопки шага к только что отправленному сообщению:
-    /// кнопки прежнего сообщения после этого не двигают черновик. `false` —
-    /// черновика нет или он уже истёк.
+    /// кнопки прежнего сообщения после этого не двигают черновик. Ревизия и
+    /// ожидаемый шаг не дают запоздавшей отправке привязаться к новой попытке
+    /// или к шагу, который уже сменился. `false` — черновик уже не тот.
     pub async fn set_signup_prompt(
         &self,
         user_id: i64,
+        revision: &str,
+        stage: SignupStage,
         prompt_message_id: i64,
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let result = sqlx::query(
             "UPDATE signup_drafts SET prompt_message_id = ?
-             WHERE user_id = ? AND expires_at > ?",
+             WHERE user_id = ? AND revision = ? AND stage = ? AND expires_at > ?",
         )
         .bind(prompt_message_id)
         .bind(user_id)
+        .bind(revision)
+        .bind(stage)
         .bind(now)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
     }
 
-    /// Удаляет черновик: отмена, отказ провижининга и конец мастера.
-    pub async fn end_signup_draft(&self, user_id: i64) -> Result<()> {
-        sqlx::query("DELETE FROM signup_drafts WHERE user_id = ?")
+    /// Удаляет черновик этой попытки: отмена, отказ провижининга и конец мастера.
+    /// Новое начало с другой ревизией не задевается. `false` — удалять было нечего.
+    pub async fn end_signup_draft(&self, user_id: i64, revision: &str) -> Result<bool> {
+        let result = sqlx::query("DELETE FROM signup_drafts WHERE user_id = ? AND revision = ?")
             .bind(user_id)
+            .bind(revision)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Активные кабинеты пользователя в порядке приоритета: сначала ученик с
@@ -14230,9 +14260,10 @@ mod tests {
         db.upsert_user(&user(42, None, "Иван")).await.unwrap();
         let now = Utc::now().trunc_subsecs(0);
         let expires = now + TimeDelta::minutes(15);
+        let revision = "000000000000002a";
 
         assert!(
-            db.start_signup_draft(42, Some("Иван"), Some(7), expires)
+            db.start_signup_draft(42, Some("Иван"), 7, revision, expires)
                 .await
                 .unwrap()
         );
@@ -14243,11 +14274,12 @@ mod tests {
                 timezone: None,
                 stage: SignupStage::Name,
                 prompt_message_id: Some(7),
+                revision: Some(revision.to_string()),
             })
         );
 
         assert!(
-            db.set_signup_name(42, "Иван Петров", now, expires)
+            db.set_signup_name(42, revision, "Иван Петров", now, expires)
                 .await
                 .unwrap()
         );
@@ -14258,17 +14290,24 @@ mod tests {
                 timezone: None,
                 stage: SignupStage::Timezone,
                 prompt_message_id: Some(7),
+                revision: Some(revision.to_string()),
             })
         );
         // Шаг уже другой: старое нажатие имени ничего не меняет.
         assert!(
-            !db.set_signup_name(42, "Другое имя", now, expires)
+            !db.set_signup_name(42, revision, "Другое имя", now, expires)
+                .await
+                .unwrap()
+        );
+        // Другая ревизия не двигает эту попытку.
+        assert!(
+            !db.set_signup_name(42, "000000000000002b", "Другое имя", now, expires)
                 .await
                 .unwrap()
         );
 
         assert!(
-            db.set_signup_timezone(42, "Asia/Vladivostok", now, expires)
+            db.set_signup_timezone(42, revision, "Asia/Vladivostok", now, expires)
                 .await
                 .unwrap()
         );
@@ -14279,19 +14318,40 @@ mod tests {
                 timezone: Some("Asia/Vladivostok".to_string()),
                 stage: SignupStage::Confirm,
                 prompt_message_id: Some(7),
+                revision: Some(revision.to_string()),
             })
         );
 
-        // Новый экран — новые живые кнопки.
-        assert!(db.set_signup_prompt(42, 8, now).await.unwrap());
+        // Новый экран — новые живые кнопки этой же ревизии и шага.
+        assert!(
+            db.set_signup_prompt(42, revision, SignupStage::Confirm, 8, now)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             db.signup_draft(42, now).await.unwrap().unwrap().prompt_message_id,
             Some(8)
         );
+        // Запоздавшая привязка не переезжает на чужую ревизию или шаг.
+        assert!(
+            !db.set_signup_prompt(42, "000000000000002b", SignupStage::Confirm, 9, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.set_signup_prompt(42, revision, SignupStage::Timezone, 9, now)
+                .await
+                .unwrap()
+        );
 
-        db.end_signup_draft(42).await.unwrap();
+        assert!(db.end_signup_draft(42, revision).await.unwrap());
+        assert!(!db.end_signup_draft(42, revision).await.unwrap());
         assert_eq!(db.signup_draft(42, now).await.unwrap(), None);
-        assert!(!db.set_signup_prompt(42, 9, now).await.unwrap());
+        assert!(
+            !db.set_signup_prompt(42, revision, SignupStage::Confirm, 9, now)
+                .await
+                .unwrap()
+        );
         assert_no_fk_violations(&db).await;
 
         drop(db);
@@ -14302,12 +14362,19 @@ mod tests {
     async fn signup_draft_expiry_and_unknown_user() {
         let (db, path) = test_db("signup-draft-expiry").await;
         let now = Utc::now().trunc_subsecs(0);
+        let revision = "0000000000000001";
 
         // Строки users нет: черновик не создаётся.
         assert!(
-            !db.start_signup_draft(99, Some("Иван"), Some(1), now + TimeDelta::minutes(15))
-                .await
-                .unwrap()
+            !db.start_signup_draft(
+                99,
+                Some("Иван"),
+                1,
+                revision,
+                now + TimeDelta::minutes(15)
+            )
+            .await
+            .unwrap()
         );
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM signup_drafts")
             .fetch_one(&db.pool)
@@ -14317,23 +14384,33 @@ mod tests {
 
         db.upsert_user(&user(42, None, "Иван")).await.unwrap();
         assert!(
-            db.start_signup_draft(42, Some("Иван"), None, now - TimeDelta::minutes(1))
+            db.start_signup_draft(42, Some("Иван"), 1, revision, now - TimeDelta::minutes(1))
                 .await
                 .unwrap()
         );
         assert_eq!(db.signup_draft(42, now).await.unwrap(), None);
         assert!(
-            !db.set_signup_name(42, "Иван Петров", now, now + TimeDelta::minutes(15))
+            !db.set_signup_name(42, revision, "Иван Петров", now, now + TimeDelta::minutes(15))
                 .await
                 .unwrap()
         );
-        assert!(!db.set_signup_prompt(42, 2, now).await.unwrap());
+        assert!(
+            !db.set_signup_prompt(42, revision, SignupStage::Name, 2, now)
+                .await
+                .unwrap()
+        );
 
         // Новое начало снова с шага имени и без имени из профиля.
         assert!(
-            db.start_signup_draft(42, None, Some(3), now + TimeDelta::minutes(15))
-                .await
-                .unwrap()
+            db.start_signup_draft(
+                42,
+                None,
+                3,
+                "0000000000000002",
+                now + TimeDelta::minutes(15)
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(
             db.signup_draft(42, now).await.unwrap(),
@@ -14342,6 +14419,7 @@ mod tests {
                 timezone: None,
                 stage: SignupStage::Name,
                 prompt_message_id: Some(3),
+                revision: Some("0000000000000002".to_string()),
             })
         );
         assert_no_fk_violations(&db).await;
@@ -14351,27 +14429,36 @@ mod tests {
     }
 
     /// Подтверждение чата — часть транзакции провижининга: кнопка из другого
-    /// сообщения, просроченная строка и новое начало не создают кабинет.
+    /// сообщения или ревизии, просроченная строка и новое начало не создают
+    /// кабинет.
     #[tokio::test]
     async fn register_from_draft_checks_live_confirmation() {
         let (db, path) = test_db("register-from-draft").await;
         let now = Utc::now().trunc_subsecs(0);
         let expires = now + TimeDelta::minutes(15);
         let seed = signup_seed("Europe/Moscow");
+        let revision = "0000000000000007";
         db.upsert_user(&user(42, None, "Иван")).await.unwrap();
-        db.start_signup_draft(42, Some("Иван"), Some(7), expires)
+        db.start_signup_draft(42, Some("Иван"), 7, revision, expires)
             .await
             .unwrap();
-        db.set_signup_name(42, "Иван Петров", now, expires)
+        db.set_signup_name(42, revision, "Иван Петров", now, expires)
             .await
             .unwrap();
-        db.set_signup_timezone(42, "Asia/Vladivostok", now, expires)
+        db.set_signup_timezone(42, revision, "Asia/Vladivostok", now, expires)
             .await
             .unwrap();
 
         // Кнопка из другого сообщения не создаёт кабинет и не трогает черновик.
         assert_eq!(
-            db.register_tutor_from_draft(42, "Иван", "Иван Петров", &seed, Some(8))
+            db.register_tutor_from_draft(42, "Иван", &seed, 8, revision)
+                .await
+                .unwrap(),
+            None
+        );
+        // Чужая ревизия тоже не подходит.
+        assert_eq!(
+            db.register_tutor_from_draft(42, "Иван", &seed, 7, "0000000000000008")
                 .await
                 .unwrap(),
             None
@@ -14380,16 +14467,16 @@ mod tests {
         assert!(db.signup_draft(42, now).await.unwrap().is_some());
 
         let created = db
-            .register_tutor_from_draft(42, "Иван", "Иван Петров", &seed, Some(7))
+            .register_tutor_from_draft(42, "Иван", &seed, 7, revision)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         assert!(created.created);
         assert_eq!(created.tutor, 42);
-        // Черновик остаётся: повтор идемпотентен.
+        // Черновик остаётся: повтор идемпотентен и берёт имя из той же строки.
         let repeated = db
-            .register_tutor_from_draft(42, "Иван", "Другой", &seed, Some(7))
+            .register_tutor_from_draft(42, "Иван", &seed, 7, revision)
             .await
             .unwrap()
             .unwrap()
@@ -14402,11 +14489,11 @@ mod tests {
         );
 
         // Новое начало перетирает подтверждение и его сообщение.
-        db.start_signup_draft(42, Some("Иван"), Some(9), expires)
+        db.start_signup_draft(42, Some("Иван"), 9, "0000000000000009", expires)
             .await
             .unwrap();
         assert_eq!(
-            db.register_tutor_from_draft(42, "Иван", "Другой", &seed, Some(7))
+            db.register_tutor_from_draft(42, "Иван", &seed, 7, revision)
                 .await
                 .unwrap(),
             None
@@ -14414,6 +14501,105 @@ mod tests {
         assert_eq!(
             db.tutor_row(42).await.unwrap().unwrap().name,
             "Иван Петров"
+        );
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Имя и часовой пояс для кабинета читаются из подтверждённой строки уже
+    /// под блокировкой: запись, изменённая до получения блокировки, попадает в
+    /// кабинет целиком, а не подменяется текстом, прочитанным раньше.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn register_from_draft_uses_persisted_snapshot_under_lock() {
+        let (db, path) = test_db("register-from-draft-snapshot").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::minutes(15);
+        let seed = signup_seed("Europe/Moscow");
+        let revision = "000000000000000a";
+        db.upsert_user(&user(42, None, "Иван")).await.unwrap();
+        db.start_signup_draft(42, Some("Иван"), 7, revision, expires)
+            .await
+            .unwrap();
+        db.set_signup_name(42, revision, "Старое имя", now, expires)
+            .await
+            .unwrap();
+        db.set_signup_timezone(42, revision, "Europe/Moscow", now, expires)
+            .await
+            .unwrap();
+
+        let mut blocker = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let waiting = db.clone();
+        let task = tokio::spawn(async move {
+            waiting
+                .register_tutor_from_draft(42, "Иван", &seed, 7, revision)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "подтверждение должно ждать блокировку");
+        sqlx::query(
+            "UPDATE signup_drafts SET name = ?, timezone = ? WHERE user_id = 42",
+        )
+        .bind("Имя из базы")
+        .bind("Asia/Novosibirsk")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+        blocker.commit().await.unwrap();
+
+        let created = task.await.unwrap().unwrap().unwrap().unwrap();
+        assert!(created.created);
+        assert_eq!(db.tutor_row(42).await.unwrap().unwrap().name, "Имя из базы");
+        assert_eq!(
+            db.scoped(42)
+                .app_settings()
+                .await
+                .unwrap()
+                .unwrap()
+                .timezone,
+            "Asia/Novosibirsk"
+        );
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Запоздавшая отправка экрана не привязывает свои кнопки к уже начатой
+    /// новой попытке: ревизия и шаг сверяются в самом UPDATE.
+    #[tokio::test]
+    async fn late_signup_prompt_binding_keeps_the_new_attempt() {
+        let (db, path) = test_db("signup-late-prompt").await;
+        db.upsert_user(&user(42, None, "Иван")).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::minutes(15);
+
+        db.start_signup_draft(42, Some("Иван"), 7, "0000000000000001", expires)
+            .await
+            .unwrap();
+        // Пока старый экран отправлялся, начали новую попытку с тем же сообщением.
+        db.start_signup_draft(42, Some("Иван"), 7, "0000000000000002", expires)
+            .await
+            .unwrap();
+
+        assert!(
+            !db.set_signup_prompt(42, "0000000000000001", SignupStage::Name, 8, now)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            db.signup_draft(42, now).await.unwrap().unwrap().prompt_message_id,
+            Some(7)
+        );
+        assert_eq!(
+            db.signup_draft(42, now)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision
+                .as_deref(),
+            Some("0000000000000002")
         );
         assert_no_fk_violations(&db).await;
 
@@ -14429,13 +14615,13 @@ mod tests {
         let now = Utc::now().trunc_subsecs(0);
         let far = now + TimeDelta::minutes(15);
         db.upsert_user(&user(43, None, "Пётр")).await.unwrap();
-        db.start_signup_draft(43, Some("Пётр"), Some(5), far)
+        db.start_signup_draft(43, Some("Пётр"), 5, "0000000000000005", far)
             .await
             .unwrap();
-        db.set_signup_name(43, "Иван Петров", now, far)
+        db.set_signup_name(43, "0000000000000005", "Иван Петров", now, far)
             .await
             .unwrap();
-        db.set_signup_timezone(43, "Asia/Vladivostok", now, far)
+        db.set_signup_timezone(43, "0000000000000005", "Asia/Vladivostok", now, far)
             .await
             .unwrap();
 
@@ -14446,7 +14632,7 @@ mod tests {
         let seed = signup_seed("Europe/Moscow");
         let task = tokio::spawn(async move {
             waiting
-                .register_tutor_from_draft(43, "Пётр", "Иван Петров", &seed, Some(5))
+                .register_tutor_from_draft(43, "Пётр", &seed, 5, "0000000000000005")
                 .await
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -14476,13 +14662,13 @@ mod tests {
         let now = Utc::now().trunc_subsecs(0);
         let expires = now + TimeDelta::minutes(15);
         db.upsert_user(&user(42, None, "Иван")).await.unwrap();
-        db.start_signup_draft(42, Some("Иван"), Some(7), expires)
+        db.start_signup_draft(42, Some("Иван"), 7, "0000000000000007", expires)
             .await
             .unwrap();
-        db.set_signup_name(42, "Иван Петров", now, expires)
+        db.set_signup_name(42, "0000000000000007", "Иван Петров", now, expires)
             .await
             .unwrap();
-        db.set_signup_timezone(42, "Asia/Vladivostok", now, expires)
+        db.set_signup_timezone(42, "0000000000000007", "Asia/Vladivostok", now, expires)
             .await
             .unwrap();
 
@@ -14491,7 +14677,7 @@ mod tests {
         let seed = signup_seed("Europe/Moscow");
         let task = tokio::spawn(async move {
             waiting
-                .register_tutor_from_draft(42, "Иван", "Иван Петров", &seed, Some(7))
+                .register_tutor_from_draft(42, "Иван", &seed, 7, "0000000000000007")
                 .await
         });
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

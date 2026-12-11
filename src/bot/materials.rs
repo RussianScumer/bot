@@ -521,9 +521,15 @@ mod tests {
         })
         .await
         .unwrap();
-        db.start_signup_draft(777, Some("Анна"), Some(1), now + TimeDelta::minutes(15))
-            .await
-            .unwrap();
+        db.start_signup_draft(
+            777,
+            Some("Анна"),
+            1,
+            "0000000000000001",
+            now + TimeDelta::minutes(15),
+        )
+        .await
+        .unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
 
