@@ -1121,10 +1121,12 @@ impl Db {
         name: Option<&str>,
         prompt_message_id: i64,
         revision: &str,
-        now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<SignupStart> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // Время после блокировки: срок прежней попытки проверяется тогда, когда
+        // транзакция действительно получила ход, а не до ожидания.
+        let now = Utc::now().trunc_subsecs(0);
         let known: Option<i64> = sqlx::query_scalar("SELECT id FROM users WHERE id = ?")
             .bind(user_id)
             .fetch_optional(&mut *tx)
@@ -14318,7 +14320,7 @@ mod tests {
         let revision = "000000000000002a";
 
         assert!(matches!(
-            db.start_signup_draft(42, Some("Иван"), 7, revision, now, expires)
+            db.start_signup_draft(42, Some("Иван"), 7, revision, expires)
                 .await
                 .unwrap(),
             SignupStart::Started(_)
@@ -14429,7 +14431,6 @@ mod tests {
                 Some("Иван"),
                 7,
                 "0000000000000001",
-                now,
                 expires
             )
             .await
@@ -14442,7 +14443,6 @@ mod tests {
                 Some("Другое"),
                 8,
                 "0000000000000002",
-                now,
                 expires
             )
             .await
@@ -14467,7 +14467,6 @@ mod tests {
                 Some("Новое"),
                 9,
                 "0000000000000002",
-                now,
                 expires
             )
             .await
@@ -14502,7 +14501,6 @@ mod tests {
                     Some("Иван"),
                     7,
                     "0000000000000001",
-                    now,
                     expires,
                 )
                 .await
@@ -14514,7 +14512,6 @@ mod tests {
                     Some("Пётр"),
                     8,
                     "0000000000000002",
-                    now,
                     expires,
                 )
                 .await
@@ -14561,7 +14558,6 @@ mod tests {
                 Some("Иван"),
                 1,
                 revision,
-                now,
                 now + TimeDelta::minutes(15)
             )
             .await
@@ -14581,7 +14577,6 @@ mod tests {
                 Some("Иван"),
                 1,
                 revision,
-                now,
                 now - TimeDelta::minutes(1)
             )
             .await
@@ -14607,7 +14602,6 @@ mod tests {
                 None,
                 3,
                 "0000000000000002",
-                now,
                 now + TimeDelta::minutes(15)
             )
             .await
@@ -14630,6 +14624,51 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Новое начало сверяет срок прежней попытки по часам уже после получения
+    /// блокировки: истёкшая за время ожидания строка заменяется, а не остаётся
+    /// живой с прежней ревизией.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_expiry_is_checked_after_lock() {
+        let (db, path) = test_db("signup-start-expiry-lock").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::seconds(1);
+        db.upsert_user(&user(44, None, "Иван")).await.unwrap();
+        db.start_signup_draft(44, Some("Иван"), 5, "0000000000000005", expires)
+            .await
+            .unwrap();
+
+        // Пока новое начало ждёт блокировку, срок прежней попытки истекает.
+        let blocker = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let waiting = db.clone();
+        let task = tokio::spawn(async move {
+            waiting
+                .start_signup_draft(
+                    44,
+                    Some("Иван"),
+                    6,
+                    "0000000000000006",
+                    Utc::now().trunc_subsecs(0) + TimeDelta::minutes(15),
+                )
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "начало должно ждать блокировку");
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        blocker.commit().await.unwrap();
+
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            SignupStart::Started(_)
+        ));
+        let draft = db.signup_draft(44, Utc::now()).await.unwrap().unwrap();
+        assert_eq!(draft.revision.as_deref(), Some("0000000000000006"));
+        assert_eq!(draft.prompt_message_id, Some(6));
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Подтверждение чата — часть транзакции провижининга: кнопка из другого
     /// сообщения или ревизии, просроченная строка и новое начало не создают
     /// кабинет.
@@ -14641,7 +14680,7 @@ mod tests {
         let seed = signup_seed("Europe/Moscow");
         let revision = "0000000000000007";
         db.upsert_user(&user(42, None, "Иван")).await.unwrap();
-        db.start_signup_draft(42, Some("Иван"), 7, revision, now, expires)
+        db.start_signup_draft(42, Some("Иван"), 7, revision, expires)
             .await
             .unwrap();
         db.set_signup_name(42, revision, "Иван Петров", now, expires)
@@ -14692,7 +14731,7 @@ mod tests {
 
         // Новое начало после отмены перетирает подтверждение и его сообщение.
         db.end_signup_draft(42, revision).await.unwrap();
-        db.start_signup_draft(42, Some("Иван"), 9, "0000000000000009", now, expires)
+        db.start_signup_draft(42, Some("Иван"), 9, "0000000000000009", expires)
             .await
             .unwrap();
         assert_eq!(
@@ -14722,7 +14761,7 @@ mod tests {
         let seed = signup_seed("Europe/Moscow");
         let revision = "000000000000000a";
         db.upsert_user(&user(42, None, "Иван")).await.unwrap();
-        db.start_signup_draft(42, Some("Иван"), 7, revision, now, expires)
+        db.start_signup_draft(42, Some("Иван"), 7, revision, expires)
             .await
             .unwrap();
         db.set_signup_name(42, revision, "Старое имя", now, expires)
@@ -14783,7 +14822,6 @@ mod tests {
             Some("Иван"),
             7,
             "0000000000000001",
-            now,
             expires,
         )
         .await
@@ -14796,7 +14834,6 @@ mod tests {
             Some("Иван"),
             7,
             "0000000000000002",
-            now,
             expires,
         )
         .await
@@ -14834,7 +14871,7 @@ mod tests {
         let now = Utc::now().trunc_subsecs(0);
         let far = now + TimeDelta::minutes(15);
         db.upsert_user(&user(43, None, "Пётр")).await.unwrap();
-        db.start_signup_draft(43, Some("Пётр"), 5, "0000000000000005", now, far)
+        db.start_signup_draft(43, Some("Пётр"), 5, "0000000000000005", far)
             .await
             .unwrap();
         db.set_signup_name(43, "0000000000000005", "Иван Петров", now, far)
@@ -14881,7 +14918,7 @@ mod tests {
         let now = Utc::now().trunc_subsecs(0);
         let expires = now + TimeDelta::minutes(15);
         db.upsert_user(&user(42, None, "Иван")).await.unwrap();
-        db.start_signup_draft(42, Some("Иван"), 7, "0000000000000007", now, expires)
+        db.start_signup_draft(42, Some("Иван"), 7, "0000000000000007", expires)
             .await
             .unwrap();
         db.set_signup_name(42, "0000000000000007", "Иван Петров", now, expires)

@@ -288,6 +288,9 @@ enum Reply {
     },
     /// Черновика нет, он истёк или кнопка из другой ревизии/сообщения.
     Ack,
+    /// Нажатие не двигает черновик, но пользователю нужна подсказка: текст
+    /// уходит ответом на callback, а сообщение с кнопками остаётся как есть.
+    AckWith(&'static str),
 }
 
 /// Подсказка из профиля не проходит проверку имени: просим своё, «Отмена» остаётся.
@@ -335,7 +338,6 @@ async fn start(
             name,
             prompt_message_id,
             &revision_hex(revision),
-            now,
             expiry(now),
         )
         .await?
@@ -489,7 +491,9 @@ async fn handle(
     prompt_message_id: Option<i64>,
 ) -> Result<Reply> {
     if !ctx.registration_open {
-        return Ok(Reply::Edit(Screen::new(CLOSED, none())));
+        // Флаг могли выключить между экранами: нажатая клавиатура может быть
+        // живой, поэтому отвечаем только подсказкой и не редактируем сообщение.
+        return Ok(Reply::AckWith(CLOSED));
     }
     // Кнопки без личного сообщения не двигают мастер; старый черновик без
     // привязки (NULL из прежней версии) сюда же не подходит.
@@ -542,7 +546,6 @@ pub async fn on_callback(
     if let Err(err) = ctx.db.upsert_user(&user).await {
         log::warn!("Не удалось сохранить пользователя {}: {err:#}", user.id);
     }
-    flow::answer(bot, q, None).await;
     // Живые кнопки принадлежат только сообщению в личке отправителя; нажатие в
     // чужом чате не получает привязку и не двигает черновик.
     let prompt_message_id = q
@@ -561,23 +564,35 @@ pub async fn on_callback(
     .await
     .unwrap_or_else(|err| {
         log::error!("Не удалось обработать шаг регистрации {user_id}: {err:#}");
-        Reply::Edit(Screen::new(FAILED, none()))
+        // Ошибка чтения черновика ничего не говорит о нажатом сообщении:
+        // подсказка вместо правки, чтобы не стереть живые кнопки.
+        Reply::AckWith(FAILED)
     });
-    // Нажатие, не совпавшее с живым черновиком, уже получило ответ на callback:
-    // нажатое сообщение не трогаем, иначе сотрём клавиатуру текущего шага.
+    // Нажатие, не совпавшее с живым черновиком, получает только ответ на
+    // callback: нажатое сообщение не трогаем, иначе сотрём клавиатуру шага.
     match reply {
-        Reply::Ack => Ok(()),
-        Reply::Edit(screen) => match &q.message {
-            Some(message) if message.chat().id == ChatId(user_id) => {
-                flow::edit(bot, message.chat().id, message.id(), screen).await
+        Reply::Ack => {
+            flow::answer(bot, q, None).await;
+            Ok(())
+        }
+        Reply::AckWith(text) => {
+            flow::answer(bot, q, Some(text)).await;
+            Ok(())
+        }
+        Reply::Edit(screen) => {
+            flow::answer(bot, q, None).await;
+            match &q.message {
+                Some(message) if message.chat().id == ChatId(user_id) => {
+                    flow::edit(bot, message.chat().id, message.id(), screen).await
+                }
+                _ => {
+                    bot.send_message(ChatId(user_id), screen.text)
+                        .reply_markup(screen.keyboard)
+                        .await?;
+                    Ok(())
+                }
             }
-            _ => {
-                bot.send_message(ChatId(user_id), screen.text)
-                    .reply_markup(screen.keyboard)
-                    .await?;
-                Ok(())
-            }
-        },
+        }
         // Живой шаг уже в другом сообщении: новый prompt не переиспользует
         // нажатое сообщение, а привязка не даёт старым кнопкам его двигать.
         Reply::Prompt {
@@ -585,6 +600,7 @@ pub async fn on_callback(
             revision,
             stage,
         } => {
+            flow::answer(bot, q, None).await;
             let sent = bot
                 .send_message(ChatId(user_id), screen.text)
                 .reply_markup(screen.keyboard)
@@ -848,6 +864,7 @@ mod tests {
             Reply::Edit(screen) => screen,
             Reply::Prompt { .. } => panic!("неожиданный новый prompt"),
             Reply::Ack => panic!("нажатие не должно быть stale"),
+            Reply::AckWith(_) => panic!("нажатие не должно быть stale"),
         }
     }
 
@@ -1508,6 +1525,95 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Закрытый флагом мастер не редактирует нажатое сообщение: его клавиатура
+    /// может принадлежать живому черновику, поэтому остаётся только подсказка.
+    #[tokio::test]
+    async fn closed_gate_callback_only_answers() {
+        let (db, path) = open("wizard-closed").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 790,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db).with_registration(false);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        on_callback(&bot, &query(790, "rg:s", 1), &ctx, SignupStep::Start, None)
+            .await
+            .unwrap();
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "ожидалась только подсказка callback");
+        assert_eq!(log[0].0, "answer");
+        assert_eq!(log[0].1["text"], CLOSED);
+        drop(log);
+        assert!(db.signup_draft(790, now()).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Ошибка чтения черновика не трогает нажатое сообщение: пользователь
+    /// получает подсказку, а живые кнопки остаются на месте.
+    #[tokio::test]
+    async fn draft_lookup_error_keeps_the_pressed_message() {
+        let (db, path) = open("wizard-lookup-error").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 791,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        edited(
+            handle(&ctx, 791, "Пётр", SignupStep::Start, None, Some(1))
+                .await
+                .unwrap(),
+        );
+        let live = live_revision(&db, 791).await;
+        db.exec_test_sql("ALTER TABLE signup_drafts RENAME TO signup_drafts_hidden")
+            .await
+            .unwrap();
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        on_callback(
+            &bot,
+            &query(791, &format!("rg:c:{}", revision_hex(live)), 1),
+            &ctx,
+            SignupStep::Confirm,
+            Some(live),
+        )
+        .await
+        .unwrap();
+
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "ошибка чтения не должна редактировать сообщение");
+        assert_eq!(log[0].0, "answer");
+        assert_eq!(log[0].1["text"], FAILED);
+        drop(log);
+
+        // Черновик и его кнопка не тронуты: таблица возвращается на место.
+        db.exec_test_sql("ALTER TABLE signup_drafts_hidden RENAME TO signup_drafts")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.signup_draft(791, now()).await.unwrap().unwrap().prompt_message_id,
+            Some(1)
+        );
+        assert!(db.tutor_row(791).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Повторное «Стать репетитором» из того же сообщения не перетирает живую
     /// попытку: ревизия, шаг и введённые значения остаются, экран показывает
     /// текущий шаг с теми же кнопками.
@@ -1592,7 +1698,7 @@ mod tests {
 
         // Строка прежней версии: привязки и ревизии нет.
         let now = now();
-        db.start_signup_draft(786, Some("Старое"), 1, "0000000000000001", now, expiry(now))
+        db.start_signup_draft(786, Some("Старое"), 1, "0000000000000001", expiry(now))
             .await
             .unwrap();
         db.exec_test_sql(

@@ -526,7 +526,6 @@ mod tests {
             Some("Анна"),
             1,
             "0000000000000001",
-            now,
             now + TimeDelta::minutes(15),
         )
         .await
