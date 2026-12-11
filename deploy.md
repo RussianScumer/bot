@@ -26,6 +26,7 @@ schedule settings live in the database and are edited in the web app, see below.
 | `WEBAPP_DIR` | no | `/app/webapp` |
 | `UPLOADS_DIR` | no | `uploads` (the image sets `/data/uploads`) |
 | `LESSON_FILE_MAX_MB` | no | `50` MiB per browser upload for lesson materials, homework, and student work |
+| `PUBLIC_REGISTRATION` | no | `false` (closed): tutor self-registration in the bot and Mini App; production stays closed in this rollout |
 
 Attachments above Telegram’s 20 MB download limit need to be uploaded through the
 site. The sender can upload the original in place from the lesson page. Students
@@ -51,6 +52,30 @@ Defaults used for the seed when a variable is unset: `Europe/Moscow`, 09:00–21
 The default lesson length (set on the «Настройки» screen) applies when the student or group
 has no lesson duration of its own (set in the web app); a per-lesson duration edit overrides
 it for the edited lessons.
+
+### Public registration (`PUBLIC_REGISTRATION`)
+
+`PUBLIC_REGISTRATION` controls tutor self-registration in both the bot and the Mini App. It is
+optional; unset means closed, and production stays **closed** in this rollout. See
+`docs/MULTITENANCY.md` for the model and compatibility rules.
+
+- Unset, empty, `0` and `false` leave registration closed. `1` and `true` open it
+  (case-insensitive, surrounding whitespace ignored). Any other value stops the bot at startup
+  with `PUBLIC_REGISTRATION должен быть 1 или 0 (true или false), а получено «<value>»`.
+- `src/config.rs` reads the variable once at startup, and `src/main.rs` passes the same value to
+  the bot context and to the web `AppState`. The Mini App has no separate build flag; it learns
+  the state from `GET /api/me` (`can_register`) and `POST /api/workspaces`.
+- There is no website signup. Only signed Telegram `initData` can create a workspace
+  (`POST /api/workspaces`); a browser session without a tutor stays refused even with the flag
+  on. The bot welcome wizard is the only chat surface.
+- To opt in on a local or dev/test server, add `PUBLIC_REGISTRATION=1` to that machine's `.env`
+  and restart the bot; in Docker recreate the container with `cd ~/bot && docker compose up -d` so
+  compose reloads `.env`. `docker-compose.yml` already passes the whole `.env`
+  (`env_file: .env`), so **no compose change is needed**. If a future deployment lists variables
+  explicitly under `environment:`, add `PUBLIC_REGISTRATION: "false"` there and change it only
+  for a deliberate enablement.
+- Never commit `.env`. Leave the variable unset on the production server during this rollout;
+  opening registration there is a separate change with its own release note.
 
 ## Web app
 
@@ -189,6 +214,50 @@ docker compose ps              # status
 docker compose restart         # restart; data in ./data persists
 ```
 
+## Multi-tutor rollout
+
+This release makes one deployment safe for several tutor workspaces in one database. Registration
+stays closed in production: the release changes isolation, `/users` and the background jobs, not
+signup availability. See `docs/MULTITENANCY.md` for the model and compatibility rules.
+
+Preconditions:
+
+- The isolation work is in the deployed commit: the two-tutor matrix and the unscoped-query audit
+  pass, and `cargo test` and `cargo check --all-targets` are green on that commit.
+- The deployed image contains the `Db::people()` read for `/users`, per-tutor job scopes, and the
+  bootstrap/role regressions (`bootstrap_adopts_nothing_after_a_second_tutor_is_registered`,
+  `bootstrap_refuses_a_foreign_admin_id`, `register_refuses_a_legacy_role_after_upgrade`).
+
+Before the first start on the new schema, back up the database and uploads. Replace `<new-sha>`
+with the deployed commit:
+
+```sh
+cd ~/bot
+sqlite3 data/bot.db ".backup data/bot.db.before-<new-sha>"
+tar -C data -czf data/uploads.before-<new-sha>.tgz uploads
+```
+
+Deploy the image normally (see Deploying). On start the embedded migrations run and
+`Db::bootstrap_owner(ADMIN_ID)` recognizes the existing admin: the same `ADMIN_ID` owns the
+bootstrap workspace, `Config::is_admin`/`Role::of` keep recognizing it in the bot and Mini App,
+and the tutor does **not** register again. Existing sessions, password logins, Telegram links and
+invites keep working; legacy sessions resolve until they expire.
+
+Do not change `ADMIN_ID` on an existing database. `bootstrap_owner` refuses an id that does not
+match the stored tutors, and a legacy student or parent role cannot register as a tutor.
+
+Verify after deploy:
+
+- The logs show the `owner bootstrap` lines and no failed migration.
+- `GET /api/me` for the tutor is unchanged (same role, workspace and settings).
+- A stranger still gets the closed registration hint.
+- On a dev/test server with `PUBLIC_REGISTRATION=1`: a second signed Telegram identity reaches
+  `role: "unregistered"`, creates a workspace, and the two-tutor matrix stays clean
+  (`PRAGMA foreign_key_check`, two-tutor tests).
+
+Registration policy: production remains closed in this rollout. Opening it later is a separate
+change with its own release note.
+
 ## Release notes
 
 To announce a release, add a new entry at the top of `src/RELEASES.md` before merging to `master`. On start the bot sends it once to the tutor and the active students.
@@ -199,17 +268,23 @@ To announce a release, add a new entry at the top of `src/RELEASES.md` before me
 
 ## Rollback
 
-Every build is also tagged with the commit SHA. To roll back to a build whose database schema is compatible, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`. This image-only rollback is not valid across a release that changed keys: the old binary may refuse to start or read the migrated rows under the wrong owner, so restore the pre-upgrade backup first as described below.
+If the problem is only public registration, remove `PUBLIC_REGISTRATION` from `~/bot/.env` (or set
+it to `0`) and recreate the container with `cd ~/bot && docker compose up -d` so compose reloads the
+file. New signups stop, existing tutors keep working, and no data restore is needed. This is the
+first rollback to try.
 
-Migrations are forward-only and run automatically on startup. The multi-tutor releases rebuild tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`, `payment_settings`), and an older image cannot read the migrated database reliably. Take a database backup before every upgrade across such a release:
+Every build is also tagged with the commit SHA. To roll back to a build whose database schema is compatible, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`. This image-only rollback is not valid across a release that changed keys: the old binary may refuse to start or read the migrated rows under the wrong owner, so restore the pre-upgrade database and uploads first as described below.
+
+Migrations are forward-only and run automatically on startup. The multi-tutor releases rebuild tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`, `payment_settings`), and an older image cannot read the migrated database reliably. Take a database and uploads backup before every upgrade across such a release. Replace `<new-sha>` with the new commit:
 
 ```sh
 cd ~/bot
 docker compose ps
 sqlite3 data/bot.db ".backup data/bot.db.before-<new-sha>"
+tar -C data -czf data/uploads.before-<new-sha>.tgz uploads
 ```
 
-To roll back across a release that changed keys, stop the container and restore that pre-upgrade backup, keeping the `uploads/` folder:
+To roll back across a release that changed keys, stop the container and restore that pre-upgrade database **and** the uploads snapshot:
 
 ```sh
 # stop on a failed restore; do not start any image over a half-restored database
@@ -219,7 +294,14 @@ docker compose stop bot
 cp "data/bot.db.before-<new-sha>" data/bot.db
 # stale WAL files of the upgraded database must not be replayed
 rm -f data/bot.db-wal data/bot.db-shm
+rm -rf data/uploads
+tar -C data -xzf data/uploads.before-<new-sha>.tgz
 ```
+
+Restoring the uploads snapshot makes the files match the restored database exactly. Uploads are
+additive, so keeping the current `uploads/` folder is also safe, but files uploaded after the
+snapshot would then have no rows pointing at them; restoring the snapshot drops them together with
+those rows.
 
 The container is still stopped: the restored database has the old schema, so the current image must not start against it. Set `image:` in `~/bot/docker-compose.yml` to the previous build's commit SHA (`<previous-sha>`), then verify the resolved image with:
 
@@ -234,7 +316,7 @@ Start the previous image only after that check, as a separate step:
 docker compose up -d
 ```
 
-Without restoring the pre-upgrade backup, rolling back past a key-changing migration is unsupported: the old binary may refuse to start or read the rows under the wrong owner.
+Without restoring the pre-upgrade database and uploads, rolling back past a key-changing migration is unsupported: the old binary may refuse to start or read the rows under the wrong owner. An old image must never start against the migrated database without that restore.
 
 ## Notes
 
