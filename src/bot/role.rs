@@ -111,4 +111,34 @@ mod tests {
         db.deactivate_parent(55).await.unwrap();
         assert!(matches!(Role::of(config, db, 55).await.unwrap(), Role::Stranger));
     }
+
+    #[tokio::test]
+    async fn a_second_tutor_is_a_tutor_only_in_its_workspace() {
+        let app = testing::app("role-two-tutors").await;
+        let other = testing::second_tutor(&app).await;
+        let db1 = app.state.db.scoped(testing::TUTOR_ID);
+        let db2 = app.state.db.scoped(other);
+        let c1 = app.state.configs.get(&db1).await.unwrap();
+        let c2 = app.state.configs.get(&db2).await.unwrap();
+
+        assert!(matches!(
+            Role::of(&c1, &db1, testing::TUTOR_ID).await.unwrap(),
+            Role::Tutor
+        ));
+        assert!(matches!(Role::of(&c2, &db2, other).await.unwrap(), Role::Tutor));
+        // Личность репетитора — роль только его кабинета.
+        assert!(matches!(
+            Role::of(&c1, &db1, other).await.unwrap(),
+            Role::Stranger
+        ));
+        assert!(matches!(
+            Role::of(&c2, &db2, testing::TUTOR_ID).await.unwrap(),
+            Role::Stranger
+        ));
+
+        testing::student(&db2, 66, "Маша").await;
+        assert!(matches!(Role::of(&c2, &db2, 66).await.unwrap(), Role::Student(_)));
+        assert!(matches!(Role::of(&c1, &db1, 66).await.unwrap(), Role::Stranger));
+        assert_eq!(db1.active_tutor(66).await.unwrap(), Some(other));
+    }
 }

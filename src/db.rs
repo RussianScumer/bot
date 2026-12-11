@@ -12977,6 +12977,116 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Регистрация второго кабинета после bootstrap: перезапуск с двумя
+    /// кабинетами ничего не усыновляет и не переписывает роли.
+    #[tokio::test]
+    async fn bootstrap_adopts_nothing_after_a_second_tutor_is_registered() {
+        let (db, path, before) = legacy_db("bootstrap-register").await;
+
+        db.bootstrap_owner(1).await.unwrap();
+        assert_eq!(
+            db.register_tutor(5, "Борис", "Кабинет Бориса", &signup_seed("UTC"))
+                .await
+                .unwrap(),
+            Ok(Workspace { tutor: 5, created: true })
+        );
+        // Перезапуск: кабинетов уже два, поэтому bootstrap обязан не трогать
+        // ни одной строки.
+        db.bootstrap_owner(1).await.unwrap();
+
+        let tutors = tutor_rows(&db).await;
+        assert_eq!(
+            tutors.into_iter().map(|t| (t.0, t.2)).collect::<Vec<_>>(),
+            [(1, "active".to_string()), (5, "active".to_string())]
+        );
+
+        // Второй кабинет не получил ни одной прежней строки: у каждой таблицы
+        // владелец 1 остался единственным, строк без владельца нет.
+        for (i, table) in TENANT_TABLES.iter().enumerate() {
+            let first: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE owner_id = 1"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(first, before[i], "{table}");
+            let empty: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table} WHERE owner_id IS NULL"
+            )))
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(empty, 0, "{table}");
+        }
+
+        assert_eq!(
+            db.scoped(1).app_settings().await.unwrap().unwrap().timezone,
+            "Europe/Moscow"
+        );
+        assert_eq!(
+            db.scoped(5).app_settings().await.unwrap(),
+            Some(signup_seed("UTC"))
+        );
+        assert_eq!(
+            identity_rows(&db).await,
+            [
+                (-4, None, 0, None),
+                (1, Some("tutor".to_string()), 0, None),
+                (2, Some("student".to_string()), 0, Some(1)),
+                (3, Some("parent".to_string()), 0, Some(1)),
+                (5, Some("tutor".to_string()), 0, Some(5)),
+            ]
+        );
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ADMIN_ID, которого нет среди сохранённых кабинетов, — отказ старта:
+    /// иначе бот и веб обслуживали бы чужой id.
+    #[tokio::test]
+    async fn bootstrap_refuses_a_foreign_admin_id() {
+        let (db, path, _) = legacy_db("bootstrap-admin").await;
+        db.bootstrap_owner(1).await.unwrap();
+
+        let err = db.bootstrap_owner(5).await.unwrap_err();
+        assert!(
+            err.to_string().contains("не совпадает с сохранёнными репетиторами"),
+            "{err:#}"
+        );
+        assert_eq!(tutor_rows(&db).await.len(), 1);
+        assert!(db.user_by_id(5).await.unwrap().is_none());
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Прямой апгрейд: прежние ученик и родитель не становятся репетиторами,
+    /// и отказ не пишет ни строки.
+    #[tokio::test]
+    async fn register_refuses_a_legacy_role_after_upgrade() {
+        let (db, path, _) = legacy_db("register-upgrade").await;
+        db.bootstrap_owner(1).await.unwrap();
+
+        for (id, name) in [(2, "Иван"), (3, "Ольга")] {
+            assert_eq!(
+                db.register_tutor(id, "Имя", "Кабинет", &signup_seed("UTC"))
+                    .await
+                    .unwrap(),
+                Err(SignupRefusal::ExistingRole)
+            );
+            assert_eq!(tutor_rows(&db).await.len(), 1);
+            assert_eq!(app_settings_rows(&db).await.len(), 1);
+            assert_eq!(db.user_by_id(id).await.unwrap().unwrap().name, name);
+        }
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Прямая пересборка базы, где несколько кабинетов появились уже после
     /// миграции паролей: привязка берётся из единственного членства (включая
     /// неактивную строку), а не из ADMIN_ID.
