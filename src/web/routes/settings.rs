@@ -2,7 +2,7 @@
 //! Оба метода — только репетитору; память — источник текущего поведения,
 //! база — персистентность между перезапусками.
 use crate::{
-    config::{BehaviorSettings, parse_clock, parse_minutes_list, parse_zone, validate_behavior},
+    config::{BehaviorSettings, parse_clock, parse_minutes_list, parse_zone, validate_new_behavior},
     web::{
         AppState,
         auth::Tutor,
@@ -83,7 +83,7 @@ impl SettingsBody {
             step_minutes: self.step_minutes,
             lesson_minutes: self.lesson_minutes,
         };
-        validate_behavior(&settings).map_err(bad_request)?;
+        validate_new_behavior(&settings).map_err(bad_request)?;
         Ok(settings)
     }
 }

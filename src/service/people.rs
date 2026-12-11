@@ -169,6 +169,35 @@ pub async fn find_user(db: &Db, who: &StudentRef<'_>) -> Result<Result<User, Ref
     }
 }
 
+/// Ученик кабинета для `/delstudent` по `@username` или id. Синтетический
+/// web-id ищется только среди записей кабинета, поэтому удаление не требует
+/// глобальной таблицы `users`. `@username` сначала разрешается в id (identity),
+/// но запись обязана принадлежать кабинету; чужой и несуществующий аккаунт
+/// дают одинаковый `None` и не подтверждают своё существование.
+pub async fn student_for_removal(db: &Db, who: &StudentRef<'_>) -> Result<Option<Student>> {
+    let Some(user_id) = user_id_for_removal(db, who).await? else {
+        return Ok(None);
+    };
+    db.student_by_user_id(user_id).await
+}
+
+/// Родитель кабинета для `/delparent` по тем же правилам, что и ученик.
+pub async fn parent_for_removal(db: &Db, who: &StudentRef<'_>) -> Result<Option<Parent>> {
+    let Some(user_id) = user_id_for_removal(db, who).await? else {
+        return Ok(None);
+    };
+    db.parent_by_user_id(user_id).await
+}
+
+/// Id для удаления: число берётся как есть (включая синтетические web-id),
+/// username — из глобальной identity, без чтения имени и роли.
+async fn user_id_for_removal(db: &Db, who: &StudentRef<'_>) -> Result<Option<i64>> {
+    match who {
+        StudentRef::Id(id) => Ok(Some(*id)),
+        StudentRef::Username(username) => Ok(db.user_by_username(username).await?.map(|u| u.id)),
+    }
+}
+
 /// Делает пользователя учеником и сообщает ему. Имя не указали: берём из Telegram.
 pub async fn add_user(
     bot: &Bot,
@@ -209,7 +238,7 @@ pub async fn add_student(
     Ok(Ok(add_user(bot, db, &user, name, tutor).await?))
 }
 
-/// Убирает ученика по `students.id` (в отличие от `/delstudent`, где id пользователя Telegram).
+/// Убирает ученика по `students.id` (в отличие от `/delstudent`, где @username или id пользователя).
 pub async fn remove_student(db: &Db, student_id: i64) -> Result<Result<Student, Refusal>> {
     let Some(student) = db.student_by_id(student_id).await?.filter(|s| s.active) else {
         return Ok(Err(Refusal::NotFound(STUDENT_GONE)));
@@ -220,7 +249,7 @@ pub async fn remove_student(db: &Db, student_id: i64) -> Result<Result<Student, 
     Ok(Ok(student))
 }
 
-/// Убирает родителя по `parents.id` (в отличие от `/delparent`, где id пользователя Telegram).
+/// Убирает родителя по `parents.id` (в отличие от `/delparent`, где @username или id пользователя).
 pub async fn remove_parent(db: &Db, parent_id: i64) -> Result<Result<Parent, Refusal>> {
     let Some(parent) = db.parent_by_id(parent_id).await?.filter(|p| p.active) else {
         return Ok(Err(Refusal::NotFound(PARENT_GONE)));

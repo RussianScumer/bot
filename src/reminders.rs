@@ -266,6 +266,50 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Сохранённая прежней версией строка сверх нового предела загружается,
+    /// её задача честно ошибается, а соседний кабинет продолжает получать
+    /// напоминания: чтение и тик не падают на старой строке.
+    #[tokio::test]
+    async fn legacy_oversize_row_does_not_stop_other_tutors() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+        let configs = Configs::new(Arc::new(testing::config()));
+        let (db, path) = open("legacy-oversize-tick").await;
+        testing::two_tutors(&db, 1, 2).await;
+        let legacy = BehaviorSettings {
+            reminders: vec![crate::config::MAX_REMINDER_MINUTES + 1],
+            payment_reminders: vec![3],
+            homework_reminders: vec![24],
+            ..BehaviorSettings::test_default()
+        };
+        // Строка записана в обход нового предела: так её оставила прежняя версия.
+        db.scoped(1).save_app_settings(&legacy.to_row()).await.unwrap();
+        assert_eq!(
+            configs
+                .get(&db.scoped(1))
+                .await
+                .unwrap()
+                .behavior()
+                .reminders,
+            legacy.reminders
+        );
+
+        let maria = pupil(&db.scoped(2), 20, "Мария").await;
+        let start = Utc::now().trunc_subsecs(0) + TimeDelta::minutes(20);
+        lesson(&db.scoped(2), Who::Student(maria.id), start.naive_utc()).await;
+
+        // Тик общий: ошибка окна первого кабинета логируется, второй шлёт.
+        tick(&bot, &configs, &db).await.unwrap();
+        let sent = testing::sent(&log);
+        assert_eq!(
+            sent.iter().map(|(chat, _)| *chat).collect::<Vec<_>>(),
+            vec![20, 2]
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn missed_reminders_collapse_into_the_closest_one() {
         // Урок записан за 20 минут или бот лежал: только «за 30», без «за сутки».

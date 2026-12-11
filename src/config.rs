@@ -200,7 +200,7 @@ impl Config {
             step_minutes: parse_or("STEP_MINUTES", 60, "целым неотрицательным числом минут")?,
             lesson_minutes: parse_or("LESSON_MINUTES", 60, "целым неотрицательным числом минут")?,
         };
-        validate_behavior(&behavior)?;
+        validate_new_behavior(&behavior)?;
         let lesson_file_max_mb = parse_or("LESSON_FILE_MAX_MB", 50, "целым числом мегабайт")?;
         if lesson_file_max_mb == 0 {
             bail!("LESSON_FILE_MAX_MB должен быть больше нуля");
@@ -495,6 +495,16 @@ pub(crate) fn validate_behavior(s: &BehaviorSettings) -> Result<()> {
     if s.lesson_minutes == 0 {
         bail!("LESSON_MINUTES должен быть больше нуля");
     }
+    Ok(())
+}
+
+/// Пределы для значений, которые задают сейчас: env и сохранение настроек
+/// пользователем. Прочитанная строка прежней версии может их превышать и всё
+/// равно должна загрузиться: иначе старт и живой конфиг отказывали бы на уже
+/// сохранённых данных. Арифметику окон такие значения проходят через
+/// `checked_*` в фоновых задачах.
+pub(crate) fn validate_new_behavior(s: &BehaviorSettings) -> Result<()> {
+    validate_behavior(s)?;
     check_list_max(
         "REMINDER_MINUTES",
         "минут",
@@ -918,6 +928,32 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// Строка прежней версии с окнами сверх новых пределов должна загружаться
+    /// и на старте, и живым кэшем: предел проверяет только новая запись.
+    #[tokio::test]
+    async fn legacy_oversize_lists_load_at_startup_and_live() {
+        let (db, path) = test_db("legacy-oversize").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let mut legacy = stored_behavior();
+        legacy.reminders = vec![MAX_REMINDER_MINUTES + 1];
+        legacy.payment_reminders = vec![MAX_PAYMENT_REMINDER_DAYS + 1];
+        legacy.homework_reminders = vec![MAX_HOMEWORK_REMINDER_HOURS + 1];
+        let row = legacy.to_row();
+        // Старт: строка из базы читается теми же парсерами, что env.
+        let stored = db.scoped(1).ensure_app_settings(&row).await.unwrap();
+        assert_eq!(BehaviorSettings::from_row(stored).unwrap(), legacy);
+
+        // Живой конфиг кабинета: та же строка, без отказа `Configs::get`.
+        let configs = Configs::new(Arc::new(base_config()));
+        let live = configs.get(&db.scoped(1)).await.unwrap();
+        assert_eq!(live.behavior(), legacy);
+        // А новая запись тех же значений по-прежнему отклоняется.
+        assert!(validate_new_behavior(&legacy).is_err());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// Загрузка, начатая раньше `store`, не должна перекрывать новый снимок,
     /// даже если завершилась позже. Порядок задаёт номер старта, а не финиша.
     #[test]
@@ -1071,35 +1107,49 @@ mod tests {
     fn reminder_lists_have_a_sensible_maximum() {
         let mut row = sample_row();
         row.reminder_minutes = (MAX_REMINDER_MINUTES + 1).to_string();
+        let settings = BehaviorSettings::from_row(row).unwrap();
         assert_eq!(
-            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            validate_new_behavior(&settings).unwrap_err().to_string(),
             format!(
                 "REMINDER_MINUTES должен содержать значения не больше \
                  {MAX_REMINDER_MINUTES} минут, а получено {}",
                 MAX_REMINDER_MINUTES + 1
             )
         );
+        // Строка прежней версии всё равно загружается: предел — только для
+        // новых записей, а окна в задачах защищены checked-арифметикой.
+        assert_eq!(settings.reminders, vec![MAX_REMINDER_MINUTES + 1]);
 
         let mut row = sample_row();
         row.payment_reminder_days = (MAX_PAYMENT_REMINDER_DAYS + 1).to_string();
+        let settings = BehaviorSettings::from_row(row).unwrap();
         assert_eq!(
-            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            validate_new_behavior(&settings).unwrap_err().to_string(),
             format!(
                 "PAYMENT_REMINDER_DAYS должен содержать значения не больше \
                  {MAX_PAYMENT_REMINDER_DAYS} дней, а получено {}",
                 MAX_PAYMENT_REMINDER_DAYS + 1
             )
         );
+        assert_eq!(
+            settings.payment_reminders,
+            vec![MAX_PAYMENT_REMINDER_DAYS + 1]
+        );
 
         let mut row = sample_row();
         row.homework_reminder_hours = (MAX_HOMEWORK_REMINDER_HOURS + 1).to_string();
+        let settings = BehaviorSettings::from_row(row).unwrap();
         assert_eq!(
-            BehaviorSettings::from_row(row).unwrap_err().to_string(),
+            validate_new_behavior(&settings).unwrap_err().to_string(),
             format!(
                 "HOMEWORK_REMINDER_HOURS должен содержать значения не больше \
                  {MAX_HOMEWORK_REMINDER_HOURS} часов, а получено {}",
                 MAX_HOMEWORK_REMINDER_HOURS + 1
             )
+        );
+        assert_eq!(
+            settings.homework_reminders,
+            vec![MAX_HOMEWORK_REMINDER_HOURS + 1]
         );
 
         // Граница включительна, и тот же валидатор стоит у env и у API.
@@ -1107,7 +1157,7 @@ mod tests {
         at_max.reminders = vec![MAX_REMINDER_MINUTES];
         at_max.payment_reminders = vec![MAX_PAYMENT_REMINDER_DAYS];
         at_max.homework_reminders = vec![MAX_HOMEWORK_REMINDER_HOURS];
-        assert!(validate_behavior(&at_max).is_ok());
+        assert!(validate_new_behavior(&at_max).is_ok());
     }
 
     #[test]

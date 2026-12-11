@@ -34,6 +34,10 @@ pub(super) const DAYS_AHEAD: u64 = 14;
 /// Варианты повтора в неделях, 1 — разово.
 const REPEATS: [u32; 4] = [1, 4, 8, 12];
 
+/// Ответ на кнопку кабинета в общем чате: правка сообщения опубликовала бы
+/// имена, уроки и другие данные кабинета.
+const CALLBACK_PRIVATE: &str = "Кнопки кабинета работают только в личном чате с ботом";
+
 /// Сообщение с кнопками. Команда отправляет его новым сообщением, нажатие кнопки
 /// редактирует им старое, поэтому каждый экран строится одной функцией.
 pub struct Screen {
@@ -68,6 +72,16 @@ pub async fn on_callback(
             return Ok(());
         }
     };
+    // Кнопки старого сообщения в группе отвечают подсказкой и ничего не правят:
+    // иначе экран кабинета с учениками, уроками или материалами попал бы в чат.
+    if q.message
+        .as_ref()
+        .is_some_and(|message| !message.chat().is_private())
+    {
+        log::warn!("Нажатие {action} в общем чате от {}", q.from.id);
+        answer(&bot, &q, Some(CALLBACK_PRIVATE)).await;
+        return Ok(());
+    }
     // Мастер регистрации решает сам: роль ещё посторонний, кабинета нет.
     if let Action::Signup { step, revision } = action {
         return super::registration::on_callback(&bot, &q, &ctx, step, revision).await;
@@ -836,6 +850,20 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    /// Нажатие старой кнопки в групповом сообщении: `q.message` — тот же чат.
+    fn group_query(user_id: i64, data: &str) -> CallbackQuery {
+        serde_json::from_value(json!({
+            "id": "q1",
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat_instance": "ci",
+            "data": data,
+            "message": {
+                "message_id": 1, "date": 1, "chat": {"id": -100, "type": "group"},
+            },
+        }))
+        .unwrap()
+    }
+
     /// Прошедший урок ученика: кончился час назад.
     async fn past_lesson(db: &Db, student: &Student) -> i64 {
         let start = now_utc(&testing::config()) - TimeDelta::hours(2);
@@ -890,6 +918,40 @@ mod tests {
         assert_eq!(log[0].0, "answer");
         assert_eq!(log[0].1["text"], PARENT_HINT);
         assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None); // действий нет
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_callback_answers_without_editing_or_data() {
+        let (db, path) = open("group-callback").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        // Старые кнопки из группового сообщения: и репетитор, и ученик получают
+        // только подсказку, сообщение не редактируется и данные кабинета не уходят.
+        for user_id in [1, 2] {
+            on_callback(
+                bot.clone(),
+                group_query(user_id, &format!("at:{id}:attended")),
+                ctx(&base, &db),
+            )
+            .await
+            .unwrap();
+        }
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        for (method, body) in log.iter() {
+            assert_eq!(method, "answer");
+            assert_eq!(body["text"], CALLBACK_PRIVATE);
+        }
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None);
+
+        drop(log);
+        drop(db);
         let _ = std::fs::remove_file(&path);
     }
 

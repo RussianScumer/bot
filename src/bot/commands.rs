@@ -221,6 +221,8 @@ pub(super) const CHILDREN_HINT: &str = "Это команда для родит�
 const OPEN_WEBAPP: &str = "Открыть приложение";
 /// Ответ на команду с данными кабинета в группе: их увидели бы посторонние.
 const PRIVATE_CHAT: &str = "Эта команда работает только в личном чате с ботом";
+/// Приветствие `/start` в группе: без роли, имени и кнопок кабинета.
+const GROUP_START: &str = "Здравствуйте! Команды и кнопки бота работают в личном чате с ботом";
 /// Ответ на `/start weblogin` в группе: ссылка входа — учётные данные.
 const WEB_LOGIN_PRIVATE: &str = "Ссылку для входа можно получить только в личном чате с ботом";
 
@@ -322,6 +324,11 @@ pub async fn answer(
                 join(&bot, &ctx, role, &msg, token).await
             };
             bot.send_message(msg.chat.id, text).await?;
+        }
+        // В группе /start не показывает роль, имя и кнопки кабинета: их увидели
+        // бы посторонние, а нажатия привели бы к правке группового сообщения.
+        Command::Start(_) if !msg.chat.is_private() => {
+            bot.send_message(msg.chat.id, GROUP_START).await?;
         }
         Command::Start(_) => {
             // Кнопка приложения — только в личке и только тем, кому есть что в нём открыть.
@@ -990,35 +997,51 @@ async fn del_student(db: &Db, args: &str) -> String {
         Ok(who) => who,
         Err(usage) => return usage.to_string(),
     };
-    let user = match find_user(db, &who).await {
-        Ok(user) => user,
-        Err(text) => return text,
-    };
-    match db.deactivate_student(user.id).await {
-        Ok(true) => format!("Ученик убран: {}", user.name),
-        Ok(false) => format!("{} сейчас не в списке учеников", user.name),
+    // Удаление идёт по записи кабинета: синтетический web-id разрешён, а чужой
+    // аккаунт неотличим от несуществующего — его имя не утекает.
+    let student = match people::student_for_removal(db, &who).await {
+        Ok(Some(student)) => student,
+        Ok(None) => return people::STUDENT_GONE.to_string(),
         Err(err) => {
-            log::error!("Не удалось убрать ученика {}: {err:#}", user.id);
+            log::error!("Не удалось найти ученика {who}: {err:#}");
+            return "Не удалось найти ученика".to_string();
+        }
+    };
+    if !student.active {
+        return format!("{} сейчас не в списке учеников", student.name);
+    }
+    match db.deactivate_student(student.user_id).await {
+        Ok(true) => format!("Ученик убран: {}", student.name),
+        Ok(false) => format!("{} сейчас не в списке учеников", student.name),
+        Err(err) => {
+            log::error!("Не удалось убрать ученика {}: {err:#}", student.user_id);
             "Не удалось убрать ученика".to_string()
         }
     }
 }
 
-/// Выполняет /delparent и возвращает текст ответа. Ищет по Telegram id пользователя.
+/// Выполняет /delparent и возвращает текст ответа. Ищет по записи кабинета.
 async fn del_parent(db: &Db, args: &str) -> String {
     let who = match parse_del_parent(args) {
         Ok(who) => who,
         Err(usage) => return usage.to_string(),
     };
-    let user = match find_user(db, &who).await {
-        Ok(user) => user,
-        Err(text) => return text,
-    };
-    match db.deactivate_parent(user.id).await {
-        Ok(true) => format!("Родитель убран: {}", user.name),
-        Ok(false) => format!("{} сейчас не в списке родителей", user.name),
+    let parent = match people::parent_for_removal(db, &who).await {
+        Ok(Some(parent)) => parent,
+        Ok(None) => return people::PARENT_GONE.to_string(),
         Err(err) => {
-            log::error!("Не удалось убрать родителя {}: {err:#}", user.id);
+            log::error!("Не удалось найти родителя {who}: {err:#}");
+            return "Не удалось найти родителя".to_string();
+        }
+    };
+    if !parent.active {
+        return format!("{} сейчас не в списке родителей", parent.name);
+    }
+    match db.deactivate_parent(parent.user_id).await {
+        Ok(true) => format!("Родитель убран: {}", parent.name),
+        Ok(false) => format!("{} сейчас не в списке родителей", parent.name),
+        Err(err) => {
+            log::error!("Не удалось убрать родителя {}: {err:#}", parent.user_id);
             "Не удалось убрать родителя".to_string()
         }
     }
@@ -1854,6 +1877,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_start_shows_no_role_or_buttons() {
+        let (db, path) = open("group-start").await;
+        seed_tutor(&db).await;
+        testing::student(&db.scoped(1), 42, "Иван").await;
+        let base = Arc::new(Config {
+            webapp_url: Some(Url::parse("https://app.example.ru").unwrap()),
+            ..config()
+        });
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        for user_id in [1, 42] {
+            answer(
+                bot.clone(),
+                group_message(user_id, -100, "/start"),
+                Command::Start(String::new()),
+                ctx(&base, &db),
+            )
+            .await
+            .unwrap();
+        }
+        let sent = testing::sent(&log);
+        assert_eq!(sent.len(), 2);
+        for (_, text) in &sent {
+            assert_eq!(text, GROUP_START);
+        }
+        let group_bodies = log.lock().unwrap();
+        for body in group_bodies.iter() {
+            assert!(body.get("reply_markup").is_none(), "{body}");
+        }
+        assert!(!group_bodies.iter().any(|body| body.to_string().contains("Иван")));
+        drop(group_bodies);
+
+        // В личке приветствие репетитора с кнопками остаётся прежним.
+        answer(
+            bot,
+            text_message(1, "/start"),
+            Command::Start(String::new()),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        let log = log.lock().unwrap();
+        let body = log.last().unwrap();
+        assert!(body["reply_markup"].to_string().contains("➕ Записать"));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn group_chat_gets_no_tenant_data_or_credentials() {
         let (db, path) = open("group-guard").await;
         seed_tutor(&db).await;
@@ -2558,11 +2632,135 @@ mod tests {
             del_parent(&db, "").await,
             "Использование: /delparent @username или /delparent <id>"
         );
-        // Пользователь не писал боту — отказ find_user.
+        // Пользователя нет среди родителей кабинета — общий отказ без
+        // подтверждения, что аккаунт вообще существует.
+        assert_eq!(del_parent(&db, "999").await, "Родителя нет в списке");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn del_student_removes_web_id_and_hides_foreign() {
+        let (db, path) = open("del-web-student").await;
+        seed_tutor(&db).await;
+        add_tutor(&db, 2, "Второй").await;
+        let own = db
+            .scoped(1)
+            .create_web_student("Маша", None, "+7 999 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        let foreign = db
+            .scoped(2)
+            .create_web_student("Нина", None, "+7 999 123-45-68")
+            .await
+            .unwrap()
+            .unwrap();
+        let own_id = own.student.user_id;
+        assert!(own_id < 0);
+
+        // Синтетический web-id своего кабинета удаляется.
+        assert_eq!(
+            del_student(&db.scoped(1), &own_id.to_string()).await,
+            "Ученик убран: Маша"
+        );
+        assert_eq!(
+            del_student(&db.scoped(1), &own_id.to_string()).await,
+            "Маша сейчас не в списке учеников"
+        );
+        // Обычный Telegram-ученик по @username по-прежнему удаляется.
+        db.upsert_user(&User {
+            id: 55,
+            username: Some("ivan".to_string()),
+            name: "Иван".to_string(),
+        })
+        .await
+        .unwrap();
+        db.scoped(1).add_student(55, "Иван", None).await.unwrap();
+        assert_eq!(
+            del_student(&db.scoped(1), "@ivan").await,
+            "Ученик убран: Иван"
+        );
+
+        // Чужой web-id и чужой username: общий отказ, имя не утекает.
+        let text = del_student(&db.scoped(1), &foreign.student.user_id.to_string()).await;
+        assert_eq!(text, "Ученика нет в списке");
+        assert!(!text.contains("Нина"), "{text}");
+        db.upsert_user(&User {
+            id: 42,
+            username: Some("petr".to_string()),
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        db.scoped(2).add_student(42, "Пётр", None).await.unwrap();
+        assert_eq!(
+            del_student(&db.scoped(1), "@petr").await,
+            "Ученика нет в списке"
+        );
+        assert_eq!(
+            del_student(&db.scoped(1), "@nobody").await,
+            "Ученика нет в списке"
+        );
+
+        // Чужой ученик не тронут.
         assert!(
-            del_parent(&db, "999")
+            db.scoped(2)
+                .student_by_user_id(foreign.student.user_id)
                 .await
-                .starts_with("999 ещё не писал боту")
+                .unwrap()
+                .unwrap()
+                .active
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn del_parent_removes_web_id_and_hides_foreign() {
+        let (db, path) = open("del-web-parent").await;
+        seed_tutor(&db).await;
+        add_tutor(&db, 2, "Второй").await;
+        let own = db
+            .scoped(1)
+            .create_web_parent("Ольга", "+7 999 123-45-67")
+            .await
+            .unwrap()
+            .unwrap();
+        let foreign = db
+            .scoped(2)
+            .create_web_parent("Нина", "+7 999 123-45-68")
+            .await
+            .unwrap()
+            .unwrap();
+        let own_id = own.parent.user_id;
+        assert!(own_id < 0);
+
+        assert_eq!(
+            del_parent(&db.scoped(1), &own_id.to_string()).await,
+            "Родитель убран: Ольга"
+        );
+        assert_eq!(
+            del_parent(&db.scoped(1), &own_id.to_string()).await,
+            "Ольга сейчас не в списке родителей"
+        );
+
+        let text = del_parent(&db.scoped(1), &foreign.parent.user_id.to_string()).await;
+        assert_eq!(text, "Родителя нет в списке");
+        assert!(!text.contains("Нина"), "{text}");
+        assert_eq!(
+            del_parent(&db.scoped(1), "@nobody").await,
+            "Родителя нет в списке"
+        );
+        assert!(
+            db.scoped(2)
+                .parent_by_user_id(foreign.parent.user_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .active
         );
 
         drop(db);

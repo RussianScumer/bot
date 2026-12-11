@@ -143,7 +143,8 @@ fn name_screen(revision: u64, name: Option<&str>) -> Screen {
 
 /// Шаг часового пояса: текущий по умолчанию, пять городов и ручной ввод.
 fn zone_screen(ctx: &AppContext, revision: u64, name: &str) -> Screen {
-    let default = ctx.base.behavior().timezone.name().to_string();
+    // По умолчанию — env/старт, а не настройки прежнего кабинета в `base`.
+    let default = ctx.configs.fallback().timezone.name().to_string();
     let mut rows: Vec<Vec<_>> = ZONES
         .iter()
         .enumerate()
@@ -420,7 +421,7 @@ async fn choose_zone(
             Some((_, zone)) => zone.to_string(),
             None => return Ok(Reply::Ack),
         },
-        None => ctx.base.behavior().timezone.name().to_string(),
+        None => ctx.configs.fallback().timezone.name().to_string(),
     };
     if !ctx
         .db
@@ -1144,6 +1145,89 @@ mod tests {
         assert_eq!(expected.reminder_minutes, "1440");
         assert_eq!(expected.payment_reminder_days, "3");
         assert_eq!(expected.homework_reminder_hours, "24");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Шаг часового пояса показывает env-умолчание и «Оставить» сохраняет его,
+    /// даже если в базовом конфиге лежат настройки прежнего кабинета.
+    #[tokio::test]
+    async fn keep_zone_uses_env_defaults_not_stored_base() {
+        let (db, path) = open("wizard-keep-env").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 777,
+            username: None,
+            name: "Анна Петрова".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        // Настройки прежнего кабинета в базовом конфиге отличаются от env-умолчания,
+        // зафиксированного кэшем при старте.
+        base.set_behavior(crate::config::BehaviorSettings {
+            timezone: chrono_tz::Asia::Yekaterinburg,
+            day_start: chrono::NaiveTime::from_hms_opt(10, 0, 0).unwrap(),
+            day_end: chrono::NaiveTime::from_hms_opt(20, 0, 0).unwrap(),
+            step_minutes: 30,
+            lesson_minutes: 45,
+            reminders: vec![60],
+            payment_reminders: vec![7],
+            homework_reminders: vec![12],
+            ..crate::config::BehaviorSettings::test_default()
+        });
+
+        edited(
+            handle(&ctx, 777, "Анна Петрова", SignupStep::Start, None, Some(1))
+                .await
+                .unwrap(),
+        );
+        let revision = live_revision(&db, 777).await;
+        let screen = text_step(&ctx, 777, "Иван Петров")
+            .await
+            .unwrap()
+            .unwrap()
+            .screen;
+        // Экран показывает env-умолчание (Москва), а не прежний кабинет.
+        assert!(screen.text.contains("Москва · Europe/Moscow"), "{}", screen.text);
+        assert!(!screen.text.contains("Екатеринбург"), "{}", screen.text);
+
+        let screen = edited(
+            handle(
+                &ctx,
+                777,
+                "Анна Петрова",
+                SignupStep::KeepZone,
+                Some(revision),
+                Some(1),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(screen.text.contains("Москва · Europe/Moscow"), "{}", screen.text);
+        edited(
+            handle(
+                &ctx,
+                777,
+                "Анна Петрова",
+                SignupStep::Confirm,
+                Some(revision),
+                Some(1),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            db.scoped(777)
+                .app_settings()
+                .await
+                .unwrap()
+                .unwrap()
+                .timezone,
+            "Europe/Moscow"
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);
