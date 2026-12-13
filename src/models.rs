@@ -256,6 +256,13 @@ pub enum DraftKind {
     Duration,
 }
 
+/// Папка библиотеки тестов репетитора.
+#[derive(Debug, Clone, FromRow)]
+pub struct TestFolder {
+    pub id: i64,
+    pub name: String,
+}
+
 /// Тест из библиотеки репетитора: SurveyJS JSON и правильные ответы отдельно.
 #[derive(Debug, Clone, FromRow)]
 pub struct Test {
@@ -269,6 +276,8 @@ pub struct Test {
     pub allow_retakes: bool,
     /// Разрешено ли приостановить прохождение с сохранением ответов.
     pub pausable: bool,
+    /// Папка библиотеки; `None` — «Без папки».
+    pub folder_id: Option<i64>,
     pub created_at: DateTime<Utc>,
 }
 

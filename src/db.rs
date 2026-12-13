@@ -7,8 +7,9 @@ use crate::models::{
     LessonDetails, LessonWarning, Material, MaterialKind, Parent, Payment, PaymentMode,
     PaymentReceipt, PaymentReminder, PaymentSettings, PaymentStats, PendingConsumption,
     ReceiptRole, ReminderRecipient, RoleConflict, SeriesOption, SignupDraft, SignupRefusal,
-    SignupStage, Student, StudentComment, SubmissionStatus, Test, TestAssignment, TestSubmission,
-    TestUpload, Tutor, TutorStatus, UpcomingLesson, User, UserRole, WebLogin, Who, Work, Workspace,
+    SignupStage, Student, StudentComment, SubmissionStatus, Test, TestAssignment, TestFolder,
+    TestSubmission, TestUpload, Tutor, TutorStatus, UpcomingLesson, User, UserRole, WebLogin, Who,
+    Work, Workspace,
 };
 use crate::schedule::Interval;
 use crate::web_account::{self, WebAccountError};
@@ -217,6 +218,17 @@ pub enum Moving {
     /// Какой-то урок уже не там, где был: его перенесли или отменили, например
     /// повторным нажатием «перенести». Ничего не перенесено.
     Stale,
+}
+
+/// Итог `set_test_folder`: тест и папка проверяются в одной транзакции.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderMove {
+    /// Тест перенесён в папку или убран из неё.
+    Moved,
+    /// Теста нет или он чужой.
+    TestNotFound,
+    /// Папки нет или она чужая.
+    FolderNotFound,
 }
 
 macro_rules! target_lessons_sql {
@@ -5299,7 +5311,7 @@ impl Db {
         let test = sqlx::query_as::<_, Test>(
             "INSERT INTO tests (owner_id, title, json, answers, allow_retakes, pausable, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
-             RETURNING id, title, json, answers, allow_retakes, pausable, created_at",
+             RETURNING id, title, json, answers, allow_retakes, pausable, folder_id, created_at",
         )
         .bind(owner)
         .bind(title)
@@ -5318,7 +5330,7 @@ impl Db {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut query = sqlx::query_as::<_, Test>(sqlx::AssertSqlSafe(format!(
-            "SELECT id, title, json, answers, allow_retakes, pausable, created_at
+            "SELECT id, title, json, answers, allow_retakes, pausable, folder_id, created_at
              FROM tests WHERE ({filter}) ORDER BY id DESC"
         )));
         if let Some(owner) = owner {
@@ -5333,7 +5345,7 @@ impl Db {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut query = sqlx::query_as::<_, Test>(sqlx::AssertSqlSafe(format!(
-            "SELECT id, title, json, answers, allow_retakes, pausable, created_at
+            "SELECT id, title, json, answers, allow_retakes, pausable, folder_id, created_at
              FROM tests WHERE id = ? AND ({filter})"
         )))
         .bind(id);
@@ -5403,6 +5415,74 @@ impl Db {
         }
         let count = query.fetch_one(&self.pool).await?;
         Ok(count)
+    }
+
+    /// Создаёт папку в библиотеке этого кабинета. Имя приходит без пробелов
+    /// по краям; `None` — папка с таким именем (без учёта регистра) уже есть.
+    pub async fn create_test_folder(
+        &self,
+        name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<TestFolder>> {
+        let owner = self.people_owner().await?;
+        let folder = sqlx::query_as::<_, TestFolder>(
+            "INSERT INTO test_folders (owner_id, name, name_key, created_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT DO NOTHING
+             RETURNING id, name",
+        )
+        .bind(owner)
+        .bind(name)
+        .bind(name.to_lowercase())
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(folder)
+    }
+
+    /// Все папки библиотеки этого кабинета по имени.
+    pub async fn test_folders(&self) -> Result<Vec<TestFolder>> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut query = sqlx::query_as::<_, TestFolder>(sqlx::AssertSqlSafe(format!(
+            "SELECT id, name FROM test_folders WHERE ({filter}) ORDER BY name, id"
+        )));
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        Ok(query.fetch_all(&self.pool).await?)
+    }
+
+    /// Переносит тест в папку (`Some`) или убирает из папки (`None`).
+    /// Тест и папка проверяются и меняются в одной транзакции: отсутствие
+    /// или чужой кабинет различаются итогом, а не текстом ошибки.
+    pub async fn set_test_folder(
+        &self,
+        test_id: i64,
+        folder_id: Option<i64>,
+    ) -> Result<FolderMove> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !owned_row_on(&mut *tx, "tests", test_id, owner).await? {
+            return Ok(FolderMove::TestNotFound);
+        }
+        if let Some(folder_id) = folder_id {
+            if !owned_row_on(&mut *tx, "test_folders", folder_id, owner).await? {
+                return Ok(FolderMove::FolderNotFound);
+            }
+        }
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tests SET folder_id = ? WHERE id = ? AND ({filter})"
+        )))
+        .bind(folder_id)
+        .bind(test_id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(FolderMove::Moved)
     }
 
     /// Назначает тест ученикам: по строке на ученика со снимком json+answers.
@@ -20156,6 +20236,187 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_folders_create_list_and_move() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("folders").await;
+        let now = Utc::now().trunc_subsecs(0);
+        seed_tutor(&db, 1, "Первый", "active").await;
+
+        let algebra = db
+            .create_test_folder("Алгебра", now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(algebra.name, "Алгебра");
+        // Повтор без учёта регистра — ожидаемый итог, а не ошибка базы.
+        assert!(
+            db.create_test_folder("алгебра", now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        db.create_test_folder("Геометрия", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let names: Vec<_> = db
+            .test_folders()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.name)
+            .collect();
+        assert_eq!(names, ["Алгебра", "Геометрия"]);
+
+        let test = db
+            .create_test("Тест", "{}", "{}", false, false, now)
+            .await
+            .unwrap();
+        assert_eq!(test.folder_id, None);
+        assert_eq!(
+            db.set_test_folder(test.id, Some(algebra.id))
+                .await
+                .unwrap(),
+            FolderMove::Moved
+        );
+        assert_eq!(
+            db.test_by_id(test.id).await.unwrap().unwrap().folder_id,
+            Some(algebra.id)
+        );
+        assert_eq!(db.tests().await.unwrap()[0].folder_id, Some(algebra.id));
+
+        // Снятие из папки и отсутствующие тест/папка различаются итогом.
+        assert_eq!(
+            db.set_test_folder(test.id, None).await.unwrap(),
+            FolderMove::Moved
+        );
+        assert_eq!(db.test_by_id(test.id).await.unwrap().unwrap().folder_id, None);
+        assert_eq!(
+            db.set_test_folder(test.id, Some(999)).await.unwrap(),
+            FolderMove::FolderNotFound
+        );
+        assert_eq!(db.test_by_id(test.id).await.unwrap().unwrap().folder_id, None);
+        assert_eq!(
+            db.set_test_folder(999, Some(algebra.id)).await.unwrap(),
+            FolderMove::TestNotFound
+        );
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn test_folders_are_per_tutor() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("folders-owners").await;
+        let now = Utc::now().trunc_subsecs(0);
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+
+        // Одинаковое имя допустимо в разных кабинетах.
+        let own = db
+            .scoped(1)
+            .create_test_folder("Алгебра", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let foreign = db
+            .scoped(2)
+            .create_test_folder("алгебра", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let visible: Vec<_> = db
+            .scoped(1)
+            .test_folders()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.id)
+            .collect();
+        assert_eq!(visible, [own.id]);
+
+        let test = db
+            .scoped(1)
+            .create_test("Свой", "{}", "{}", false, false, now)
+            .await
+            .unwrap();
+        let foreign_test = db
+            .scoped(2)
+            .create_test("Чужой", "{}", "{}", false, false, now)
+            .await
+            .unwrap();
+
+        // Чужая папка выглядит отсутствующей, свой тест остаётся без папки.
+        assert_eq!(
+            db.scoped(1)
+                .set_test_folder(test.id, Some(foreign.id))
+                .await
+                .unwrap(),
+            FolderMove::FolderNotFound
+        );
+        assert_eq!(db.scoped(1).test_by_id(test.id).await.unwrap().unwrap().folder_id, None);
+
+        // Чужой тест не виден и не переносится даже в свою папку.
+        assert_eq!(
+            db.scoped(1)
+                .set_test_folder(foreign_test.id, Some(own.id))
+                .await
+                .unwrap(),
+            FolderMove::TestNotFound
+        );
+        assert_eq!(
+            db.scoped(2)
+                .test_by_id(foreign_test.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            None
+        );
+
+        assert_eq!(
+            db.scoped(1)
+                .set_test_folder(test.id, Some(own.id))
+                .await
+                .unwrap(),
+            FolderMove::Moved
+        );
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// База без кабинетов: уникальность имён держит частичный индекс
+    /// `owner_id IS NULL`, а не обычный индекс по паре с NULL.
+    #[tokio::test]
+    async fn test_folders_legacy_names_are_unique() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("folders-legacy").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        assert!(
+            db.create_test_folder("Алгебра", now)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.create_test_folder("алгебра", now)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.test_folders().await.unwrap().len(), 1);
+
+        assert_no_fk_violations(&db).await;
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
