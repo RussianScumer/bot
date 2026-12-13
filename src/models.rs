@@ -267,6 +267,8 @@ pub struct Test {
     pub answers: String,
     /// Разрешены ли повторные сдачи до проверки.
     pub allow_retakes: bool,
+    /// Разрешено ли приостановить прохождение с сохранением ответов.
+    pub pausable: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -281,6 +283,27 @@ pub struct TestAssignment {
     pub json: String,
     pub answers: String,
     pub created_at: DateTime<Utc>,
+    /// Ответы SurveyJS на момент паузы; `None`, пока паузы не было и после сдачи.
+    pub draft: Option<String>,
+    /// Время паузы (UTC); `None`, когда тест не на паузе.
+    pub paused_at: Option<DateTime<Utc>>,
+    /// Версия попытки: пауза, продолжение и сдача поднимают её на единицу.
+    pub attempt_version: i64,
+}
+
+/// Почему паузу, продолжение или сдачу нельзя выполнить как есть.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptRefusal {
+    /// Тест не помечен как допускающий паузу.
+    NotPausable,
+    /// Тест уже на паузе; сначала нужно продолжить.
+    Paused,
+    /// Попытки закрыты: сдача уже была, пересдачи не разрешены.
+    Closed,
+    /// Последняя сдача проверена репетитором.
+    Reviewed,
+    /// Версия попытки в запросе устарела.
+    Changed,
 }
 
 /// Состояние сдачи теста.
@@ -336,6 +359,8 @@ pub struct AssignmentInfo {
     pub title: String,
     pub student_name: String,
     pub allow_retakes: bool,
+    /// Разрешена ли пауза в библиотечном тесте на момент чтения.
+    pub pausable: bool,
     /// Начало привязанного урока; `None` без урока.
     pub lesson_start: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,

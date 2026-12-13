@@ -17,6 +17,7 @@ const id = route.name === 'test-edit' ? Number(route.params.id) : null
 
 const title = ref('')
 const allowRetakes = ref(false)
+const pausable = ref(false)
 const questions = ref<BuilderQuestion[]>([])
 const error = ref<string | null>(null)
 const note = ref<string | null>(null)
@@ -31,6 +32,7 @@ async function load(): Promise<void> {
     const test = await api.test(id)
     title.value = test.title
     allowRetakes.value = test.allow_retakes
+    pausable.value = test.pausable
     questions.value = parseTest(test)
     loaded.value = true
   } catch (err) {
@@ -94,6 +96,7 @@ async function save(): Promise<void> {
     json: buildSurvey(questions.value),
     answers: buildKey(questions.value),
     allow_retakes: allowRetakes.value,
+    pausable: pausable.value,
   }
   try {
     if (id === null) await api.createTest(body)
@@ -130,6 +133,12 @@ async function save(): Promise<void> {
           <input id="test-retakes" v-model="allowRetakes" class="form-check-input" type="checkbox" />
           <label class="form-check-label" for="test-retakes">
             Разрешить пересдачи до проверки
+          </label>
+        </div>
+        <div class="form-check">
+          <input id="test-pausable" v-model="pausable" class="form-check-input" type="checkbox" />
+          <label class="form-check-label" for="test-pausable">
+            Разрешить паузу во время прохождения
           </label>
         </div>
       </div>

@@ -3,13 +3,13 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { SurveyComponent } from 'survey-vue3-ui'
 import type { SurveyModel } from 'survey-core'
-import { api, downloadUpload, errorText, uploadTestFile } from '../api'
+import { ApiError, api, downloadUpload, errorText, uploadTestFile } from '../api'
 import { haptic } from '../telegram'
 import { scoreText } from '../format'
 import { makeSurvey } from '../survey'
 import BackLink from '../components/BackLink.vue'
 import { useSessionStore } from '../stores/session'
-import type { AssignmentDetail, Submission } from '../types'
+import type { AssignmentDetail, Attempt, Submission } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.assignmentId))
@@ -38,6 +38,8 @@ const detail = ref<AssignmentDetail | null>(null)
 const error = ref<string | null>(null)
 const note = ref<string | null>(null)
 const submitting = ref(false)
+// Идёт запрос паузы или продолжения: кнопки не дублируют действие.
+const pending = ref(false)
 // Идёт прохождение (новая попытка) или показ результата.
 const taking = ref(false)
 // shallowRef: модель SurveyJS — класс, глубокое разворачивание ref ломает её тип.
@@ -45,6 +47,14 @@ const runner = shallowRef<SurveyModel | null>(null)
 const result = shallowRef<SurveyModel | null>(null)
 
 const submission = computed<Submission | null>(() => detail.value?.submission ?? null)
+const attempt = computed<Attempt | null>(() => detail.value?.attempt ?? null)
+// Пауза активна, пока пересдача не закрыта проверкой или запретом пересдач:
+// тогда результат важнее оставшегося хвоста паузы.
+const paused = computed(() =>
+  attempt.value?.paused_at != null
+  && (submission.value === null
+    || (detail.value?.assignment.allow_retakes === true && submission.value.status !== 'reviewed')),
+)
 const canRetake = computed(() =>
   !session.isParent
   && detail.value !== null
@@ -67,10 +77,28 @@ async function load(): Promise<void> {
     const d = await api.assignment(id.value)
     if (my !== seq) return
     detail.value = d
+    // Пауза важнее результата, пока пересдача открыта. Проверенная сдача или
+    // запрет пересдач закрывают продолжение: показываем результат.
+    if (paused.value) {
+      taking.value = true
+      runner.value = null
+      result.value = null
+      return
+    }
     if (d.submission === null) {
       // Родитель не начинает прохождение: без сдачи шаблон покажет «Тест ещё не сдан».
-      if (!session.isParent) startTaking()
-    } else showResult(d.submission)
+      if (!session.isParent) startTaking(d.attempt.draft)
+      return
+    }
+    // Продолженная пересдача ещё не сдана: черновик остался после Resume.
+    if (!session.isParent
+      && d.assignment.allow_retakes
+      && d.submission.status !== 'reviewed'
+      && d.attempt.draft !== undefined) {
+      startTaking(d.attempt.draft)
+      return
+    }
+    showResult(d.submission)
   } catch (err) {
     if (my === seq) error.value = errorText(err)
   }
@@ -90,6 +118,7 @@ function startTaking(data?: Record<string, unknown>): void {
   const survey = makeSurvey(detail.value.json)
   survey.showCompletedPage = false
   if (data) survey.data = data
+  attachDownload(survey)
   survey.onUploadFiles.add((_, options) => {
     void (async () => {
       const uploaded: { file: File; content: string }[] = []
@@ -120,10 +149,23 @@ async function submit(data: Record<string, unknown>): Promise<void> {
   note.value = null
   const my = seq
   try {
-    const saved = await api.submitTest(id.value, data)
+    const saved = await api.submitTest(id.value, data, attempt.value?.version)
     haptic('success')
     if (my !== seq) return
-    if (detail.value) detail.value.submission = saved
+    if (detail.value) {
+      detail.value.submission = saved
+      // Пересдача сразу после сдачи несёт актуальную версию, даже если
+      // обновление деталей ниже не удалось.
+      const current = attempt.value
+      if (current) {
+        detail.value.attempt = {
+          ...current,
+          paused_at: null,
+          draft: undefined,
+          version: current.version + 1,
+        }
+      }
+    }
     // После сдачи сервер отдаёт json с пояснениями — обновляем снимок для результата.
     try {
       const fresh = await api.assignment(id.value)
@@ -137,11 +179,39 @@ async function submit(data: Record<string, unknown>): Promise<void> {
     if (my !== seq) return
     note.value = errorText(err)
     haptic('error')
-    // Возвращаем ответы ученику: можно поправить и сдать снова.
-    startTaking(data)
+    if (err instanceof ApiError && err.status === 409) {
+      // Устаревшая вкладка: загруженное состояние — правда (результат или пауза).
+      await load()
+      note.value = errorText(err)
+    } else {
+      // Возвращаем ответы ученику: можно поправить и сдать снова.
+      startTaking(data)
+    }
   } finally {
     submitting.value = false
   }
+}
+
+/** Скачивание загруженных файлов в моделях прохождения и результата. */
+function attachDownload(survey: SurveyModel): void {
+  survey.onDownloadFile.add((_, options) => {
+    void (async () => {
+      const match = typeof options.content === 'string'
+        ? options.content.match(/\/api\/uploads\/(\d+)/)
+        : null
+      if (!match) {
+        options.callback('error', 'Файл недоступен')
+        return
+      }
+      try {
+        const blob = await downloadUpload(Number(match[1]))
+        const base64 = await blobToBase64(blob)
+        options.callback('success', base64)
+      } catch (err) {
+        options.callback('error', errorText(err))
+      }
+    })()
+  })
 }
 
 /** Модель результата: только чтение, файлы скачиваются с подписью. */
@@ -168,24 +238,7 @@ function showResult(saved: Submission): void {
     q.description = parts.join('\n')
     q.descriptionLocation = 'underInput'
   }
-  survey.onDownloadFile.add((_, options) => {
-    void (async () => {
-      const match = typeof options.content === 'string'
-        ? options.content.match(/\/api\/uploads\/(\d+)/)
-        : null
-      if (!match) {
-        options.callback('error', 'Файл недоступен')
-        return
-      }
-      try {
-        const blob = await downloadUpload(Number(match[1]))
-        const base64 = await blobToBase64(blob)
-        options.callback('success', base64)
-      } catch (err) {
-        options.callback('error', errorText(err))
-      }
-    })()
-  })
+  attachDownload(survey)
   result.value = survey
   runner.value = null
   taking.value = false
@@ -200,6 +253,52 @@ function blobToBase64(blob: Blob): Promise<string> {
   })
 }
 
+/** Пауза: ответы уходят на сервер; вопросы скрываются только после успеха. */
+async function pause(): Promise<void> {
+  if (pending.value || !runner.value || !attempt.value) return
+  pending.value = true
+  note.value = null
+  try {
+    const state = await api.pauseTest(
+      id.value,
+      runner.value.data as Record<string, unknown>,
+      attempt.value.version,
+    )
+    haptic('success')
+    if (detail.value) detail.value.attempt = state
+    runner.value = null
+    result.value = null
+    taking.value = true
+  } catch (err) {
+    note.value = errorText(err)
+    haptic('error')
+  } finally {
+    pending.value = false
+  }
+}
+
+/** Продолжение: черновик ответов возвращается в форму. */
+async function resume(): Promise<void> {
+  if (pending.value || !attempt.value) return
+  pending.value = true
+  note.value = null
+  try {
+    const state = await api.resumeTest(id.value, attempt.value.version)
+    haptic('success')
+    if (detail.value) detail.value.attempt = state
+    startTaking(state.draft)
+  } catch (err) {
+    note.value = errorText(err)
+    haptic('error')
+    if (err instanceof ApiError && err.status === 409) {
+      await load()
+      note.value = errorText(err)
+    }
+  } finally {
+    pending.value = false
+  }
+}
+
 function retake(): void {
   note.value = null
   startTaking()
@@ -211,11 +310,18 @@ function retake(): void {
     <nav class="mb-3"><BackLink :to="backTo" :label="backLabel" /></nav>
     <template v-if="detail">
       <h1 class="h4 mb-3">{{ detail.assignment.title }}</h1>
-      <!-- Родителю без сдачи: заглушка вместо формы прохождения -->
-      <p v-if="session.isParent && submission === null" class="text-body-secondary">Тест ещё не сдан</p>
+      <!-- Пауза: вопросы скрыты, ответы сохранены -->
+      <div v-if="paused" class="alert alert-info">
+        <p class="mb-1 fw-semibold">Тест на паузе</p>
+        <p class="mb-2 text-body-secondary small">Ответы сохранены. Вернитесь, когда будете готовы.</p>
+        <button v-if="!session.isParent" class="btn btn-primary btn-sm" :disabled="pending" @click="resume">Продолжить</button>
+      </div>
 
       <!-- Прохождение -->
-      <template v-if="taking && runner">
+      <template v-else-if="taking && runner">
+        <div v-if="attempt?.pausable && !session.isParent" class="d-flex justify-content-end mb-2">
+          <button class="btn btn-outline-secondary btn-sm" :disabled="pending" @click="pause">Пауза</button>
+        </div>
         <SurveyComponent :survey="runner" />
         <p v-if="submitting" class="text-body-secondary mt-2">Отправка ответов…</p>
       </template>
@@ -239,6 +345,9 @@ function retake(): void {
           <button v-if="canRetake" class="btn btn-primary" @click="retake">Пройти ещё раз</button>
         </nav>
       </template>
+
+      <!-- Родителю без сдачи: заглушка вместо формы прохождения -->
+      <p v-if="session.isParent && submission === null && !paused" class="text-body-secondary">Тест ещё не сдан</p>
 
       <p v-if="note" class="text-danger-emphasis mt-2">{{ note }}</p>
     </template>

@@ -4,7 +4,10 @@
 use super::{Refusal, now_utc, people, target};
 use crate::config::Config;
 use crate::db::Db;
-use crate::models::{Student, SubmissionStatus, Test, TestAssignment, TestSubmission, TestUpload, Who};
+use crate::models::{
+    AttemptRefusal, Student, SubmissionStatus, Test, TestAssignment, TestSubmission, TestUpload,
+    Who,
+};
 use crate::{notify, storage, text};
 use anyhow::Result;
 use serde_json::Value;
@@ -287,6 +290,22 @@ fn validate_data(json: &Value, data: &Value) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Проверяет черновик паузы: объект SurveyJS с известными именами вопросов.
+/// Ответы могут быть неполными — ученик сохраняет то, что успел ввести.
+fn validate_draft(json: &Value, data: &Value) -> Result<(), Refusal> {
+    let bad = |text: String| Refusal::Invalid(text);
+    let Some(data) = data.as_object() else {
+        return Err(bad("Ответы должны быть объектом".into()));
+    };
+    let items = elements(json);
+    for name in data.keys() {
+        if !items.iter().any(|e| e.name == name) {
+            return Err(bad(format!("Неизвестный вопрос: {name}")));
+        }
+    }
+    Ok(())
+}
+
 /// Автопроверка вопросов с выбором и точным ответом: одиночный — равенство,
 /// множественный — равенство множеств, точный — посимвольное равенство строк.
 /// Текстовые вопросы (`comment`) и файлы не считаются. `None`, если автоматически
@@ -342,6 +361,7 @@ pub async fn create(
     json: &Value,
     answers: &Value,
     allow_retakes: bool,
+    pausable: bool,
 ) -> Result<Result<Test, Refusal>> {
     let title = title.trim();
     if title.is_empty() {
@@ -356,6 +376,7 @@ pub async fn create(
             &json.to_string(),
             &answers.to_string(),
             allow_retakes,
+            pausable,
             now_utc(config),
         )
         .await?;
@@ -370,6 +391,7 @@ pub async fn update(
     json: &Value,
     answers: &Value,
     allow_retakes: bool,
+    pausable: bool,
 ) -> Result<Result<(), Refusal>> {
     if db.test_by_id(id).await?.is_none() {
         return Ok(Err(Refusal::NotFound("Тест не найден")));
@@ -381,8 +403,15 @@ pub async fn update(
     if let Err(refusal) = validate_test(json, answers) {
         return Ok(Err(refusal));
     }
-    db.update_test(id, title, &json.to_string(), &answers.to_string(), allow_retakes)
-        .await?;
+    db.update_test(
+        id,
+        title,
+        &json.to_string(),
+        &answers.to_string(),
+        allow_retakes,
+        pausable,
+    )
+    .await?;
     Ok(Ok(()))
 }
 
@@ -522,6 +551,17 @@ fn attempt_open(test_retakes: bool, latest: Option<&TestSubmission>) -> Result<(
     }
 }
 
+/// Текст отказа атомарной проверки паузы, продолжения и сдачи.
+fn attempt_refusal(cause: AttemptRefusal) -> Refusal {
+    Refusal::Locked(match cause {
+        AttemptRefusal::NotPausable => "Этот тест нельзя приостановить",
+        AttemptRefusal::Paused => "Тест на паузе: сначала продолжите",
+        AttemptRefusal::Closed => "Тест уже сдан",
+        AttemptRefusal::Reviewed => "Тест уже проверен",
+        AttemptRefusal::Changed => "Тест изменился: обновите страницу",
+    })
+}
+
 /// Назначение ученика; чужое выглядит как несуществующее.
 async fn own_assignment(
     db: &Db,
@@ -532,6 +572,44 @@ async fn own_assignment(
         .assignment(assignment_id)
         .await?
         .filter(|a| a.student_id == student.id))
+}
+
+/// Пауза: сохраняет ответы и скрывает вопросы. Проверку версии, флага паузы
+/// и закрытой попытки делает база под одним write-lock.
+pub async fn pause(
+    config: &Config,
+    db: &Db,
+    student: &Student,
+    assignment_id: i64,
+    answers: Value,
+    version: i64,
+) -> Result<Result<(TestAssignment, bool), Refusal>> {
+    let Some(assignment) = own_assignment(db, student, assignment_id).await? else {
+        return Ok(Err(Refusal::NotFound("Тест не найден")));
+    };
+    let json: Value = serde_json::from_str(&assignment.json)
+        .map_err(|_| anyhow::anyhow!("снимок теста повреждён"))?;
+    if let Err(refusal) = validate_draft(&json, &answers) {
+        return Ok(Err(refusal));
+    }
+    let result = db
+        .pause_attempt(assignment_id, &answers.to_string(), version, now_utc(config))
+        .await?;
+    Ok(result.map_err(attempt_refusal))
+}
+
+/// Продолжение после паузы: черновик ответов сохраняется до сдачи.
+pub async fn resume(
+    db: &Db,
+    student: &Student,
+    assignment_id: i64,
+    version: i64,
+) -> Result<Result<(TestAssignment, bool), Refusal>> {
+    if own_assignment(db, student, assignment_id).await?.is_none() {
+        return Ok(Err(Refusal::NotFound("Тест не найден")));
+    }
+    let result = db.resume_attempt(assignment_id, version).await?;
+    Ok(result.map_err(attempt_refusal))
 }
 
 /// Проверяет файлы в ответах: ссылки должны вести на загрузки этого назначения.
@@ -579,6 +657,7 @@ pub async fn submit(
     student: &Student,
     assignment_id: i64,
     data: Value,
+    version: Option<i64>,
 ) -> Result<Result<TestSubmission, Refusal>> {
     let Some(assignment) = own_assignment(db, student, assignment_id).await? else {
         return Ok(Err(Refusal::NotFound("Тест не найден")));
@@ -589,6 +668,9 @@ pub async fn submit(
     let latest = db.latest_submission(assignment_id).await?;
     if let Err(refusal) = attempt_open(test.allow_retakes, latest.as_ref()) {
         return Ok(Err(refusal));
+    }
+    if assignment.paused_at.is_some() {
+        return Ok(Err(Refusal::Locked("Тест на паузе: сначала продолжите")));
     }
     let json: Value = serde_json::from_str(&assignment.json)
         .map_err(|_| anyhow::anyhow!("снимок теста повреждён"))?;
@@ -602,14 +684,19 @@ pub async fn submit(
     }
     let (auto_score, auto_total) = auto_grade(&json, &key, &data);
     let submission = db
-        .add_submission(
+        .submit_attempt(
             assignment_id,
             &data.to_string(),
             auto_score,
             auto_total,
+            version,
             now_utc(config),
         )
         .await?;
+    let submission = match submission {
+        Ok(submission) => submission,
+        Err(refusal) => return Ok(Err(attempt_refusal(refusal))),
+    };
     // Родителям — сообщение о сдаче; недошедшее только логируется.
     let notice = format!("🧪 {} сдал тест «{}»", student.name, test.title);
     notify::send_all(bot, &db.parents_of_student(student.id).await?, &notice).await;
@@ -712,6 +799,9 @@ pub async fn upload(
     let latest = db.latest_submission(assignment_id).await?;
     if let Err(refusal) = attempt_open(test.allow_retakes, latest.as_ref()) {
         return Ok(Err(refusal));
+    }
+    if assignment.paused_at.is_some() {
+        return Ok(Err(Refusal::Locked("Тест на паузе: сначала продолжите")));
     }
     let json: Value = serde_json::from_str(&assignment.json)
         .map_err(|_| anyhow::anyhow!("снимок теста повреждён"))?;
@@ -1152,7 +1242,7 @@ mod tests {
         let group = db.upsert_group("Python").await.unwrap();
         db.toggle_member(group.id, ivan.id).await.unwrap();
         db.toggle_member(group.id, petr.id).await.unwrap();
-        let test = create(&config, &db, "Контрольная", &survey(), &key(), false)
+        let test = create(&config, &db, "Контрольная", &survey(), &key(), false, false)
             .await
             .unwrap()
             .ok()
@@ -1235,7 +1325,7 @@ mod tests {
         let config = config();
         let ivan = student(&db, 1, "Иван").await;
         let petr = student(&db, 2, "Пётр").await;
-        let test = create(&config, &db, "Контрольная", &survey(), &key(), false)
+        let test = create(&config, &db, "Контрольная", &survey(), &key(), false, false)
             .await
             .unwrap()
             .ok()
@@ -1248,18 +1338,18 @@ mod tests {
 
         // Чужое назначение как несуществующее.
         assert_eq!(
-            submit(&bot(), &config, &db, &petr, id, data()).await.unwrap().err(),
+            submit(&bot(), &config, &db, &petr, id, data(), None).await.unwrap().err(),
             Some(Refusal::NotFound("Тест не найден"))
         );
         // Обязательные вопросы проверяются.
         assert!(
-            submit(&bot(), &config, &db, &ivan, id, json!({"q1": "a"}))
+            submit(&bot(), &config, &db, &ivan, id, json!({"q1": "a"}), None)
                 .await
                 .unwrap()
                 .is_err()
         );
         // Верная сдача: автопроверка 2 из 2.
-        let submission = submit(&bot(), &config, &db, &ivan, id, data())
+        let submission = submit(&bot(), &config, &db, &ivan, id, data(), None)
             .await
             .unwrap()
             .ok()
@@ -1269,12 +1359,12 @@ mod tests {
         assert_eq!(submission.status, SubmissionStatus::Submitted);
         // Одна попытка: повторная сдача запрещена.
         assert_eq!(
-            submit(&bot(), &config, &db, &ivan, id, data()).await.unwrap().err(),
+            submit(&bot(), &config, &db, &ivan, id, data(), None).await.unwrap().err(),
             Some(Refusal::Locked("Тест уже сдан"))
         );
 
         // Повторные сдачи: можно, пока не проверено.
-        let retakes = create(&config, &db, "С пересдачей", &survey(), &key(), true)
+        let retakes = create(&config, &db, "С пересдачей", &survey(), &key(), true, false)
             .await
             .unwrap()
             .ok()
@@ -1291,9 +1381,9 @@ mod tests {
             .await
             .unwrap();
         let rid = assigned[0].id;
-        submit(&bot(), &config, &db, &ivan, rid, data()).await.unwrap().ok().unwrap();
+        submit(&bot(), &config, &db, &ivan, rid, data(), None).await.unwrap().ok().unwrap();
         let wrong = json!({"q1": "b", "q2": ["a"], "q3": "Другое решение"});
-        let second = submit(&bot(), &config, &db, &ivan, rid, wrong)
+        let second = submit(&bot(), &config, &db, &ivan, rid, wrong, None)
             .await
             .unwrap()
             .ok()
@@ -1307,7 +1397,154 @@ mod tests {
             .ok()
             .unwrap();
         assert_eq!(
-            submit(&bot(), &config, &db, &ivan, rid, data()).await.unwrap().err(),
+            submit(&bot(), &config, &db, &ivan, rid, data(), None).await.unwrap().err(),
+            Some(Refusal::Locked("Тест уже проверен"))
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn pause_resume_flow() {
+        let (db, path) = open("pause").await;
+        let config = config();
+        let ivan = student(&db, 1, "Иван").await;
+        let petr = student(&db, 2, "Пётр").await;
+
+        // Тест без паузы: новая пауза запрещена.
+        let plain = create(&config, &db, "Без паузы", &survey(), &key(), false, false)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let plain_id = db
+            .assign_test(plain.id, &[ivan.id], None, &plain.json, &plain.answers, now_utc(&config))
+            .await
+            .unwrap()[0]
+            .id;
+        assert_eq!(
+            pause(&config, &db, &ivan, plain_id, json!({}), 0).await.unwrap().err(),
+            Some(Refusal::Locked("Этот тест нельзя приостановить"))
+        );
+
+        let test = create(&config, &db, "С паузой", &survey(), &key(), true, true)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        let id = db
+            .assign_test(test.id, &[ivan.id], None, &test.json, &test.answers, now_utc(&config))
+            .await
+            .unwrap()[0]
+            .id;
+
+        // Чужое назначение выглядит отсутствующим.
+        assert_eq!(
+            pause(&config, &db, &petr, id, json!({}), 0).await.unwrap().err(),
+            Some(Refusal::NotFound("Тест не найден"))
+        );
+        assert_eq!(
+            resume(&db, &petr, id, 0).await.unwrap().err(),
+            Some(Refusal::NotFound("Тест не найден"))
+        );
+
+        // Черновик — объект с известными именами; неполный набор допустим.
+        assert_eq!(
+            pause(&config, &db, &ivan, id, json!(["a"]), 0).await.unwrap().err(),
+            Some(Refusal::Invalid("Ответы должны быть объектом".into()))
+        );
+        assert_eq!(
+            pause(&config, &db, &ivan, id, json!({"q9": "a"}), 0).await.unwrap().err(),
+            Some(Refusal::Invalid("Неизвестный вопрос: q9".into()))
+        );
+
+        let (paused, raw) = pause(&config, &db, &ivan, id, json!({"q1": "a"}), 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(raw);
+        assert_eq!(paused.attempt_version, 1);
+        assert_eq!(paused.draft.as_deref(), Some("{\"q1\":\"a\"}"));
+        assert!(paused.paused_at.is_some());
+
+        // Флаг снят, пока тест на паузе: продолжение работает, новая пауза — нет.
+        assert!(
+            db.update_test(test.id, &test.title, &test.json, &test.answers, true, false)
+                .await
+                .unwrap()
+        );
+        let stored = db.assignment(id).await.unwrap().unwrap();
+        assert!(stored.paused_at.is_some());
+        let (resumed, raw) = resume(&db, &ivan, id, 1).await.unwrap().unwrap();
+        assert!(!raw);
+        assert_eq!(resumed.paused_at, None);
+        assert_eq!(resumed.draft.as_deref(), Some("{\"q1\":\"a\"}"));
+        assert_eq!(resumed.attempt_version, 2);
+        assert_eq!(
+            pause(&config, &db, &ivan, id, json!({"q1": "b"}), 2).await.unwrap().err(),
+            Some(Refusal::Locked("Этот тест нельзя приостановить"))
+        );
+        // Текущая версия на активной попытке — no-op; старая — отказ.
+        let (active, _) = resume(&db, &ivan, id, 2).await.unwrap().unwrap();
+        assert_eq!(active.attempt_version, 2);
+        assert_eq!(active.paused_at, None);
+        assert_eq!(
+            resume(&db, &ivan, id, 1).await.unwrap().err(),
+            Some(Refusal::Locked("Тест изменился: обновите страницу"))
+        );
+
+        // Вернуть флаг и снова поставить паузу: сдача на паузе запрещена.
+        assert!(
+            db.update_test(test.id, &test.title, &test.json, &test.answers, true, true)
+                .await
+                .unwrap()
+        );
+        let (paused, _) = pause(&config, &db, &ivan, id, json!({"q1": "b"}), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.attempt_version, 3);
+        assert_eq!(
+            submit(&bot(), &config, &db, &ivan, id, data(), Some(3)).await.unwrap().err(),
+            Some(Refusal::Locked("Тест на паузе: сначала продолжите"))
+        );
+        // Продолжение сохраняет черновик; сдача с текущей версией чистит его.
+        let (resumed, _) = resume(&db, &ivan, id, 3).await.unwrap().unwrap();
+        assert_eq!(resumed.attempt_version, 4);
+        assert_eq!(resumed.draft.as_deref(), Some("{\"q1\":\"b\"}"));
+        let submission = submit(&bot(), &config, &db, &ivan, id, data(), Some(4))
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(submission.status, SubmissionStatus::Submitted);
+        let stored = db.assignment(id).await.unwrap().unwrap();
+        assert_eq!(stored.draft, None);
+        assert_eq!(stored.paused_at, None);
+        assert_eq!(stored.attempt_version, 5);
+        // Пересдача начинается без черновика; пауза с устаревшей версией — отказ.
+        assert_eq!(
+            pause(&config, &db, &ivan, id, json!({}), 4).await.unwrap().err(),
+            Some(Refusal::Locked("Тест изменился: обновите страницу"))
+        );
+
+        // Пауза во время пересдачи, затем проверка: продолжение закрыто.
+        let (paused, _) = pause(&config, &db, &ivan, id, json!({"q1": "c"}), 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.attempt_version, 6);
+        assert_eq!(paused.draft.as_deref(), Some("{\"q1\":\"c\"}"));
+        review(&bot(), &config, &db, id, "5", None)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            resume(&db, &ivan, id, 6).await.unwrap().err(),
+            Some(Refusal::Locked("Тест уже проверен"))
+        );
+        assert_eq!(
+            submit(&bot(), &config, &db, &ivan, id, data(), Some(6)).await.unwrap().err(),
             Some(Refusal::Locked("Тест уже проверен"))
         );
         let _ = std::fs::remove_file(&path);
@@ -1325,6 +1562,7 @@ mod tests {
             &typed_survey(),
             &json!({"q1": "a", "q2": "12,5"}),
             true,
+            false,
         )
         .await
         .unwrap()
@@ -1344,6 +1582,7 @@ mod tests {
             &ivan,
             id,
             json!({"q1": "a", "q2": "12,5"}),
+            None,
         )
         .await
         .unwrap()
@@ -1359,6 +1598,7 @@ mod tests {
             &ivan,
             id,
             json!({"q1": "a", "q2": "12,5 "}),
+            None,
         )
         .await
         .unwrap()
@@ -1374,7 +1614,7 @@ mod tests {
         let (db, path) = open("review").await;
         let (config, bot) = (config(), bot());
         let ivan = student(&db, 1, "Иван").await;
-        let test = create(&config, &db, "Контрольная", &survey(), &key(), false)
+        let test = create(&config, &db, "Контрольная", &survey(), &key(), false, false)
             .await
             .unwrap()
             .ok()
@@ -1390,7 +1630,7 @@ mod tests {
             review(&bot, &config, &db, id, "5", None).await.unwrap().err(),
             Some(Refusal::NotFound("Ученик ещё не сдал тест"))
         );
-        submit(&bot, &config, &db, &ivan, id, data()).await.unwrap().ok().unwrap();
+        submit(&bot, &config, &db, &ivan, id, data(), None).await.unwrap().ok().unwrap();
         assert!(review(&bot, &config, &db, id, "  ", None).await.unwrap().is_err());
         let reviewed = review(&bot, &config, &db, id, "5", Some("Отлично"))
             .await
@@ -1425,7 +1665,7 @@ mod tests {
         let config = config();
         let ivan = student(&db, 1, "Иван").await;
         let petr = student(&db, 2, "Пётр").await;
-        let test = create(&config, &db, "Контрольная", &survey(), &key(), false)
+        let test = create(&config, &db, "Контрольная", &survey(), &key(), false, false)
             .await
             .unwrap()
             .ok()
@@ -1488,13 +1728,13 @@ mod tests {
             "q1": "a", "q2": ["a", "c"], "q3": "x",
             "q3_file": [{"content": format!("/api/uploads/{}", foreign.id), "name": "b.pdf"}]
         });
-        assert!(submit(&bot(), &config, &db, &ivan, id, stolen).await.unwrap().is_err());
+        assert!(submit(&bot(), &config, &db, &ivan, id, stolen, None).await.unwrap().is_err());
         // Своя загрузка принимается.
         let own = json!({
             "q1": "a", "q2": ["a", "c"], "q3": "x",
             "q3_file": [{"content": format!("/api/uploads/{}", saved.id), "name": "ответ.pdf"}]
         });
-        submit(&bot(), &config, &db, &ivan, id, own).await.unwrap().ok().unwrap();
+        submit(&bot(), &config, &db, &ivan, id, own, None).await.unwrap().ok().unwrap();
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&config.uploads_dir);
     }
@@ -1504,7 +1744,7 @@ mod tests {
         let (db, path) = open("delete").await;
         let config = config();
         let ivan = student(&db, 1, "Иван").await;
-        let test = create(&config, &db, "Контрольная", &survey(), &key(), false)
+        let test = create(&config, &db, "Контрольная", &survey(), &key(), false, false)
             .await
             .unwrap()
             .ok()
@@ -1512,7 +1752,7 @@ mod tests {
         delete(&db, test.id).await.unwrap().ok().unwrap();
         assert!(db.test_by_id(test.id).await.unwrap().is_none());
 
-        let test = create(&config, &db, "Контрольная", &survey(), &key(), false)
+        let test = create(&config, &db, "Контрольная", &survey(), &key(), false, false)
             .await
             .unwrap()
             .ok()

@@ -1,7 +1,8 @@
 // Единственное место, где приложение ходит на сервер.
 import { inTelegram, initData } from './telegram'
 import type {
-  AddedStudent, AppSettings, AssignBody, Assigned, AssignmentDetail, Attendance, AuthInfo, Booked,
+  AddedStudent, AppSettings, AssignBody, Assigned, AssignmentDetail, Attempt, Attendance, AuthInfo,
+  Booked,
   BookingCheck, BookingChecked, BookingRequest, Cancelled, Consumption, DateStr,
   DurationChanged, DurationRequest, FileAdded, FileItem, FileSource, Group, HomeworkOverview,
   HomeworkStatus, Invite, Lesson, LessonCard, LessonTests, ManualBody, Me, Membership, Message,
@@ -316,8 +317,14 @@ export const api = {
 
   // ученик: тесты
   myTests: () => request<MyTests>('GET', '/my/tests'),
-  submitTest: (id: number, answers: Record<string, unknown>) =>
-    request<Submission>('POST', `/assignments/${id}/submit`, { answers }),
+  submitTest: (id: number, answers: Record<string, unknown>, version?: number) =>
+    request<Submission>('POST', `/assignments/${id}/submit`, { answers, version }),
+  /** Пауза: сохраняет ответы и скрывает вопросы. */
+  pauseTest: (id: number, answers: Record<string, unknown>, version: number) =>
+    request<Attempt>('POST', `/assignments/${id}/pause`, { answers, version }),
+  /** Продолжение после паузы; черновик ответов остаётся до сдачи. */
+  resumeTest: (id: number, version: number) =>
+    request<Attempt>('POST', `/assignments/${id}/resume`, { version }),
 
   // родитель: только чтение о своих детях
   parentChildren: () => request<ParentChildren>('GET', '/parent/children'),

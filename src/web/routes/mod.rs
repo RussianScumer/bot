@@ -196,6 +196,8 @@ pub fn api(lesson_file_max: usize) -> Router<AppState> {
         )
         .route("/assignments/{id}/review", post(tests::review))
         .route("/assignments/{id}/submit", post(tests::submit))
+        .route("/assignments/{id}/pause", post(tests::pause))
+        .route("/assignments/{id}/resume", post(tests::resume))
         .route(
             "/assignments/{id}/upload",
             post(tests::upload).layer(tests::upload_limit()),

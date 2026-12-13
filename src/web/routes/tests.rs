@@ -3,7 +3,10 @@ use crate::{
     bot::role::Role,
     config::Config,
     db::{Db, ViewerId},
-    models::{AssignmentInfo, Student, SubmissionStatus, Test, TestSubmission, TestUpload, Who},
+    models::{
+        AssignmentInfo, Student, SubmissionStatus, Test, TestAssignment, TestSubmission, TestUpload,
+        Who,
+    },
     service::{self, Refusal, now_utc},
     storage,
     web::{
@@ -46,6 +49,7 @@ pub struct TestFull {
     json: Value,
     answers: Value,
     allow_retakes: bool,
+    pausable: bool,
     created_at: NaiveDateTime,
 }
 
@@ -57,6 +61,7 @@ impl TestFull {
             json: serde_json::from_str(&test.json)?,
             answers: serde_json::from_str(&test.answers)?,
             allow_retakes: test.allow_retakes,
+            pausable: test.pausable,
             created_at: config.local(test.created_at),
         })
     }
@@ -178,6 +183,43 @@ impl From<&TestUpload> for UploadDto {
     }
 }
 
+/// Состояние попытки: пауза, версия для защиты от устаревших вкладок и
+/// черновик ответов (только владельцу-ученику).
+#[derive(Serialize)]
+pub struct AttemptDto {
+    pausable: bool,
+    paused_at: Option<NaiveDateTime>,
+    version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft: Option<Value>,
+}
+
+impl AttemptDto {
+    /// `pausable` — живой флаг теста; уже начатая пауза остаётся доступной,
+    /// даже если репетитор снял флаг. `show_draft` — только для владельца.
+    fn new(
+        tz: Tz,
+        pausable: bool,
+        assignment: &TestAssignment,
+        show_draft: bool,
+    ) -> Result<Self, ApiError> {
+        Ok(AttemptDto {
+            pausable: pausable || assignment.paused_at.is_some(),
+            paused_at: assignment.paused_at.map(|at| local(tz, at)),
+            version: assignment.attempt_version,
+            draft: if show_draft {
+                assignment
+                    .draft
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+            } else {
+                None
+            },
+        })
+    }
+}
+
 /// Детали назначения: снимок опроса, сдача и файлы.
 /// Правильные ответы (`answers`) получает только репетитор; ожидаемые ответы
 /// точных вопросов (`typed_answers`) ученик и родитель видят после сдачи.
@@ -192,6 +234,7 @@ pub struct AssignmentDetail {
     typed_answers: Option<Value>,
     submission: Option<SubmissionDto>,
     uploads: Vec<UploadDto>,
+    attempt: AttemptDto,
 }
 
 #[derive(Serialize)]
@@ -232,6 +275,8 @@ pub struct TestBody {
     answers: Value,
     #[serde(default)]
     allow_retakes: bool,
+    #[serde(default)]
+    pausable: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -247,6 +292,20 @@ pub struct AssignBody {
 #[derive(serde::Deserialize)]
 pub struct SubmitBody {
     answers: Value,
+    /// Версия попытки; отсутствует у старого клиента, тогда проверки нет.
+    #[serde(default)]
+    version: Option<i64>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PauseBody {
+    answers: Value,
+    version: i64,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ResumeBody {
+    version: i64,
 }
 
 #[derive(serde::Deserialize)]
@@ -289,6 +348,7 @@ pub async fn create(
         &body.json,
         &body.answers,
         body.allow_retakes,
+        body.pausable,
     )
     .await??;
     Ok((
@@ -319,6 +379,7 @@ pub async fn update(
         &body.json,
         &body.answers,
         body.allow_retakes,
+        body.pausable,
     )
     .await??;
     Ok(StatusCode::NO_CONTENT)
@@ -414,6 +475,7 @@ pub async fn assignment(
         return Err(Refusal::NotFound("Тест не найден").into());
     }
     let zone = viewer_zone(&caller.config, &caller.db, &caller.role).await?;
+    let show_draft = matches!(&caller.role, Role::Student(s) if s.id == assignment.student_id);
     let infos = caller.db.assignments_for_test(assignment.test_id).await?;
     let info = infos
         .iter()
@@ -445,6 +507,7 @@ pub async fn assignment(
             .map(|s| SubmissionDto::new_in(zone, s))
             .transpose()?,
         uploads: uploads.iter().map(UploadDto::from).collect(),
+        attempt: AttemptDto::new(zone, info.pausable, &assignment, show_draft)?,
     }))
 }
 
@@ -514,9 +577,57 @@ pub async fn submit(
         &caller.student,
         id,
         body.answers,
+        body.version,
     )
     .await??;
     Ok(Json(SubmissionDto::new_in(viewer.tz, &submission)?))
+}
+
+/// Пауза: сохраняет ответы и скрывает вопросы. Версия приходит из деталей.
+pub async fn pause(
+    caller: StudentCaller,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<PauseBody>,
+) -> Result<Json<AttemptDto>, ApiError> {
+    // Зона читается до записи, как в submit: ответ не теряет ни 409, ни 422.
+    let viewer = ViewerTz::load(
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Student(caller.student.id),
+    )
+    .await?;
+    let (assignment, pausable) = service::tests::pause(
+        &caller.config,
+        &caller.db,
+        &caller.student,
+        id,
+        body.answers,
+        body.version,
+    )
+    .await??;
+    Ok(Json(AttemptDto::new(viewer.tz, pausable, &assignment, true)?))
+}
+
+/// Продолжение после паузы: черновик ответов сохраняется до сдачи.
+pub async fn resume(
+    caller: StudentCaller,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<ResumeBody>,
+) -> Result<Json<AttemptDto>, ApiError> {
+    let viewer = ViewerTz::load(
+        &caller.db,
+        caller.config.behavior().timezone,
+        ViewerId::Student(caller.student.id),
+    )
+    .await?;
+    let (assignment, pausable) = service::tests::resume(
+        &caller.db,
+        &caller.student,
+        id,
+        body.version,
+    )
+    .await??;
+    Ok(Json(AttemptDto::new(viewer.tz, pausable, &assignment, true)?))
 }
 
 /// Загрузка файла ответа: multipart с полями `question` и `file`.
@@ -1213,6 +1324,280 @@ mod tests {
         assert_eq!(
             (status, body),
             (StatusCode::CONFLICT, json!({"error": "Тест уже проверен"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn pausable_pause_flow() {
+        let app = testing::app("tests-pause").await;
+        let state = &app.state;
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+        let _petr = student(&state.db, 43, "Пётр").await;
+        let olga = parent(&state.db, 55, "Ольга").await;
+        state.db.link_child(olga.id, ivan.id).await.unwrap();
+
+        let mut body = test_body();
+        body["allow_retakes"] = json!(true);
+        body["pausable"] = json!(true);
+        let (status, body) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let tid = body["id"].as_i64().unwrap();
+        assert_eq!(body["pausable"], true);
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let uri = format!("/api/assignments/{assignment}");
+        let pause_uri = format!("/api/assignments/{assignment}/pause");
+        let resume_uri = format!("/api/assignments/{assignment}/resume");
+
+        // Новая попытка: пауза разрешена, черновика нет.
+        let (status, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["attempt"],
+            json!({"pausable": true, "paused_at": null, "version": 0})
+        );
+
+        // Пауза сохраняет ответы; версия растёт.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &pause_uri,
+            Some(42),
+            Some(json!({"answers": {"q1": "a"}, "version": 0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["pausable"], true);
+        assert_eq!(body["version"], 1);
+        assert!(body["paused_at"].is_string());
+        assert_eq!(body["draft"], json!({"q1": "a"}));
+
+        // Ученик видит черновик; репетитор и родитель — только факт паузы.
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(body["attempt"]["draft"], json!({"q1": "a"}));
+        assert!(body["attempt"]["paused_at"].is_string());
+        for who in [TUTOR_ID, 55] {
+            let (status, body) = testing::call(router, Method::GET, &uri, Some(who), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["attempt"]["version"], 1);
+            assert!(body["attempt"]["paused_at"].is_string());
+            assert!(body["attempt"].get("draft").is_none());
+        }
+
+        // Повтор с устаревшей версией — отказ.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &pause_uri,
+            Some(42),
+            Some(json!({"answers": {"q1": "b"}, "version": 0})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест изменился: обновите страницу"}))
+        );
+
+        // Снятый флаг не ломает уже начатую паузу: эффективный флаг остаётся.
+        let mut off = test_body();
+        off["allow_retakes"] = json!(true);
+        off["pausable"] = json!(false);
+        let (status, _) = testing::call(
+            router,
+            Method::PUT,
+            &format!("/api/tests/{tid}"),
+            Some(TUTOR_ID),
+            Some(off),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(body["attempt"]["pausable"], true);
+        assert_eq!(body["attempt"]["draft"], json!({"q1": "a"}));
+
+        // Продолжение работает и не теряет черновик; повтор с текущей версией — no-op.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &resume_uri,
+            Some(42),
+            Some(json!({"version": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["paused_at"], json!(null));
+        assert_eq!(body["version"], 2);
+        assert_eq!(body["draft"], json!({"q1": "a"}));
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &resume_uri,
+            Some(42),
+            Some(json!({"version": 2})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], 2);
+        // Старая версия продолжения — отказ, а не молчаливый повтор.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &resume_uri,
+            Some(42),
+            Some(json!({"version": 1})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест изменился: обновите страницу"}))
+        );
+
+        // Сдача с текущей версией чистит черновик; старая версия отклоняется.
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/submit"),
+            Some(42),
+            Some(json!({"answers": data(), "version": 2})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
+        assert_eq!(body["attempt"]["paused_at"], json!(null));
+        assert_eq!(body["attempt"]["version"], 3);
+        assert!(body["attempt"].get("draft").is_none());
+        assert_eq!(body["submission"]["status"], "submitted");
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/submit"),
+            Some(42),
+            Some(json!({"answers": data(), "version": 2})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест изменился: обновите страницу"}))
+        );
+
+        // Пауза в пересдаче: файл не загрузить, пока тест на паузе.
+        let mut on = test_body();
+        on["allow_retakes"] = json!(true);
+        on["pausable"] = json!(true);
+        let (status, _) = testing::call(
+            router,
+            Method::PUT,
+            &format!("/api/tests/{tid}"),
+            Some(TUTOR_ID),
+            Some(on),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &pause_uri,
+            Some(42),
+            Some(json!({"answers": {"q1": "b"}, "version": 3})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (content_type, bytes) =
+            multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf");
+        let (status, _, body) = testing::call_raw(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/upload"),
+            Some(42),
+            Some(&content_type),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "Тест на паузе: сначала продолжите"})
+        );
+        // Сдача и проверка оставляют паузу, но продолжение уже закрыто.
+        let (status, _) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/review"),
+            Some(TUTOR_ID),
+            Some(json!({"grade": "5"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &resume_uri,
+            Some(42),
+            Some(json!({"version": 4})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест уже проверен"}))
+        );
+
+        // Пауза не-паузируемого теста — отказ; роли и чужое назначение.
+        let plain = create_test(&app).await;
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{plain}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let plain_assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{plain_assignment}/pause"),
+            Some(42),
+            Some(json!({"answers": {}, "version": 0})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Этот тест нельзя приостановить"}))
+        );
+        for who in [TUTOR_ID, 55] {
+            let (status, body) = testing::call(
+                router,
+                Method::POST,
+                &pause_uri,
+                Some(who),
+                Some(json!({"answers": {}, "version": 0})),
+            )
+            .await;
+            assert_eq!(
+                (status, body),
+                (StatusCode::FORBIDDEN, json!({"error": STUDENT_ONLY}))
+            );
+        }
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &pause_uri,
+            Some(43),
+            Some(json!({"answers": {}, "version": 0})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
         );
     }
 

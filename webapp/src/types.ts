@@ -534,6 +534,8 @@ export interface TestFull {
   json: SurveyJson
   answers: Record<string, string | string[]>
   allow_retakes: boolean
+  /** Разрешена ли пауза во время прохождения. */
+  pausable: boolean
   created_at: DateTimeStr
 }
 
@@ -542,6 +544,7 @@ export interface TestBody {
   json: SurveyJson
   answers: Record<string, string | string[]>
   allow_retakes: boolean
+  pausable: boolean
 }
 
 /** Назначение теста ученику со статусом последней сдачи. */
@@ -586,6 +589,17 @@ export interface TestUpload {
   url: string
 }
 
+/** Состояние попытки: пауза, версия и черновик ответов. */
+export interface Attempt {
+  /** Живой флаг теста или уже начатая пауза. */
+  pausable: boolean
+  paused_at: DateTimeStr | null
+  /** Версия для защиты от устаревших вкладок. */
+  version: number
+  /** Черновик ответов; сервер отдаёт его только ученику-владельцу. */
+  draft?: Record<string, unknown>
+}
+
 /** Детали назначения: ученику без правильных ответов. */
 export interface AssignmentDetail {
   assignment: Assignment
@@ -596,6 +610,7 @@ export interface AssignmentDetail {
   typed_answers?: Record<string, string>
   submission: Submission | null
   uploads: TestUpload[]
+  attempt: Attempt
 }
 
 export interface AssignBody {
