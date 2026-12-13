@@ -146,18 +146,22 @@ function startTaking(data?: Record<string, unknown>): void {
   if (data) survey.data = data
   // Пакет файлов остаётся за той попыткой и той формой, где начался:
   // после перехода файлы не уходят в другое назначение.
-  const stale = () => pending.value || runner.value !== survey || id.value !== target
+  const targetGone = () => runner.value !== survey || id.value !== target
+  // Пауза уже снимает ответы: новый пакет в этот черновик не попадёт.
+  // Уже принятый пакет догружает все файлы — пауза ждёт его, и снимок
+  // получает каждое вложение, а не только первое.
+  const refuse = () => pending.value || targetGone()
   survey.onUploadFiles.add((_, options) => {
     const task = (async () => {
-      if (stale()) {
-        // Пауза уже снимает ответы: новый файл в этот черновик не попадёт.
+      if (refuse()) {
         options.callback([], ['Загрузка отменена'])
         return
       }
       const uploaded: { file: File; content: string }[] = []
       const errors: string[] = []
       for (const file of options.files) {
-        if (stale()) {
+        // Переход обрывает пакет: остальные файлы принадлежат другой форме.
+        if (targetGone()) {
           errors.push('Загрузка отменена')
           break
         }
@@ -168,7 +172,7 @@ function startTaking(data?: Record<string, unknown>): void {
           errors.push(`${file.name}: ${errorText(err)}`)
         }
       }
-      // Уже загруженные файлы не теряются, даже если пакет прерван паузой.
+      // Уже загруженные файлы не теряются, даже если пакет прерван переходом.
       if (errors.length > 0) options.callback(uploaded, errors)
       else options.callback(uploaded)
     })()
