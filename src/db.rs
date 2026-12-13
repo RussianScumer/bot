@@ -5481,6 +5481,7 @@ impl Db {
     pub async fn pause_attempt(
         &self,
         assignment_id: i64,
+        student_id: i64,
         draft: &str,
         expected_version: i64,
         now: DateTime<Utc>,
@@ -5488,27 +5489,21 @@ impl Db {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !owned_row_on(&mut *tx, "test_assignments", assignment_id, owner).await? {
-            bail!("назначение вне кабинета: {assignment_id}");
-        }
-        let (paused_at, version): (Option<DateTime<Utc>>, i64) = sqlx::query_as(
-            "SELECT paused_at, attempt_version FROM test_assignments WHERE id = ?",
-        )
-        .bind(assignment_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let Some(row) =
+            student_assignment_on(&mut *tx, assignment_id, student_id, filter, owner).await?
+        else {
+            return Ok(Err(AttemptRefusal::Missing));
+        };
         let (pausable, allow_retakes): (bool, bool) = sqlx::query_as(
-            "SELECT pausable, allow_retakes FROM tests
-             WHERE id = (SELECT test_id FROM test_assignments WHERE id = ?)",
+            "SELECT pausable, allow_retakes FROM tests WHERE id = ?",
         )
-        .bind(assignment_id)
+        .bind(row.test_id)
         .fetch_one(&mut *tx)
         .await?;
-        if expected_version != version {
+        if expected_version != row.attempt_version {
             return Ok(Err(AttemptRefusal::Changed));
         }
-        if paused_at.is_some() {
-            let row = assignment_row_on(&mut *tx, assignment_id, filter, owner).await?;
+        if row.paused_at.is_some() {
             tx.commit().await?;
             return Ok(Ok((row, pausable)));
         }
@@ -5542,32 +5537,27 @@ impl Db {
     pub async fn resume_attempt(
         &self,
         assignment_id: i64,
+        student_id: i64,
         expected_version: i64,
     ) -> Result<Result<(TestAssignment, bool), AttemptRefusal>> {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !owned_row_on(&mut *tx, "test_assignments", assignment_id, owner).await? {
-            bail!("назначение вне кабинета: {assignment_id}");
-        }
-        let (paused_at, version): (Option<DateTime<Utc>>, i64) = sqlx::query_as(
-            "SELECT paused_at, attempt_version FROM test_assignments WHERE id = ?",
-        )
-        .bind(assignment_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let Some(row) =
+            student_assignment_on(&mut *tx, assignment_id, student_id, filter, owner).await?
+        else {
+            return Ok(Err(AttemptRefusal::Missing));
+        };
         let (pausable, allow_retakes): (bool, bool) = sqlx::query_as(
-            "SELECT pausable, allow_retakes FROM tests
-             WHERE id = (SELECT test_id FROM test_assignments WHERE id = ?)",
+            "SELECT pausable, allow_retakes FROM tests WHERE id = ?",
         )
-        .bind(assignment_id)
+        .bind(row.test_id)
         .fetch_one(&mut *tx)
         .await?;
-        if expected_version != version {
+        if expected_version != row.attempt_version {
             return Ok(Err(AttemptRefusal::Changed));
         }
-        if paused_at.is_none() {
-            let row = assignment_row_on(&mut *tx, assignment_id, filter, owner).await?;
+        if row.paused_at.is_none() {
             tx.commit().await?;
             return Ok(Ok((row, pausable)));
         }
@@ -5595,6 +5585,7 @@ impl Db {
     pub async fn submit_attempt(
         &self,
         assignment_id: i64,
+        student_id: i64,
         answers: &str,
         auto_score: Option<i64>,
         auto_total: Option<i64>,
@@ -5604,23 +5595,17 @@ impl Db {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if !owned_row_on(&mut *tx, "test_assignments", assignment_id, owner).await? {
-            bail!("назначение вне кабинета: {assignment_id}");
-        }
-        let (paused_at, version): (Option<DateTime<Utc>>, i64) = sqlx::query_as(
-            "SELECT paused_at, attempt_version FROM test_assignments WHERE id = ?",
-        )
-        .bind(assignment_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let allow_retakes: bool = sqlx::query_scalar(
-            "SELECT allow_retakes FROM tests
-             WHERE id = (SELECT test_id FROM test_assignments WHERE id = ?)",
-        )
-        .bind(assignment_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if paused_at.is_some() {
+        let Some(row) =
+            student_assignment_on(&mut *tx, assignment_id, student_id, filter, owner).await?
+        else {
+            return Ok(Err(AttemptRefusal::Missing));
+        };
+        let allow_retakes: bool =
+            sqlx::query_scalar("SELECT allow_retakes FROM tests WHERE id = ?")
+                .bind(row.test_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if row.paused_at.is_some() {
             return Ok(Err(AttemptRefusal::Paused));
         }
         let latest = latest_status_on(&mut *tx, assignment_id, filter, owner).await?;
@@ -5628,7 +5613,7 @@ impl Db {
             return Ok(Err(refusal));
         }
         if let Some(expected) = expected_version {
-            if expected != version {
+            if expected != row.attempt_version {
                 return Ok(Err(AttemptRefusal::Changed));
             }
         }
@@ -5646,6 +5631,35 @@ impl Db {
         .await?;
         tx.commit().await?;
         Ok(Ok(submission))
+    }
+
+    /// Детали назначения из одного снапшота: строка попытки, строка списка
+    /// (живой `pausable`) и последняя сдача читаются в одной транзакции, поэтому
+    /// черновик и версия не расходятся с `submission`.
+    pub async fn assignment_state(
+        &self,
+        id: i64,
+    ) -> Result<Option<(AssignmentInfo, TestAssignment, Option<TestSubmission>)>> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
+        let Some(assignment) = assignment_row_on(&mut *tx, id, filter, owner).await? else {
+            return Ok(None);
+        };
+        let sql = format!(
+            "{} WHERE a.id = ? AND (a.{})",
+            assignment_info_sql(""),
+            filter
+        );
+        let mut query =
+            sqlx::query_as::<_, AssignmentInfo>(sqlx::AssertSqlSafe(sql)).bind(id);
+        if let Some(owner) = owner {
+            query = query.bind(owner);
+        }
+        let info = query.fetch_one(&mut *tx).await?;
+        let submission = latest_submission_on(&mut *tx, id, filter, owner).await?;
+        tx.commit().await?;
+        Ok(Some((info, assignment, submission)))
     }
 
     /// Назначения теста с последней сдачей каждого ученика, по порядку назначения.
@@ -5761,6 +5775,8 @@ impl Db {
 
     /// Записывает сдачу со статусом `submitted`. Чужое назначение — ошибка
     /// `назначение вне кабинета`, строка не пишется.
+    /// Сырой путь только для тестов базы; сервис сдаёт через `submit_attempt`.
+    #[cfg(test)]
     pub async fn add_submission(
         &self,
         assignment_id: i64,
@@ -5811,8 +5827,9 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Записывает загруженный файл ответа. Чужое назначение — ошибка
-    /// `назначение вне кабинета`, строка не пишется.
+    /// Записывает загруженный файл ответа, только для тестов базы: чужое
+    /// назначение — ошибка `назначение вне кабинета`, строка не пишется.
+    #[cfg(test)]
     pub async fn add_upload(
         &self,
         assignment_id: i64,
@@ -5830,24 +5847,54 @@ impl Db {
         if !owned_row_on(&mut *tx, "test_assignments", assignment_id, owner).await? {
             bail!("назначение вне кабинета: {assignment_id}");
         }
-        let upload = sqlx::query_as::<_, TestUpload>(
-            "INSERT INTO test_uploads
-                 (owner_id, assignment_id, question, filename, mime, size, path, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             RETURNING id, assignment_id, question, filename, mime, size, path, created_at",
+        let upload = insert_upload_on(
+            &mut *tx, owner, assignment_id, question, filename, mime, size, path, now,
         )
-        .bind(owner)
-        .bind(assignment_id)
-        .bind(question)
-        .bind(filename)
-        .bind(mime)
-        .bind(size)
-        .bind(path)
-        .bind(now)
-        .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(upload)
+    }
+
+    /// Записывает загруженный файл ответа с атомарной проверкой ученика,
+    /// паузы и закрытой попытки: вложение не переживёт паузу, начатую после
+    /// проверки в сервисе.
+    pub async fn add_attempt_upload(
+        &self,
+        assignment_id: i64,
+        student_id: i64,
+        question: &str,
+        filename: &str,
+        mime: &str,
+        size: i64,
+        path: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Result<TestUpload, AttemptRefusal>> {
+        let owner = self.people_owner().await?;
+        let filter = people_filter(owner);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(row) =
+            student_assignment_on(&mut *tx, assignment_id, student_id, filter, owner).await?
+        else {
+            return Ok(Err(AttemptRefusal::Missing));
+        };
+        let allow_retakes: bool =
+            sqlx::query_scalar("SELECT allow_retakes FROM tests WHERE id = ?")
+                .bind(row.test_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if row.paused_at.is_some() {
+            return Ok(Err(AttemptRefusal::Paused));
+        }
+        let latest = latest_status_on(&mut *tx, assignment_id, filter, owner).await?;
+        if let Some(refusal) = attempt_refusal(allow_retakes, latest) {
+            return Ok(Err(refusal));
+        }
+        let upload = insert_upload_on(
+            &mut *tx, owner, assignment_id, question, filename, mime, size, path, now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Ok(upload))
     }
 
     /// Файл ответа этого кабинета; чужой id выглядит отсутствующим.
@@ -7233,7 +7280,7 @@ async fn assignment_row_on<'e, E>(
     id: i64,
     filter: &str,
     owner: Option<i64>,
-) -> Result<TestAssignment>
+) -> Result<Option<TestAssignment>>
 where
     E: Executor<'e, Database = Sqlite>,
 {
@@ -7246,7 +7293,58 @@ where
     if let Some(owner) = owner {
         query = query.bind(owner);
     }
-    Ok(query.fetch_one(executor).await?)
+    Ok(query.fetch_optional(executor).await?)
+}
+
+/// Полная строка назначения в области владельца, принадлежащая указанному
+/// ученику. Чужое и исчезнувшее назначение одинаково отсутствуют; проверка
+/// входит в ту же транзакцию, что и запись.
+async fn student_assignment_on<'e, E>(
+    executor: E,
+    id: i64,
+    student_id: i64,
+    filter: &str,
+    owner: Option<i64>,
+) -> Result<Option<TestAssignment>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let sql = format!(
+        "SELECT id, test_id, student_id, lesson_id, json, answers, created_at,
+                draft, paused_at, attempt_version
+         FROM test_assignments WHERE id = ? AND student_id = ? AND ({filter})"
+    );
+    let mut query = sqlx::query_as::<_, TestAssignment>(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(student_id);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    Ok(query.fetch_optional(executor).await?)
+}
+
+/// Последняя сдача назначения целиком в открытой транзакции.
+async fn latest_submission_on<'e, E>(
+    executor: E,
+    assignment_id: i64,
+    filter: &str,
+    owner: Option<i64>,
+) -> Result<Option<TestSubmission>>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let sql = format!(
+        "SELECT id, assignment_id, answers, auto_score, auto_total, grade, comment,
+                status, submitted_at, reviewed_at
+         FROM test_submissions
+         WHERE assignment_id = ? AND ({filter}) ORDER BY id DESC LIMIT 1"
+    );
+    let mut query = sqlx::query_as::<_, TestSubmission>(sqlx::AssertSqlSafe(sql))
+        .bind(assignment_id);
+    if let Some(owner) = owner {
+        query = query.bind(owner);
+    }
+    Ok(query.fetch_optional(executor).await?)
 }
 
 /// Статус последней сдачи назначения в открытой транзакции.
@@ -7314,6 +7412,41 @@ where
     .fetch_one(executor)
     .await?;
     Ok(submission)
+}
+
+/// Вставка файла ответа: одна SQL для сырого тестового пути и для загрузки
+/// с атомарной проверкой попытки. Вызывающий держит write-lock.
+async fn insert_upload_on<'e, E>(
+    executor: E,
+    owner: Option<i64>,
+    assignment_id: i64,
+    question: &str,
+    filename: &str,
+    mime: &str,
+    size: i64,
+    path: &str,
+    now: DateTime<Utc>,
+) -> Result<TestUpload>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let upload = sqlx::query_as::<_, TestUpload>(
+        "INSERT INTO test_uploads
+             (owner_id, assignment_id, question, filename, mime, size, path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id, assignment_id, question, filename, mime, size, path, created_at",
+    )
+    .bind(owner)
+    .bind(assignment_id)
+    .bind(question)
+    .bind(filename)
+    .bind(mime)
+    .bind(size)
+    .bind(path)
+    .bind(now)
+    .fetch_one(executor)
+    .await?;
+    Ok(upload)
 }
 
 /// Переходное правило для строк без владельца: кабинет угадывается, только если
@@ -19580,6 +19713,7 @@ mod tests {
         let now = Utc::now().trunc_subsecs(0);
         let later = now + TimeDelta::minutes(5);
         let ivan = pupil(&db, 1, "Иван").await;
+        let petr = pupil(&db, 2, "Пётр").await;
         let test = db
             .create_test("С паузой", "{}", "{}", true, true, now)
             .await
@@ -19594,9 +19728,32 @@ mod tests {
         assert_eq!(assignment.paused_at, None);
         assert_eq!(assignment.attempt_version, 0);
 
+        // Чужой ученик не паузит, не продолжает и не сдаёт это назначение.
+        assert_eq!(
+            db.pause_attempt(assignment.id, petr.id, "{}", 0, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+        assert_eq!(
+            db.resume_attempt(assignment.id, petr.id, 0)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+        assert_eq!(
+            db.submit_attempt(assignment.id, petr.id, "{}", None, None, Some(0), now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+
         // Пауза сохраняет черновик и время, поднимает версию.
         let (paused, pausable) = db
-            .pause_attempt(assignment.id, "{\"q1\":\"a\"}", 0, now)
+            .pause_attempt(assignment.id, ivan.id, "{\"q1\":\"a\"}", 0, now)
             .await
             .unwrap()
             .unwrap();
@@ -19604,10 +19761,50 @@ mod tests {
         assert_eq!(paused.draft.as_deref(), Some("{\"q1\":\"a\"}"));
         assert_eq!(paused.paused_at, Some(now));
         assert_eq!(paused.attempt_version, 1);
+        // Один снапшот отдаёт живой флаг, черновик и отсутствие сдачи.
+        let (info, row, submission) = db.assignment_state(assignment.id).await.unwrap().unwrap();
+        assert!(info.pausable);
+        assert_eq!(row.draft.as_deref(), Some("{\"q1\":\"a\"}"));
+        assert!(submission.is_none());
+
+        // Загрузка проверяет ученика и паузу под тем же write-lock.
+        assert_eq!(
+            db.add_attempt_upload(
+                assignment.id,
+                petr.id,
+                "q3_file",
+                "a.pdf",
+                "application/pdf",
+                3,
+                "staged",
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+        assert_eq!(
+            db.add_attempt_upload(
+                assignment.id,
+                ivan.id,
+                "q3_file",
+                "a.pdf",
+                "application/pdf",
+                3,
+                "staged",
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap_err(),
+            AttemptRefusal::Paused
+        );
+        assert!(db.uploads_for_assignment(assignment.id).await.unwrap().is_empty());
 
         // Повтор с текущей версией ничего не перезаписывает.
         let (again, _) = db
-            .pause_attempt(assignment.id, "{\"q1\":\"b\"}", 1, later)
+            .pause_attempt(assignment.id, ivan.id, "{\"q1\":\"b\"}", 1, later)
             .await
             .unwrap()
             .unwrap();
@@ -19617,16 +19814,27 @@ mod tests {
 
         // Устаревшая версия — отказ.
         assert_eq!(
-            db.pause_attempt(assignment.id, "{}", 0, later).await.unwrap().unwrap_err(),
+            db.pause_attempt(assignment.id, ivan.id, "{}", 0, later)
+                .await
+                .unwrap()
+                .unwrap_err(),
             AttemptRefusal::Changed
         );
 
         // Продолжение снимает паузу, но не черновик.
-        let (resumed, _) = db.resume_attempt(assignment.id, 1).await.unwrap().unwrap();
+        let (resumed, _) = db
+            .resume_attempt(assignment.id, ivan.id, 1)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(resumed.paused_at, None);
         assert_eq!(resumed.draft.as_deref(), Some("{\"q1\":\"a\"}"));
         assert_eq!(resumed.attempt_version, 2);
-        let (noop, _) = db.resume_attempt(assignment.id, 2).await.unwrap().unwrap();
+        let (noop, _) = db
+            .resume_attempt(assignment.id, ivan.id, 2)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(noop.paused_at, None);
         assert_eq!(noop.attempt_version, 2);
 
@@ -19634,6 +19842,7 @@ mod tests {
         let submission = db
             .submit_attempt(
                 assignment.id,
+                ivan.id,
                 "{\"q1\":\"a\"}",
                 Some(1),
                 Some(1),
@@ -19648,17 +19857,30 @@ mod tests {
         assert_eq!(stored.draft, None);
         assert_eq!(stored.paused_at, None);
         assert_eq!(stored.attempt_version, 3);
+        let (state_info, state_row, state_submission) =
+            db.assignment_state(assignment.id).await.unwrap().unwrap();
+        assert_eq!(state_info.status, Some(SubmissionStatus::Submitted));
+        assert_eq!(state_row.draft, None);
+        assert_eq!(state_submission.unwrap().id, submission.id);
 
         // Устаревшая версия сдачи при разрешённых пересдачах — отказ.
         assert_eq!(
-            db.submit_attempt(assignment.id, "{}", None, None, Some(2), now)
+            db.submit_attempt(assignment.id, ivan.id, "{}", None, None, Some(2), now)
                 .await
                 .unwrap().unwrap_err(),
             AttemptRefusal::Changed
         );
         // Пересдача с текущей версией проходит.
         let second = db
-            .submit_attempt(assignment.id, "{\"q1\":\"b\"}", None, None, Some(3), now)
+            .submit_attempt(
+                assignment.id,
+                ivan.id,
+                "{\"q1\":\"b\"}",
+                None,
+                None,
+                Some(3),
+                now,
+            )
             .await
             .unwrap()
             .unwrap();
@@ -19666,14 +19888,17 @@ mod tests {
 
         // Пауза во время пересдачи, проверка закрывает продолжение.
         let (paused, _) = db
-            .pause_attempt(assignment.id, "{\"q1\":\"c\"}", 4, now)
+            .pause_attempt(assignment.id, ivan.id, "{\"q1\":\"c\"}", 4, now)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(paused.attempt_version, 5);
         db.review_submission(second.id, "5", None, now).await.unwrap();
         assert_eq!(
-            db.resume_attempt(assignment.id, 5).await.unwrap().unwrap_err(),
+            db.resume_attempt(assignment.id, ivan.id, 5)
+                .await
+                .unwrap()
+                .unwrap_err(),
             AttemptRefusal::Reviewed
         );
 
@@ -19688,17 +19913,20 @@ mod tests {
             .unwrap()[0]
             .id;
         let first = db
-            .submit_attempt(reviewed_id, "{}", None, None, None, now)
+            .submit_attempt(reviewed_id, ivan.id, "{}", None, None, None, now)
             .await
             .unwrap()
             .unwrap();
         db.review_submission(first.id, "5", None, now).await.unwrap();
         assert_eq!(
-            db.pause_attempt(reviewed_id, "{}", 1, now).await.unwrap().unwrap_err(),
+            db.pause_attempt(reviewed_id, ivan.id, "{}", 1, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
             AttemptRefusal::Reviewed
         );
         assert_eq!(
-            db.submit_attempt(reviewed_id, "{}", None, None, Some(1), now)
+            db.submit_attempt(reviewed_id, ivan.id, "{}", None, None, Some(1), now)
                 .await
                 .unwrap().unwrap_err(),
             AttemptRefusal::Reviewed
@@ -19714,18 +19942,21 @@ mod tests {
             .await
             .unwrap()[0]
             .id;
-        db.submit_attempt(single_id, "{}", None, None, None, now)
+        db.submit_attempt(single_id, ivan.id, "{}", None, None, None, now)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            db.submit_attempt(single_id, "{}", None, None, None, now)
+            db.submit_attempt(single_id, ivan.id, "{}", None, None, None, now)
                 .await
                 .unwrap().unwrap_err(),
             AttemptRefusal::Closed
         );
         assert_eq!(
-            db.pause_attempt(single_id, "{}", 1, now).await.unwrap().unwrap_err(),
+            db.pause_attempt(single_id, ivan.id, "{}", 1, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
             AttemptRefusal::Closed
         );
 

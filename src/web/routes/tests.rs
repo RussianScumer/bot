@@ -468,7 +468,7 @@ pub async fn assignment(
             .collect(),
         Role::Stranger => return Err(ApiError::Forbidden(auth::STRANGER)),
     };
-    let Some(assignment) = caller.db.assignment(id).await? else {
+    let Some((info, assignment, submission)) = caller.db.assignment_state(id).await? else {
         return Err(Refusal::NotFound("Тест не найден").into());
     };
     if !tutor && !allowed.contains(&assignment.student_id) {
@@ -476,12 +476,6 @@ pub async fn assignment(
     }
     let zone = viewer_zone(&caller.config, &caller.db, &caller.role).await?;
     let show_draft = matches!(&caller.role, Role::Student(s) if s.id == assignment.student_id);
-    let infos = caller.db.assignments_for_test(assignment.test_id).await?;
-    let info = infos
-        .iter()
-        .find(|info| info.id == id)
-        .expect("назначение есть в списке своего теста");
-    let submission = caller.db.latest_submission(id).await?;
     let uploads = caller.db.uploads_for_assignment(id).await?;
     let mut json: Value = serde_json::from_str(&assignment.json)?;
     // До сдачи ученик и родитель не видят пояснения; после любой сдачи и репетитору — полный JSON.
@@ -498,7 +492,7 @@ pub async fn assignment(
         None
     };
     Ok(Json(AssignmentDetail {
-        assignment: AssignmentDto::new_in(zone, info),
+        assignment: AssignmentDto::new_in(zone, &info),
         json,
         answers: if tutor { Some(serde_json::from_str(&assignment.answers)?) } else { None },
         typed_answers,
@@ -1406,6 +1400,19 @@ mod tests {
             (status, body),
             (StatusCode::CONFLICT, json!({"error": "Тест изменился: обновите страницу"}))
         );
+        // Устаревшая версия отвечает 409 и при неверных ответах.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &pause_uri,
+            Some(42),
+            Some(json!({"answers": ["a"], "version": 0})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест изменился: обновите страницу"}))
+        );
 
         // Снятый флаг не ломает уже начатую паузу: эффективный флаг остаётся.
         let mut off = test_body();
@@ -1482,6 +1489,19 @@ mod tests {
             &format!("/api/assignments/{assignment}/submit"),
             Some(42),
             Some(json!({"answers": data(), "version": 2})),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::CONFLICT, json!({"error": "Тест изменился: обновите страницу"}))
+        );
+        // Старая версия отвечает 409 и при неверных ответах.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{assignment}/submit"),
+            Some(42),
+            Some(json!({"answers": ["a"], "version": 2})),
         )
         .await;
         assert_eq!(

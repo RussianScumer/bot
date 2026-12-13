@@ -2,7 +2,7 @@
 import { computed, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { SurveyComponent } from 'survey-vue3-ui'
-import type { SurveyModel } from 'survey-core'
+import type { QuestionFileModel, SurveyModel } from 'survey-core'
 import { ApiError, api, downloadUpload, errorText, uploadTestFile } from '../api'
 import { haptic } from '../telegram'
 import { scoreText } from '../format'
@@ -45,6 +45,9 @@ const taking = ref(false)
 // shallowRef: модель SurveyJS — класс, глубокое разворачивание ref ломает её тип.
 const runner = shallowRef<SurveyModel | null>(null)
 const result = shallowRef<SurveyModel | null>(null)
+// Загрузки файлов, ещё не получившие ответ сервера: пауза ждёт их, чтобы
+// вложения попали в черновик.
+const uploads = new Set<Promise<void>>()
 
 const submission = computed<Submission | null>(() => detail.value?.submission ?? null)
 const attempt = computed<Attempt | null>(() => detail.value?.attempt ?? null)
@@ -76,32 +79,37 @@ async function load(): Promise<void> {
   try {
     const d = await api.assignment(id.value)
     if (my !== seq) return
-    detail.value = d
-    // Пауза важнее результата, пока пересдача открыта. Проверенная сдача или
-    // запрет пересдач закрывают продолжение: показываем результат.
-    if (paused.value) {
-      taking.value = true
-      runner.value = null
-      result.value = null
-      return
-    }
-    if (d.submission === null) {
-      // Родитель не начинает прохождение: без сдачи шаблон покажет «Тест ещё не сдан».
-      if (!session.isParent) startTaking(d.attempt.draft)
-      return
-    }
-    // Продолженная пересдача ещё не сдана: черновик остался после Resume.
-    if (!session.isParent
-      && d.assignment.allow_retakes
-      && d.submission.status !== 'reviewed'
-      && d.attempt.draft !== undefined) {
-      startTaking(d.attempt.draft)
-      return
-    }
-    showResult(d.submission)
+    applyDetail(d)
   } catch (err) {
     if (my === seq) error.value = errorText(err)
   }
+}
+
+/** Одна очередь показа для загрузки и обновления после сдачи. */
+function applyDetail(d: AssignmentDetail): void {
+  detail.value = d
+  // Пауза важнее результата, пока пересдача открыта. Проверенная сдача или
+  // запрет пересдач закрывают продолжение: показываем результат.
+  if (paused.value) {
+    taking.value = true
+    runner.value = null
+    result.value = null
+    return
+  }
+  if (d.submission === null) {
+    // Родитель не начинает прохождение: без сдачи шаблон покажет «Тест ещё не сдан».
+    if (!session.isParent) startTaking(d.attempt.draft)
+    return
+  }
+  // Продолженная пересдача ещё не сдана: черновик остался после Resume.
+  if (!session.isParent
+    && d.assignment.allow_retakes
+    && d.submission.status !== 'reviewed'
+    && d.attempt.draft !== undefined) {
+    startTaking(d.attempt.draft)
+    return
+  }
+  showResult(d.submission)
 }
 
 watch(id, () => {
@@ -111,16 +119,34 @@ watch(id, () => {
   load()
 }, { immediate: true })
 
+/** Серверная загрузка включается только при storeDataAsText=false; старые
+ *  снимки этого не хранят, поэтому выставляем флаг на модели прохождения. */
+function enableFileUploads(survey: SurveyModel): void {
+  for (const question of survey.getAllQuestions()) {
+    if (question.getType() === 'file') {
+      (question as QuestionFileModel).storeDataAsText = false
+    }
+  }
+}
+
 /** Модель прохождения: загрузка файлов на сервер и сдача по «Завершить». */
 function startTaking(data?: Record<string, unknown>): void {
   if (session.isParent) return // родитель только смотрит результат, не сдаёт
   if (!detail.value) return
   const survey = makeSurvey(detail.value.json)
+  enableFileUploads(survey)
   survey.showCompletedPage = false
-  if (data) survey.data = data
+  // Скачивание нужно до data: уже сохранённые файлы черновика грузят превью
+  // через подписанный путь, а не как data URL.
   attachDownload(survey)
+  if (data) survey.data = data
   survey.onUploadFiles.add((_, options) => {
-    void (async () => {
+    const task = (async () => {
+      if (pending.value) {
+        // Пауза уже снимает ответы: новый файл в этот черновик не попадёт.
+        options.callback([], ['Дождитесь паузы'])
+        return
+      }
       const uploaded: { file: File; content: string }[] = []
       const errors: string[] = []
       for (const file of options.files) {
@@ -134,6 +160,11 @@ function startTaking(data?: Record<string, unknown>): void {
       if (errors.length > 0) options.callback([], errors)
       else options.callback(uploaded)
     })()
+    uploads.add(task)
+    void task.then(
+      () => uploads.delete(task),
+      () => uploads.delete(task),
+    )
   })
   survey.onComplete.add((sender) => {
     void submit(sender.data)
@@ -144,10 +175,11 @@ function startTaking(data?: Record<string, unknown>): void {
 }
 
 async function submit(data: Record<string, unknown>): Promise<void> {
-  if (submitting.value) return
+  if (submitting.value || pending.value) return
   submitting.value = true
   note.value = null
   const my = seq
+  const target = id.value
   try {
     const saved = await api.submitTest(id.value, data, attempt.value?.version)
     haptic('success')
@@ -167,14 +199,17 @@ async function submit(data: Record<string, unknown>): Promise<void> {
       }
     }
     // После сдачи сервер отдаёт json с пояснениями — обновляем снимок для результата.
+    // Свежие детали применяются той же очередью, что и загрузка: другая вкладка
+    // могла уже продолжить пересдачу, и тогда черновик важнее старого результата.
+    let fresh: AssignmentDetail | null = null
     try {
-      const fresh = await api.assignment(id.value)
-      if (my === seq && detail.value) detail.value = fresh
+      fresh = await api.assignment(id.value)
     } catch {
       // Пояснения не получены: результат из кэшированного снимка, без ошибки.
     }
     if (my !== seq) return
-    showResult(saved)
+    if (fresh) applyDetail(fresh)
+    else showResult(saved)
   } catch (err) {
     if (my !== seq) return
     note.value = errorText(err)
@@ -182,7 +217,7 @@ async function submit(data: Record<string, unknown>): Promise<void> {
     if (err instanceof ApiError && err.status === 409) {
       // Устаревшая вкладка: загруженное состояние — правда (результат или пауза).
       await load()
-      note.value = errorText(err)
+      if (id.value === target) note.value = errorText(err)
     } else {
       // Возвращаем ответы ученику: можно поправить и сдать снова.
       startTaking(data)
@@ -255,21 +290,33 @@ function blobToBase64(blob: Blob): Promise<string> {
 
 /** Пауза: ответы уходят на сервер; вопросы скрываются только после успеха. */
 async function pause(): Promise<void> {
-  if (pending.value || !runner.value || !attempt.value) return
+  if (pending.value || submitting.value || !runner.value || !attempt.value) return
+  const my = seq
+  const survey = runner.value
+  const version = attempt.value.version
   pending.value = true
   note.value = null
+  // Снимок ответов должен быть последним: пока запрос идёт, форма не
+  // принимает правки, новые файлы и завершение.
+  survey.readOnly = true
   try {
+    if (uploads.size > 0) await Promise.allSettled([...uploads])
+    if (my !== seq) return
     const state = await api.pauseTest(
       id.value,
-      runner.value.data as Record<string, unknown>,
-      attempt.value.version,
+      survey.data as Record<string, unknown>,
+      version,
     )
+    if (my !== seq) return
     haptic('success')
     if (detail.value) detail.value.attempt = state
     runner.value = null
     result.value = null
     taking.value = true
   } catch (err) {
+    if (my !== seq) return
+    // Та же форма и те же ответы остаются: паузу можно повторить.
+    survey.readOnly = false
     note.value = errorText(err)
     haptic('error')
   } finally {
@@ -280,18 +327,24 @@ async function pause(): Promise<void> {
 /** Продолжение: черновик ответов возвращается в форму. */
 async function resume(): Promise<void> {
   if (pending.value || !attempt.value) return
+  const my = seq
+  const target = id.value
   pending.value = true
   note.value = null
   try {
-    const state = await api.resumeTest(id.value, attempt.value.version)
+    const state = await api.resumeTest(target, attempt.value.version)
+    if (my !== seq) return
     haptic('success')
     if (detail.value) detail.value.attempt = state
     startTaking(state.draft)
   } catch (err) {
-    note.value = errorText(err)
+    if (my !== seq) return
     haptic('error')
     if (err instanceof ApiError && err.status === 409) {
       await load()
+      // Поздний ответ не пишет ошибку в уже другую карточку.
+      if (id.value === target) note.value = errorText(err)
+    } else {
       note.value = errorText(err)
     }
   } finally {
@@ -320,7 +373,7 @@ function retake(): void {
       <!-- Прохождение -->
       <template v-else-if="taking && runner">
         <div v-if="attempt?.pausable && !session.isParent" class="d-flex justify-content-end mb-2">
-          <button class="btn btn-outline-secondary btn-sm" :disabled="pending" @click="pause">Пауза</button>
+          <button class="btn btn-outline-secondary btn-sm" :disabled="pending || submitting" @click="pause">Пауза</button>
         </div>
         <SurveyComponent :survey="runner" />
         <p v-if="submitting" class="text-body-secondary mt-2">Отправка ответов…</p>

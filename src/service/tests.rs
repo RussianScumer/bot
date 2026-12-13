@@ -553,13 +553,14 @@ fn attempt_open(test_retakes: bool, latest: Option<&TestSubmission>) -> Result<(
 
 /// Текст отказа атомарной проверки паузы, продолжения и сдачи.
 fn attempt_refusal(cause: AttemptRefusal) -> Refusal {
-    Refusal::Locked(match cause {
-        AttemptRefusal::NotPausable => "Этот тест нельзя приостановить",
-        AttemptRefusal::Paused => "Тест на паузе: сначала продолжите",
-        AttemptRefusal::Closed => "Тест уже сдан",
-        AttemptRefusal::Reviewed => "Тест уже проверен",
-        AttemptRefusal::Changed => "Тест изменился: обновите страницу",
-    })
+    match cause {
+        AttemptRefusal::NotPausable => Refusal::Locked("Этот тест нельзя приостановить"),
+        AttemptRefusal::Paused => Refusal::Locked("Тест на паузе: сначала продолжите"),
+        AttemptRefusal::Closed => Refusal::Locked("Тест уже сдан"),
+        AttemptRefusal::Reviewed => Refusal::Locked("Тест уже проверен"),
+        AttemptRefusal::Changed => Refusal::Locked("Тест изменился: обновите страницу"),
+        AttemptRefusal::Missing => Refusal::NotFound("Тест не найден"),
+    }
 }
 
 /// Назначение ученика; чужое выглядит как несуществующее.
@@ -587,13 +588,24 @@ pub async fn pause(
     let Some(assignment) = own_assignment(db, student, assignment_id).await? else {
         return Ok(Err(Refusal::NotFound("Тест не найден")));
     };
+    // Устаревшая вкладка узнаёт о конфликте версии до проверки ответов:
+    // её черновик описывает уже не то состояние, которое на сервере.
+    if version != assignment.attempt_version {
+        return Ok(Err(attempt_refusal(AttemptRefusal::Changed)));
+    }
     let json: Value = serde_json::from_str(&assignment.json)
         .map_err(|_| anyhow::anyhow!("снимок теста повреждён"))?;
     if let Err(refusal) = validate_draft(&json, &answers) {
         return Ok(Err(refusal));
     }
     let result = db
-        .pause_attempt(assignment_id, &answers.to_string(), version, now_utc(config))
+        .pause_attempt(
+            assignment_id,
+            student.id,
+            &answers.to_string(),
+            version,
+            now_utc(config),
+        )
         .await?;
     Ok(result.map_err(attempt_refusal))
 }
@@ -608,7 +620,9 @@ pub async fn resume(
     if own_assignment(db, student, assignment_id).await?.is_none() {
         return Ok(Err(Refusal::NotFound("Тест не найден")));
     }
-    let result = db.resume_attempt(assignment_id, version).await?;
+    let result = db
+        .resume_attempt(assignment_id, student.id, version)
+        .await?;
     Ok(result.map_err(attempt_refusal))
 }
 
@@ -672,6 +686,13 @@ pub async fn submit(
     if assignment.paused_at.is_some() {
         return Ok(Err(Refusal::Locked("Тест на паузе: сначала продолжите")));
     }
+    // Конфликт версии важнее ошибок в ответах: устаревшая вкладка не должна
+    // получать 422 о данных, которых уже нет в актуальной попытке.
+    if let Some(expected) = version {
+        if expected != assignment.attempt_version {
+            return Ok(Err(attempt_refusal(AttemptRefusal::Changed)));
+        }
+    }
     let json: Value = serde_json::from_str(&assignment.json)
         .map_err(|_| anyhow::anyhow!("снимок теста повреждён"))?;
     let key: Value = serde_json::from_str(&assignment.answers)
@@ -686,6 +707,7 @@ pub async fn submit(
     let submission = db
         .submit_attempt(
             assignment_id,
+            student.id,
             &data.to_string(),
             auto_score,
             auto_total,
@@ -817,9 +839,10 @@ pub async fn upload(
     let filename = filename.trim();
     let filename = if filename.is_empty() { "файл" } else { filename };
     let stored = storage::save(&config.uploads_dir, bytes).await?;
-    let upload = db
-        .add_upload(
+    let result = db
+        .add_attempt_upload(
             assignment_id,
+            student.id,
             question,
             filename,
             mime,
@@ -827,7 +850,23 @@ pub async fn upload(
             &stored.name,
             now_utc(config),
         )
-        .await?;
+        .await;
+    let upload = match result {
+        Ok(Ok(upload)) => upload,
+        Ok(Err(refusal)) => {
+            // Файл уже на диске: отказ базы не должен оставить его без строки.
+            if let Err(err) = storage::remove(&config.uploads_dir, &stored.name).await {
+                log::warn!("Не удалось удалить файл отклонённой загрузки: {err:#}");
+            }
+            return Ok(Err(attempt_refusal(refusal)));
+        }
+        Err(err) => {
+            if let Err(cleanup) = storage::remove(&config.uploads_dir, &stored.name).await {
+                log::warn!("Не удалось удалить файл неудавшейся загрузки: {cleanup:#}");
+            }
+            return Err(err);
+        }
+    };
     Ok(Ok(upload))
 }
 
@@ -1465,6 +1504,11 @@ mod tests {
         assert_eq!(paused.attempt_version, 1);
         assert_eq!(paused.draft.as_deref(), Some("{\"q1\":\"a\"}"));
         assert!(paused.paused_at.is_some());
+        // Устаревшая версия важнее проверки ответов: 409, а не 422.
+        assert_eq!(
+            pause(&config, &db, &ivan, id, json!(["a"]), 0).await.unwrap().err(),
+            Some(Refusal::Locked("Тест изменился: обновите страницу"))
+        );
 
         // Флаг снят, пока тест на паузе: продолжение работает, новая пауза — нет.
         assert!(
@@ -1521,6 +1565,14 @@ mod tests {
         assert_eq!(stored.draft, None);
         assert_eq!(stored.paused_at, None);
         assert_eq!(stored.attempt_version, 5);
+        // Устаревшая версия сдачи даёт 409 даже с неверными ответами.
+        assert_eq!(
+            submit(&bot(), &config, &db, &ivan, id, json!(["a"]), Some(4))
+                .await
+                .unwrap()
+                .err(),
+            Some(Refusal::Locked("Тест изменился: обновите страницу"))
+        );
         // Пересдача начинается без черновика; пауза с устаревшей версией — отказ.
         assert_eq!(
             pause(&config, &db, &ivan, id, json!({}), 4).await.unwrap().err(),
