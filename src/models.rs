@@ -289,6 +289,33 @@ pub struct TestAssignment {
     pub paused_at: Option<DateTime<Utc>>,
     /// Версия попытки: пауза, продолжение и сдача поднимают её на единицу.
     pub attempt_version: i64,
+    /// Случайная метка строки. `id` — rowid без AUTOINCREMENT и после
+    /// удаления выдаётся заново, а метка у новой строки уже другая.
+    pub attempt_token: String,
+}
+
+/// Идентичность строки назначения для запросов записи. Одного `id` мало:
+/// после удаления SQLite выдаёт его новой строке того же ученика, поэтому
+/// клиент возвращает ещё случайную метку, которую видела его загрузка.
+#[derive(Debug, Clone)]
+pub struct AssignmentIdentity {
+    pub token: String,
+}
+
+impl AssignmentIdentity {
+    /// Совпадает ли прочитанная строка с этой идентичностью.
+    pub fn matches(&self, assignment: &TestAssignment) -> bool {
+        self.token == assignment.attempt_token
+    }
+}
+
+impl TestAssignment {
+    /// Идентичность строки для обратной проверки при записи.
+    pub fn identity(&self) -> AssignmentIdentity {
+        AssignmentIdentity {
+            token: self.attempt_token.clone(),
+        }
+    }
 }
 
 /// Почему паузу, продолжение или сдачу нельзя выполнить как есть.

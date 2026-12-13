@@ -1,8 +1,8 @@
 // Единственное место, где приложение ходит на сервер.
 import { inTelegram, initData } from './telegram'
 import type {
-  AddedStudent, AppSettings, AssignBody, Assigned, AssignmentDetail, Attempt, Attendance, AuthInfo,
-  Booked,
+  AddedStudent, AppSettings, AssignBody, Assigned, AssignmentDetail, AssignmentIdentity, Attempt,
+  Attendance, AuthInfo, Booked,
   BookingCheck, BookingChecked, BookingRequest, Cancelled, Consumption, DateStr,
   DurationChanged, DurationRequest, FileAdded, FileItem, FileSource, Group, HomeworkOverview,
   HomeworkStatus, Invite, Lesson, LessonCard, LessonTests, ManualBody, Me, Membership, Message,
@@ -317,14 +317,30 @@ export const api = {
 
   // ученик: тесты
   myTests: () => request<MyTests>('GET', '/my/tests'),
-  submitTest: (id: number, answers: Record<string, unknown>, version?: number) =>
-    request<Submission>('POST', `/assignments/${id}/submit`, { answers, version }),
+  submitTest: (
+    id: number,
+    answers: Record<string, unknown>,
+    version?: number,
+    identity?: AssignmentIdentity,
+  ) =>
+    request<Submission>('POST', `/assignments/${id}/submit`, {
+      answers, version, ...(identity ?? {}),
+    }),
   /** Пауза: сохраняет ответы и скрывает вопросы. */
-  pauseTest: (id: number, answers: Record<string, unknown>, version: number) =>
-    request<Attempt>('POST', `/assignments/${id}/pause`, { answers, version }),
+  pauseTest: (
+    id: number,
+    answers: Record<string, unknown>,
+    version: number,
+    identity: AssignmentIdentity,
+  ) =>
+    request<Attempt>('POST', `/assignments/${id}/pause`, {
+      answers, version, token: identity.token,
+    }),
   /** Продолжение после паузы; черновик ответов остаётся до сдачи. */
-  resumeTest: (id: number, version: number) =>
-    request<Attempt>('POST', `/assignments/${id}/resume`, { version }),
+  resumeTest: (id: number, version: number, identity: AssignmentIdentity) =>
+    request<Attempt>('POST', `/assignments/${id}/resume`, {
+      version, token: identity.token,
+    }),
 
   // родитель: только чтение о своих детях
   parentChildren: () => request<ParentChildren>('GET', '/parent/children'),
@@ -368,11 +384,13 @@ async function responseError(res: Response): Promise<ApiError> {
 /** Ученик: загрузка файла ответа (multipart), возвращает id и ссылку. */
 export async function uploadTestFile(
   assignmentId: number,
+  identity: AssignmentIdentity | undefined,
   question: string,
   file: File,
 ): Promise<Uploaded> {
   const form = new FormData()
   form.append('question', question)
+  if (identity) form.append('token', identity.token)
   form.append('file', file)
   let res: Response
   try {

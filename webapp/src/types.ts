@@ -589,8 +589,16 @@ export interface TestUpload {
   url: string
 }
 
+/**
+ * Идентичность строки назначения: SQLite переиспользует id после удаления,
+ * поэтому запросы записи возвращают случайную метку строки.
+ */
+export interface AssignmentIdentity {
+  token: string
+}
+
 /** Состояние попытки: пауза, версия и черновик ответов. */
-export interface Attempt {
+export interface Attempt extends AssignmentIdentity {
   /** Живой флаг теста или уже начатая пауза. */
   pausable: boolean
   paused_at: DateTimeStr | null

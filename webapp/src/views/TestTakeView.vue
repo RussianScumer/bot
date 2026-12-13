@@ -9,7 +9,7 @@ import { scoreText } from '../format'
 import { makeSurvey } from '../survey'
 import BackLink from '../components/BackLink.vue'
 import { useSessionStore } from '../stores/session'
-import type { AssignmentDetail, Attempt, Submission } from '../types'
+import type { AssignmentDetail, AssignmentIdentity, Attempt, Submission } from '../types'
 
 const route = useRoute()
 const id = computed(() => Number(route.params.assignmentId))
@@ -72,17 +72,19 @@ const hasManual = computed(() =>
 
 let seq = 0
 
-async function load(): Promise<void> {
+/** Возвращает поколение загрузки: поздний ответ сверяет с ним свою заметку. */
+async function load(): Promise<number> {
   const my = ++seq
   error.value = null
   note.value = null
   try {
     const d = await api.assignment(id.value)
-    if (my !== seq) return
+    if (my !== seq) return my
     applyDetail(d)
   } catch (err) {
     if (my === seq) error.value = errorText(err)
   }
+  return my
 }
 
 /** Одна очередь показа для загрузки и обновления после сдачи. */
@@ -133,6 +135,8 @@ function enableFileUploads(survey: SurveyModel): void {
 function startTaking(data?: Record<string, unknown>): void {
   if (session.isParent) return // родитель только смотрит результат, не сдаёт
   if (!detail.value) return
+  const target = id.value
+  const identity: AssignmentIdentity = { token: detail.value.attempt.token }
   const survey = makeSurvey(detail.value.json)
   enableFileUploads(survey)
   survey.showCompletedPage = false
@@ -140,24 +144,32 @@ function startTaking(data?: Record<string, unknown>): void {
   // через подписанный путь, а не как data URL.
   attachDownload(survey)
   if (data) survey.data = data
+  // Пакет файлов остаётся за той попыткой и той формой, где начался:
+  // после перехода файлы не уходят в другое назначение.
+  const stale = () => pending.value || runner.value !== survey || id.value !== target
   survey.onUploadFiles.add((_, options) => {
     const task = (async () => {
-      if (pending.value) {
+      if (stale()) {
         // Пауза уже снимает ответы: новый файл в этот черновик не попадёт.
-        options.callback([], ['Дождитесь паузы'])
+        options.callback([], ['Загрузка отменена'])
         return
       }
       const uploaded: { file: File; content: string }[] = []
       const errors: string[] = []
       for (const file of options.files) {
+        if (stale()) {
+          errors.push('Загрузка отменена')
+          break
+        }
         try {
-          const { url } = await uploadTestFile(id.value, options.question.name, file)
+          const { url } = await uploadTestFile(target, identity, options.question.name, file)
           uploaded.push({ file, content: url })
         } catch (err) {
           errors.push(`${file.name}: ${errorText(err)}`)
         }
       }
-      if (errors.length > 0) options.callback([], errors)
+      // Уже загруженные файлы не теряются, даже если пакет прерван паузой.
+      if (errors.length > 0) options.callback(uploaded, errors)
       else options.callback(uploaded)
     })()
     uploads.add(task)
@@ -165,6 +177,14 @@ function startTaking(data?: Record<string, unknown>): void {
       () => uploads.delete(task),
       () => uploads.delete(task),
     )
+  })
+  // Завершение, поставленное в очередь после загрузки, не должно пометить
+  // форму сданной, пока идёт пауза: при её отказе ученик продолжит с ответами.
+  survey.onCompleting.add((_, options) => {
+    if (pending.value || runner.value !== survey) {
+      options.allow = false
+      options.message = 'Дождитесь окончания паузы'
+    }
   })
   survey.onComplete.add((sender) => {
     void submit(sender.data)
@@ -180,21 +200,23 @@ async function submit(data: Record<string, unknown>): Promise<void> {
   note.value = null
   const my = seq
   const target = id.value
+  const current = attempt.value
+  const identity = current ? { token: current.token } : undefined
   try {
-    const saved = await api.submitTest(id.value, data, attempt.value?.version)
+    const saved = await api.submitTest(target, data, current?.version, identity)
     haptic('success')
     if (my !== seq) return
     if (detail.value) {
       detail.value.submission = saved
       // Пересдача сразу после сдачи несёт актуальную версию, даже если
       // обновление деталей ниже не удалось.
-      const current = attempt.value
-      if (current) {
+      const latest = attempt.value
+      if (latest) {
         detail.value.attempt = {
-          ...current,
+          ...latest,
           paused_at: null,
           draft: undefined,
-          version: current.version + 1,
+          version: latest.version + 1,
         }
       }
     }
@@ -216,8 +238,9 @@ async function submit(data: Record<string, unknown>): Promise<void> {
     haptic('error')
     if (err instanceof ApiError && err.status === 409) {
       // Устаревшая вкладка: загруженное состояние — правда (результат или пауза).
-      await load()
-      if (id.value === target) note.value = errorText(err)
+      const reloaded = await load()
+      // Перезагрузка, которую обогнал переход (A→B→A), не пишет чужую заметку.
+      if (reloaded === seq && id.value === target) note.value = errorText(err)
     } else {
       // Возвращаем ответы ученику: можно поправить и сдать снова.
       startTaking(data)
@@ -239,9 +262,11 @@ function attachDownload(survey: SurveyModel): void {
         return
       }
       try {
+        // Скачивание идёт по подписанному пути с сессией; SurveyJS ждёт
+        // в content полный data URL — по нему открываются и картинки.
         const blob = await downloadUpload(Number(match[1]))
-        const base64 = await blobToBase64(blob)
-        options.callback('success', base64)
+        const dataUrl = await blobToDataUrl(blob)
+        options.callback('success', dataUrl)
       } catch (err) {
         options.callback('error', errorText(err))
       }
@@ -279,10 +304,10 @@ function showResult(saved: Submission): void {
   taking.value = false
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
+function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '')
+    reader.onload = () => resolve(String(reader.result))
     reader.onerror = () => reject(reader.error)
     reader.readAsDataURL(blob)
   })
@@ -293,7 +318,9 @@ async function pause(): Promise<void> {
   if (pending.value || submitting.value || !runner.value || !attempt.value) return
   const my = seq
   const survey = runner.value
-  const version = attempt.value.version
+  const target = id.value
+  const current = attempt.value
+  const identity = { token: current.token }
   pending.value = true
   note.value = null
   // Снимок ответов должен быть последним: пока запрос идёт, форма не
@@ -303,9 +330,10 @@ async function pause(): Promise<void> {
     if (uploads.size > 0) await Promise.allSettled([...uploads])
     if (my !== seq) return
     const state = await api.pauseTest(
-      id.value,
+      target,
       survey.data as Record<string, unknown>,
-      version,
+      current.version,
+      identity,
     )
     if (my !== seq) return
     haptic('success')
@@ -329,10 +357,12 @@ async function resume(): Promise<void> {
   if (pending.value || !attempt.value) return
   const my = seq
   const target = id.value
+  const current = attempt.value
+  const identity = { token: current.token }
   pending.value = true
   note.value = null
   try {
-    const state = await api.resumeTest(target, attempt.value.version)
+    const state = await api.resumeTest(target, current.version, identity)
     if (my !== seq) return
     haptic('success')
     if (detail.value) detail.value.attempt = state
@@ -341,9 +371,9 @@ async function resume(): Promise<void> {
     if (my !== seq) return
     haptic('error')
     if (err instanceof ApiError && err.status === 409) {
-      await load()
-      // Поздний ответ не пишет ошибку в уже другую карточку.
-      if (id.value === target) note.value = errorText(err)
+      const reloaded = await load()
+      // Поздний ответ не пишет ошибку ни в другую карточку, ни в A после A→B→A.
+      if (reloaded === seq && id.value === target) note.value = errorText(err)
     } else {
       note.value = errorText(err)
     }

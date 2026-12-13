@@ -276,14 +276,41 @@ pub async fn call_cookie(
 
 /// Тело multipart с полями `question` и `file` — как шлёт загрузку webapp.
 pub fn multipart_body(question: &str, filename: &str, mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    multipart_with_token(question, None, filename, mime, bytes)
+}
+
+/// То же тело с меткой строки назначения — так грузит файл новый webapp.
+pub fn multipart_body_with_identity(
+    question: &str,
+    token: &str,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
+    multipart_with_token(question, Some(token), filename, mime, bytes)
+}
+
+fn multipart_with_token(
+    question: &str,
+    token: Option<&str>,
+    filename: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> (String, Vec<u8>) {
     let boundary = "----bot-test-boundary";
     let mut body = Vec::new();
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"question\"\r\n\r\n{question}\r\n"
-        )
-        .as_bytes(),
-    );
+    let mut fields = vec![("question", question)];
+    if let Some(token) = token {
+        fields.push(("token", token));
+    }
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
     body.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"

@@ -1,7 +1,8 @@
 use crate::invite::{self, InviteError};
 use crate::models::{
-    AccountRole, AppSettings, AssignmentInfo, AttemptRefusal, Attendance, Consumption,
-    ConsumptionCandidate, ConsumptionHistory, ConsumptionReason, DraftKind, Group, HomeworkLesson,
+    AccountRole, AppSettings, AssignmentIdentity, AssignmentInfo, AttemptRefusal, Attendance,
+    Consumption, ConsumptionCandidate, ConsumptionHistory, ConsumptionReason, DraftKind, Group,
+    HomeworkLesson,
     HomeworkOverdue, HomeworkReminder, HomeworkStudentStatus, Invite, InviteKind, Lesson,
     LessonDetails, LessonWarning, Material, MaterialKind, Parent, Payment, PaymentMode,
     PaymentReceipt, PaymentReminder, PaymentSettings, PaymentStats, PendingConsumption,
@@ -5437,10 +5438,11 @@ impl Db {
         for &student_id in student_ids {
             let assignment = sqlx::query_as::<_, TestAssignment>(
                 "INSERT INTO test_assignments
-                     (owner_id, test_id, student_id, lesson_id, json, answers, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                     (owner_id, test_id, student_id, lesson_id, json, answers, created_at,
+                      attempt_token)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                  RETURNING id, test_id, student_id, lesson_id, json, answers, created_at,
-                           draft, paused_at, attempt_version",
+                           draft, paused_at, attempt_version, attempt_token",
             )
             .bind(owner)
             .bind(test_id)
@@ -5449,6 +5451,7 @@ impl Db {
             .bind(json)
             .bind(answers)
             .bind(now)
+            .bind(new_attempt_token())
             .fetch_one(&mut *tx)
             .await?;
             assignments.push(assignment);
@@ -5463,7 +5466,7 @@ impl Db {
         let filter = people_filter(owner);
         let mut query = sqlx::query_as::<_, TestAssignment>(sqlx::AssertSqlSafe(format!(
             "SELECT id, test_id, student_id, lesson_id, json, answers, created_at,
-                    draft, paused_at, attempt_version
+                    draft, paused_at, attempt_version, attempt_token
              FROM test_assignments WHERE id = ? AND ({filter})"
         )))
         .bind(id);
@@ -5482,6 +5485,7 @@ impl Db {
         &self,
         assignment_id: i64,
         student_id: i64,
+        identity: AssignmentIdentity,
         draft: &str,
         expected_version: i64,
         now: DateTime<Utc>,
@@ -5494,6 +5498,9 @@ impl Db {
         else {
             return Ok(Err(AttemptRefusal::Missing));
         };
+        if !identity.matches(&row) {
+            return Ok(Err(AttemptRefusal::Missing));
+        }
         let (pausable, allow_retakes): (bool, bool) = sqlx::query_as(
             "SELECT pausable, allow_retakes FROM tests WHERE id = ?",
         )
@@ -5519,7 +5526,7 @@ impl Db {
              SET draft = ?, paused_at = ?, attempt_version = attempt_version + 1
              WHERE id = ? AND attempt_version = ?
              RETURNING id, test_id, student_id, lesson_id, json, answers, created_at,
-                       draft, paused_at, attempt_version",
+                       draft, paused_at, attempt_version, attempt_token",
         )
         .bind(draft)
         .bind(now)
@@ -5538,6 +5545,7 @@ impl Db {
         &self,
         assignment_id: i64,
         student_id: i64,
+        identity: AssignmentIdentity,
         expected_version: i64,
     ) -> Result<Result<(TestAssignment, bool), AttemptRefusal>> {
         let owner = self.people_owner().await?;
@@ -5548,6 +5556,9 @@ impl Db {
         else {
             return Ok(Err(AttemptRefusal::Missing));
         };
+        if !identity.matches(&row) {
+            return Ok(Err(AttemptRefusal::Missing));
+        }
         let (pausable, allow_retakes): (bool, bool) = sqlx::query_as(
             "SELECT pausable, allow_retakes FROM tests WHERE id = ?",
         )
@@ -5570,7 +5581,7 @@ impl Db {
              SET paused_at = NULL, attempt_version = attempt_version + 1
              WHERE id = ? AND attempt_version = ?
              RETURNING id, test_id, student_id, lesson_id, json, answers, created_at,
-                       draft, paused_at, attempt_version",
+                       draft, paused_at, attempt_version, attempt_token",
         )
         .bind(assignment_id)
         .bind(expected_version)
@@ -5586,6 +5597,7 @@ impl Db {
         &self,
         assignment_id: i64,
         student_id: i64,
+        identity: AssignmentIdentity,
         answers: &str,
         auto_score: Option<i64>,
         auto_total: Option<i64>,
@@ -5600,6 +5612,9 @@ impl Db {
         else {
             return Ok(Err(AttemptRefusal::Missing));
         };
+        if !identity.matches(&row) {
+            return Ok(Err(AttemptRefusal::Missing));
+        }
         let allow_retakes: bool =
             sqlx::query_scalar("SELECT allow_retakes FROM tests WHERE id = ?")
                 .bind(row.test_id)
@@ -5862,6 +5877,7 @@ impl Db {
         &self,
         assignment_id: i64,
         student_id: i64,
+        identity: AssignmentIdentity,
         question: &str,
         filename: &str,
         mime: &str,
@@ -5877,6 +5893,9 @@ impl Db {
         else {
             return Ok(Err(AttemptRefusal::Missing));
         };
+        if !identity.matches(&row) {
+            return Ok(Err(AttemptRefusal::Missing));
+        }
         let allow_retakes: bool =
             sqlx::query_scalar("SELECT allow_retakes FROM tests WHERE id = ?")
                 .bind(row.test_id)
@@ -7274,6 +7293,12 @@ where
     Ok(query.fetch_optional(executor).await?.is_some())
 }
 
+/// Случайная метка строки назначения: 16 hex-цифр. `id` переиспользуется
+/// после удаления, метка — нет.
+fn new_attempt_token() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
 /// Полная строка назначения в области владельца внутри открытой транзакции.
 async fn assignment_row_on<'e, E>(
     executor: E,
@@ -7286,7 +7311,7 @@ where
 {
     let sql = format!(
         "SELECT id, test_id, student_id, lesson_id, json, answers, created_at,
-                draft, paused_at, attempt_version
+                draft, paused_at, attempt_version, attempt_token
          FROM test_assignments WHERE id = ? AND ({filter})"
     );
     let mut query = sqlx::query_as::<_, TestAssignment>(sqlx::AssertSqlSafe(sql)).bind(id);
@@ -7311,7 +7336,7 @@ where
 {
     let sql = format!(
         "SELECT id, test_id, student_id, lesson_id, json, answers, created_at,
-                draft, paused_at, attempt_version
+                draft, paused_at, attempt_version, attempt_token
          FROM test_assignments WHERE id = ? AND student_id = ? AND ({filter})"
     );
     let mut query = sqlx::query_as::<_, TestAssignment>(sqlx::AssertSqlSafe(sql))
@@ -19727,25 +19752,35 @@ mod tests {
         assert_eq!(assignment.draft, None);
         assert_eq!(assignment.paused_at, None);
         assert_eq!(assignment.attempt_version, 0);
+        let identity = assignment.identity();
 
         // Чужой ученик не паузит, не продолжает и не сдаёт это назначение.
         assert_eq!(
-            db.pause_attempt(assignment.id, petr.id, "{}", 0, now)
+            db.pause_attempt(assignment.id, petr.id, identity.clone(), "{}", 0, now)
                 .await
                 .unwrap()
                 .unwrap_err(),
             AttemptRefusal::Missing
         );
         assert_eq!(
-            db.resume_attempt(assignment.id, petr.id, 0)
+            db.resume_attempt(assignment.id, petr.id, identity.clone(), 0)
                 .await
                 .unwrap()
                 .unwrap_err(),
             AttemptRefusal::Missing
         );
         assert_eq!(
-            db.submit_attempt(assignment.id, petr.id, "{}", None, None, Some(0), now)
-                .await
+            db.submit_attempt(
+                assignment.id,
+                petr.id,
+                identity.clone(),
+                "{}",
+                None,
+                None,
+                Some(0),
+                now,
+            )
+            .await
                 .unwrap()
                 .unwrap_err(),
             AttemptRefusal::Missing
@@ -19753,7 +19788,7 @@ mod tests {
 
         // Пауза сохраняет черновик и время, поднимает версию.
         let (paused, pausable) = db
-            .pause_attempt(assignment.id, ivan.id, "{\"q1\":\"a\"}", 0, now)
+            .pause_attempt(assignment.id, ivan.id, identity.clone(), "{\"q1\":\"a\"}", 0, now)
             .await
             .unwrap()
             .unwrap();
@@ -19772,6 +19807,7 @@ mod tests {
             db.add_attempt_upload(
                 assignment.id,
                 petr.id,
+                identity.clone(),
                 "q3_file",
                 "a.pdf",
                 "application/pdf",
@@ -19788,6 +19824,7 @@ mod tests {
             db.add_attempt_upload(
                 assignment.id,
                 ivan.id,
+                identity.clone(),
                 "q3_file",
                 "a.pdf",
                 "application/pdf",
@@ -19804,7 +19841,7 @@ mod tests {
 
         // Повтор с текущей версией ничего не перезаписывает.
         let (again, _) = db
-            .pause_attempt(assignment.id, ivan.id, "{\"q1\":\"b\"}", 1, later)
+            .pause_attempt(assignment.id, ivan.id, identity.clone(), "{\"q1\":\"b\"}", 1, later)
             .await
             .unwrap()
             .unwrap();
@@ -19814,7 +19851,7 @@ mod tests {
 
         // Устаревшая версия — отказ.
         assert_eq!(
-            db.pause_attempt(assignment.id, ivan.id, "{}", 0, later)
+            db.pause_attempt(assignment.id, ivan.id, identity.clone(), "{}", 0, later)
                 .await
                 .unwrap()
                 .unwrap_err(),
@@ -19823,7 +19860,7 @@ mod tests {
 
         // Продолжение снимает паузу, но не черновик.
         let (resumed, _) = db
-            .resume_attempt(assignment.id, ivan.id, 1)
+            .resume_attempt(assignment.id, ivan.id, identity.clone(), 1)
             .await
             .unwrap()
             .unwrap();
@@ -19831,7 +19868,7 @@ mod tests {
         assert_eq!(resumed.draft.as_deref(), Some("{\"q1\":\"a\"}"));
         assert_eq!(resumed.attempt_version, 2);
         let (noop, _) = db
-            .resume_attempt(assignment.id, ivan.id, 2)
+            .resume_attempt(assignment.id, ivan.id, identity.clone(), 2)
             .await
             .unwrap()
             .unwrap();
@@ -19843,6 +19880,7 @@ mod tests {
             .submit_attempt(
                 assignment.id,
                 ivan.id,
+                identity.clone(),
                 "{\"q1\":\"a\"}",
                 Some(1),
                 Some(1),
@@ -19865,7 +19903,7 @@ mod tests {
 
         // Устаревшая версия сдачи при разрешённых пересдачах — отказ.
         assert_eq!(
-            db.submit_attempt(assignment.id, ivan.id, "{}", None, None, Some(2), now)
+            db.submit_attempt(assignment.id, ivan.id, identity.clone(), "{}", None, None, Some(2), now)
                 .await
                 .unwrap().unwrap_err(),
             AttemptRefusal::Changed
@@ -19875,6 +19913,7 @@ mod tests {
             .submit_attempt(
                 assignment.id,
                 ivan.id,
+                identity.clone(),
                 "{\"q1\":\"b\"}",
                 None,
                 None,
@@ -19888,14 +19927,14 @@ mod tests {
 
         // Пауза во время пересдачи, проверка закрывает продолжение.
         let (paused, _) = db
-            .pause_attempt(assignment.id, ivan.id, "{\"q1\":\"c\"}", 4, now)
+            .pause_attempt(assignment.id, ivan.id, identity.clone(), "{\"q1\":\"c\"}", 4, now)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(paused.attempt_version, 5);
         db.review_submission(second.id, "5", None, now).await.unwrap();
         assert_eq!(
-            db.resume_attempt(assignment.id, ivan.id, 5)
+            db.resume_attempt(assignment.id, ivan.id, identity.clone(), 5)
                 .await
                 .unwrap()
                 .unwrap_err(),
@@ -19912,23 +19951,33 @@ mod tests {
             .await
             .unwrap()[0]
             .id;
+        let reviewed_identity = db.assignment(reviewed_id).await.unwrap().unwrap().identity();
         let first = db
-            .submit_attempt(reviewed_id, ivan.id, "{}", None, None, None, now)
+            .submit_attempt(reviewed_id, ivan.id, reviewed_identity.clone(), "{}", None, None, None, now)
             .await
             .unwrap()
             .unwrap();
         db.review_submission(first.id, "5", None, now).await.unwrap();
         assert_eq!(
-            db.pause_attempt(reviewed_id, ivan.id, "{}", 1, now)
+            db.pause_attempt(reviewed_id, ivan.id, reviewed_identity.clone(), "{}", 1, now)
                 .await
                 .unwrap()
                 .unwrap_err(),
             AttemptRefusal::Reviewed
         );
         assert_eq!(
-            db.submit_attempt(reviewed_id, ivan.id, "{}", None, None, Some(1), now)
-                .await
-                .unwrap().unwrap_err(),
+            db.submit_attempt(
+                reviewed_id,
+                ivan.id,
+                reviewed_identity,
+                "{}",
+                None,
+                None,
+                Some(1),
+                now,
+            )
+            .await
+            .unwrap().unwrap_err(),
             AttemptRefusal::Reviewed
         );
 
@@ -19942,23 +19991,109 @@ mod tests {
             .await
             .unwrap()[0]
             .id;
-        db.submit_attempt(single_id, ivan.id, "{}", None, None, None, now)
+        let single_identity = db.assignment(single_id).await.unwrap().unwrap().identity();
+        db.submit_attempt(single_id, ivan.id, single_identity.clone(), "{}", None, None, None, now)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            db.submit_attempt(single_id, ivan.id, "{}", None, None, None, now)
+            db.submit_attempt(single_id, ivan.id, single_identity.clone(), "{}", None, None, None, now)
                 .await
                 .unwrap().unwrap_err(),
             AttemptRefusal::Closed
         );
         assert_eq!(
-            db.pause_attempt(single_id, ivan.id, "{}", 1, now)
+            db.pause_attempt(single_id, ivan.id, single_identity.clone(), "{}", 1, now)
                 .await
                 .unwrap()
                 .unwrap_err(),
             AttemptRefusal::Closed
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn recreated_assignment_identity() {
+        use chrono::{SubsecRound, TimeDelta};
+        let (db, path) = test_db("recreate").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let later = now + TimeDelta::minutes(5);
+        let ivan = pupil(&db, 1, "Иван").await;
+        let test = db
+            .create_test("С паузой", "{}", "{}", true, true, now)
+            .await
+            .unwrap();
+        let first = db
+            .assign_test(test.id, &[ivan.id], None, &test.json, &test.answers, now)
+            .await
+            .unwrap()
+            .remove(0);
+        let stale = first.identity();
+
+        // Без AUTOINCREMENT SQLite выдаёт новой строке id наибольшей,
+        // поэтому удалённое и созданное заново назначение получает тот же id.
+        assert!(db.delete_assignment(first.id).await.unwrap());
+        let second = db
+            .assign_test(test.id, &[ivan.id], None, &test.json, &test.answers, later)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(second.id, first.id);
+        assert!(!stale.matches(&second));
+
+        // Запрос со снимком старой строки не трогает новую попытку.
+        assert_eq!(
+            db.pause_attempt(second.id, ivan.id, stale.clone(), "{}", 0, now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+        assert_eq!(
+            db.resume_attempt(second.id, ivan.id, stale.clone(), 0)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+        assert_eq!(
+            db.submit_attempt(second.id, ivan.id, stale.clone(), "{}", None, None, Some(0), now)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+        assert_eq!(
+            db.add_attempt_upload(
+                second.id,
+                ivan.id,
+                stale,
+                "q3_file",
+                "a.pdf",
+                "application/pdf",
+                3,
+                "staged",
+                now,
+            )
+            .await
+            .unwrap()
+            .unwrap_err(),
+            AttemptRefusal::Missing
+        );
+        let fresh = db.assignment(second.id).await.unwrap().unwrap();
+        assert_eq!(fresh.attempt_version, 0);
+        assert_eq!(fresh.draft, None);
+        assert!(db.uploads_for_assignment(second.id).await.unwrap().is_empty());
+
+        // С собственной идентичностью новая строка пишется как обычно.
+        let (paused, _) = db
+            .pause_attempt(second.id, ivan.id, fresh.identity(), "{\"q1\":\"a\"}", 0, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(paused.attempt_version, 1);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

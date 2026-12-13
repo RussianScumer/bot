@@ -4,8 +4,8 @@ use crate::{
     config::Config,
     db::{Db, ViewerId},
     models::{
-        AssignmentInfo, Student, SubmissionStatus, Test, TestAssignment, TestSubmission, TestUpload,
-        Who,
+        AssignmentIdentity, AssignmentInfo, Student, SubmissionStatus, Test, TestAssignment,
+        TestSubmission, TestUpload, Who,
     },
     service::{self, Refusal, now_utc},
     storage,
@@ -187,6 +187,9 @@ impl From<&TestUpload> for UploadDto {
 /// черновик ответов (только владельцу-ученику).
 #[derive(Serialize)]
 pub struct AttemptDto {
+    /// Метка строки назначения: `id` переиспользуется после удаления,
+    /// поэтому клиент возвращает её при записи.
+    token: String,
     pausable: bool,
     paused_at: Option<NaiveDateTime>,
     version: i64,
@@ -204,6 +207,7 @@ impl AttemptDto {
         show_draft: bool,
     ) -> Result<Self, ApiError> {
         Ok(AttemptDto {
+            token: assignment.attempt_token.clone(),
             pausable: pausable || assignment.paused_at.is_some(),
             paused_at: assignment.paused_at.map(|at| local(tz, at)),
             version: assignment.attempt_version,
@@ -295,17 +299,22 @@ pub struct SubmitBody {
     /// Версия попытки; отсутствует у старого клиента, тогда проверки нет.
     #[serde(default)]
     version: Option<i64>,
+    /// Метка строки назначения; старый клиент её не присылает.
+    #[serde(default)]
+    token: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
 pub struct PauseBody {
     answers: Value,
     version: i64,
+    token: String,
 }
 
 #[derive(serde::Deserialize)]
 pub struct ResumeBody {
     version: i64,
+    token: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -564,12 +573,15 @@ pub async fn submit(
         ViewerId::Student(caller.student.id),
     )
     .await?;
+    // Старый клиент не присылает метку строки; тогда защищает чтение сервиса.
+    let identity = body.token.map(|token| AssignmentIdentity { token });
     let submission = service::tests::submit(
         &state.bot,
         &caller.config,
         &caller.db,
         &caller.student,
         id,
+        identity,
         body.answers,
         body.version,
     )
@@ -595,6 +607,9 @@ pub async fn pause(
         &caller.db,
         &caller.student,
         id,
+        AssignmentIdentity {
+            token: body.token.clone(),
+        },
         body.answers,
         body.version,
     )
@@ -618,13 +633,16 @@ pub async fn resume(
         &caller.db,
         &caller.student,
         id,
+        AssignmentIdentity {
+            token: body.token.clone(),
+        },
         body.version,
     )
     .await??;
     Ok(Json(AttemptDto::new(viewer.tz, pausable, &assignment, true)?))
 }
 
-/// Загрузка файла ответа: multipart с полями `question` и `file`.
+/// Загрузка файла ответа: multipart с полями `question`, `token` и `file`.
 pub async fn upload(
     caller: StudentCaller,
     ApiPath(id): ApiPath<i64>,
@@ -632,11 +650,15 @@ pub async fn upload(
 ) -> Result<Json<UploadResult>, ApiError> {
     let bad = || ApiError::BadRequest("Неверный запрос".into());
     let mut question = None;
+    let mut token = None;
     let mut file = None;
     while let Some(field) = multipart.next_field().await.map_err(|_| bad())? {
         match field.name() {
             Some("question") => {
                 question = Some(field.text().await.map_err(|_| bad())?);
+            }
+            Some("token") => {
+                token = Some(field.text().await.map_err(|_| bad())?);
             }
             Some("file") => {
                 let filename = field.file_name().unwrap_or("файл").to_string();
@@ -650,11 +672,14 @@ pub async fn upload(
     let (Some(question), Some((filename, mime, bytes))) = (question, file) else {
         return Err(bad());
     };
+    // Старый клиент не присылает метку строки; тогда защищает чтение сервиса.
+    let identity = token.map(|token| AssignmentIdentity { token });
     let upload = service::tests::upload(
         &caller.config,
         &caller.db,
         &caller.student,
         id,
+        identity,
         &question,
         &filename,
         &mime,
@@ -814,8 +839,8 @@ mod tests {
             auth::{NO_AUTH, STRANGER, STUDENT_ONLY, TUTOR_ONLY},
             dto::local,
             testing::{
-                self, TUTOR_ID, book, book_for, iso, multipart_body, parent, second_tutor, student,
-                tomorrow,
+                self, TUTOR_ID, book, book_for, iso, multipart_body, multipart_body_with_identity,
+                parent, second_tutor, student, tomorrow,
             },
         },
     };
@@ -1355,10 +1380,15 @@ mod tests {
         // Новая попытка: пауза разрешена, черновика нет.
         let (status, body) = testing::call(router, Method::GET, &uri, Some(42), None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body["attempt"],
-            json!({"pausable": true, "paused_at": null, "version": 0})
-        );
+        assert_eq!(body["attempt"]["pausable"], true);
+        assert_eq!(body["attempt"]["paused_at"], json!(null));
+        assert_eq!(body["attempt"]["version"], 0);
+        let token = body["attempt"]["token"].as_str().unwrap().to_string();
+        // Метка строки возвращается в каждом запросе записи.
+        let with_identity = |mut body: Value| {
+            body["token"] = json!(token.clone());
+            body
+        };
 
         // Пауза сохраняет ответы; версия растёт.
         let (status, body) = testing::call(
@@ -1366,7 +1396,7 @@ mod tests {
             Method::POST,
             &pause_uri,
             Some(42),
-            Some(json!({"answers": {"q1": "a"}, "version": 0})),
+            Some(with_identity(json!({"answers": {"q1": "a"}, "version": 0}))),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1393,7 +1423,7 @@ mod tests {
             Method::POST,
             &pause_uri,
             Some(42),
-            Some(json!({"answers": {"q1": "b"}, "version": 0})),
+            Some(with_identity(json!({"answers": {"q1": "b"}, "version": 0}))),
         )
         .await;
         assert_eq!(
@@ -1406,7 +1436,7 @@ mod tests {
             Method::POST,
             &pause_uri,
             Some(42),
-            Some(json!({"answers": ["a"], "version": 0})),
+            Some(with_identity(json!({"answers": ["a"], "version": 0}))),
         )
         .await;
         assert_eq!(
@@ -1437,7 +1467,7 @@ mod tests {
             Method::POST,
             &resume_uri,
             Some(42),
-            Some(json!({"version": 1})),
+            Some(with_identity(json!({"version": 1}))),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1449,7 +1479,7 @@ mod tests {
             Method::POST,
             &resume_uri,
             Some(42),
-            Some(json!({"version": 2})),
+            Some(with_identity(json!({"version": 2}))),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1460,7 +1490,7 @@ mod tests {
             Method::POST,
             &resume_uri,
             Some(42),
-            Some(json!({"version": 1})),
+            Some(with_identity(json!({"version": 1}))),
         )
         .await;
         assert_eq!(
@@ -1474,7 +1504,7 @@ mod tests {
             Method::POST,
             &format!("/api/assignments/{assignment}/submit"),
             Some(42),
-            Some(json!({"answers": data(), "version": 2})),
+            Some(with_identity(json!({"answers": data(), "version": 2}))),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -1488,7 +1518,7 @@ mod tests {
             Method::POST,
             &format!("/api/assignments/{assignment}/submit"),
             Some(42),
-            Some(json!({"answers": data(), "version": 2})),
+            Some(with_identity(json!({"answers": data(), "version": 2}))),
         )
         .await;
         assert_eq!(
@@ -1501,7 +1531,7 @@ mod tests {
             Method::POST,
             &format!("/api/assignments/{assignment}/submit"),
             Some(42),
-            Some(json!({"answers": ["a"], "version": 2})),
+            Some(with_identity(json!({"answers": ["a"], "version": 2}))),
         )
         .await;
         assert_eq!(
@@ -1527,12 +1557,17 @@ mod tests {
             Method::POST,
             &pause_uri,
             Some(42),
-            Some(json!({"answers": {"q1": "b"}, "version": 3})),
+            Some(with_identity(json!({"answers": {"q1": "b"}, "version": 3}))),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let (content_type, bytes) =
-            multipart_body("q3_file", "ответ.pdf", "application/pdf", b"pdf");
+        let (content_type, bytes) = multipart_body_with_identity(
+            "q3_file",
+            &token,
+            "ответ.pdf",
+            "application/pdf",
+            b"pdf",
+        );
         let (status, _, body) = testing::call_raw(
             router,
             Method::POST,
@@ -1562,7 +1597,7 @@ mod tests {
             Method::POST,
             &resume_uri,
             Some(42),
-            Some(json!({"version": 4})),
+            Some(with_identity(json!({"version": 4}))),
         )
         .await;
         assert_eq!(
@@ -1581,12 +1616,28 @@ mod tests {
         )
         .await;
         let plain_assignment = body["assignment_ids"][0].as_i64().unwrap();
+        let (_, plain_detail) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{plain_assignment}"),
+            Some(42),
+            None,
+        )
+        .await;
+        let plain_token = plain_detail["attempt"]["token"].as_str().unwrap().to_string();
+        let plain_body = |answers: Value, version: i64| {
+            json!({
+                "answers": answers,
+                "version": version,
+                "token": plain_token.clone(),
+            })
+        };
         let (status, body) = testing::call(
             router,
             Method::POST,
             &format!("/api/assignments/{plain_assignment}/pause"),
             Some(42),
-            Some(json!({"answers": {}, "version": 0})),
+            Some(plain_body(json!({}), 0)),
         )
         .await;
         assert_eq!(
@@ -1599,7 +1650,7 @@ mod tests {
                 Method::POST,
                 &pause_uri,
                 Some(who),
-                Some(json!({"answers": {}, "version": 0})),
+                Some(plain_body(json!({}), 0)),
             )
             .await;
             assert_eq!(
@@ -1612,13 +1663,157 @@ mod tests {
             Method::POST,
             &pause_uri,
             Some(43),
-            Some(json!({"answers": {}, "version": 0})),
+            Some(plain_body(json!({}), 0)),
         )
         .await;
         assert_eq!(
             (status, body),
             (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
         );
+    }
+
+    #[tokio::test]
+    async fn recreated_assignment_identity_refused() {
+        let app = testing::app("tests-recreated").await;
+        let state = &app.state;
+        let router = &app.router;
+        let ivan = student(&state.db, 42, "Иван").await;
+
+        let mut body = test_body();
+        body["allow_retakes"] = json!(true);
+        body["pausable"] = json!(true);
+        let (status, body) =
+            testing::call(router, Method::POST, "/api/tests", Some(TUTOR_ID), Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let tid = body["id"].as_i64().unwrap();
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let assignment = body["assignment_ids"][0].as_i64().unwrap();
+
+        let (_, detail) =
+            testing::call(router, Method::GET, &format!("/api/assignments/{assignment}"), Some(42), None)
+                .await;
+        let token = detail["attempt"]["token"].as_str().unwrap().to_string();
+        let pause_uri = format!("/api/assignments/{assignment}/pause");
+        let resume_uri = format!("/api/assignments/{assignment}/resume");
+
+        // Удаление и повторное назначение: без AUTOINCREMENT id переиспользуется.
+        let (status, _) = testing::call(
+            router,
+            Method::DELETE,
+            &format!("/api/assignments/{assignment}"),
+            Some(TUTOR_ID),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/tests/{tid}/assign"),
+            Some(TUTOR_ID),
+            Some(json!({"who": {"kind": "student", "id": ivan.id}})),
+        )
+        .await;
+        let recreated = body["assignment_ids"][0].as_i64().unwrap();
+        assert_eq!(recreated, assignment);
+
+        let stale = || {
+            json!({
+                "token": token.clone(),
+            })
+        };
+        let pause_body = |answers: Value, version: i64| {
+            let mut body = stale();
+            body["answers"] = answers;
+            body["version"] = json!(version);
+            body
+        };
+        let resume_body = |version: i64| {
+            let mut body = stale();
+            body["version"] = json!(version);
+            body
+        };
+        // Снимок старой строки не пишет ни паузу, ни продолжение, ни сдачу.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &pause_uri,
+            Some(42),
+            Some(pause_body(json!({"q1": "a"}), 0)),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
+        );
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &resume_uri,
+            Some(42),
+            Some(resume_body(0)),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
+        );
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{recreated}/submit"),
+            Some(42),
+            Some(pause_body(data(), 0)),
+        )
+        .await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::NOT_FOUND, json!({"error": "Тест не найден"}))
+        );
+        let (content_type, bytes) = testing::multipart_body_with_identity(
+            "q3_file",
+            &token,
+            "ответ.pdf",
+            "application/pdf",
+            b"pdf",
+        );
+        let (status, _, body) = testing::call_raw(
+            router,
+            Method::POST,
+            &format!("/api/assignments/{recreated}/upload"),
+            Some(42),
+            Some(&content_type),
+            bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"error": "Тест не найден"})
+        );
+
+        // Новая попытка не тронута: ни версии, ни черновика, ни сдачи, ни файла.
+        let (status, body) = testing::call(
+            router,
+            Method::GET,
+            &format!("/api/assignments/{recreated}"),
+            Some(42),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["attempt"]["version"], 0);
+        assert_eq!(body["attempt"]["paused_at"], json!(null));
+        assert!(body["attempt"].get("draft").is_none());
+        assert_eq!(body["submission"], json!(null));
+        assert_eq!(body["uploads"], json!([]));
     }
 
     #[tokio::test]
