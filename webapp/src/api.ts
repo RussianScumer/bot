@@ -12,8 +12,8 @@ import type {
   PaymentStats, PhoneBody, QrAdded, Receipt, ReceiptAdded, ResolveBody, ReviewBody, SavedTimezone,
   Slots, Student, StudentComment, StudentComments, StudentPaymentSettings,
   StudentPaymentSettingsPatch, StudentPayments, StreamUrl, Submission, TargetLessons, TelegramLink,
-  TestBody, TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent, Week, Who,
-  WidgetUser, WorkItem, Workspace,
+  TestBody, TestFolder, TestFull, TestListItem, TestResults, Uploaded, WebParent, WebStudent,
+  Week, Who, WidgetUser, WorkItem, Workspace,
 } from './types'
 
 export const NETWORK_ERROR = 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз'
@@ -297,6 +297,12 @@ export const api = {
 
   // репетитор: тесты
   tests: () => request<TestListItem[]>('GET', '/tests'),
+  /** Папки библиотеки тестов. */
+  testFolders: () => request<TestFolder[]>('GET', '/test-folders'),
+  createTestFolder: (name: string) => request<TestFolder>('POST', '/test-folders', { name }),
+  /** Перенос теста в папку или из неё (`null`). */
+  setTestFolder: (id: number, folderId: number | null) =>
+    request<void>('PUT', `/tests/${id}/folder`, { folder_id: folderId }),
   test: (id: number) => request<TestFull>('GET', `/tests/${id}`),
   createTest: (body: TestBody) => request<TestFull>('POST', '/tests', body),
   updateTest: (id: number, body: TestBody) => request<void>('PUT', `/tests/${id}`, body),

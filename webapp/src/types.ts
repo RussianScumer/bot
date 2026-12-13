@@ -517,6 +517,12 @@ export interface PhoneBody {
 
 export type SubmissionStatus = 'assigned' | 'submitted' | 'reviewed'
 
+/** Папка библиотеки тестов репетитора. */
+export interface TestFolder {
+  id: number
+  name: string
+}
+
 /** Тест в списке библиотеки. */
 export interface TestListItem {
   id: number
@@ -524,6 +530,8 @@ export interface TestListItem {
   questions: number
   assignments: number
   allow_retakes: boolean
+  /** Папка библиотеки; null — без папки. */
+  folder_id: number | null
   created_at: DateTimeStr
 }
 
