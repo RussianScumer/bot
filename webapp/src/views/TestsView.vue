@@ -74,7 +74,7 @@ const emptyMessage = computed<string>(() => {
   // Пустая папка объясняет следующий шаг: в пустой библиотеке сначала тест.
   const next = none
     ? 'Создайте тест кнопкой «Новый тест» и добавьте его в папку кнопкой «В папку»'
-    : 'Нажмите «Все тесты» и добавьте тест кнопкой «В папку»'
+    : 'Нажмите «Все тесты» и выберите у нужного теста «В папку» или «Переместить»'
   return `В папке «${folderNameById(filter.value)}» пока нет тестов. ${next}`
 })
 
@@ -186,7 +186,7 @@ function closePicker(restoreFocus = false): void {
 async function focusAfterFolderChange(testId: number): Promise<void> {
   await nextTick()
   const row = document.querySelector<HTMLElement>(`[data-test-row="${testId}"]`)
-  const target = row?.querySelector<HTMLElement>('[data-folder-toggle]') ?? heading.value
+  const target = row?.querySelector<HTMLElement>('[data-folder-toggle], [data-folder-remove]') ?? heading.value
   target?.focus()
 }
 
@@ -201,7 +201,7 @@ async function togglePicker(t: TestListItem, event: MouseEvent): Promise<void> {
   closePicker()
   rowError.value = null
   picker.value = t.id
-  pickerTarget.value = t.folder_id === null ? '' : String(t.folder_id)
+  pickerTarget.value = ''
   pickerError.value = null
   const trigger = event.currentTarget as HTMLElement
   pickerTrigger = trigger
@@ -272,6 +272,7 @@ async function remove(t: TestListItem): Promise<void> {
     await api.deleteTest(t.id)
     tests.value = tests.value?.filter((x) => x.id !== t.id) ?? null
     if (picker.value === t.id) closePicker()
+    note.value = `Тест «${t.title}» удалён`
     haptic('success')
   } catch (err) {
     rowError.value = { id: t.id, text: errorText(err) }
@@ -387,7 +388,7 @@ async function remove(t: TestListItem): Promise<void> {
             <RouterLink :to="{ name: 'test-assign', params: { id: t.id }, query: lessonId ? { lesson: lessonId } : {} }" class="btn btn-primary btn-sm">Назначить</RouterLink>
             <RouterLink v-if="t.assignments > 0" :to="{ name: 'test-results', params: { id: t.id } }" class="btn btn-outline-secondary btn-sm">Результаты</RouterLink>
             <button
-              v-if="folderList.length > 0"
+              v-if="folderList.some((f) => f.id !== t.folder_id)"
               type="button"
               class="btn btn-outline-secondary btn-sm"
               data-folder-toggle
@@ -403,6 +404,7 @@ async function remove(t: TestListItem): Promise<void> {
               v-if="t.folder_id !== null"
               type="button"
               class="btn btn-outline-secondary btn-sm"
+              data-folder-remove
               :aria-label="`Убрать из папки: ${t.title}`"
               :disabled="locked"
               @click="unfile(t)"
@@ -424,8 +426,8 @@ async function remove(t: TestListItem): Promise<void> {
                 class="form-select form-select-sm"
                 :disabled="locked"
               >
-                <option v-if="t.folder_id === null" value="" disabled>Выберите папку</option>
-                <option v-for="f in folderList" :key="f.id" :value="String(f.id)">{{ f.name }}</option>
+                <option value="" disabled>Выберите папку</option>
+                <option v-for="f in folderList.filter((folder) => folder.id !== t.folder_id)" :key="f.id" :value="String(f.id)">{{ f.name }}</option>
               </select>
             </div>
             <button
