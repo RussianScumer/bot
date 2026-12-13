@@ -16,6 +16,8 @@ const folders = ref<TestFolder[] | null>(null)
 // Ошибки загрузки разведены: без списка папок тесты всё равно показываем.
 const error = ref<string | null>(null)
 const foldersError = ref<string | null>(null)
+// Заголовок страницы: цель фокуса, когда строка уходит из отфильтрованного списка.
+const heading = ref<HTMLHeadingElement | null>(null)
 // Успешное изменение; живёт в role="status".
 const note = ref<string | null>(null)
 // Ошибка действия — под своей строкой, а не в общей заметке.
@@ -63,10 +65,17 @@ const visible = computed<TestListItem[]>(() => {
   return all.filter((t) => t.folder_id === filter.value)
 })
 
-const emptyMessage = computed<string | null>(() => {
-  if (filter.value === 'unfiled') return 'Тестов без папки нет — все тесты лежат в папках'
-  if (typeof filter.value !== 'number') return null
-  return `В папке «${folderNameById(filter.value)}» пока нет тестов. Нажмите «Все тесты» и добавьте тест кнопкой «В папку»`
+const emptyMessage = computed<string>(() => {
+  const none = (tests.value?.length ?? 0) === 0
+  if (filter.value === 'unfiled') {
+    return none ? 'Тестов пока нет' : 'Тестов без папки нет — все тесты лежат в папках'
+  }
+  if (typeof filter.value !== 'number') return 'Тестов пока нет'
+  // Пустая папка объясняет следующий шаг: в пустой библиотеке сначала тест.
+  const next = none
+    ? 'Создайте тест кнопкой «Новый тест» и добавьте его в папку кнопкой «В папку»'
+    : 'Нажмите «Все тесты» и добавьте тест кнопкой «В папку»'
+  return `В папке «${folderNameById(filter.value)}» пока нет тестов. ${next}`
 })
 
 function folderNameById(id: number): string {
@@ -140,14 +149,14 @@ async function createFolder(): Promise<void> {
   busy.value = true
   folderFormError.value = null
   note.value = null
+  let created: TestFolder | null = null
   try {
-    const folder = await api.createTestFolder(name)
+    created = await api.createTestFolder(name)
     // Сервер отдаёт папки по имени; новый список держим в том же порядке.
-    folders.value = [...folderList.value, folder].sort((a, b) =>
+    folders.value = [...folderList.value, created].sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
     )
-    closeNewFolder()
-    note.value = `Папка создана: ${folder.name}`
+    note.value = `Папка создана: ${created.name}`
     haptic('success')
   } catch (err) {
     // Ввод и открытая форма остаются для повторной попытки.
@@ -156,6 +165,11 @@ async function createFolder(): Promise<void> {
   } finally {
     busy.value = false
   }
+  if (created === null) return
+  // Форма закрывается вместе с полем ввода: фокус возвращается на её кнопку.
+  closeNewFolder()
+  await nextTick()
+  newFolderButton.value?.focus()
 }
 
 function closePicker(restoreFocus = false): void {
@@ -165,6 +179,15 @@ function closePicker(restoreFocus = false): void {
   pickerError.value = null
   if (restoreFocus) pickerTrigger?.focus()
   pickerTrigger = null
+}
+
+// После записи строка могла уйти из отфильтрованного списка. Фокус остаётся в
+// странице: на кнопке папки этой строки, а если строки уже нет — на заголовке.
+async function focusAfterFolderChange(testId: number): Promise<void> {
+  await nextTick()
+  const row = document.querySelector<HTMLElement>(`[data-test-row="${testId}"]`)
+  const target = row?.querySelector<HTMLElement>('[data-folder-toggle]') ?? heading.value
+  target?.focus()
 }
 
 // Кнопка «В папку» / «Переместить» раскрывает выбор назначения.
@@ -190,19 +213,18 @@ async function confirmFolder(t: TestListItem): Promise<void> {
   if (locked.value || picker.value !== t.id || pickerTarget.value === '') return
   const target = Number(pickerTarget.value)
   if (target === t.folder_id) return
-  const trigger = pickerTrigger
   const moving = t.folder_id !== null
   pending.value = t.id
   pickerError.value = null
   note.value = null
+  let changed = false
   try {
     await api.setTestFolder(t.id, target)
     // Успешную запись отражаем на месте, без второго круга за списком.
     t.folder_id = target
     note.value = `${moving ? 'Тест перемещён' : 'Тест добавлен'} в папку «${folderNameById(target)}»`
-    closePicker()
-    trigger?.focus()
     haptic('success')
+    changed = true
   } catch (err) {
     // Выбор остаётся в открытой форме — можно повторить.
     pickerError.value = errorText(err)
@@ -210,30 +232,33 @@ async function confirmFolder(t: TestListItem): Promise<void> {
   } finally {
     pending.value = null
   }
+  if (!changed) return
+  closePicker()
+  await focusAfterFolderChange(t.id)
 }
 
 async function unfile(t: TestListItem): Promise<void> {
   if (locked.value) return
   const from = folderList.value.find((f) => f.id === t.folder_id)?.name
-  const trigger = pickerTrigger
   pending.value = t.id
   rowError.value = null
   note.value = null
+  let changed = false
   try {
     await api.setTestFolder(t.id, null)
     t.folder_id = null
     note.value = from === undefined ? 'Тест убран из папки' : `Тест убран из папки «${from}»`
-    if (picker.value === t.id) {
-      closePicker()
-      trigger?.focus()
-    }
     haptic('success')
+    changed = true
   } catch (err) {
     rowError.value = { id: t.id, text: errorText(err) }
     haptic('error')
   } finally {
     pending.value = null
   }
+  if (!changed) return
+  if (picker.value === t.id) closePicker()
+  await focusAfterFolderChange(t.id)
 }
 
 async function remove(t: TestListItem): Promise<void> {
@@ -260,7 +285,7 @@ async function remove(t: TestListItem): Promise<void> {
 <template>
   <main class="tests container py-3">
     <RoleNav />
-    <h1 class="h4 mb-3"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</h1>
+    <h1 ref="heading" class="h4 mb-3" tabindex="-1"><i class="bi bi-clipboard-check" aria-hidden="true"></i> Тесты</h1>
     <p v-if="lessonId" class="text-body-secondary">Назначение будет привязано к уроку.</p>
 
     <section class="mb-4">
@@ -344,10 +369,9 @@ async function remove(t: TestListItem): Promise<void> {
       <button type="button" class="btn btn-outline-danger btn-sm" @click="loadTests">Повторить</button>
     </template>
     <template v-if="tests !== null">
-      <p v-if="tests.length === 0" class="text-body-secondary">Тестов пока нет</p>
-      <p v-else-if="visible.length === 0" class="text-body-secondary text-break">{{ emptyMessage }}</p>
+      <p v-if="visible.length === 0" class="text-body-secondary text-break">{{ emptyMessage }}</p>
       <ul v-else class="list-group">
-        <li v-for="t in visible" :key="t.id" class="list-group-item">
+        <li v-for="t in visible" :key="t.id" class="list-group-item" :data-test-row="t.id">
           <p class="mb-1 fw-semibold text-break">{{ t.title }}</p>
           <p class="mb-2 text-body-secondary small text-break">
             {{ count(t.questions, ['вопрос', 'вопроса', 'вопросов']) }} ·
@@ -366,6 +390,7 @@ async function remove(t: TestListItem): Promise<void> {
               v-if="folderList.length > 0"
               type="button"
               class="btn btn-outline-secondary btn-sm"
+              data-folder-toggle
               :aria-label="`${t.folder_id === null ? 'В папку' : 'Переместить'}: ${t.title}`"
               :aria-expanded="picker === t.id"
               :aria-controls="picker === t.id ? `folder-pick-${t.id}` : undefined"
@@ -416,7 +441,7 @@ async function remove(t: TestListItem): Promise<void> {
         </li>
       </ul>
     </template>
-    <p v-if="note !== null" class="mt-2 mb-0 text-body-secondary text-break" role="status">{{ note }}</p>
+    <p class="mt-2 mb-0 text-body-secondary text-break" role="status" aria-live="polite">{{ note }}</p>
     <nav class="d-flex flex-wrap gap-2 mt-3">
       <RouterLink :to="{ name: 'test-new', query: lessonId ? { lesson: lessonId } : {} }" class="btn btn-primary"><i class="bi bi-plus-lg" aria-hidden="true"></i> Новый тест</RouterLink>
     </nav>

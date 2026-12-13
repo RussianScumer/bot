@@ -341,6 +341,19 @@ const TENANT_TABLES: [&str; 29] = [
     "releases_sent",
 ];
 
+/// Таблицы подрядчика, созданные после миграции владельцев: папки библиотеки
+/// тестов появились позже. Владельца их строкам назначает тот же
+/// `bootstrap_owner`, иначе папка, созданная в базе без кабинетов, осталась бы
+/// невидимой для появившегося репетитора. Проверки прежней схемы (`legacy_db`)
+/// этих таблиц не знают: до миграции владельцев их ещё нет.
+const POST_OWNER_TABLES: [&str; 1] = ["test_folders"];
+
+/// Все таблицы подрядчика: прежние и поздние. Один список для проверки и
+/// назначения владельца в `bootstrap_owner`.
+fn tenant_tables() -> impl Iterator<Item = &'static str> {
+    TENANT_TABLES.into_iter().chain(POST_OWNER_TABLES)
+}
+
 // Общие запросы: не зависят от кабинета и никогда не зовут `tenant()`.
 // upsert_user, users, user_by_id, user_by_username, user_timezone, set_user_timezone,
 // viewer_timezone, init_viewer_timezone, create_session, session_user,
@@ -538,7 +551,7 @@ impl Db {
             [id] => Some(*id),
             ids => {
                 let mut empty = Vec::new();
-                for table in TENANT_TABLES {
+                for table in tenant_tables() {
                     let (total, owned): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
                         sqlx::AssertSqlSafe(format!(
                             "SELECT COUNT(*), COUNT(owner_id) FROM {table}"
@@ -563,8 +576,8 @@ impl Db {
 
         let mut adopted: Vec<(&'static str, u64)> = Vec::new();
         if let Some(owner) = owner {
-            for table in TENANT_TABLES {
-                // Имя таблицы — из закрытого списка TENANT_TABLES, данные только через `?`.
+            for table in tenant_tables() {
+                // Имя таблицы — из закрытого списка таблиц подрядчика, данные только через `?`.
                 let (total, owned): (i64, i64) = sqlx::query_as::<_, (i64, i64)>(
                     sqlx::AssertSqlSafe(format!(
                         "SELECT COUNT(*), COUNT(owner_id) FROM {table}"
@@ -20415,6 +20428,66 @@ mod tests {
                 .is_none()
         );
         assert_eq!(db.test_folders().await.unwrap().len(), 1);
+
+        assert_no_fk_violations(&db).await;
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Папка из базы без кабинетов получает владельца при первом старте с
+    /// кабинетом: иначе после появления репетитора она стала бы невидимой.
+    #[tokio::test]
+    async fn test_folders_from_a_legacy_base_are_adopted() {
+        use chrono::SubsecRound;
+        let (db, path) = test_db("folders-adopt").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        // Пока кабинетов нет, папка и тест пишутся без владельца.
+        let folder = db
+            .create_test_folder("Алгебра", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let test = db
+            .create_test("Тест", "{}", "{}", false, false, now)
+            .await
+            .unwrap();
+        let owner: Option<i64> =
+            sqlx::query_scalar("SELECT owner_id FROM test_folders WHERE id = ?")
+                .bind(folder.id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(owner, None);
+
+        db.bootstrap_owner(1).await.unwrap();
+
+        // Появившийся кабинет видит прежнюю папку и кладёт в неё прежний тест.
+        let ids: Vec<i64> = db
+            .scoped(1)
+            .test_folders()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.id)
+            .collect();
+        assert_eq!(ids, [folder.id]);
+        assert_eq!(
+            db.scoped(1)
+                .set_test_folder(test.id, Some(folder.id))
+                .await
+                .unwrap(),
+            FolderMove::Moved
+        );
+        assert_eq!(
+            db.scoped(1)
+                .test_by_id(test.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            Some(folder.id)
+        );
 
         assert_no_fk_violations(&db).await;
         drop(db);
