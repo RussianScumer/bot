@@ -2,7 +2,7 @@
 use crate::{
     bot::role::Role,
     config::Config,
-    db::{Db, ViewerId},
+    db::{Db, FolderMove, ViewerId},
     models::{
         AssignmentIdentity, AssignmentInfo, Student, SubmissionStatus, Test, TestAssignment,
         TestSubmission, TestUpload, Who,
@@ -14,7 +14,7 @@ use crate::{
         auth::{self, Caller, StudentCaller, Tutor},
         dto::{local, LessonDto, ViewerTz, WhoDto},
         error::ApiError,
-        extract::{ApiJson, ApiPath, ApiQuery},
+        extract::{ApiJson, ApiPath, ApiQuery, BAD_REQUEST, double_option},
     },
 };
 use axum::{
@@ -26,7 +26,7 @@ use axum::{
 };
 use chrono::NaiveDateTime;
 use chrono_tz::Tz;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::io::ReaderStream;
 
@@ -38,6 +38,8 @@ pub struct TestListItem {
     questions: i64,
     assignments: i64,
     allow_retakes: bool,
+    /// Папка библиотеки; `null` — без папки.
+    folder_id: Option<i64>,
     created_at: NaiveDateTime,
 }
 
@@ -65,6 +67,49 @@ impl TestFull {
             created_at: config.local(test.created_at),
         })
     }
+}
+
+/// Папка библиотеки тестов.
+#[derive(Serialize)]
+pub struct TestFolderDto {
+    id: i64,
+    name: String,
+}
+
+#[derive(Deserialize)]
+pub struct FolderBody {
+    name: String,
+}
+
+#[derive(Deserialize)]
+pub struct FolderRef {
+    /// Присутствующий `null` — «Без папки»; пропущенное поле не принимается.
+    #[serde(default, deserialize_with = "double_option")]
+    folder_id: Option<Option<i64>>,
+}
+
+/// Пустое название папки.
+pub const NO_FOLDER_NAME: &str = "Укажите название папки";
+/// Слишком длинное название папки.
+pub const LONG_FOLDER_NAME: &str = "Название папки — от 1 до 80 символов";
+/// Папка с таким названием (без учёта регистра) уже есть в кабинете.
+pub const FOLDER_TAKEN: &str = "Папка с таким названием уже есть";
+/// Папки нет или она чужая.
+pub const FOLDER_NOT_FOUND: &str = "Папка не найдена";
+
+/// Название папки длиннее этого числа символов не принимается.
+const FOLDER_NAME_MAX: usize = 80;
+
+/// Имя папки без пробелов по краям; пустое и слишком длинное — отказ.
+fn checked_folder_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(Refusal::Invalid(NO_FOLDER_NAME.to_string()).into());
+    }
+    if name.chars().count() > FOLDER_NAME_MAX {
+        return Err(Refusal::Invalid(LONG_FOLDER_NAME.to_string()).into());
+    }
+    Ok(name.to_string())
 }
 
 /// Назначение в списках: статус и итог последней сдачи.
@@ -340,6 +385,7 @@ pub async fn list(tutor: Tutor) -> Result<Json<Vec<TestListItem>>, ApiError> {
             questions: service::tests::question_count(&json),
             assignments: tutor.db.test_assignment_count(test.id).await?,
             allow_retakes: test.allow_retakes,
+            folder_id: test.folder_id,
             created_at: tutor.config.local(test.created_at),
         });
     }
@@ -400,6 +446,57 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     service::tests::delete(&tutor.db, id).await??;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn folders(tutor: Tutor) -> Result<Json<Vec<TestFolderDto>>, ApiError> {
+    let folders = tutor
+        .db
+        .test_folders()
+        .await?
+        .into_iter()
+        .map(|folder| TestFolderDto {
+            id: folder.id,
+            name: folder.name,
+        })
+        .collect();
+    Ok(Json(folders))
+}
+
+pub async fn create_folder(
+    tutor: Tutor,
+    ApiJson(body): ApiJson<FolderBody>,
+) -> Result<(StatusCode, Json<TestFolderDto>), ApiError> {
+    let name = checked_folder_name(&body.name)?;
+    // Повтор имени (без учёта регистра) ловит уникальный индекс базы.
+    let Some(folder) = tutor
+        .db
+        .create_test_folder(&name, now_utc(&tutor.config))
+        .await?
+    else {
+        return Err(Refusal::Invalid(FOLDER_TAKEN.to_string()).into());
+    };
+    Ok((
+        StatusCode::CREATED,
+        Json(TestFolderDto {
+            id: folder.id,
+            name: folder.name,
+        }),
+    ))
+}
+
+pub async fn set_folder(
+    tutor: Tutor,
+    ApiPath(id): ApiPath<i64>,
+    ApiJson(body): ApiJson<FolderRef>,
+) -> Result<StatusCode, ApiError> {
+    let Some(folder_id) = body.folder_id else {
+        return Err(ApiError::BadRequest(BAD_REQUEST.to_string()));
+    };
+    match tutor.db.set_test_folder(id, folder_id).await? {
+        FolderMove::Moved => Ok(StatusCode::NO_CONTENT),
+        FolderMove::TestNotFound => Err(Refusal::NotFound("Тест не найден").into()),
+        FolderMove::FolderNotFound => Err(Refusal::NotFound(FOLDER_NOT_FOUND).into()),
+    }
 }
 
 pub async fn assign(
@@ -2994,5 +3091,240 @@ mod tests {
                 .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["id"], id);
+    }
+
+    async fn make_folder(app: &testing::TestApp, name: &str) -> i64 {
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            "/api/test-folders",
+            Some(TUTOR_ID),
+            Some(json!({"name": name})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        body["id"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn folders_validate_and_move() {
+        let app = testing::app("tests-folders").await;
+        let router = &app.router;
+        let folder = make_folder(&app, "  Алгебра  ").await;
+
+        let (status, body) =
+            testing::call(router, Method::GET, "/api/test-folders", Some(TUTOR_ID), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!([{"id": folder, "name": "Алгебра"}]));
+
+        // Пустое и слишком длинное имя — 422; 80 кириллических букв считаются
+        // по символам, а не по байтам.
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                "/api/test-folders",
+                Some(TUTOR_ID),
+                Some(json!({"name": "  "})),
+            )
+            .await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "Укажите название папки"}),
+            )
+        );
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                "/api/test-folders",
+                Some(TUTOR_ID),
+                Some(json!({"name": "ф".repeat(81)})),
+            )
+            .await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "Название папки — от 1 до 80 символов"}),
+            )
+        );
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                "/api/test-folders",
+                Some(TUTOR_ID),
+                Some(json!({"name": "ф".repeat(80)})),
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        // Повтор без учёта регистра — 422.
+        assert_eq!(
+            testing::call(
+                router,
+                Method::POST,
+                "/api/test-folders",
+                Some(TUTOR_ID),
+                Some(json!({"name": "алгебра"})),
+            )
+            .await,
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({"error": "Папка с таким названием уже есть"}),
+            )
+        );
+
+        // Перенос в папку виден в списке тестов.
+        let id = create_test(&app).await;
+        let move_uri = format!("/api/tests/{id}/folder");
+        let (status, _) = testing::call(
+            router,
+            Method::PUT,
+            &move_uri,
+            Some(TUTOR_ID),
+            Some(json!({"folder_id": folder})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, list) =
+            testing::call(router, Method::GET, "/api/tests", Some(TUTOR_ID), None).await;
+        assert_eq!(list[0]["folder_id"], folder);
+
+        // Правка конструктором (PUT тела теста) не убирает тест из папки.
+        let (status, _) = testing::call(
+            router,
+            Method::PUT,
+            &format!("/api/tests/{id}"),
+            Some(TUTOR_ID),
+            Some(test_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, list) =
+            testing::call(router, Method::GET, "/api/tests", Some(TUTOR_ID), None).await;
+        assert_eq!(list[0]["folder_id"], folder);
+
+        // Явный null убирает тест из папки; пропущенное поле — неверный запрос.
+        let (status, _) = testing::call(
+            router,
+            Method::PUT,
+            &move_uri,
+            Some(TUTOR_ID),
+            Some(json!({"folder_id": null})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (_, list) =
+            testing::call(router, Method::GET, "/api/tests", Some(TUTOR_ID), None).await;
+        assert_eq!(list[0]["folder_id"], Value::Null);
+        assert_eq!(
+            testing::call(router, Method::PUT, &move_uri, Some(TUTOR_ID), Some(json!({}))).await,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Неверный запрос"}),
+            )
+        );
+
+        // Неизвестная папка и неизвестный тест — 404.
+        assert_eq!(
+            testing::call(
+                router,
+                Method::PUT,
+                &move_uri,
+                Some(TUTOR_ID),
+                Some(json!({"folder_id": 999999})),
+            )
+            .await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "Папка не найдена"}),
+            )
+        );
+        assert_eq!(
+            testing::call(
+                router,
+                Method::PUT,
+                "/api/tests/999999/folder",
+                Some(TUTOR_ID),
+                Some(json!({"folder_id": folder})),
+            )
+            .await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "Тест не найден"}),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn two_tutors_folders_are_404() {
+        let app = testing::app("tests-folders-two-tutors").await;
+        let other = second_tutor(&app).await;
+        let router = &app.router;
+
+        let id = create_test(&app).await;
+        let mine = make_folder(&app, "Моя").await;
+        // Одинаковое имя допустимо в другом кабинете.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            "/api/test-folders",
+            Some(other),
+            Some(json!({"name": "Моя"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let foreign = body["id"].as_i64().unwrap();
+
+        // Список A не содержит папку B.
+        let (_, folders) =
+            testing::call(router, Method::GET, "/api/test-folders", Some(TUTOR_ID), None).await;
+        assert_eq!(folders, json!([{"id": mine, "name": "Моя"}]));
+
+        // Свой тест нельзя положить в чужую папку; он остаётся без папки.
+        assert_eq!(
+            testing::call(
+                router,
+                Method::PUT,
+                &format!("/api/tests/{id}/folder"),
+                Some(TUTOR_ID),
+                Some(json!({"folder_id": foreign})),
+            )
+            .await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "Папка не найдена"}),
+            )
+        );
+        let (_, list) =
+            testing::call(router, Method::GET, "/api/tests", Some(TUTOR_ID), None).await;
+        assert_eq!(list[0]["folder_id"], Value::Null);
+
+        // Чужой тест не виден и не переносится.
+        let (status, body) = testing::call(
+            router,
+            Method::POST,
+            "/api/tests",
+            Some(other),
+            Some(test_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let foreign_test = body["id"].as_i64().unwrap();
+        assert_eq!(
+            testing::call(
+                router,
+                Method::PUT,
+                &format!("/api/tests/{foreign_test}/folder"),
+                Some(TUTOR_ID),
+                Some(json!({"folder_id": mine})),
+            )
+            .await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "Тест не найден"}),
+            )
+        );
     }
 }

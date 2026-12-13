@@ -188,6 +188,8 @@ pub fn api(lesson_file_max: usize) -> Router<AppState> {
             "/tests/{id}",
             get(tests::get).put(tests::update).delete(tests::delete),
         )
+        .route("/tests/{id}/folder", put(tests::set_folder))
+        .route("/test-folders", get(tests::folders).post(tests::create_folder))
         .route("/tests/{id}/assign", post(tests::assign))
         .route("/tests/{id}/results", get(tests::results))
         .route(
