@@ -25,24 +25,45 @@ to `psql` through `docker exec`. Never point this baseline at bot data.
 ## Apply
 
 The database must be empty. The baseline starts with `BEGIN;`, so a failure leaves nothing behind.
+The blocks below are meant to be pasted into one shell, in order: `cid` holds the id of the
+container this run created, and the verification and cleanup commands use it. No existing
+container is removed or reused.
 
 ```bash
-docker rm -f bot-pg-schema-verify 2>/dev/null || true
-docker run --rm -d --name bot-pg-schema-verify \
+cid=$(docker run --rm -d \
   -e POSTGRES_PASSWORD=bot_schema_only \
   -e POSTGRES_DB=bot_schema \
-  postgres:17
-until docker exec bot-pg-schema-verify \
-  psql -U postgres -d bot_schema -Atc 'select 1' >/dev/null 2>&1; do sleep 1; done
-docker exec -i bot-pg-schema-verify \
-  psql -v ON_ERROR_STOP=1 -U postgres -d bot_schema \
-  < postgres/migrations/0001_baseline.sql
+  postgres:17)
+
+ready=
+for attempt in $(seq 1 60); do
+  if docker exec -e PGPASSWORD=bot_schema_only "$cid" \
+      psql -h 127.0.0.1 -U postgres -d bot_schema -Atc 'select 1' >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 1
+done
+
+if [ -n "$ready" ]; then
+  docker exec -i "$cid" \
+    psql -X -v ON_ERROR_STOP=1 -U postgres -d bot_schema \
+    < postgres/migrations/0001_baseline.sql
+else
+  echo "postgres: no TCP connection on 127.0.0.1:5432 after 60s; container logs follow" >&2
+  docker logs "$cid" >&2
+fi
 ```
+
+The readiness probe goes through `127.0.0.1:5432` on purpose: the image's temporary init server
+answers on the Unix socket first, so a socket probe would report ready too early. The wait is
+bounded to 60 seconds and prints the container logs on failure, and the baseline is applied only
+inside the success branch, so a failed start cannot fall through to it.
 
 ## Verify
 
 ```bash
-docker exec -i bot-pg-schema-verify psql -U postgres -d bot_schema -At <<'SQL'
+docker exec -i "$cid" psql -X -v ON_ERROR_STOP=1 -U postgres -d bot_schema -At <<'SQL'
 select 'tables', count(*) from information_schema.tables
   where table_schema = 'public' and table_type = 'BASE TABLE';            -- 39
 select 'columns', count(*) from information_schema.columns
@@ -67,7 +88,7 @@ SQL
 ## Clean up
 
 ```bash
-docker rm -f bot-pg-schema-verify
+docker rm -f "$cid"
 ```
 
 ## Notes
