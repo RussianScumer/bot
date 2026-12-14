@@ -17,6 +17,7 @@ to `psql` through `docker exec`. Never point this baseline at bot data.
 ## Requirements
 
 - Docker with the official `postgres:17` image (already cached locally is fine).
+- GNU coreutils `timeout`, used to bound the readiness wait and the log dump.
 - Run the commands from the repository root.
 - The `citext` extension, used only for `groups.name` to keep SQLite's `COLLATE NOCASE` group
   key. The official image ships it, and its `postgres` superuser is allowed to create it. If a
@@ -27,38 +28,44 @@ to `psql` through `docker exec`. Never point this baseline at bot data.
 The database must be empty. The baseline starts with `BEGIN;`, so a failure leaves nothing behind.
 The blocks below are meant to be pasted into one shell, in order: `cid` holds the id of the
 container this run created, and the verification and cleanup commands use it. No existing
-container is removed or reused.
+container is removed or reused. The `&&` means everything after the launch runs only when
+`docker run` succeeded, so a launch error stops the block instead of probing an empty id.
 
 ```bash
 cid=$(docker run --rm -d \
   -e POSTGRES_PASSWORD=bot_schema_only \
   -e POSTGRES_DB=bot_schema \
-  postgres:17)
-
-ready=
-for attempt in $(seq 1 60); do
-  if docker exec -e PGPASSWORD=bot_schema_only "$cid" \
-      psql -h 127.0.0.1 -U postgres -d bot_schema -Atc 'select 1' >/dev/null 2>&1; then
-    ready=1
-    break
+  postgres:17) && (
+  if timeout 60 sh -c '
+      for attempt in $(seq 1 60); do
+        if docker exec -e PGPASSWORD=bot_schema_only "$1" \
+            psql -h 127.0.0.1 -U postgres -d bot_schema -Atc "select 1" >/dev/null 2>&1
+        then
+          exit 0
+        fi
+        sleep 1
+      done
+      exit 1
+    ' sh "$cid"
+  then
+    docker exec -i "$cid" \
+      psql -X -v ON_ERROR_STOP=1 -U postgres -d bot_schema \
+      < postgres/migrations/0001_baseline.sql
+  else
+    echo "postgres: no TCP connection on 127.0.0.1:5432 within 60s; container logs follow" >&2
+    timeout 30 docker logs "$cid" >&2 || true
+    exit 1
   fi
-  sleep 1
-done
-
-if [ -n "$ready" ]; then
-  docker exec -i "$cid" \
-    psql -X -v ON_ERROR_STOP=1 -U postgres -d bot_schema \
-    < postgres/migrations/0001_baseline.sql
-else
-  echo "postgres: no TCP connection on 127.0.0.1:5432 after 60s; container logs follow" >&2
-  docker logs "$cid" >&2
-fi
+)
 ```
 
 The readiness probe goes through `127.0.0.1:5432` on purpose: the image's temporary init server
-answers on the Unix socket first, so a socket probe would report ready too early. The wait is
-bounded to 60 seconds and prints the container logs on failure, and the baseline is applied only
-inside the success branch, so a failed start cannot fall through to it.
+answers on the Unix socket first, so a socket probe would report ready too early. `timeout 60` caps
+the whole wait, so neither 60 slow attempts nor a single stalled probe can hang the shell; the retry
+loop on its own bounds only the attempt count. On failure the block dumps the container logs under
+its own bound and exits nonzero from the subshell, so a failed start can never fall through to the
+baseline and the shell sees the failure. `cid` stays set for the cleanup step below; if `docker run`
+itself failed there is no container and `cid` is empty.
 
 ## Verify
 
