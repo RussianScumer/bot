@@ -4078,6 +4078,30 @@ impl Db {
         student_id: i64,
         at: DateTime<Utc>,
     ) -> Result<bool> {
+        self.insert_submission_once(lesson_id, student_id, at, true)
+            .await
+    }
+
+    /// Как `mark_submitted_once`, но для сдачи работой (файлом или текстом):
+    /// задание на доске не требуется. Первая отметка побеждает, повторное «Готово»
+    /// не перезаписывает время и не даёт повода слать уведомление ещё раз.
+    pub async fn mark_work_submitted_once(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        self.insert_submission_once(lesson_id, student_id, at, false)
+            .await
+    }
+
+    async fn insert_submission_once(
+        &self,
+        lesson_id: i64,
+        student_id: i64,
+        at: DateTime<Utc>,
+        require_board: bool,
+    ) -> Result<bool> {
         let owner = self.people_owner().await?;
         let filter = people_filter(owner);
         let mut guard = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -4105,15 +4129,22 @@ impl Db {
         // открывает сдачу. `NOT EXISTS` остаётся без области: пара (урок,
         // ученик) — глобальный ключ строки сдачи. То же условие сдачи ниже
         // проверяет, что нулевая вставка — конфликт ключа, а не обычный отказ.
+        let board = if require_board {
+            format!(
+                "AND EXISTS (
+                     SELECT 1 FROM homework
+                     WHERE lesson_id = ? AND kind = 'board' AND ({filter})
+                 )"
+            )
+        } else {
+            String::new()
+        };
         let eligible = format!(
             "EXISTS (
                  SELECT 1 FROM lessons
                  WHERE id = ? AND status <> 'cancelled' AND ({filter})
              )
-             AND EXISTS (
-                 SELECT 1 FROM homework
-                 WHERE lesson_id = ? AND kind = 'board' AND ({filter})
-             )
+             {board}
              AND EXISTS (
                  SELECT 1
                  FROM lessons l
@@ -4151,9 +4182,11 @@ impl Db {
         if let Some(owner) = owner {
             query = query.bind(owner);
         }
-        query = query.bind(lesson_id);
-        if let Some(owner) = owner {
-            query = query.bind(owner);
+        if require_board {
+            query = query.bind(lesson_id);
+            if let Some(owner) = owner {
+                query = query.bind(owner);
+            }
         }
         query = query.bind(lesson_id).bind(student_id);
         if let Some(owner) = owner {
@@ -4164,7 +4197,8 @@ impl Db {
         if result.rows_affected() == 0 {
             // Строка с глобальным ключом (урок, ученик) могла остаться от прежнего
             // владельца. Но только когда сдача иначе проходит: отменённый урок,
-            // урок без доски и не-получатель — обычный `false`, не конфликт.
+            // урок без доски (для этой проверки) и не-получатель — обычный
+            // `false`, не конфликт.
             let mut existing = sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(format!(
                 "SELECT hs.owner_id FROM homework_submissions hs
                  WHERE hs.lesson_id = ? AND hs.student_id = ? AND {eligible}"
@@ -4175,9 +4209,11 @@ impl Db {
             if let Some(owner) = owner {
                 existing = existing.bind(owner);
             }
-            existing = existing.bind(lesson_id);
-            if let Some(owner) = owner {
-                existing = existing.bind(owner);
+            if require_board {
+                existing = existing.bind(lesson_id);
+                if let Some(owner) = owner {
+                    existing = existing.bind(owner);
+                }
             }
             existing = existing.bind(lesson_id).bind(student_id);
             if let Some(owner) = owner {
@@ -22066,6 +22102,62 @@ mod tests {
         db.clear_submission(lesson_id, ivan.id).await.unwrap();
         db.cancel_lesson(lesson_id).await.unwrap();
         assert!(!db.mark_submitted_once(lesson_id, ivan.id, later).await.unwrap());
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn work_submission_is_insert_only() {
+        use chrono::TimeZone;
+
+        let (db, path) = test_db("work-submission").await;
+        let ivan = pupil(&db, 1, "Иван").await;
+        let Booking::Added(lessons) = db
+            .add_lessons(Who::Student(ivan.id), &[at(10, 11)])
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let lesson_id = lessons[0].id;
+        let now = Utc.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+
+        // Работа сдаётся без задания на доске: первая отметка пишется.
+        db.add_homework(lesson_id, MaterialKind::Text, None, Some("Читать"), now)
+            .await
+            .unwrap();
+        assert!(
+            db.mark_work_submitted_once(lesson_id, ivan.id, now)
+                .await
+                .unwrap()
+        );
+        let later = now + TimeDelta::minutes(5);
+        assert!(
+            !db.mark_work_submitted_once(lesson_id, ivan.id, later)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), Some(now));
+
+        // Чужой ученик отметку не пишет.
+        let petr = pupil(&db, 2, "Пётр").await;
+        assert!(
+            !db.mark_work_submitted_once(lesson_id, petr.id, later)
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.submission(lesson_id, petr.id).await.unwrap(), None);
+
+        // Отменённый урок: вставка не проходит, даже если строки ещё нет.
+        db.clear_submission(lesson_id, ivan.id).await.unwrap();
+        db.cancel_lesson(lesson_id).await.unwrap();
+        assert!(
+            !db.mark_work_submitted_once(lesson_id, ivan.id, later)
+                .await
+                .unwrap()
+        );
         assert_eq!(db.submission(lesson_id, ivan.id).await.unwrap(), None);
 
         drop(db);

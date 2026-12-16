@@ -547,7 +547,21 @@ pub async fn finish_submission(
         }));
     }
     let now = now_utc(config);
-    db.mark_submitted(lesson_id, student.id, now).await?;
+    // Первое «Готово» фиксирует сдачу и уведомляет один раз; повторное нажатие
+    // (в том числе из старого сообщения с кнопкой) ничего не меняет и не шлёт
+    // репетитору ещё одно сообщение о сдаче.
+    if !db.mark_work_submitted_once(lesson_id, student.id, now).await? {
+        let Some(lesson) = db.lesson(lesson_id).await? else {
+            return Ok(Err(Refusal::NotFound("Урок не найден")));
+        };
+        if let Some(reason) = homework_locked(config, &lesson) {
+            return Ok(Err(Refusal::Locked(reason)));
+        }
+        return Ok(Ok(Reply {
+            message: "Работы уже отправлены репетитору",
+            delivered: true,
+        }));
+    }
     let delivered = notify_submission(bot, config, db, student, &lesson, now, false).await?;
     Ok(Ok(Reply {
         message: "Работы отправлены репетитору",
@@ -1614,7 +1628,7 @@ mod tests {
             .unwrap()
             .ok()
             .unwrap();
-        assert!(state.db.submission(id, ivan.id).await.unwrap().is_some());
+        let submitted = state.db.submission(id, ivan.id).await.unwrap().unwrap();
         assert_eq!(
             testing::sent(&log),
             vec![
@@ -1623,8 +1637,30 @@ mod tests {
             ]
         );
 
+        // Повторное «Готово» не шлёт репетитору и родителям второе сообщение
+        // и не перезаписывает время сдачи.
+        log.lock().unwrap().clear();
+        let repeat = finish_submission(&state.bot, config, &state.db, &ivan, id)
+            .await
+            .unwrap()
+            .ok()
+            .unwrap();
+        assert_eq!(
+            repeat,
+            Reply {
+                message: "Работы уже отправлены репетитору",
+                delivered: true,
+            }
+        );
+        assert!(testing::sent(&log).is_empty());
+        assert_eq!(
+            state.db.submission(id, ivan.id).await.unwrap(),
+            Some(submitted)
+        );
+
         // После срока: отметка и репетитору, и родителям.
         log.lock().unwrap().clear();
+        state.db.clear_submission(id, ivan.id).await.unwrap();
         state
             .db
             .set_homework_due(id, Some(now_utc(config) - TimeDelta::hours(1)))
@@ -1648,6 +1684,7 @@ mod tests {
 
         // До срока: отметки нет.
         log.lock().unwrap().clear();
+        state.db.clear_submission(id, ivan.id).await.unwrap();
         state
             .db
             .set_homework_due(id, Some(now_utc(config) + TimeDelta::hours(1)))
