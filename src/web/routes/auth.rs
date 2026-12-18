@@ -2,19 +2,22 @@
 use super::NOT_FOUND;
 use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
 use crate::{
-    db::TelegramLinkIssue,
+    db::{
+        ChangePasswordOutcome, PasswordLoginOutcome, TelegramLinkIssue, WebLoginRedeemError,
+    },
     invite,
     login_throttle,
-    models::{TutorStatus, User},
+    models::User,
     service::{self, Refusal},
     web_account,
-    web_login::{self, WebLoginError},
+    web_login,
 };
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
 };
+use chrono::SubsecRound;
 use teloxide::prelude::Requester;
 
 /// Без проверки входа: выход доступен всегда, cookie стирается в любом случае;
@@ -77,47 +80,34 @@ pub async fn link(
     if state.config.site_url.is_none() {
         return Err(Refusal::NotFound(NOT_FOUND).into());
     }
-    let now = service::now_utc(&state.config);
-    // Кабинет ссылки читается до обмена: сессия не должна открыться в чужом кабинете.
-    let Some(stored_tutor) = state.db.web_login_tutor(&body.token).await? else {
-        return Err(Refusal::NotFound("Ссылка не найдена").into());
-    };
-    let user_id = match state.db.take_web_login(&body.token, now).await? {
-        Ok(user_id) => user_id,
-        Err(WebLoginError::NotFound) => {
+    let now = service::now_utc(&state.config).trunc_subsecs(0);
+    let token = auth::new_session_token();
+    // Проверка срока, кабинета и членства, отметка used_at и вставка сессии —
+    // одна транзакция: отказ не тратит ссылку и не оставляет cookie.
+    let redeemed = state
+        .db
+        .redeem_web_login(
+            &body.token,
+            &auth::session_hash(&token),
+            now,
+            now + chrono::TimeDelta::days(auth::SESSION_DAYS),
+        )
+        .await?;
+    match redeemed {
+        Ok(()) => {}
+        Err(WebLoginRedeemError::NotFound) => {
             return Err(Refusal::NotFound("Ссылка не найдена").into());
         }
-        Err(WebLoginError::Used) => {
+        Err(WebLoginRedeemError::Used) => {
             return Err(Refusal::Locked("Ссылка уже использована").into());
         }
-        Err(WebLoginError::Expired) => {
+        Err(WebLoginRedeemError::Expired) => {
             return Err(Refusal::Locked("Срок действия ссылки истёк").into());
         }
-    };
-    // Ссылка с сохранённым кабинетом ведёт только в него; прежняя ссылка без
-    // кабинета резолвится правилом 5, как раньше.
-    let tutor = match stored_tutor {
-        Some(tutor) => {
-            let active = state
-                .db
-                .tutor_row(tutor)
-                .await?
-                .is_some_and(|row| row.status == TutorStatus::Active);
-            if !active {
-                return Err(ApiError::Forbidden(auth::STRANGER));
-            }
-            tutor
+        Err(WebLoginRedeemError::NotServed) => {
+            return Err(ApiError::Forbidden(auth::STRANGER));
         }
-        None => match state.db.active_tutor(user_id).await? {
-            Some(tutor) => tutor,
-            None => return Err(ApiError::Forbidden(auth::STRANGER)),
-        },
-    };
-    // Проверка членства — в транзакции выдачи: связанная ссылка не откатывается
-    // к другому кабинету и не оставляет cookie, которую потом отзовут.
-    let Some(token) = auth::issue_tenant_session(&state.db, tutor, user_id, now).await? else {
-        return Err(ApiError::Forbidden(auth::STRANGER));
-    };
+    }
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -145,7 +135,7 @@ pub async fn password(
     auth::ClientIp(ip): auth::ClientIp,
     ApiJson(body): ApiJson<PasswordBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let now = service::now_utc(&state.config);
+    let now = service::now_utc(&state.config).trunc_subsecs(0);
     let ip_key = format!("ip:{ip}");
     if let Some(retry_after) = state
         .db
@@ -185,17 +175,34 @@ pub async fn password(
     }
     state.db.throttle_clear(&login_key).await?;
     // Пароль открывает только кабинет, который его выдал, и только пока
-    // пользователь в нём состоит. Выбора кабинета или отката к другому нет:
-    // прежняя строка без владельца (NULL) не выдаёт сессию.
+    // пользователь в нём состоит. Хеш и членство перечитываются в транзакции
+    // выдачи: конкурентный сброс, деактивация или смена пароля не оставят
+    // сессию от устаревшей проверки.
     let Some(tutor) = credential_tutor else {
         return Err(ApiError::Forbidden(auth::STRANGER));
     };
-    let Some(token) =
-        auth::issue_tenant_session(&state.db, tutor, user_id, service::now_utc(&state.config))
-            .await?
-    else {
-        return Err(ApiError::Forbidden(auth::STRANGER));
-    };
+    let now = service::now_utc(&state.config).trunc_subsecs(0);
+    let token = auth::new_session_token();
+    let issued = state
+        .db
+        .scoped(tutor)
+        .create_tutor_session_if_password_unchanged(
+            user_id,
+            &password_hash,
+            &auth::session_hash(&token),
+            now,
+            now + chrono::TimeDelta::days(auth::SESSION_DAYS),
+        )
+        .await?;
+    match issued {
+        PasswordLoginOutcome::Issued => {}
+        PasswordLoginOutcome::PasswordChanged => {
+            return Err(ApiError::Unauthorized(BAD_CREDENTIALS));
+        }
+        PasswordLoginOutcome::NotServed => {
+            return Err(ApiError::Forbidden(auth::STRANGER));
+        }
+    }
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
@@ -218,6 +225,8 @@ pub const BAD_CURRENT: &str = "Текущий пароль неверен";
 pub const BAD_NEW_PASSWORD: &str = "Новый пароль — от 8 до 128 символов";
 /// Новый пароль совпадает с текущим.
 pub const SAME_PASSWORD: &str = "Новый пароль должен отличаться от текущего";
+/// Текущий пароль уже сменили, пока запрос проверял прежний (409).
+pub const PASSWORD_CHANGED: &str = "Пароль уже изменён. Войдите заново";
 
 /// Тело `POST /api/auth/password/change`: текущий и новый пароли.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -266,24 +275,40 @@ pub async fn change_password(
     tenant.db.throttle_clear(&key).await?;
     let new_hash = web_account::hash_password(&body.new)?;
     let token = auth::new_session_token();
-    let ok = tenant
+    let outcome = tenant
         .db
         .change_web_password(
             caller.user.id,
+            &hash,
             &new_hash,
+            caller.session.as_ref().map(|p| p.token_hash.as_str()),
             &auth::session_hash(&token),
             now,
             now + chrono::TimeDelta::days(auth::SESSION_DAYS),
         )
         .await?;
-    if !ok {
-        return Err(Refusal::NotFound(NO_WEB_LOGIN).into());
+    if let Some(err) = change_password_refusal(outcome) {
+        return Err(err);
     }
     Ok((
         StatusCode::OK,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
         axum::Json(serde_json::json!({ "token": token })),
     ))
+}
+
+/// Отказ смены пароля по итогу транзакции; `None` — смена прошла.
+fn change_password_refusal(outcome: ChangePasswordOutcome) -> Option<ApiError> {
+    match outcome {
+        ChangePasswordOutcome::Changed => None,
+        ChangePasswordOutcome::NoAccount | ChangePasswordOutcome::NotServed => {
+            Some(Refusal::NotFound(NO_WEB_LOGIN).into())
+        }
+        ChangePasswordOutcome::PasswordChanged => {
+            Some(Refusal::Locked(PASSWORD_CHANGED).into())
+        }
+        ChangePasswordOutcome::SessionInvalid => Some(ApiError::Unauthorized(auth::NO_SESSION)),
+    }
 }
 
 /// Привязка web-аккаунта к Telegram: одноразовая ссылка t.me/<бот>?start=link_<токен>.
@@ -1400,6 +1425,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn password_change_outcome_mapping() {
+        assert!(change_password_refusal(ChangePasswordOutcome::Changed).is_none());
+        let cases = [
+            (ChangePasswordOutcome::NoAccount, StatusCode::NOT_FOUND, NO_WEB_LOGIN),
+            (ChangePasswordOutcome::NotServed, StatusCode::NOT_FOUND, NO_WEB_LOGIN),
+            (ChangePasswordOutcome::PasswordChanged, StatusCode::CONFLICT, PASSWORD_CHANGED),
+            (ChangePasswordOutcome::SessionInvalid, StatusCode::UNAUTHORIZED, NO_SESSION),
+        ];
+        for (outcome, status, text) in cases {
+            let err = change_password_refusal(outcome).unwrap();
+            assert_eq!(err.status(), status);
+            let response = err.into_response();
+            assert_eq!(response.status(), status);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": text })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn password_change_revalidates_initiating_session() {
+        let app = testing::app("auth-password-change-session").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let user = auth::InitUser {
+            id: web.student.user_id,
+            first_name: "Маша".into(),
+            last_name: None,
+        };
+        let role = crate::bot::role::Role::Tutor;
+        let caller = auth::Caller {
+            user: user.clone(),
+            role: role.clone(),
+            tutor: TUTOR_ID,
+            config: app.state.config.clone(),
+            db: app.state.db.scoped(TUTOR_ID),
+            session: Some(auth::SessionProof { token_hash: "missing".into() }),
+        };
+        let tenant = auth::Tenant {
+            tutor: TUTOR_ID,
+            config: app.state.config.clone(),
+            db: app.state.db.scoped(TUTOR_ID),
+            user: user.clone(),
+            role,
+        };
+        let err = change_password(
+            caller,
+            tenant,
+            ApiJson(ChangePasswordBody {
+                current: web.password.clone(),
+                new: "новыйпароль123".into(),
+            }),
+        )
+        .await
+        .err()
+        .expect("исчезнувшая сессия должна отказать");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        let response = err.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": NO_SESSION })
+        );
+        // Пароль и сессии не изменились.
+        let stored = app
+            .state
+            .db
+            .web_password_hash(web.student.user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(web_account::verify_password(&web.password, &stored));
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn password_change_from_signed_init_data() {
+        let app = testing::app("auth-password-change-tma").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, body) = testing::call(
+            &app.router,
+            Method::POST,
+            "/api/auth/password/change",
+            Some(web.student.user_id),
+            Some(json!({ "current": web.password, "new": "новыйпароль123" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let token = body["token"].as_str().unwrap().to_string();
+        assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
+
+        // Старый пароль больше не пускает, новый — да.
+        let (status, _, _) = post_password(&app.router, &web.login, &web.password).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = post_password(&app.router, &web.login, "новыйпароль123").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn password_change_rejections() {
         let app = testing::app("auth-password-change-reject").await;
 
@@ -2266,7 +2414,6 @@ mod tests {
     /// Настоящая база схемы до кабинетов: миграции владельцев и привязки
     /// пароля проходят до того, как bootstrap создаст первый кабинет.
     async fn pre_workspace_db(name: &str) -> (crate::db::Db, std::path::PathBuf) {
-        use chrono::SubsecRound;
         use std::str::FromStr;
 
         let path = std::env::temp_dir().join(format!(
@@ -2862,12 +3009,22 @@ mod tests {
             0
         );
 
-        // Токен потрачен до отказа: повтор даёт прежний ответ «уже использована».
+        // Отказ откатил транзакцию: ссылка не использована и повтор даёт тот же
+        // отказ, а не «уже использована».
+        let used_at = app
+            .state
+            .db
+            .scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM web_logins WHERE token = '{link_token}' AND used_at IS NOT NULL"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(used_at, 0);
         let (status, headers, bytes) = post_link(&app.router, &link_token).await;
-        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "error": "Ссылка уже использована" })
+            json!({ "error": STRANGER })
         );
         assert!(headers.get("set-cookie").is_none());
     }
@@ -2879,21 +3036,32 @@ mod tests {
         let app = testing::app("auth-link-unserved").await;
         legacy_selection_without_membership(&app, 42).await;
         let link_token = web_login_token(&app, 42).await;
-        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "error": STRANGER })
-        );
-        assert!(headers.get("set-cookie").is_none());
-        assert_eq!(
-            app.state
-                .db
-                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
-                .await
-                .unwrap(),
-            0
-        );
+        for _ in 0..2 {
+            let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({ "error": STRANGER })
+            );
+            assert!(headers.get("set-cookie").is_none());
+            assert_eq!(
+                app.state
+                    .db
+                    .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+        let used_at = app
+            .state
+            .db
+            .scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM web_logins WHERE token = '{link_token}' AND used_at IS NOT NULL"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(used_at, 0);
     }
 
     #[tokio::test]

@@ -115,6 +115,40 @@ pub enum PasswordResetError {
     Shared,
 }
 
+/// Итог входа по паролю: проверка прежнего хеша и выдача сессии в одной
+/// транзакции.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordLoginOutcome {
+    Issued,
+    /// Входа нет, хеш уже другой или аккаунт исчез.
+    PasswordChanged,
+    /// Аккаунт закреплён за другим кабинетом или не состоит в активном.
+    NotServed,
+}
+
+/// Итог самостоятельной смены пароля в транзакции.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangePasswordOutcome {
+    Changed,
+    /// Нет строки `web_accounts`.
+    NoAccount,
+    /// Чужой кабинет или нет активного членства/обслуживания.
+    NotServed,
+    /// Текущий хеш уже отличается от проверенного (CAS).
+    PasswordChanged,
+    /// Инициировавшая браузерная сессия больше не действует.
+    SessionInvalid,
+}
+
+/// Почему одноразовую ссылку входа нельзя обменять на сессию.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebLoginRedeemError {
+    NotFound,
+    Used,
+    Expired,
+    NotServed,
+}
+
 /// Итог принятия приглашения: запись и признак повтора. `replay` выставлен,
 /// если ссылку уже принял этот же пользователь до транзакции принятия.
 #[derive(Debug)]
@@ -259,7 +293,8 @@ pub enum TelegramLinkError {
     /// роль или кабинет репетитора.
     AlreadyRegistered,
     /// Ссылка выдана в одном кабинете, а web-аккаунт уже не принадлежит ровно
-    /// ему одному: слияние перенесло бы членства другого кабинета.
+    /// ему одному или больше не активный участник кабинета ссылки: слияние
+    /// перенесло бы членства другого кабинета или приняло бы неактивный аккаунт.
     Shared,
 }
 
@@ -1729,6 +1764,49 @@ impl Db {
         Ok(true)
     }
 
+    /// Сессия после проверки пароля: прежний хеш, кабинет входа и активное
+    /// членство перечитываются в одной транзакции `BEGIN IMMEDIATE` с вставкой
+    /// строки. Протухший после проверки хеш или снятое членство не оставляют
+    /// сессии. Нужен дескриптор кабинета.
+    pub async fn create_tutor_session_if_password_unchanged(
+        &self,
+        user_id: i64,
+        expected_hash: &str,
+        token_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<PasswordLoginOutcome> {
+        let tutor = self.tenant()?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let account: Option<(String, Option<i64>)> =
+            sqlx::query_as("SELECT password_hash, tutor_id FROM web_accounts WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((password_hash, pinned)) = account else {
+            return Ok(PasswordLoginOutcome::PasswordChanged);
+        };
+        if password_hash != expected_hash {
+            return Ok(PasswordLoginOutcome::PasswordChanged);
+        }
+        if pinned != Some(tutor) || !served_tutor_on(&mut *tx, tutor, user_id).await? {
+            return Ok(PasswordLoginOutcome::NotServed);
+        }
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(tutor)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(PasswordLoginOutcome::Issued)
+    }
+
     /// Прямой SQL для тестов: готовит состояние, которое проверки ролей создать
     /// не дают (например, ученик в одном кабинете и родитель в другом).
     #[cfg(test)]
@@ -2100,28 +2178,49 @@ impl Db {
         .bind(link.user_id)
         .fetch_one(&mut *tx)
         .await?;
-        let scope_ok = if tutors.is_empty() {
+        let chosen_tutor: Option<Option<i64>> = if tutors.is_empty() {
             // База без кабинетов: строки без владельца — один прежний мир.
-            owners == 0
+            (owners == 0).then_some(None)
         } else {
             let sole = sole_active_tutor(&tutors);
             let pin = match link_tutor {
                 Some(tutor) => Some(tutor),
                 None => sole,
             };
-            pin.is_some_and(|tutor| {
+            pin.filter(|tutor| {
                 tutors
                     .iter()
-                    .any(|(id, status)| *id == tutor && *status == TutorStatus::Active)
-                    && ((rows > 0 && owners == 1 && owner == Some(tutor))
+                    .any(|(id, status)| *id == *tutor && *status == TutorStatus::Active)
+                    && ((rows > 0 && owners == 1 && owner == Some(*tutor))
                         // Единственный кабинет: прежняя строка без владельца
                         // принадлежит ему по переходному правилу, другого
                         // кабинета для переноса нет.
-                        || (owners == 0 && sole == Some(tutor)))
+                        || (owners == 0 && sole == Some(*tutor)))
             })
+            .map(Some)
         };
-        if !scope_ok {
+        let Some(chosen_tutor) = chosen_tutor else {
             return Ok(Err(TelegramLinkError::Shared));
+        };
+        if let Some(tutor) = chosen_tutor {
+            if !served_tutor_on(&mut *tx, tutor, link.user_id).await? {
+                return Ok(Err(TelegramLinkError::Shared));
+            }
+        } else {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1 FROM students WHERE user_id = ? AND active = 1 AND owner_id IS NULL
+                     UNION ALL
+                     SELECT 1 FROM parents WHERE user_id = ? AND active = 1 AND owner_id IS NULL
+                 )",
+            )
+            .bind(link.user_id)
+            .bind(link.user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if active == 0 {
+                return Ok(Err(TelegramLinkError::Shared));
+            }
         }
 
         // Часовой пояс web-аккаунта: переносим его на Telegram id ниже, пока
@@ -2274,6 +2373,14 @@ impl Db {
             .bind(link.user_id)
             .execute(&mut *tx)
             .await?;
+        // Другие ожидающие ссылки на освобождаемый синтетический id не должны
+        // достаться новому аккаунту, который займёт тот же отрицательный id.
+        // Израсходованную строку оставляем: повтор остаётся `Used`.
+        sqlx::query("DELETE FROM telegram_links WHERE user_id = ? AND token <> ?")
+            .bind(link.user_id)
+            .bind(token)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM users WHERE id = ?")
             .bind(link.user_id)
             .execute(&mut *tx)
@@ -2333,6 +2440,89 @@ impl Db {
 
         tx.commit().await?;
         Ok(Ok(login.user_id))
+    }
+
+    /// Обменивает одноразовую ссылку входа на сессию в одной транзакции
+    /// `BEGIN IMMEDIATE`: проверка срока, существование аккаунта, активность
+    /// кабинета и членство, отметка `used_at` и вставка сессии — один инвариант.
+    /// Отказ (в том числе `NotServed`) откатывает транзакцию и не тратит ссылку.
+    pub async fn redeem_web_login(
+        &self,
+        token: &str,
+        token_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Result<(), WebLoginRedeemError>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let login = sqlx::query_as::<_, WebLogin>(
+            "SELECT token, user_id, created_at, expires_at, used_at
+             FROM web_logins WHERE token = ?",
+        )
+        .bind(token)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(login) = login else {
+            return Ok(Err(WebLoginRedeemError::NotFound));
+        };
+        if let Err(err) = web_login::check(&login, now) {
+            return Ok(Err(match err {
+                WebLoginError::NotFound => WebLoginRedeemError::NotFound,
+                WebLoginError::Used => WebLoginRedeemError::Used,
+                WebLoginError::Expired => WebLoginRedeemError::Expired,
+            }));
+        }
+
+        let user = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE id = ?")
+            .bind(login.user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if user.is_none() {
+            return Ok(Err(WebLoginRedeemError::NotServed));
+        }
+
+        let link_tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token = ?")
+                .bind(token)
+                .fetch_one(&mut *tx)
+                .await?;
+        let tutor = match link_tutor {
+            Some(tutor) => {
+                if !served_tutor_on(&mut *tx, tutor, login.user_id).await? {
+                    return Ok(Err(WebLoginRedeemError::NotServed));
+                }
+                tutor
+            }
+            None => match unbound_tutor_on(&mut *tx, login.user_id).await? {
+                Some(tutor) => tutor,
+                None => return Ok(Err(WebLoginRedeemError::NotServed)),
+            },
+        };
+
+        let marked =
+            sqlx::query("UPDATE web_logins SET used_at = ? WHERE token = ? AND used_at IS NULL")
+                .bind(now)
+                .bind(token)
+                .execute(&mut *tx)
+                .await?;
+        if marked.rows_affected() == 0 {
+            return Ok(Err(WebLoginRedeemError::Used));
+        }
+
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(login.user_id)
+        .bind(tutor)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Ok(()))
     }
 
     /// Проверка ограничения частоты ключа: удаляет его строки старше окна и считает
@@ -2593,47 +2783,77 @@ impl Db {
         Ok(hash)
     }
 
-    /// Смена пароля: новый хеш + отзыв сессий кабинета + новая сессия, одной
-    /// BEGIN IMMEDIATE. false — входа нет, вход выдан другому кабинету или
-    /// дескриптор не тот, которому он принадлежит: ничего не меняется.
-    /// `web_accounts.tutor_id` не перезаписывается, поэтому смена пароля не
-    /// может очистить или расширить область входа. Новая сессия пишется только
-    /// в кабинет-владелец; сессии другого кабинета (виджет, tma, ссылка бота)
-    /// не отзываются.
+    /// Смена пароля: CAS по прежнему хешу, проверка области и (для браузерной
+    /// сессии) её строки, затем новый хеш + отзыв доступа кабинета + новая
+    /// сессия — всё одной транзакцией `BEGIN IMMEDIATE`. Любой отказ откатывает
+    /// транзакцию и ничего не меняет. `web_accounts.tutor_id` не перезаписывается,
+    /// поэтому смена пароля не может очистить или расширить область входа; новая
+    /// сессия пишется только в кабинет-владелец, сессии другого кабинета не
+    /// отзываются. `session_hash = None` — вызывающий доказан подписью Telegram,
+    /// отдельной строки сессии для перепроверки нет.
     pub async fn change_web_password(
         &self,
         user_id: i64,
+        expected_hash: &str,
         password_hash: &str,
+        session_hash: Option<&str>,
         token_hash: &str,
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
-    ) -> Result<bool> {
+    ) -> Result<ChangePasswordOutcome> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let pinned: Option<Option<i64>> =
-            sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
+        let account: Option<(String, Option<i64>)> =
+            sqlx::query_as("SELECT password_hash, tutor_id FROM web_accounts WHERE user_id = ?")
                 .bind(user_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let Some(pinned) = pinned else {
-            return Ok(false); // откат: у пользователя нет входа по паролю
+        let Some((stored_hash, pinned)) = account else {
+            return Ok(ChangePasswordOutcome::NoAccount);
         };
+        if stored_hash != expected_hash {
+            return Ok(ChangePasswordOutcome::PasswordChanged);
+        }
         if let Some(pinned) = pinned {
             if self.owner != Some(pinned) {
-                return Ok(false); // чужой кабинет не меняет область входа
+                return Ok(ChangePasswordOutcome::NotServed);
             }
-            if !served_tutor_on(&mut *tx, pinned, user_id).await? {
-                return Ok(false);
-            }
-        }
-        let updated = sqlx::query("UPDATE web_accounts SET password_hash = ? WHERE user_id = ?")
-            .bind(password_hash)
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        if updated.rows_affected() == 0 {
-            return Ok(false); // откат: у пользователя нет входа по паролю
         }
         let scope = pinned.or(self.owner);
+        if let Some(tutor) = scope {
+            if !served_tutor_on(&mut *tx, tutor, user_id).await? {
+                return Ok(ChangePasswordOutcome::NotServed);
+            }
+        }
+        if let Some(hash) = session_hash {
+            let session: Option<Option<i64>> = sqlx::query_scalar(
+                "SELECT tutor_id FROM sessions
+                 WHERE token_hash = ? AND user_id = ? AND expires_at > ?",
+            )
+            .bind(hash)
+            .bind(user_id)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let session_ok = match session {
+                Some(Some(tutor)) => tutor == self.tenant()?,
+                Some(None) => unbound_tutor_on(&mut *tx, user_id).await? == Some(self.tenant()?),
+                None => false,
+            };
+            if !session_ok {
+                return Ok(ChangePasswordOutcome::SessionInvalid);
+            }
+        }
+        let updated = sqlx::query(
+            "UPDATE web_accounts SET password_hash = ? WHERE user_id = ? AND password_hash = ?",
+        )
+        .bind(password_hash)
+        .bind(user_id)
+        .bind(expected_hash)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            return Ok(ChangePasswordOutcome::PasswordChanged);
+        }
         revoke_workspace_access(&mut *tx, user_id, scope).await?;
         sqlx::query(
             "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
@@ -2647,7 +2867,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(ChangePasswordOutcome::Changed)
     }
 
     /// `(user_id, password_hash, tutor_id)` по логину; логин уже нормализован
@@ -7170,7 +7390,7 @@ async fn assignment_infos(
     Ok(rows)
 }
 
-/// Отзыв доступа: сессии и одноразовые ссылки входа пользователя; для любого executor.
+/// Отзыв доступа: сессии и одноразовые ссылки пользователя; для любого executor.
 async fn revoke_web_access<E>(executor: &mut E, user_id: i64) -> Result<()>
 where
     E: ?Sized,
@@ -7184,14 +7404,19 @@ where
         .bind(user_id)
         .execute(&mut *executor)
         .await?;
+    sqlx::query("DELETE FROM telegram_links WHERE user_id = ?")
+        .bind(user_id)
+        .execute(&mut *executor)
+        .await?;
     Ok(())
 }
 
-/// Отзыв доступа одного кабинета. Сессии и ссылки входа, выданные этому кабинету,
-/// удаляются всегда. Прежние строки без кабинета (`tutor_id IS NULL`) удаляются,
-/// только если после деактивации тот же резолвер, что у сессии, не ведёт их в
-/// другой кабинет: иначе отзыв задел бы соседний кабинет. База без кабинетов
-/// остаётся в прежнем режиме: все строки принадлежат ей.
+/// Отзыв доступа одного кабинета. Сессии и одноразовые ссылки (вход и привязка
+/// Telegram), выданные этому кабинету, удаляются всегда. Прежние строки без
+/// кабинета (`tutor_id IS NULL`) удаляются, только если после деактивации тот же
+/// резолвер, что у сессии, не ведёт их в другой кабинет: иначе отзыв задел бы
+/// соседний кабинет. База без кабинетов остаётся в прежнем режиме: все строки
+/// принадлежат ей.
 async fn revoke_workspace_access(
     conn: &mut SqliteConnection,
     user_id: i64,
@@ -7210,6 +7435,11 @@ async fn revoke_workspace_access(
         .bind(owner)
         .execute(&mut *conn)
         .await?;
+    sqlx::query("DELETE FROM telegram_links WHERE user_id = ? AND tutor_id = ?")
+        .bind(user_id)
+        .bind(owner)
+        .execute(&mut *conn)
+        .await?;
     let other = active_tutor_on(conn, user_id).await?;
     if other.is_none() || other == Some(owner) {
         sqlx::query("DELETE FROM sessions WHERE user_id = ? AND tutor_id IS NULL")
@@ -7217,6 +7447,10 @@ async fn revoke_workspace_access(
             .execute(&mut *conn)
             .await?;
         sqlx::query("DELETE FROM web_logins WHERE user_id = ? AND tutor_id IS NULL")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM telegram_links WHERE user_id = ? AND tutor_id IS NULL")
             .bind(user_id)
             .execute(&mut *conn)
             .await?;
@@ -10620,6 +10854,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tutor_session_issuance_requires_fresh_password_and_membership() {
+        let (db, path) = test_db("password-session-fresh").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        let web = db
+            .scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let user_id = web.student.user_id;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let hash = db.web_password_hash(user_id).await.unwrap().unwrap();
+
+        // Хеш сменился после проверки пароля: строки сессии нет.
+        assert_eq!(
+            db.scoped(1)
+                .create_tutor_session_if_password_unchanged(
+                    user_id,
+                    "stale-hash",
+                    "h-stale",
+                    now,
+                    expires,
+                )
+                .await
+                .unwrap(),
+            PasswordLoginOutcome::PasswordChanged
+        );
+        assert_eq!(db.scalar_test_sql("SELECT COUNT(*) FROM sessions").await.unwrap(), 0);
+
+        // Членство деактивировали после проверки: сессии нет.
+        assert!(db.scoped(1).deactivate_student(user_id).await.unwrap());
+        assert_eq!(
+            db.scoped(1)
+                .create_tutor_session_if_password_unchanged(
+                    user_id, &hash, "h-inactive", now, expires,
+                )
+                .await
+                .unwrap(),
+            PasswordLoginOutcome::NotServed
+        );
+        assert_eq!(db.scalar_test_sql("SELECT COUNT(*) FROM sessions").await.unwrap(), 0);
+
+        // Чужой дескриптор не выдаёт сессию даже при активном членстве.
+        db.exec_test_sql(&format!(
+            "UPDATE students SET active = 1 WHERE user_id = {user_id}"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            db.scoped(2)
+                .create_tutor_session_if_password_unchanged(
+                    user_id, &hash, "h-foreign", now, expires,
+                )
+                .await
+                .unwrap(),
+            PasswordLoginOutcome::NotServed
+        );
+        assert_eq!(db.scalar_test_sql("SELECT COUNT(*) FROM sessions").await.unwrap(), 0);
+
+        // Свежий хеш и активное членство: одна сессия в кабинете входа.
+        assert_eq!(
+            db.scoped(1)
+                .create_tutor_session_if_password_unchanged(user_id, &hash, "h-ok", now, expires)
+                .await
+                .unwrap(),
+            PasswordLoginOutcome::Issued
+        );
+        let tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM sessions WHERE token_hash = 'h-ok'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tutor, Some(1));
+        assert_eq!(db.session_user("h-ok", now).await.unwrap(), Some(user_id));
+
+        // Исчезнувший аккаунт — та же ошибка хеша.
+        assert_eq!(
+            db.scoped(1)
+                .create_tutor_session_if_password_unchanged(
+                    999, &hash, "h-missing", now, expires,
+                )
+                .await
+                .unwrap(),
+            PasswordLoginOutcome::PasswordChanged
+        );
+        assert_eq!(db.scalar_test_sql("SELECT COUNT(*) FROM sessions").await.unwrap(), 1);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn devices_upsert_move_and_delete() {
         let path =
             std::env::temp_dir().join(format!("bot-test-devices-{}.db", std::process::id()));
@@ -10748,6 +11077,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redeem_web_login_requires_user_and_active_membership() {
+        let (db, path) = test_db("redeem-login-membership").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+
+        // Ссылка на исчезнувшего пользователя отказывает и не тратится.
+        db.create_web_login("no-user", 42, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.redeem_web_login("no-user", "h-no-user", now, expires)
+                .await
+                .unwrap(),
+            Err(WebLoginRedeemError::NotServed)
+        );
+        assert_eq!(db.web_login_tutor("no-user").await.unwrap(), Some(None));
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token = 'no-user'")
+                .fetch_optional(&db.pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert!(used_at.is_none());
+        assert_eq!(db.scalar_test_sql("SELECT COUNT(*) FROM sessions").await.unwrap(), 0);
+
+        // Прежняя ссылка без кабинета в единственном активном кабинете:
+        // активное членство без владельца разрешается правилом 5.
+        seed_student_row(&db, 7, None, true).await;
+        db.create_web_login("legacy-ok", 7, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.redeem_web_login("legacy-ok", "h-legacy", now, expires)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let tutor: Option<i64> =
+            sqlx::query_scalar("SELECT tutor_id FROM sessions WHERE token_hash = 'h-legacy'")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(tutor, Some(1));
+        assert_eq!(db.session_user("h-legacy", now).await.unwrap(), Some(7));
+
+        // Повтор уже использованной ссылки — Used, без второй сессии.
+        assert_eq!(
+            db.redeem_web_login("legacy-ok", "h-again", now, expires)
+                .await
+                .unwrap(),
+            Err(WebLoginRedeemError::Used)
+        );
+        assert_eq!(db.scalar_test_sql("SELECT COUNT(*) FROM sessions").await.unwrap(), 1);
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn web_login_records_tutor() {
         let (db, path) = test_db("web-login-tutor").await;
         db.bootstrap_owner(1).await.unwrap();
@@ -10825,8 +11215,9 @@ mod tests {
         );
 
         // За секунду до истечения проходит; повтор — «использована».
-        // Строка web-аккаунта должна существовать: привязка опирается на неё.
-        db.upsert_user(&user(777, None, "Гость")).await.unwrap();
+        // Строка web-аккаунта должна существовать, и он должен быть активным
+        // участником единственного прежнего мира (строки без владельца).
+        seed_student_row(&db, 777, None, true).await;
         db.create_telegram_link("tok1", 777, now, expires)
             .await
             .unwrap();
@@ -11294,16 +11685,36 @@ mod tests {
             .await
             .unwrap();
 
-        // Первая ссылка переносит аккаунт на Telegram id 42.
+        // Первая ссылка переносит аккаунт на Telegram id 42 и удаляет прочие
+        // ожидающие ссылки освобождённого синтетического id.
         assert_eq!(
             db.accept_telegram_link("link-one", &user(42, Some("masha"), "Маша TG"), now)
                 .await
                 .unwrap(),
             Ok(())
         );
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM telegram_links WHERE token = 'link-two'")
+                .await
+                .unwrap(),
+            0
+        );
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-one'")
+                .fetch_optional(&db.pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert!(used_at.is_some());
 
-        // Вторая ссылка ещё валидна, но web-аккаунта уже нет: отказ вместо
-        // сиротской строки users(43) и ложного «Готово».
+        // Вторая ссылка уже удалена; даже новый аккаунт, занявший тот же
+        // отрицательный id, не может обменять её на Telegram id 43.
+        let fresh = db
+            .create_web_student("Петя", None, "89990000123")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.student.user_id, -1);
         assert_eq!(
             db.accept_telegram_link("link-two", &user(43, None, "Другой"), now)
                 .await
@@ -11312,14 +11723,6 @@ mod tests {
         );
         assert!(db.user_by_id(43).await.unwrap().is_none());
 
-        // Токен не потрачен: отказ откатил транзакцию.
-        let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-two'")
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert!(used_at.is_none());
-
         // Объединённый аккаунт не тронут.
         let student = db.student_by_user_id(42).await.unwrap().unwrap();
         assert_eq!(student.id, web.student.id);
@@ -11327,6 +11730,74 @@ mod tests {
             db.login_by_user_id(42).await.unwrap().as_deref(),
             Some("79991234567")
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn accept_telegram_link_refuses_inactive_source_membership() {
+        let (db, path) = test_db("telegram-inactive-member").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        db.scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = web_login::expires_at(now);
+        assert!(db.scoped(1).deactivate_student(-1).await.unwrap());
+        db.scoped(1)
+            .create_telegram_link("link-token", -1, now, expires)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.accept_telegram_link("link-token", &user(42, Some("masha"), "Маша TG"), now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::Shared)
+        );
+        assert_eq!(db.telegram_link_tutor("link-token").await.unwrap(), Some(Some(1)));
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+                .fetch_optional(&db.pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert!(used_at.is_none());
+        assert!(db.user_by_id(42).await.unwrap().is_none());
+        assert!(db.student_by_user_id(-1).await.unwrap().is_some());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+
+        // Прежняя база без кабинетов: неактивная строка без владельца тоже
+        // не принимается и не тратит ссылку.
+        let (db, path) = open_web("telegram-inactive-legacy").await;
+        db.create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(db.deactivate_student(-1).await.unwrap());
+        db.create_telegram_link("legacy-link", -1, now, expires)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.accept_telegram_link("legacy-link", &user(42, None, "Маша TG"), now)
+                .await
+                .unwrap(),
+            Err(TelegramLinkError::Shared)
+        );
+        let used_at: Option<DateTime<Utc>> =
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'legacy-link'")
+                .fetch_optional(&db.pool)
+                .await
+                .unwrap()
+                .flatten();
+        assert!(used_at.is_none());
+        assert!(db.user_by_id(42).await.unwrap().is_none());
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -20915,24 +21386,32 @@ mod tests {
         db.create_web_login("tok", -1, now, web_login::expires_at(now))
             .await
             .unwrap();
+        db.create_telegram_link("tg", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
 
-        // Деактивация отзывает сессию и ссылку входа, но оставляет аккаунт и логин.
+        // Деактивация отзывает сессию и ссылки, но оставляет аккаунт и логин.
         assert!(db.deactivate_student(-1).await.unwrap());
         assert_eq!(db.session_user("h1", now).await.unwrap(), None);
         assert_eq!(
             db.take_web_login("tok", now).await.unwrap(),
             Err(WebLoginError::NotFound)
         );
+        assert_eq!(db.telegram_link_tutor("tg").await.unwrap(), None);
         assert_eq!(
             db.login_by_user_id(-1).await.unwrap().as_deref(),
             Some("79991234567")
         );
         assert!(db.user_by_id(-1).await.unwrap().is_some());
 
-        // Повторная деактивация ничего не меняет и не трогает живую сессию.
+        // Повторная деактивация ничего не меняет и не трогает живые строки.
         db.create_session(-1, "h2", now, expires).await.unwrap();
+        db.create_telegram_link("tg-live", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
         assert!(!db.deactivate_student(-1).await.unwrap());
         assert_eq!(db.session_user("h2", now).await.unwrap(), Some(-1));
+        assert_eq!(db.telegram_link_tutor("tg-live").await.unwrap(), Some(None));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -20951,6 +21430,9 @@ mod tests {
         db.create_web_login("tok", -1, now, web_login::expires_at(now))
             .await
             .unwrap();
+        db.create_telegram_link("tg", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
 
         assert!(db.deactivate_parent(-1).await.unwrap());
         assert_eq!(db.session_user("h1", now).await.unwrap(), None);
@@ -20958,6 +21440,7 @@ mod tests {
             db.take_web_login("tok", now).await.unwrap(),
             Err(WebLoginError::NotFound)
         );
+        assert_eq!(db.telegram_link_tutor("tg").await.unwrap(), None);
         assert_eq!(
             db.login_by_user_id(-1).await.unwrap().as_deref(),
             Some("79991234567")
@@ -20965,8 +21448,12 @@ mod tests {
         assert!(db.user_by_id(-1).await.unwrap().is_some());
 
         db.create_session(-1, "h2", now, expires).await.unwrap();
+        db.create_telegram_link("tg-live", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
         assert!(!db.deactivate_parent(-1).await.unwrap());
         assert_eq!(db.session_user("h2", now).await.unwrap(), Some(-1));
+        assert_eq!(db.telegram_link_tutor("tg-live").await.unwrap(), Some(None));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -21003,6 +21490,17 @@ mod tests {
         db.create_web_login("legacy-login", 10, now, web_login::expires_at(now))
             .await
             .unwrap();
+        db.scoped(1)
+            .create_telegram_link("a-tg", 10, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.scoped(2)
+            .create_telegram_link("b-tg", 10, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_telegram_link("legacy-tg", 10, now, web_login::expires_at(now))
+            .await
+            .unwrap();
         // Те же три формы для пользователя только первого кабинета.
         db.scoped(1).create_session(11, "a-only", now, expires).await.unwrap();
         db.create_session(11, "legacy-only", now, expires).await.unwrap();
@@ -21011,6 +21509,13 @@ mod tests {
             .await
             .unwrap();
         db.create_web_login("legacy-only-login", 11, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.scoped(1)
+            .create_telegram_link("a-only-tg", 11, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_telegram_link("legacy-only-tg", 11, now, web_login::expires_at(now))
             .await
             .unwrap();
 
@@ -21022,15 +21527,20 @@ mod tests {
         assert_eq!(db.session_user("a-only", now).await.unwrap(), None);
         assert_eq!(db.web_login_tutor("a-login").await.unwrap(), None);
         assert_eq!(db.web_login_tutor("a-only-login").await.unwrap(), None);
+        assert_eq!(db.telegram_link_tutor("a-tg").await.unwrap(), None);
+        assert_eq!(db.telegram_link_tutor("a-only-tg").await.unwrap(), None);
         // У общего пользователя живы строки B, и прежняя строка не отозвана:
         // она обслуживает B, а не удалённый кабинет A.
         assert_eq!(db.session_user("b-shared", now).await.unwrap(), Some(10));
         assert_eq!(db.session_user("legacy-shared", now).await.unwrap(), Some(10));
         assert_eq!(db.web_login_tutor("b-login").await.unwrap(), Some(Some(2)));
         assert_eq!(db.web_login_tutor("legacy-login").await.unwrap(), Some(None));
+        assert_eq!(db.telegram_link_tutor("b-tg").await.unwrap(), Some(Some(2)));
+        assert_eq!(db.telegram_link_tutor("legacy-tg").await.unwrap(), Some(None));
         // У пользователя без другого кабинета прежняя строка отозвана.
         assert_eq!(db.session_user("legacy-only", now).await.unwrap(), None);
         assert_eq!(db.web_login_tutor("legacy-only-login").await.unwrap(), None);
+        assert_eq!(db.telegram_link_tutor("legacy-only-tg").await.unwrap(), None);
 
         // Последний кабинет: его строки и прежняя строка пользователя уходят.
         assert!(db.scoped(2).deactivate_student(10).await.unwrap());
@@ -21038,6 +21548,16 @@ mod tests {
         assert_eq!(db.session_user("legacy-shared", now).await.unwrap(), None);
         assert_eq!(db.web_login_tutor("b-login").await.unwrap(), None);
         assert_eq!(db.web_login_tutor("legacy-login").await.unwrap(), None);
+        assert_eq!(db.telegram_link_tutor("b-tg").await.unwrap(), None);
+        assert_eq!(db.telegram_link_tutor("legacy-tg").await.unwrap(), None);
+
+        // Повторная (no-op) деактивация не удаляет чужие/новые ссылки.
+        db.scoped(1)
+            .create_telegram_link("noop-tg", 10, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        assert!(!db.scoped(1).deactivate_student(10).await.unwrap());
+        assert_eq!(db.telegram_link_tutor("noop-tg").await.unwrap(), Some(Some(1)));
         assert_no_fk_violations(&db).await;
 
         drop(db);
@@ -21054,9 +21574,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // Сброс отзывает живую сессию и неиспользованную ссылку входа.
+        // Сброс отзывает живую сессию и неиспользованные ссылки.
         db.create_session(-1, "h1", now, expires).await.unwrap();
         db.create_web_login("tok", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_telegram_link("tg", -1, now, web_login::expires_at(now))
             .await
             .unwrap();
 
@@ -21069,6 +21592,7 @@ mod tests {
             db.take_web_login("tok", now).await.unwrap(),
             Err(WebLoginError::NotFound)
         );
+        assert_eq!(db.telegram_link_tutor("tg").await.unwrap(), None);
 
         let (_, hash, _) = db
             .web_account_by_login("79991234567")
@@ -21086,11 +21610,15 @@ mod tests {
         db.upsert_user(&user(1, None, "Иван")).await.unwrap();
         db.add_student(1, "Иван", None).await.unwrap();
         db.create_session(1, "h-tg", now, expires).await.unwrap();
+        db.create_telegram_link("tg-tg", 1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
         assert_eq!(
             db.reset_web_password(1).await.unwrap(),
             Err(PasswordResetError::NoAccount)
         );
         assert_eq!(db.session_user("h-tg", now).await.unwrap(), Some(1));
+        assert_eq!(db.telegram_link_tutor("tg-tg").await.unwrap(), Some(None));
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -21129,10 +21657,18 @@ mod tests {
             .create_web_login("b-link", user_id, now, web_login::expires_at(now))
             .await
             .unwrap();
+        db.scoped(1)
+            .create_telegram_link("a-tg", user_id, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.scoped(2)
+            .create_telegram_link("b-tg", user_id, now, web_login::expires_at(now))
+            .await
+            .unwrap();
         db.scoped(2).add_student(user_id, "Маша", None).await.unwrap();
         db.set_active_tutor(user_id, 2).await.unwrap();
 
-        // A сбрасывает пароль: его вход остаётся A, B-сессия и B-ссылка не задеты.
+        // A сбрасывает пароль: его вход остаётся A, B-сессия и B-ссылки не задеты.
         let new = db.scoped(1).reset_web_password(user_id).await.unwrap().unwrap();
         assert_ne!(new, web.password);
         let (_, hash, pin) = db
@@ -21146,8 +21682,10 @@ mod tests {
         assert_eq!(db.session_user("b-session", now).await.unwrap(), Some(user_id));
         assert_eq!(db.web_login_tutor("a-link").await.unwrap(), None);
         assert_eq!(db.web_login_tutor("b-link").await.unwrap(), Some(Some(2)));
+        assert_eq!(db.telegram_link_tutor("a-tg").await.unwrap(), None);
+        assert_eq!(db.telegram_link_tutor("b-tg").await.unwrap(), Some(Some(2)));
 
-        // B не может переписать пароль A: отказ, хеш и владелец на месте.
+        // B не может переписать пароль A: отказ, хеш, владелец и B-ссылки на месте.
         let before = db.scoped(1).web_password_hash(user_id).await.unwrap().unwrap();
         assert_eq!(
             db.scoped(2).reset_web_password(user_id).await.unwrap(),
@@ -21157,6 +21695,7 @@ mod tests {
             db.scoped(1).web_password_hash(user_id).await.unwrap(),
             Some(before.clone())
         );
+        assert_eq!(db.telegram_link_tutor("b-tg").await.unwrap(), Some(Some(2)));
         let pin: Option<i64> =
             sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
                 .bind(user_id)
@@ -21167,11 +21706,12 @@ mod tests {
 
         // Смена пароля самим пользователем в A сохраняет область и не трогает B.
         let new_hash = web_account::hash_password("свойпароль").unwrap();
-        assert!(
+        assert_eq!(
             db.scoped(1)
-                .change_web_password(user_id, &new_hash, "changed", now, expires)
+                .change_web_password(user_id, &before, &new_hash, None, "changed", now, expires)
                 .await
-                .unwrap()
+                .unwrap(),
+            ChangePasswordOutcome::Changed
         );
         let pin: Option<i64> =
             sqlx::query_scalar("SELECT tutor_id FROM web_accounts WHERE user_id = ?")
@@ -21188,12 +21728,14 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(changed_tutor, Some(1));
+        assert_eq!(db.telegram_link_tutor("b-tg").await.unwrap(), Some(Some(2)));
         // Чужой кабинет не меняет вход, даже зная текущий пароль.
-        assert!(
-            !db.scoped(2)
-                .change_web_password(user_id, &new_hash, "other", now, expires)
+        assert_eq!(
+            db.scoped(2)
+                .change_web_password(user_id, &new_hash, &new_hash, None, "other", now, expires)
                 .await
-                .unwrap()
+                .unwrap(),
+            ChangePasswordOutcome::NotServed
         );
         assert_eq!(db.session_user("other", now).await.unwrap(), None);
 
@@ -21292,30 +21834,170 @@ mod tests {
             .unwrap()
             .unwrap();
         db.create_session(-1, "h-old", now, expires).await.unwrap();
+        db.create_web_login("login-tok", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        db.create_telegram_link("link-tok", -1, now, web_login::expires_at(now))
+            .await
+            .unwrap();
         let old_hash = db.web_password_hash(-1).await.unwrap().unwrap();
 
         let new_hash = web_account::hash_password("новыйпароль").unwrap();
-        assert!(
-            db.change_web_password(-1, &new_hash, "h-new", now, expires)
+        // Хеш уже другой: CAS отказывает, сессия и обе ссылки целы.
+        assert_eq!(
+            db.change_web_password(-1, "wrong-hash", &new_hash, None, "h-stale", now, expires)
                 .await
-                .unwrap()
+                .unwrap(),
+            ChangePasswordOutcome::PasswordChanged
+        );
+        assert_eq!(db.session_user("h-old", now).await.unwrap(), Some(-1));
+        assert_eq!(db.web_login_tutor("login-tok").await.unwrap(), Some(None));
+        assert_eq!(db.telegram_link_tutor("link-tok").await.unwrap(), Some(None));
+        assert_eq!(db.session_user("h-stale", now).await.unwrap(), None);
+        assert_eq!(db.web_password_hash(-1).await.unwrap(), Some(old_hash.clone()));
+
+        // Ссылка на несуществующую браузерную сессию: ничего не меняется.
+        assert_eq!(
+            db.change_web_password(
+                -1,
+                &old_hash,
+                &new_hash,
+                Some("missing-session"),
+                "h-missing",
+                now,
+                expires,
+            )
+            .await
+            .unwrap(),
+            ChangePasswordOutcome::SessionInvalid
+        );
+        assert_eq!(db.session_user("h-old", now).await.unwrap(), Some(-1));
+        assert_eq!(db.web_login_tutor("login-tok").await.unwrap(), Some(None));
+        assert_eq!(db.telegram_link_tutor("link-tok").await.unwrap(), Some(None));
+        assert_eq!(db.session_user("h-missing", now).await.unwrap(), None);
+        assert_eq!(db.web_password_hash(-1).await.unwrap(), Some(old_hash.clone()));
+
+        // Telegram-подпись (`None`): CAS и область проверены, замена прошла.
+        assert_eq!(
+            db.change_web_password(-1, &old_hash, &new_hash, None, "h-new", now, expires)
+                .await
+                .unwrap(),
+            ChangePasswordOutcome::Changed
         );
 
-        // Старая сессия умерла, новая живёт; хеш заменён.
+        // Старая сессия и обе ссылки умерли, новая живёт; хеш заменён.
         assert_eq!(db.session_user("h-old", now).await.unwrap(), None);
         assert_eq!(db.session_user("h-new", now).await.unwrap(), Some(-1));
+        assert_eq!(db.web_login_tutor("login-tok").await.unwrap(), None);
+        assert_eq!(db.telegram_link_tutor("link-tok").await.unwrap(), None);
         let stored = db.web_password_hash(-1).await.unwrap().unwrap();
         assert!(web_account::verify_password("новыйпароль", &stored));
         assert!(!web_account::verify_password(&ws.password, &stored));
         assert_ne!(stored, old_hash);
 
-        // Нет входа по паролю — false и ничего не меняется.
-        assert!(
-            !db.change_web_password(999, &new_hash, "h-999", now, expires)
+        // Нет входа по паролю — NoAccount и ничего не меняется.
+        assert_eq!(
+            db.change_web_password(999, &new_hash, &new_hash, None, "h-999", now, expires)
                 .await
-                .unwrap()
+                .unwrap(),
+            ChangePasswordOutcome::NoAccount
         );
         assert_eq!(db.session_user("h-999", now).await.unwrap(), None);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn change_web_password_revalidates_browser_session() {
+        let (db, path) = test_db("change-password-session").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        seed_tutor(&db, 2, "Второй", "active").await;
+        db.scoped(1)
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let old_hash = db.web_password_hash(-1).await.unwrap().unwrap();
+        db.scoped(1).create_session(-1, "own-session", now, expires).await.unwrap();
+        db.scoped(2).create_session(-1, "foreign-session", now, expires).await.unwrap();
+
+        // Своя сессия проходит; после замены остаётся ровно одна свежая строка.
+        let new_hash = web_account::hash_password("новыйпароль").unwrap();
+        assert_eq!(
+            db.scoped(1)
+                .change_web_password(
+                    -1,
+                    &old_hash,
+                    &new_hash,
+                    Some("own-session"),
+                    "h-new",
+                    now,
+                    expires,
+                )
+                .await
+                .unwrap(),
+            ChangePasswordOutcome::Changed
+        );
+        assert_eq!(db.session_user("foreign-session", now).await.unwrap(), Some(-1));
+        assert_eq!(db.session_user("h-new", now).await.unwrap(), Some(-1));
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM sessions WHERE user_id = -1")
+                .await
+                .unwrap(),
+            2
+        );
+
+        // Чужая сессия (кабинет другой) не валидирует смену.
+        let current = db.web_password_hash(-1).await.unwrap().unwrap();
+        let next_hash = web_account::hash_password("третийпароль").unwrap();
+        assert_eq!(
+            db.scoped(1)
+                .change_web_password(
+                    -1,
+                    &current,
+                    &next_hash,
+                    Some("foreign-session"),
+                    "h-foreign",
+                    now,
+                    expires,
+                )
+                .await
+                .unwrap(),
+            ChangePasswordOutcome::SessionInvalid
+        );
+        assert_eq!(db.web_password_hash(-1).await.unwrap(), Some(current.clone()));
+        assert_eq!(db.session_user("h-foreign", now).await.unwrap(), None);
+
+        // Прежняя сессия без кабинета резолвится в единственное членство.
+        db.create_session(-1, "legacy-session", now, expires).await.unwrap();
+        assert_eq!(
+            db.scoped(1)
+                .change_web_password(
+                    -1,
+                    &current,
+                    &next_hash,
+                    Some("legacy-session"),
+                    "h-legacy",
+                    now,
+                    expires,
+                )
+                .await
+                .unwrap(),
+            ChangePasswordOutcome::Changed
+        );
+        assert_eq!(db.session_user("h-legacy", now).await.unwrap(), Some(-1));
+        assert_eq!(db.session_user("foreign-session", now).await.unwrap(), Some(-1));
+        assert_eq!(db.session_user("h-new", now).await.unwrap(), None);
+        assert_eq!(
+            db.scalar_test_sql("SELECT COUNT(*) FROM sessions WHERE user_id = -1")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
@@ -21332,13 +22014,15 @@ mod tests {
             .unwrap();
         let now = Utc::now().trunc_subsecs(0);
         let expires = now + TimeDelta::days(30);
+        let old_hash = db.web_password_hash(-1).await.unwrap().unwrap();
         let new_hash = web_account::hash_password("новыйпароль").unwrap();
 
-        assert!(
+        assert_eq!(
             db.scoped(1)
-                .change_web_password(-1, &new_hash, "h-new", now, expires)
+                .change_web_password(-1, &old_hash, &new_hash, None, "h-new", now, expires)
                 .await
-                .unwrap()
+                .unwrap(),
+            ChangePasswordOutcome::Changed
         );
         let tutor: Option<i64> =
             sqlx::query_scalar("SELECT tutor_id FROM sessions WHERE token_hash = 'h-new'")
