@@ -26,6 +26,36 @@ export function isApiPath(url) {
   return /^\/api(?:\/|$)/.test(path)
 }
 
+// Vite fs.deny entries for the dev credential file and both the current and legacy
+// double-dot temporary names (stale temps may still exist on disk).
+export const DEV_AUTH_FS_DENY = [
+  '**/.dev-auth.local',
+  '**/.dev-auth.local.*',
+  '**/..dev-auth.local.*',
+]
+
+export function checkDevRequestGuard(headers, { url, port, method = 'GET', devCredentialMode = false } = {}) {
+  const apiRequest = isApiPath(url)
+  // In dev-credential mode the proxy is the only auth injector, so strip any client
+  // Authorization before proxying. Without a configured dev credential, genuine
+  // Telegram tma / Bearer headers pass through untouched.
+  if (apiRequest && devCredentialMode) delete headers.authorization
+  if (!isAllowedDevHost(headers?.host, port)) return true
+  return apiRequest && isDefinitelyUntrustedDevRequest(headers, port, method)
+}
+
+export function applyDevProxyAuthorization(
+  proxyReq,
+  headers,
+  { port, method = 'GET', devInitData = '', devCredentialMode = devInitData !== '' } = {},
+) {
+  if (!devCredentialMode) return
+  proxyReq.removeHeader('authorization')
+  if (shouldInjectDevAuth(headers, port, method)) {
+    proxyReq.setHeader('Authorization', `tma ${devInitData}`)
+  }
+}
+
 export function parseEnvLines(text) {
   const result = {}
   for (const rawLine of String(text).split(/\r?\n/)) {
@@ -88,9 +118,13 @@ export function signInitData(token, id, name = 'Dev', authDateSeconds = Math.flo
   return new URLSearchParams({ ...fields, hash }).toString()
 }
 
-function writeAtomic0600(file, content) {
+export function devAuthTempPath(file) {
   const dir = dirname(file)
-  const tmp = join(dir, `.${basename(file)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+  return join(dir, `${basename(file)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+}
+
+function writeAtomic0600(file, content) {
+  const tmp = devAuthTempPath(file)
   let fd
   try {
     fd = openSync(tmp, 'wx', 0o600)

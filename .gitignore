@@ -8,6 +8,7 @@ uploads/
 /webapp/.env*.local
 /webapp/.dev-auth.local
 /webapp/.dev-auth.local.*
+/webapp/..dev-auth.local.*
 
 # Tauri build artifacts (mirrors nested .gitignores on mobile-app-tauri)
 /webapp/src-tauri/target/

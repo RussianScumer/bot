@@ -234,8 +234,9 @@ browser requests. In dev-credential mode the proxy strips any incoming
 `Authorization` header before injecting; without a dev credential it leaves
 incoming auth headers untouched so genuine Telegram `tma` auth still works.
 The dev server binds to `127.0.0.1` with a strict port and denies
-`.dev-auth.local` and its `.dev-auth.local.*` temporary files (both
-git-ignored). Vite does not load `.env*` files (`envDir: false`), so the stale
+`.dev-auth.local` along with its `.dev-auth.local.*` and legacy
+`..dev-auth.local.*` temporary files (all git-ignored). Vite does not load
+`.env*` files (`envDir: false`), so the stale
 legacy `webapp/.env.development.local` cannot expose its legacy `VITE_` dev
 auth to the client; remove it with `rm webapp/.env.development.local` (it is no
 longer read). Browser dev targets require the dev-token backend (`make dev` or

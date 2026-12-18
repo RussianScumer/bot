@@ -13,15 +13,19 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   API_PROXY_CONTEXT,
   DEV_ADMIN_ID,
   DEV_AUTH_FILE,
+  DEV_AUTH_FS_DENY,
   DEV_BOT_TOKEN,
   BOT_DEV_INIT_DATA,
+  applyDevProxyAuthorization,
+  checkDevRequestGuard,
+  devAuthTempPath,
   ensureDevAuth,
   isAllowedDevHost,
   isApiPath,
@@ -152,6 +156,130 @@ test('API proxy context and middleware matcher agree on the /api path boundary',
     assert.equal(isApiPath(url), false, url)
     assert.equal(proxyContext.test(url), false, url)
   }
+})
+
+test('dev auth temp filename matches ignore and Vite deny patterns for current and legacy names', () => {
+  const file = join('/tmp', 'webapp', DEV_AUTH_FILE)
+  const tempName = basename(devAuthTempPath(file))
+  assert.match(tempName, /^\.dev-auth\.local\.\d+\.[0-9a-f]{12}\.tmp$/)
+  assert.ok(!tempName.startsWith(`.${DEV_AUTH_FILE}`), 'unexpected legacy double-dot temp name')
+
+  const webappDir = join(dirname(fileURLToPath(import.meta.url)), '..')
+  const gitignore = readFileSync(join(webappDir, '..', '.gitignore'), 'utf8').split(/\r?\n/)
+  assert.ok(gitignore.includes(`/webapp/${DEV_AUTH_FILE}.*`), 'gitignore must cover current temp names')
+  assert.ok(gitignore.includes(`/webapp/.${DEV_AUTH_FILE}.*`), 'gitignore must cover legacy double-dot temps')
+  assert.ok(DEV_AUTH_FS_DENY.includes(`**/${DEV_AUTH_FILE}`))
+  assert.ok(DEV_AUTH_FS_DENY.includes(`**/${DEV_AUTH_FILE}.*`), 'Vite deny must cover current temp names')
+  assert.ok(DEV_AUTH_FS_DENY.includes(`**/.${DEV_AUTH_FILE}.*`), 'Vite deny must cover legacy double-dot temps')
+  const viteConfig = readFileSync(join(webappDir, 'vite.config.ts'), 'utf8')
+  assert.ok(viteConfig.includes('...DEV_AUTH_FS_DENY'), 'Vite config must use the shared deny list')
+})
+
+test('dev request guard strips Authorization only when dev credential is configured', () => {
+  const host = '127.0.0.1:5173'
+  const sameOriginHeaders = (authorization) => ({
+    host,
+    'sec-fetch-site': 'same-origin',
+    origin: `http://${host}`,
+    authorization,
+  })
+
+  const configured = sameOriginHeaders('tma forged-client-value')
+  assert.equal(
+    checkDevRequestGuard(configured, {
+      url: '/api/me',
+      port: 5173,
+      method: 'GET',
+      devCredentialMode: true,
+    }),
+    false,
+  )
+  assert.equal(configured.authorization, undefined)
+
+  const configuredNonApi = sameOriginHeaders('tma forged-client-value')
+  assert.equal(
+    checkDevRequestGuard(configuredNonApi, {
+      url: '/assets/app.js',
+      port: 5173,
+      method: 'GET',
+      devCredentialMode: true,
+    }),
+    false,
+  )
+  assert.equal(configuredNonApi.authorization, 'tma forged-client-value')
+
+  const configuredUntrusted = sameOriginHeaders('tma forged-client-value')
+  configuredUntrusted.origin = 'https://evil.example'
+  assert.equal(
+    checkDevRequestGuard(configuredUntrusted, {
+      url: '/api/me',
+      port: 5173,
+      method: 'GET',
+      devCredentialMode: true,
+    }),
+    true,
+  )
+  assert.equal(configuredUntrusted.authorization, undefined)
+
+  for (const authorization of ['tma genuine-telegram-value', 'Bearer synthetic-bearer-value']) {
+    const unconfigured = sameOriginHeaders(authorization)
+    assert.equal(
+      checkDevRequestGuard(unconfigured, {
+        url: '/api/me',
+        port: 5173,
+        method: 'GET',
+        devCredentialMode: false,
+      }),
+      false,
+    )
+    assert.equal(unconfigured.authorization, authorization)
+  }
+})
+
+test('dev proxy authorization preserves client header outside mode and injects only same-origin in mode', () => {
+  const makeProxyReq = () => {
+    const calls = []
+    return {
+      calls,
+      removeHeader: (name) => calls.push(['remove', name]),
+      setHeader: (name, value) => calls.push(['set', name, value]),
+    }
+  }
+  const host = '127.0.0.1:5173'
+  const headers = {
+    host,
+    'sec-fetch-site': 'same-origin',
+    origin: `http://${host}`,
+  }
+  const syntheticInitData = 'synthetic-init-data-fixture'
+
+  const unconfigured = makeProxyReq()
+  applyDevProxyAuthorization(unconfigured, headers, {
+    port: 5173,
+    method: 'GET',
+    devInitData: '',
+    devCredentialMode: false,
+  })
+  assert.deepEqual(unconfigured.calls, [])
+
+  const configured = makeProxyReq()
+  applyDevProxyAuthorization(configured, headers, {
+    port: 5173,
+    method: 'GET',
+    devInitData: syntheticInitData,
+  })
+  assert.deepEqual(configured.calls, [
+    ['remove', 'authorization'],
+    ['set', 'Authorization', `tma ${syntheticInitData}`],
+  ])
+
+  const untrusted = makeProxyReq()
+  applyDevProxyAuthorization(
+    untrusted,
+    { ...headers, 'sec-fetch-site': 'cross-site' },
+    { port: 5173, method: 'GET', devInitData: syntheticInitData },
+  )
+  assert.deepEqual(untrusted.calls, [['remove', 'authorization']])
 })
 
 test('CLI --print signs with the dev token fixture and keeps tutor identity untouched', (t) => {

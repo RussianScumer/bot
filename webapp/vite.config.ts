@@ -6,11 +6,10 @@ import {
   API_PROXY_CONTEXT,
   BOT_DEV_INIT_DATA,
   DEV_AUTH_FILE,
-  isAllowedDevHost,
-  isApiPath,
-  isDefinitelyUntrustedDevRequest,
+  DEV_AUTH_FS_DENY,
+  applyDevProxyAuthorization,
+  checkDevRequestGuard,
   readDevAuth,
-  shouldInjectDevAuth,
 } from './scripts/dev-auth-lib.mjs'
 
 // `make dev` runs three vite instances (tutor, student, parent) from this directory.
@@ -44,15 +43,14 @@ export default defineConfig({
       name: 'dev-auth-proxy-guard',
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
-          const apiRequest = isApiPath(req.url)
-          // In dev-credential mode the proxy is the only auth injector: drop any client
-          // Authorization before proxying, for every /api request. Outside this mode, keep
-          // genuine Telegram tma (and other supported) Authorization headers intact.
-          if (apiRequest && devCredentialMode) delete req.headers.authorization
-          const invalidHost = !isAllowedDevHost(req.headers.host, port)
-          const untrustedApi =
-            apiRequest && isDefinitelyUntrustedDevRequest(req.headers, port, req.method)
-          if (invalidHost || untrustedApi) {
+          if (
+            checkDevRequestGuard(req.headers, {
+              url: req.url,
+              port,
+              method: req.method,
+              devCredentialMode,
+            })
+          ) {
             res.statusCode = 403
             res.setHeader('Content-Type', 'text/plain; charset=utf-8')
             res.end('Forbidden\n')
@@ -77,8 +75,7 @@ export default defineConfig({
         '.npmrc',
         '.yarnrc.yml',
         '**/.git/**',
-        '**/.dev-auth.local',
-        '**/.dev-auth.local.*',
+        ...DEV_AUTH_FS_DENY,
       ],
     },
     proxy: {
@@ -87,11 +84,12 @@ export default defineConfig({
         changeOrigin: false,
         configure(proxy) {
           proxy.on('proxyReq', (proxyReq, req) => {
-            if (!devCredentialMode) return
-            proxyReq.removeHeader('authorization')
-            if (shouldInjectDevAuth(req.headers, port, req.method)) {
-              proxyReq.setHeader('Authorization', `tma ${devInitData}`)
-            }
+            applyDevProxyAuthorization(proxyReq, req.headers, {
+              port,
+              method: req.method,
+              devInitData,
+              devCredentialMode,
+            })
           })
         },
       },

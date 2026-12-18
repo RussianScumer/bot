@@ -394,9 +394,10 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
   (initData ученика и родителя для второго и третьего vite через `BOT_DEV_INIT_DATA`),
   `dev-bot-api.mjs` (заглушка Bot API, печать уведомлений). Отдельный случайный dev-токен
   живёт в `webapp/.dev-auth.local` (режим 0600, git-ignored; временные файлы
-  `.dev-auth.local.*` тоже игнорируются и закрыты Vite) и не совпадает с production
-  токеном; прокси Vite подставляет подпись только для loopback same-origin запросов,
-  а в dev-режиме удаляет входящий `Authorization`. Vite не читает `.env*`-файлы
+  `.dev-auth.local.*` и устаревшие `..dev-auth.local.*` тоже игнорируются и закрыты
+  Vite) и не совпадает с production токеном; прокси Vite подставляет подпись только для
+  loopback same-origin запросов, а в dev-режиме удаляет входящий `Authorization`.
+  Vite не читает `.env*`-файлы
   (`envDir: false`), поэтому устаревший `webapp/.env.development.local` удалите:
   `rm webapp/.env.development.local`. Браузерные цели требуют `make dev` или
   `make dev-backend`, а не production `make backend`.
