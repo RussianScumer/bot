@@ -174,7 +174,9 @@ async fn send_material(
     let text = material.text.clone().unwrap_or_default();
     let file = match (&material.path, &material.file_id) {
         (Some(name), _) => InputFile::file(storage::path(uploads_dir, name)),
-        (None, Some(file_id)) => InputFile::file_id(file_id.clone()),
+        (None, Some(file_id)) => {
+            InputFile::file_id(teloxide::types::FileId(file_id.clone()))
+        }
         (None, None) => {
             // Текст. База не даёт сохранить файл без `file_id` или `path`,
             // так что сюда попадает только он.

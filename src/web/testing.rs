@@ -504,6 +504,7 @@ pub async fn telegram_stub() -> url::Url {
                 "can_join_groups": false,
                 "can_read_all_group_messages": false,
                 "supports_inline_queries": false,
+                "has_main_web_app": false,
             }}))
             .into_response()
         } else if path.ends_with("/getfile") {

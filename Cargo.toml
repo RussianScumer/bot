@@ -4,8 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-teloxide = { version = "0.13", features = ["macros", "ctrlc_handler"] }
-url = "2"
+# Security baseline (2026-12-18):
+# Patched minima enforced here or in Cargo.lock:
+#   teloxide = 0.17.0, reqwest = 0.13.5, sqlx = 0.9.1
+#   url >= 2.5.9, serde_json >= 1.0.157
+#   transitive: ctutils >= 0.4.4, h2 >= 0.4.16, libsqlite3-sys >= 0.39.0, rustix >= 1.1.6
+# Expected remaining unmaintained-crate warnings (left visible, not suppressed):
+#   chrono, chrono-tz, humantime, proc-macro-error2 (via aquamarine/teloxide):
+#   no compatible replacement in this task's scope.
+# Review date: 2027-06-01.
+teloxide = { version = "0.17.0", features = ["macros", "ctrlc_handler"] }
+url = "2.5.9"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net"] }
 dotenvy = "0.15"
 pretty_env_logger = "0.5.0"
@@ -14,17 +23,17 @@ chrono = { version = "0.4.45", features = ["serde"] }
 chrono-tz = "0.10.4"
 anyhow = "1.0.104"
 argon2 = "0.6"
-sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
 rand = "0.10.3"
 axum = { version = "0.8.9", features = ["multipart"] }
 tower-http = { version = "0.6.11", features = ["fs", "cors"] }
 tokio-util = { version = "0.7", features = ["io"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 hmac = "0.12.1"
 sha2 = "0.10.9"
 hex = "0.4.3"
-reqwest = { version = "0.11", features = ["json"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["charset", "form", "http2", "json", "native-tls", "system-proxy"] }
 jsonwebtoken = "9"
 async_zip = { version = "0.0.19", features = ["tokio", "deflate"] }
 futures-lite = "2"

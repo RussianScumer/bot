@@ -276,7 +276,7 @@ pub(super) fn material_of(msg: &Message) -> Option<IncomingAttachment<'_>> {
     };
     Some(IncomingAttachment {
         kind,
-        file_id: Some(file.id.as_str()),
+        file_id: Some(file.id.0.as_str()),
         text: msg.caption(),
         filename,
         size: reported_size(file),

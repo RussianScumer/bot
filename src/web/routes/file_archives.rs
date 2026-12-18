@@ -152,7 +152,10 @@ async fn plan_files(
         if size.is_some_and(storage::exceeds_telegram_download_limit) {
             continue;
         }
-        match bot.get_file(file_id.as_str()).await {
+        match bot
+            .get_file(teloxide::types::FileId(file_id.as_str().to_owned()))
+            .await
+        {
             Ok(file) if file.size == u32::MAX => {
                 files.push((filename, FileSource::Telegram(file.path)));
             }

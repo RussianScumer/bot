@@ -602,7 +602,11 @@ pub async fn download(
     if pending_web_upload(&material) {
         return Err(Refusal::Invalid(TOO_BIG_FOR_BROWSER.into()).into());
     }
-    let file = match state.bot.get_file(file_id.as_str()).await {
+    let file = match state
+        .bot
+        .get_file(teloxide::types::FileId(file_id.clone()))
+        .await
+    {
         Ok(file) => file,
         Err(err) if storage::telegram_file_too_big(&err) => {
             caller
