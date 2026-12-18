@@ -6,8 +6,8 @@ The bot runs on a VPS as a Docker container. Every push to `master` triggers Git
 
 - `Dockerfile` — multi-stage build; the runtime image is `debian:bookworm-slim`, runs as a non-root user (uid 10001) and stores the database in `/data/bot.db`.
 - `.dockerignore` — keeps `.env`, `bot.db*`, `target` and `.git` out of the build context.
-- `docker-compose.yml` — runs `ghcr.io/russianscumer/bot:latest` with host networking (`network_mode: host`), `HTTP_ADDR=127.0.0.1:8080`, `env_file: .env`, the `./data:/data` volume, `restart: unless-stopped` and log rotation.
-- `.github/workflows/deploy.yml` — `test` → `build` (push to GHCR) → `deploy` (SSH: `docker compose pull && docker compose up -d`).
+- `docker-compose.yml` — runs `${BOT_IMAGE:-ghcr.io/russianscumer/bot:latest}` (override `BOT_IMAGE` with a digest-pinned image) with host networking (`network_mode: host`), `HTTP_ADDR=127.0.0.1:8080`, `env_file: .env`, the `./data:/data` volume, `restart: unless-stopped` and log rotation.
+- `.github/workflows/deploy.yml` — `test` → `build` (push to GHCR, expose the image digest) → `deploy` (SSH: validate the digest, `docker pull` the digest reference, recreate the container with `BOT_IMAGE`, verify the running container's image ID). No mutable tag pull.
 
 ## Configuration
 
@@ -252,10 +252,37 @@ docker run --rm --env-file .env -v "$PWD/data:/data" bot:local
    - `SSH_HOST` — server IP or hostname
    - `SSH_USER` — the deploy user
    - `SSH_KEY` — the contents of `deploy_key` (private key)
+   - `SSH_HOST_FINGERPRINT` — optional; the VPS Ed25519 host key fingerprint (see [SSH host fingerprint](#ssh-host-fingerprint)). Adding this secret does not rotate or replace `SSH_KEY`.
 7. GHCR packages are private by default. After the first successful build, either make the package public (GitHub → Packages → bot → Package settings) or log in on the server with a personal access token that has `read:packages`:
    ```bash
    echo <PAT> | docker login ghcr.io -u <github-user> --password-stdin
    ```
+
+### SSH host fingerprint
+
+`SSH_HOST_FINGERPRINT` is optional during the migration. While it is absent, the deploy workflow
+emits a `::warning::` and continues with the legacy behavior (SSH host key verification disabled
+for that run). Adding the secret is not a key rotation: `SSH_HOST`, `SSH_USER`, `SSH_KEY` and the
+server-side authorized key stay exactly as they are. Once the secret is configured, any host key
+mismatch fails the deploy before the remote script runs, and the warning disappears automatically;
+no workflow change is needed.
+
+Obtain the VPS Ed25519 host key fingerprint from an already trusted SSH session. On the server,
+print the public host key fingerprint:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
+```
+
+Verify that `SHA256:...` value against the host key presented through your trusted SSH
+connection (for example the entry already in `known_hosts`, or
+`ssh-keygen -lf <(ssh-keyscan -t ed25519 <host> 2>/dev/null) | awk '{print $2}'` from a machine
+that already trusts the server). Both must match. Then add it as a GitHub Actions secret either in
+Settings → Secrets and variables → Actions → New repository secret, or with:
+
+```bash
+gh secret set SSH_HOST_FINGERPRINT
+```
 
 ## Deploying
 
@@ -274,6 +301,16 @@ Or trigger the workflow by hand:
 ```bash
 gh workflow run deploy.yml
 gh run watch
+```
+
+The workflow deploys the exact image digest produced by the build and verifies that the running
+container's image ID matches it; `latest` and commit-SHA tags are kept for compatibility only and
+deployment never resolves them. Manual `docker compose` deployments should use a digest-pinned
+image or the `BOT_IMAGE` variable, never an unpinned `docker compose pull`:
+
+```bash
+cd ~/bot
+BOT_IMAGE='ghcr.io/russianscumer/bot@sha256:<digest>' docker compose up -d --no-build
 ```
 
 On the server:
@@ -424,7 +461,24 @@ it to `0`) and recreate the container with `cd ~/bot && docker compose up -d` so
 file. New signups stop, existing tutors keep working, and no data restore is needed. This is the
 first rollback to try.
 
-Every build is also tagged with the commit SHA. To roll back to a build whose database schema is compatible, set the image tag in `~/bot/docker-compose.yml` to a previous SHA and run `docker compose up -d`. This image-only rollback is not valid across a release that changed keys: the old binary may refuse to start or read the migrated rows under the wrong owner, so restore the pre-upgrade database and uploads first as described below.
+Every build is also tagged with the commit SHA, but those tags are kept for compatibility only.
+To deploy or roll back by hand, use a digest-pinned image reference or the `BOT_IMAGE` compose
+variable, never an unpinned `docker compose pull`:
+
+```bash
+# obtain the digest for a built image (for example its commit-SHA tag)
+docker buildx imagetools inspect ghcr.io/russianscumer/bot:<sha> | awk '/^Digest:/ { print $2 }'
+# then deploy that exact image
+cd ~/bot
+BOT_IMAGE='ghcr.io/russianscumer/bot@sha256:<digest>' docker compose up -d --no-build
+```
+
+To roll back to a build whose database schema is compatible, deploy the previous image by its
+digest (as above, or set `image:` in the server compose file to the same digest-pinned reference on
+an older server compose file without `BOT_IMAGE`) and run `docker compose up -d --no-build`. This
+image-only rollback is not valid across a release that changed keys: the old binary may refuse to
+start or read the migrated rows under the wrong owner, so restore the pre-upgrade database and
+uploads first as described below.
 
 Migrations are forward-only and run automatically on startup. The multi-tutor releases rebuild
 tables and change per-tutor keys (`students`, `parents`, `groups`, `material_drafts`,
@@ -449,21 +503,22 @@ Run from an account that can read the backup directory and use Docker; the host 
 compose`, `sqlite3`, `tar`, `sha256sum` and `sudo`. The restore uses `sudo` for every write inside
 `~/bot/data`, including creating the staging directories and moving the 10001-owned `uploads/`, so
 the account needs `sudo` rather than ownership of the volume. The snippet is **Bash** and must run
-under `bash`, not `sh`/dash. Set `backup` to the printed directory, and `previous_sha` to the full
-40-character commit SHA of the image you are returning to:
+under `bash`, not `sh`/dash. Set `backup` to the printed directory, and `previous_digest` to the
+`sha256:` digest of the image you are returning to (obtain it with
+`docker buildx imagetools inspect ghcr.io/russianscumer/bot:<sha>`):
 
 ```bash
 set -euo pipefail
 cd ~/bot
 
-backup='data/backups/<new-sha>.<run-id>'   # directory printed by the backup run
-previous_sha='<previous-sha>'              # image to return to
+backup='data/backups/<new-sha>.<run-id>'          # directory printed by the backup run
+previous_digest='sha256:<64-hex-digest>'          # image to return to
 [[ "$backup" =~ ^data/backups/[0-9a-f]{40}\.[0-9]{8}T[0-9]{6}Z$ && ! -L "$backup" ]] || { echo "backup must be the published data/backups/<sha>.<run-id> directory" >&2; exit 1; }
 [[ -d "$backup" ]] || { echo "missing backup directory: $backup" >&2; exit 1; }
 for f in bot.db uploads.tgz SHA256SUMS; do
   [[ -f "$backup/$f" ]] || { echo "incomplete backup: missing $backup/$f" >&2; exit 1; }
 done
-[[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "previous_sha must be a full 40-character lowercase commit SHA" >&2; exit 1; }
+[[ "$previous_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "previous_digest must be sha256:<64 lowercase hex>" >&2; exit 1; }
 
 for tool in docker sqlite3 tar sha256sum sudo; do
   command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 1; }
@@ -485,7 +540,7 @@ uploads='data/uploads'
 
 # Fail before stopping if the previous image is not available locally. A private GHCR package
 # needs the server login from the one-time setup above.
-previous_image="ghcr.io/russianscumer/bot:$previous_sha"
+previous_image="ghcr.io/russianscumer/bot@$previous_digest"
 docker image inspect "$previous_image" >/dev/null 2>&1 || docker pull "$previous_image"
 
 # Stage both snapshots on the same filesystem and verify them before touching the live files.
@@ -525,19 +580,20 @@ Do not keep the live `uploads/` as a shortcut instead of the snapshot: a rollbac
 database and uploads as one pair, and files written after the snapshot are not part of that pair.
 
 The container is still stopped: the restored database has the old schema, so the current image must
-not start against it. Set `image:` in `~/bot/docker-compose.yml` to
-`ghcr.io/russianscumer/bot:<previous-sha>` (the server copy only; do not commit it), then verify the
-resolved image and start it:
+not start against it. Deploy the previous image by digest through `BOT_IMAGE` (on an older server
+compose file without `BOT_IMAGE`, set `image:` in the server copy to the same digest-pinned
+reference instead; do not commit it), then verify the resolved image and start it:
 
 ```bash
 set -euo pipefail
 cd ~/bot
-previous_sha='<previous-sha>'
-[[ "$previous_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "previous_sha must be a full 40-character lowercase commit SHA" >&2; exit 1; }
-previous_image="ghcr.io/russianscumer/bot:$previous_sha"
-docker compose config --images | grep -Fxq "$previous_image" \
-  || { echo "compose does not select $previous_image; stop" >&2; exit 1; }
-docker compose up -d
+previous_digest='sha256:<64-hex-digest>'
+[[ "$previous_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "previous_digest must be sha256:<64 lowercase hex>" >&2; exit 1; }
+previous_image="ghcr.io/russianscumer/bot@$previous_digest"
+docker pull "$previous_image"
+BOT_IMAGE="$previous_image" docker compose config --images | grep -Fxq "$previous_image" \
+  || { echo "compose does not select $previous_image; set image: in the server docker-compose.yml or use BOT_IMAGE; stop" >&2; exit 1; }
+BOT_IMAGE="$previous_image" docker compose up -d --no-build
 ```
 
 Without restoring the pre-upgrade database and uploads, rolling back past a key-changing migration

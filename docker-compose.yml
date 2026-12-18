@@ -1,6 +1,6 @@
 services:
   bot:
-    image: ghcr.io/russianscumer/bot:latest
+    image: ${BOT_IMAGE:-ghcr.io/russianscumer/bot:latest}
     network_mode: host
     environment:
       HTTP_ADDR: "127.0.0.1:8080"
