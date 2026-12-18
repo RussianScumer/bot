@@ -18,11 +18,9 @@ export function inTelegram(): boolean {
 }
 
 // Подпись запуска для заголовка Authorization; вне Telegram пусто.
-// В `pnpm dev` вне Telegram берётся подпись из VITE_DEV_INIT_DATA (pnpm dev:auth).
+// В `pnpm dev` вне Telegram подпись добавляет прокси Vite на сервере, не клиент.
 export function initData(): string {
-  const real = tg()?.initData
-  if (real) return real
-  return import.meta.env.DEV ? (import.meta.env.VITE_DEV_INIT_DATA ?? '') : ''
+  return tg()?.initData ?? ''
 }
 
 // Запуск из Telegram определяется не только по адресу. SDK сохраняет параметры

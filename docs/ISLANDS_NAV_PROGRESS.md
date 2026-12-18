@@ -86,7 +86,9 @@ Records live in `~/.config/opencode/runs/bot/2026-12-03-islands-nav/`:
   `scrollBy` has no `behavior` key (§5 motion owns smoothness).
 - Dev data: 16 future dev lessons (Dec 4–6) were booked through the tutor API
   during the visual check and left in `bot.db` for inspection.
-- Dev stack for hands-on checks: `node webapp/scripts/dev-bot-api.mjs` (stub
-  8081) + `cargo run` (web 8080) + `pnpm dev:auth` then `pnpm dev --port <free>`;
-  student/parent instances via `VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs
-  --print <id> <name>)`. Never kill the user's 5173–5175 instances.
+- Dev stack for hands-on checks: `make dev-backend` (stub 8081 + backend 8080
+  with the dev token from `webapp/.dev-auth.local`, mode 0600) + `pnpm dev:auth`
+  then `pnpm dev --port <free>`; student/parent instances via
+  `BOT_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print <id> <name>)`.
+  Browser dev auth needs the dev-token backend, not `make backend` (production
+  Telegram). Never kill the user's 5173–5175 instances.

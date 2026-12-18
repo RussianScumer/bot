@@ -13,38 +13,26 @@
 // the API with signed initData for the tutor and the students. Notifications to the fake
 // ids fail silently — the whole webapp flow stays testable. Prints the commands for the
 // student and parent vite instances.
-import { createHmac } from 'node:crypto'
-import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DEV_AUTH_FILE, DEV_BOT_TOKEN, readDevAuth, readEnvSetting, signInitData } from './dev-auth-lib.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
-const env = Object.fromEntries(
-  readFileSync(join(root, '.env'), 'utf8')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith('#') && line.includes('='))
-    .map((line) => {
-      const at = line.indexOf('=')
-      return [line.slice(0, at).trim(), line.slice(at + 1).trim().replace(/^["']|["']$/g, '')]
-    }),
-)
-const token = process.env.TELOXIDE_TOKEN ?? env.TELOXIDE_TOKEN
-const adminId = Number(process.env.ADMIN_ID ?? env.ADMIN_ID)
-if (!token || !Number.isSafeInteger(adminId)) throw new Error('TELOXIDE_TOKEN and ADMIN_ID must be set in ../.env')
+const envPath = join(root, '.env')
+const webapp = join(root, 'webapp')
+const token =
+  process.env.DEV_BOT_TOKEN?.trim() ||
+  readDevAuth(join(webapp, DEV_AUTH_FILE))[DEV_BOT_TOKEN]
+const adminId = Number(process.env.ADMIN_ID ?? readEnvSetting(envPath, 'ADMIN_ID'))
+if (!token || !Number.isSafeInteger(adminId)) {
+  throw new Error('Run `pnpm dev:auth` (or set DEV_BOT_TOKEN) and set ADMIN_ID')
+}
 const api = process.env.API_URL ?? 'http://localhost:8080'
 
 // Same signing as dev-init-data.mjs: initData for the tutor, valid 24 h.
 function initData(id, name) {
-  const fields = {
-    auth_date: String(Math.floor(Date.now() / 1000)),
-    user: JSON.stringify({ id, first_name: name }),
-  }
-  const checkString = Object.keys(fields).sort().map((key) => `${key}=${fields[key]}`).join('\n')
-  const secret = createHmac('sha256', 'WebAppData').update(token).digest()
-  const hash = createHmac('sha256', secret).update(checkString).digest('hex')
-  return new URLSearchParams({ ...fields, hash }).toString()
+  return signInitData(token, id, name)
 }
 
 // Время в базе — RFC 3339 в UTC без долей секунды, суффикс «+00:00» (так пишет sqlx);
@@ -73,7 +61,7 @@ async function callAs(id, name, method, path, body) {
 function call(method, path, body) { return callAs(adminId, 'Tutor', method, path, body) }
 
 // Fake Telegram users: the tutor API adds students only among those who wrote the bot.
-const dbUrl = process.env.DATABASE_URL ?? env.DATABASE_URL ?? 'sqlite://bot.db'
+const dbUrl = process.env.DATABASE_URL ?? readEnvSetting(envPath, 'DATABASE_URL') ?? 'sqlite://bot.db'
 const dbPath = resolve(root, dbUrl.replace(/^sqlite:\/\//, '').split('?')[0])
 const db = new DatabaseSync(dbPath)
 const tutor = db.prepare('SELECT id FROM tutors WHERE id = ?').get(adminId)
@@ -221,6 +209,6 @@ for (const c of feed) {
 console.log('Rich data: 3 past lessons (attendance, group), homework + works + comment, test reviewed, feed comments')
 
 console.log('\nStudent vite instance (24 h session):')
-console.log(`  VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print ${students[0].id} Иван) pnpm dev --port 5174 --strictPort`)
+console.log(`  BOT_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print ${students[0].id} Иван) pnpm dev --port 5174 --strictPort`)
 console.log('\nParent vite instance (24 h session):')
-console.log(`  VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print ${parent.id} Ольга) pnpm dev --port 5175 --strictPort`)
+console.log(`  BOT_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print ${parent.id} Ольга) pnpm dev --port 5175 --strictPort`)

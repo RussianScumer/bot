@@ -1,15 +1,22 @@
 # Тестовый запуск веб-приложения: репетитор, ученик и родитель рядом в браузере.
 # Сценарий: docs/TESTS_PLAN.md § «Dev mode in the browser».
 #
-#   make          — полный стек офлайн: заглушка Bot API, бэкенд, seed,
+# Dev-auth: подпись initData для браузера подписывается отдельным случайным dev-токеном
+# из webapp/.dev-auth.local (режим 0600, git-ignored, не production TELOXIDE_TOKEN) и
+# добавляется серверным прокси Vite, а не клиентским кодом. Браузерные цели требуют
+# dev-токеновый бэкенд (`make dev` или `make dev-backend`); `make backend` запускает
+# production Telegram по .env и dev-подпись не принимает.
+#
+#   make          — полный стек офлайн: заглушка Bot API, бэкенд с dev-токеном, seed,
 #                   репетитор http://localhost:5173, ученик http://localhost:5174,
 #                   родитель http://localhost:5175. Ctrl-C гасит все процессы.
+#   make dev-backend — бэкенд с dev-токеном и заглушкой Bot API (для tutor/student/parent).
 #   make backend  — только бэкенд (cargo run по .env, реальный Telegram).
 #   make stub     — только заглушка Bot API (127.0.0.1:8081).
-#   make seed     — dev-ученики, группа, родитель и данные (бэкенд должен быть поднят).
-#   make tutor    — только сторона репетитора (бэкенд должен быть поднят).
-#   make student  — только сторона ученика (бэкенд должен быть поднят).
-#   make parent   — только сторона родителя (бэкенд должен быть поднят).
+#   make seed     — dev-ученики, группа, родитель и данные (dev-бэкенд должен быть поднят).
+#   make tutor    — только сторона репетитора (нужен make dev или make dev-backend).
+#   make student  — только сторона ученика (нужен make dev или make dev-backend).
+#   make parent   — только сторона родителя (нужен make dev или make dev-backend).
 #   make test     — cargo test.
 #   make restore-dev-db DB_FILE=/путь/к/снимку.db — заменить dev-базу снимком прод-базы.
 #
@@ -35,15 +42,29 @@ PARENT_ID ?= 900003
 PARENT_NAME ?= Ольга
 # Секунды ожидания готовности бэкенда перед seed (сборка уже сделана целью build).
 BACKEND_TIMEOUT ?= 120
+DEV_AUTH_TOKEN = $$(node --input-type=module -e "import { readDevAuth } from './webapp/scripts/dev-auth-lib.mjs'; process.stdout.write(readDevAuth('webapp/.dev-auth.local').DEV_BOT_TOKEN ?? '')")
 
-.PHONY: dev backend stub seed tutor student parent build test restore-dev-db
+.PHONY: dev dev-backend backend stub seed tutor student parent build test restore-dev-db
 
 build:
 	cargo build
 
-# Бэкенд по .env как в бою: реальный Telegram. Для офлайн-разработки — make dev.
+# Бэкенд по .env как в бою: реальный Telegram. Не принимает dev-initData;
+# для браузерной разработки — make dev или make dev-backend.
 backend:
 	cargo run
+
+# Бэкенд для браузерной разработки: dev-токен из webapp/.dev-auth.local и заглушка
+# Bot API (запускает её, если 127.0.0.1:8081 ещё не отвечает). Токен не печатается.
+dev-backend: build
+	@set -e; trap 'kill 0' EXIT; \
+	node webapp/scripts/dev-init-data.mjs >/dev/null; \
+	dev_token=$(DEV_AUTH_TOKEN); \
+	test -n "$$dev_token" || { echo "Не удалось создать webapp/.dev-auth.local" >&2; exit 1; }; \
+	if ! curl -sf http://127.0.0.1:8081/ >/dev/null 2>&1; then \
+		node webapp/scripts/dev-bot-api.mjs & \
+	fi; \
+	TELOXIDE_TOKEN="$$dev_token" TELOXIDE_API_URL=http://127.0.0.1:8081 WEBAPP_URL=https://localhost:$(TUTOR_PORT) cargo run
 
 stub:
 	node webapp/scripts/dev-bot-api.mjs
@@ -52,19 +73,19 @@ stub:
 seed:
 	node webapp/scripts/dev-seed.mjs
 
-# Сторона репетитора: подписать initData за ADMIN_ID (24 ч) и поднять vite.
-# Бэкенд должен быть уже поднят (make backend или make dev).
+# Сторона репетитора: обновить tutor initData (24 ч) в webapp/.dev-auth.local и поднять vite.
+# Бэкенд должен быть уже поднят: make dev или make dev-backend (не make backend).
 tutor:
-	cd webapp && pnpm dev:auth && pnpm dev --port $(TUTOR_PORT) --strictPort
+	cd webapp && node scripts/dev-init-data.mjs >/dev/null && pnpm dev --port $(TUTOR_PORT) --strictPort
 
-# Сторона ученика: initData печатается в env процесса и имеет приоритет
-# над webapp/.env.development.local репетитора.
+# Сторона ученика: BOT_DEV_INIT_DATA передаётся только серверному процессу Vite
+# и имеет приоритет над файлом репетитора.
 student:
-	cd webapp && pnpm i && VITE_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(STUDENT_ID) "$(STUDENT_NAME)") pnpm dev --port $(STUDENT_PORT) --strictPort
+	cd webapp && pnpm i && node scripts/dev-init-data.mjs >/dev/null && BOT_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(STUDENT_ID) "$(STUDENT_NAME)") pnpm dev --port $(STUDENT_PORT) --strictPort
 
-# Сторона родителя: initData родителя печатается в env процесса, как у ученика.
+# Сторона родителя: BOT_DEV_INIT_DATA родителя передаётся только серверному Vite.
 parent:
-	cd webapp && pnpm i && VITE_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(PARENT_ID) "$(PARENT_NAME)") pnpm dev --port $(PARENT_PORT) --strictPort
+	cd webapp && pnpm i && node scripts/dev-init-data.mjs >/dev/null && BOT_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(PARENT_ID) "$(PARENT_NAME)") pnpm dev --port $(PARENT_PORT) --strictPort
 
 test:
 	cargo test
@@ -81,8 +102,11 @@ restore-dev-db:
 # чтобы ничего не оставалось висеть.
 dev: build
 	@set -e; trap 'kill 0' EXIT; \
+	node webapp/scripts/dev-init-data.mjs >/dev/null; \
+	dev_token=$(DEV_AUTH_TOKEN); \
+	test -n "$$dev_token" || { echo "Не удалось создать webapp/.dev-auth.local" >&2; exit 1; }; \
 	node webapp/scripts/dev-bot-api.mjs & \
-	TELOXIDE_API_URL=http://127.0.0.1:8081 WEBAPP_URL=https://localhost:$(TUTOR_PORT) cargo run & \
+	TELOXIDE_TOKEN="$$dev_token" TELOXIDE_API_URL=http://127.0.0.1:8081 WEBAPP_URL=https://localhost:$(TUTOR_PORT) cargo run & \
 	i=0; \
 	until curl -sf http://localhost:8080/api/auth/info >/dev/null 2>&1; do \
 		i=$$((i+1)); \
@@ -93,7 +117,7 @@ dev: build
 		sleep 1; \
 	done; \
 	node webapp/scripts/dev-seed.mjs; \
-	(cd webapp && pnpm dev:auth && pnpm dev --port $(TUTOR_PORT) --strictPort) & \
-	(cd webapp && VITE_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(STUDENT_ID) "$(STUDENT_NAME)") pnpm dev --port $(STUDENT_PORT) --strictPort) & \
-	(cd webapp && VITE_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(PARENT_ID) "$(PARENT_NAME)") pnpm dev --port $(PARENT_PORT) --strictPort) & \
+	(cd webapp && pnpm dev --port $(TUTOR_PORT) --strictPort) & \
+	(cd webapp && BOT_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(STUDENT_ID) "$(STUDENT_NAME)") pnpm dev --port $(STUDENT_PORT) --strictPort) & \
+	(cd webapp && BOT_DEV_INIT_DATA=$$(node scripts/dev-init-data.mjs --print $(PARENT_ID) "$(PARENT_NAME)") pnpm dev --port $(PARENT_PORT) --strictPort) & \
 	wait

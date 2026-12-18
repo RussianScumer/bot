@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import {
+  DEV_ADMIN_ID,
+  DEV_AUTH_FILE,
+  DEV_BOT_TOKEN,
+  BOT_DEV_INIT_DATA,
+  ensureDevAuth,
+  isAllowedDevHost,
+  isDefinitelyUntrustedDevRequest,
+  parseEnvLines,
+  readDevAuth,
+  shouldInjectDevAuth,
+  signInitData,
+} from './dev-auth-lib.mjs'
+
+const SYNTHETIC_PROD_TOKEN = 'synthetic-production-token-fixture-not-real'
+const SYNTHETIC_DEV_TOKEN = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+
+function tempWebapp(t) {
+  const root = mkdtempSync(join(tmpdir(), 'bot-dev-auth-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const webappDir = join(root, 'webapp')
+  mkdirSync(webappDir, { recursive: true })
+  // The parent directory fixture mimics a production ../.env with a planted token.
+  writeFileSync(join(root, '.env'), `TELOXIDE_TOKEN=${SYNTHETIC_PROD_TOKEN}\nADMIN_ID=424242\n`)
+  return { root, webappDir }
+}
+
+test('parseEnvLines ignores comments/blank lines and strips matching quotes', () => {
+  assert.deepEqual(
+    parseEnvLines('# comment\n\nA=1\nB = "two words"\nC=\'three\'\nD="mismatch\'\n'),
+    { A: '1', B: 'two words', C: 'three', D: '"mismatch\'' },
+  )
+})
+
+test('ensureDevAuth creates mode 0600 file, keeps token separate from planted env, and does not print it', (t) => {
+  const { webappDir } = tempWebapp(t)
+  const printed = []
+  const originalWrite = process.stdout.write
+  const originalErrorWrite = process.stderr.write
+  const originalConsoleLog = console.log
+  process.stdout.write = (chunk) => {
+    printed.push(String(chunk))
+    return true
+  }
+  process.stderr.write = (chunk) => {
+    printed.push(String(chunk))
+    return true
+  }
+  console.log = (...args) => {
+    printed.push(args.map(String).join(' '))
+  }
+  let ensured
+  try {
+    ensured = ensureDevAuth({ webappDir, adminId: 424242, authDateSeconds: 1700000000 })
+  } finally {
+    process.stdout.write = originalWrite
+    process.stderr.write = originalErrorWrite
+    console.log = originalConsoleLog
+  }
+
+  const file = join(webappDir, DEV_AUTH_FILE)
+  const mode = statSync(file).mode & 0o777
+  assert.equal(mode, 0o600)
+  const parsed = parseEnvLines(readFileSync(file, 'utf8'))
+  assert.equal(parsed[DEV_ADMIN_ID], '424242')
+  assert.match(parsed[DEV_BOT_TOKEN], /^[0-9a-f]{64}$/)
+  assert.notEqual(parsed[DEV_BOT_TOKEN], SYNTHETIC_PROD_TOKEN)
+  assert.equal(parsed[BOT_DEV_INIT_DATA], signInitData(parsed[DEV_BOT_TOKEN], 424242, 'Dev', 1700000000))
+  assert.notEqual(parsed[BOT_DEV_INIT_DATA], signInitData(SYNTHETIC_PROD_TOKEN, 424242, 'Dev', 1700000000))
+  assert.ok(!readFileSync(file, 'utf8').includes(SYNTHETIC_PROD_TOKEN))
+  assert.ok(!printed.join('').includes(parsed[DEV_BOT_TOKEN]))
+  assert.equal(ensured.token, parsed[DEV_BOT_TOKEN])
+})
+
+test('ensureDevAuth reuses an existing token and corrects a permissive file mode', (t) => {
+  const { webappDir } = tempWebapp(t)
+  const file = join(webappDir, DEV_AUTH_FILE)
+  mkdirSync(webappDir, { recursive: true })
+  writeFileSync(file, `${DEV_BOT_TOKEN}=${SYNTHETIC_DEV_TOKEN}\n`, { mode: 0o644 })
+  chmodSync(file, 0o644)
+  assert.equal(statSync(file).mode & 0o777, 0o644)
+
+  const first = ensureDevAuth({ webappDir, adminId: 424242, authDateSeconds: 1700000000 })
+  assert.equal(first.token, SYNTHETIC_DEV_TOKEN)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  const second = ensureDevAuth({ webappDir, adminId: 424242, authDateSeconds: 1700000001 })
+  assert.equal(second.token, SYNTHETIC_DEV_TOKEN)
+  assert.equal(readDevAuth(file)[DEV_BOT_TOKEN], SYNTHETIC_DEV_TOKEN)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+})
+
+test('signInitData produces the Telegram WebApp shape and never includes the token', () => {
+  const initData = signInitData(SYNTHETIC_DEV_TOKEN, 900001, 'Тест', 1700000000)
+  const params = new URLSearchParams(initData)
+  assert.equal(params.get('auth_date'), '1700000000')
+  assert.deepEqual(JSON.parse(params.get('user')), { id: 900001, first_name: 'Тест' })
+  const checkString = `auth_date=1700000000\nuser=${JSON.stringify({ id: 900001, first_name: 'Тест' })}`
+  const secret = createHmac('sha256', 'WebAppData').update(SYNTHETIC_DEV_TOKEN).digest()
+  const expectedHash = createHmac('sha256', secret).update(checkString).digest('hex')
+  assert.equal(params.get('hash'), expectedHash)
+  assert.match(params.get('hash'), /^[0-9a-f]{64}$/)
+  assert.ok(!initData.includes(SYNTHETIC_DEV_TOKEN))
+  assert.ok(!initData.includes(SYNTHETIC_PROD_TOKEN))
+})
+
+test('isAllowedDevHost accepts only exact loopback hosts on the dev port', () => {
+  for (const host of ['localhost:5173', '127.0.0.1:5173', '[::1]:5173']) {
+    assert.equal(isAllowedDevHost(host, 5173), true, host)
+    assert.equal(isAllowedDevHost(host, '5173'), true, host)
+  }
+  for (const host of [
+    'evil.example:5173',
+    'localhost:5174',
+    'localhost',
+    '127.0.0.1:5173.evil.example',
+    'localhost.evil.example:5173',
+    '127.0.0.2:5173',
+    '[::2]:5173',
+    '',
+    undefined,
+  ]) {
+    assert.equal(isAllowedDevHost(host, 5173), false, String(host))
+  }
+})
+
+test('shouldInjectDevAuth injects only for same-origin loopback browser requests', () => {
+  for (const host of ['localhost:5173', '127.0.0.1:5173', '[::1]:5173']) {
+    const headers = {
+      host,
+      'sec-fetch-site': 'same-origin',
+      origin: `http://${host}`,
+    }
+    assert.equal(shouldInjectDevAuth(headers, 5173, 'GET'), true, host)
+    assert.equal(shouldInjectDevAuth(headers, 5173, 'HEAD'), true, host)
+    assert.equal(shouldInjectDevAuth(headers, 5173, 'POST'), true, host)
+    assert.equal(shouldInjectDevAuth({ Host: host, 'Sec-Fetch-Site': 'same-origin', Origin: `http://${host}` }, 5173, 'GET'), true, host)
+    assert.equal(shouldInjectDevAuth({ host, 'sec-fetch-site': 'same-origin' }, 5173, 'GET'), true, host)
+    assert.equal(shouldInjectDevAuth({ host, 'sec-fetch-site': 'same-origin', 'x-forwarded-host': 'evil.example' }, 5173, 'GET'), true, host)
+  }
+
+  const host = 'localhost:5173'
+  for (const origin of ['http://localhost:5174', 'http://127.0.0.1:5173', 'https://evil.example', 'null']) {
+    assert.equal(shouldInjectDevAuth({ host, 'sec-fetch-site': 'same-origin', origin }, 5173, 'GET'), false, origin)
+  }
+  for (const site of ['same-site', 'cross-site', 'none']) {
+    assert.equal(
+      shouldInjectDevAuth({ host, 'sec-fetch-site': site, origin: `http://${host}` }, 5173, 'GET'),
+      false,
+      site,
+    )
+  }
+  assert.equal(shouldInjectDevAuth({ host, origin: `http://${host}` }, 5173, 'GET'), false)
+  assert.equal(shouldInjectDevAuth({ host }, 5173, 'GET'), false)
+  assert.equal(shouldInjectDevAuth({ host: 'evil.example', 'sec-fetch-site': 'same-origin', origin: 'http://evil.example' }, 5173, 'GET'), false)
+  assert.equal(
+    shouldInjectDevAuth({ host: 'evil.example', 'sec-fetch-site': 'same-origin', 'x-forwarded-host': host, origin: `http://${host}` }, 5173, 'GET'),
+    false,
+  )
+  assert.equal(shouldInjectDevAuth({ host, 'sec-fetch-site': 'same-origin' }, 5173, 'POST'), false)
+})
+
+test('middleware classification rejects untrusted hosts/origins and passes ambiguous plain requests', () => {
+  const host = '127.0.0.1:5173'
+
+  assert.equal(isDefinitelyUntrustedDevRequest({ host }, 5173, 'GET'), false)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host }, 5173, 'POST'), false)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host, origin: `http://${host}` }, 5173, 'GET'), false)
+
+  assert.equal(isDefinitelyUntrustedDevRequest({ host: 'evil.example', 'x-forwarded-host': host }, 5173, 'GET'), true)
+  assert.equal(isDefinitelyUntrustedDevRequest({}, 5173, 'GET'), true)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host, 'sec-fetch-site': 'same-origin', origin: 'http://localhost:5174' }, 5173, 'GET'), true)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host, 'sec-fetch-site': 'same-origin', origin: 'https://evil.example' }, 5173, 'GET'), true)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host, 'sec-fetch-site': 'same-site', origin: `http://${host}` }, 5173, 'GET'), true)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host, 'sec-fetch-site': 'cross-site' }, 5173, 'GET'), true)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host, 'sec-fetch-site': 'none' }, 5173, 'GET'), true)
+  assert.equal(isDefinitelyUntrustedDevRequest({ host, 'sec-fetch-site': 'same-origin' }, 5173, 'POST'), false)
+})

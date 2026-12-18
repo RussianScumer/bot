@@ -225,27 +225,43 @@ and Telegram theme variables as in existing views.
 
 ## Dev mode in the browser (tutor + student + parent side by side)
 
-1. `cargo run` — backend on **:8080** (migrations auto-apply; `.env` already
-   has `TELOXIDE_TOKEN` and `ADMIN_ID`).
-2. Seed script `webapp/scripts/dev-seed.mjs` — creates 2 dev students, a dev
-   group with both, and a dev parent (fake Telegram id 900003, «Ольга Dev»,
-   linked to both students) plus rich sample data: past lessons with attendance
-   marks (incl. a group lesson), homework with submitted works and a tutor
-   comment on a work, a test submitted by each child and reviewed (grade +
-   comment), feed comments. Past lessons and parent rows are inserted directly
-   into SQLite (the booking API refuses past times); everything else goes
-   through the API. Re-runnable against a live backend without duplicates.
-3. Tutor: `pnpm dev:auth` (signs as `ADMIN_ID`) + `pnpm dev` →
-   **http://localhost:5173**.
-4. Student: a second vite instance with the student's signed initData:
-   `VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print 900001 Иван) pnpm dev --port 5174 --strictPort`
+Browser dev auth uses a **separate random development bot token** stored in
+`webapp/.dev-auth.local` (mode `0600`, git-ignored) together with the tutor
+`BOT_DEV_INIT_DATA`. It is never read from the production `../.env` token and
+never exposed to client code: Vite's `/api` proxy injects
+`Authorization: tma <initData>` only for loopback `Host` values and same-origin
+browser requests. The dev server binds to `127.0.0.1` and denies
+`.dev-auth.local`. Browser dev targets require the dev-token backend
+(`make dev` or `make dev-backend` with the Bot API stub on `127.0.0.1:8081`);
+`make backend` runs production Telegram from `.env` and will not accept
+dev-signed initData. The old `webapp/.env.development.local` is no longer read
+and can be deleted.
+
+1. `make dev` — starts the whole offline stack: Bot API stub, backend on
+   **:8080** with the dev token, seed, and the three Vite instances. To run
+   pieces separately use `make dev-backend` (starts the stub if needed) plus
+   `make tutor` / `make student` / `make parent`; migrations auto-apply and
+   `ADMIN_ID` still comes from `.env` as non-secret configuration.
+2. Seed script `webapp/scripts/dev-seed.mjs` (`make seed`) — creates 2 dev
+   students, a dev group with both, and a dev parent (fake Telegram id 900003,
+   «Ольга Dev», linked to both students) plus rich sample data: past lessons
+   with attendance marks (incl. a group lesson), homework with submitted works
+   and a tutor comment on a work, a test submitted by each child and reviewed
+   (grade + comment), feed comments. Past lessons and parent rows are inserted
+   directly into SQLite (the booking API refuses past times); everything else
+   goes through the API. Re-runnable against a live backend without duplicates.
+3. Tutor: `make tutor`, or `pnpm dev:auth` (updates `webapp/.dev-auth.local`
+   for `ADMIN_ID`) + `pnpm dev` → **http://localhost:5173**.
+4. Student: `make student`, or a second Vite instance with the student's
+   server-only signed initData:
+   `BOT_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print 900001 Иван) pnpm dev --port 5174 --strictPort`
    → **http://localhost:5174**.
-5. Parent: `make parent`, or a third vite instance with the parent's signed
+5. Parent: `make parent`, or a third Vite instance with the parent's signed
    initData:
-   `VITE_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print 900003 Ольга) pnpm dev --port 5175 --strictPort`
-   → **http://localhost:5175**. `make dev` starts all three sides (plus the
-   Bot API stub, backend and seed) in one shell.
-6. initData lives 24 h — re-run `dev:auth` when the session expires.
+   `BOT_DEV_INIT_DATA=$(node scripts/dev-init-data.mjs --print 900003 Ольга) pnpm dev --port 5175 --strictPort`
+   → **http://localhost:5175**.
+6. initData lives 24 h — re-run `dev:auth` (or the make target) when the
+   session expires.
 7. Dev students and the dev parent have fake Telegram ids, so bot notifications
    to them fail silently (logged) — the whole webapp flow remains fully
    testable.

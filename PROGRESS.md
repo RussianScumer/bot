@@ -391,8 +391,12 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
   с посещаемостью, в т.ч. групповой, ДЗ со сданными работами и комментарием репетитора,
   назначенный/сданный/проверенный тест, заметки ленты; прошедшие уроки и родитель пишутся
   напрямую в SQLite — API записи отказывает на прошлое время), `dev-init-data.mjs --print`
-  (initData ученика и родителя для второго и третьего vite), `dev-bot-api.mjs`
-  (заглушка Bot API, печать уведомлений). Тесты: Db/сервис/роуты в общем стиле.
+  (initData ученика и родителя для второго и третьего vite через `BOT_DEV_INIT_DATA`),
+  `dev-bot-api.mjs` (заглушка Bot API, печать уведомлений). Отдельный случайный dev-токен
+  живёт в `webapp/.dev-auth.local` (режим 0600, git-ignored) и не совпадает с production
+  токеном; прокси Vite подставляет подпись только для loopback same-origin запросов.
+  Браузерные цели требуют `make dev` или `make dev-backend`, а не production `make backend`.
+  Тесты: Db/сервис/роуты в общем стиле.
 
 ### Браузерный вход (`src/web/auth.rs`, `src/web/routes/auth.rs`, `src/web_login.rs`)
 - Приложение открывается и в обычном браузере на `site.vasiavoron.ru`; `app.vasiavoron.ru`
@@ -540,8 +544,10 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
   задание — редактирование, работы — просмотр; в «Мои уроки» (ученик): материалы и ДЗ —
   просмотр, свои работы — загрузка и очистка. Отдача только fetch+blob (cookie/заголовок),
   не голым `<a href>`.
-- Внутри Telegram файлы по-прежнему шлются боту в чат, браузерные блоки скрыты. Разработка
-  не изменилась: `pnpm dev:auth`, vite-прокси `/api`, tma приоритетнее cookie.
+- Внутри Telegram файлы по-прежнему шлются боту в чат, браузерные блоки скрыты. В разработке
+  `pnpm dev:auth` создаёт отдельный dev-токен и initData в `webapp/.dev-auth.local`, а
+  vite-прокси `/api` подставляет `tma` только для loopback same-origin запросов; клиент
+  подписи не видит, tma по-прежнему приоритетнее cookie.
 
 ### Оплаты занятий (`src/service/payments.rs`, `src/web/routes/payments.rs`, `src/payment_reminders.rs`, `src/consumption.rs`)
 - Ручной учёт: репетитор ставит ученику цену занятия (`students.price`, целые рубли,
@@ -694,9 +700,12 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
 - Общий `FilesBlock.vue` — загрузка/просмотр файлов из браузера; `api.ts` — единый
   клиент, `types.ts` — зеркало DTO, `format.ts` — русские даты и склонения,
   `action.ts` — общая механика действий списков (busy/note/haptic).
-- Разработка: `pnpm dev:auth` (vite-прокси `/api`), `make`-цели для браузера репетитора,
-  ученика и родителя (`make parent`, порт 5175), `webapp/scripts/dev-seed.mjs`,
-  `dev-init-data.mjs`, `dev-bot-api.mjs`.
+- Разработка: отдельный dev-токен и tutor `BOT_DEV_INIT_DATA` в
+  `webapp/.dev-auth.local` (режим 0600, git-ignored), `pnpm dev:auth`, vite-прокси `/api`
+  с guarded server-only инъекцией `tma`, `make`-цели для браузера репетитора, ученика и
+  родителя (`make dev`, `make dev-backend`, `make parent`, порт 5175),
+  `webapp/scripts/dev-seed.mjs`, `dev-init-data.mjs`, `dev-bot-api.mjs`. Браузерным целям
+  нужен dev-токеновый бэкенд, production `make backend` dev-подпись не принимает.
 
 ### Ежедневная сводка (`src/digest.rs`)
 - Время сводки задаётся в настройках расписания; в это время репетитору приходит список
