@@ -4,6 +4,7 @@ use crate::web::{AppState, auth, error::ApiError, extract::ApiJson};
 use crate::{
     db::{
         ChangePasswordOutcome, PasswordLoginOutcome, TelegramLinkIssue, WebLoginRedeemError,
+        WidgetLoginOutcome,
     },
     invite,
     login_throttle,
@@ -40,30 +41,40 @@ pub async fn telegram(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<auth::WidgetBody>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let user = auth::validate_widget(&body, state.bot.token(), chrono::Utc::now().timestamp())
+    let now = service::now_utc(&state.config);
+    let proof = auth::validate_widget_proof(&body, state.bot.token(), now.timestamp())
         .map_err(ApiError::Unauthorized)?;
-    let Some(tutor) = state.db.active_tutor(user.id).await? else {
-        return Err(ApiError::Forbidden(auth::STRANGER));
+    let replay_expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp(
+        body.auth_date.saturating_add(auth::MAX_AGE_SECS),
+        0,
+    )
+    .unwrap_or(now);
+    let token = auth::new_session_token();
+    let user = User {
+        id: proof.user.id,
+        username: body.username.clone(),
+        name: proof.user.full_name(),
     };
-    state
+    let outcome = state
         .db
-        .upsert_user(&User {
-            id: user.id,
-            username: body.username.clone(),
-            name: user.full_name(),
-        })
+        .create_widget_session(
+            &user,
+            &proof.proof_hash,
+            &auth::session_hash(&token),
+            now,
+            now + chrono::TimeDelta::days(auth::SESSION_DAYS),
+            replay_expires_at,
+        )
         .await?;
-    let Some(token) =
-        auth::issue_tenant_session(&state.db, tutor, user.id, service::now_utc(&state.config))
-            .await?
-    else {
-        return Err(ApiError::Forbidden(auth::STRANGER));
-    };
-    Ok((
-        StatusCode::OK,
-        [(header::SET_COOKIE, auth::session_cookie(&token))],
-        axum::Json(serde_json::json!({ "token": token })),
-    ))
+    match outcome {
+        WidgetLoginOutcome::Issued => Ok((
+            StatusCode::OK,
+            [(header::SET_COOKIE, auth::session_cookie(&token))],
+            axum::Json(serde_json::json!({ "token": token })),
+        )),
+        WidgetLoginOutcome::Replayed => Err(ApiError::Unauthorized(auth::BAD_AUTH)),
+        WidgetLoginOutcome::NotServed => Err(ApiError::Forbidden(auth::STRANGER)),
+    }
 }
 
 /// Тело `POST /api/auth/link`: токен из ссылки `/start weblogin`.
@@ -396,7 +407,7 @@ mod tests {
     use super::*;
     use crate::config::{Config, Configs};
     use crate::web::{
-        auth::{self, BAD_AUTH, EXPIRED, MAX_AGE_SECS, NO_SESSION, STRANGER},
+        auth::{self, BAD_AUTH, EXPIRED, MAX_AGE_SECS, MAX_FUTURE_SKEW_SECS, NO_SESSION, STRANGER},
         extract::BAD_REQUEST,
         testing::{self, BOT_USERNAME, TOKEN, TUTOR_ID},
     };
@@ -620,6 +631,21 @@ mod tests {
         }
         body.insert("hash".to_string(), json!(hash));
         Value::Object(body)
+    }
+
+    async fn post_widget(
+        router: &axum::Router,
+        body: &Value,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        testing::call_cookie(
+            router,
+            Method::POST,
+            "/api/auth/telegram",
+            None,
+            Some("application/json"),
+            body.to_string().into_bytes(),
+        )
+        .await
     }
 
     /// Сырой токен сессии из заголовка Set-Cookie.
@@ -1100,6 +1126,178 @@ mod tests {
             );
             assert!(headers.get("set-cookie").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn widget_replay_is_rejected() {
+        let app = testing::app("auth-widget-replay").await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let id = TUTOR_ID.to_string();
+        let body = widget_body(
+            &[
+                ("auth_date", now.as_str()),
+                ("first_name", testing::FIRST_NAME),
+                ("id", id.as_str()),
+            ],
+            TOKEN,
+        );
+
+        let (status, headers, _) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("set-cookie").is_some());
+
+        let (status, headers, bytes) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": BAD_AUTH })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM widget_logins")
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn widget_not_served_does_not_burn_proof() {
+        let app = testing::app("auth-widget-not-served").await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let body = widget_body(
+            &[
+                ("auth_date", now.as_str()),
+                ("first_name", "Маша"),
+                ("id", "42"),
+            ],
+            TOKEN,
+        );
+
+        let (status, headers, bytes) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": STRANGER })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert!(app.state.db.user_by_id(42).await.unwrap().is_none());
+        for table in ["widget_logins", "sessions"] {
+            assert_eq!(
+                app.state
+                    .db
+                    .scalar_test_sql(&format!("SELECT COUNT(*) FROM {table}"))
+                    .await
+                    .unwrap(),
+                0,
+                "{table}"
+            );
+        }
+
+        testing::student(&app.state.db, 42, "Маша").await;
+        let (status, headers, _) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers.get("set-cookie").is_some());
+
+        let (status, headers, bytes) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": BAD_AUTH })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        for table in ["widget_logins", "sessions"] {
+            assert_eq!(
+                app.state
+                    .db
+                    .scalar_test_sql(&format!("SELECT COUNT(*) FROM {table}"))
+                    .await
+                    .unwrap(),
+                1,
+                "{table}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn widget_rejects_future_auth_date() {
+        let app = testing::app("auth-widget-future").await;
+        let future = (chrono::Utc::now().timestamp() + MAX_FUTURE_SKEW_SECS + 60).to_string();
+        let id = TUTOR_ID.to_string();
+        let body = widget_body(
+            &[
+                ("auth_date", future.as_str()),
+                ("first_name", testing::FIRST_NAME),
+                ("id", id.as_str()),
+            ],
+            TOKEN,
+        );
+
+        let (status, headers, bytes) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({ "error": EXPIRED })
+        );
+        assert!(headers.get("set-cookie").is_none());
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM sessions")
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            app.state
+                .db
+                .scalar_test_sql("SELECT COUNT(*) FROM widget_logins")
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn widget_replay_matches_invalid_signature_response() {
+        let app = testing::app("auth-widget-replay-shape").await;
+        let now = chrono::Utc::now().timestamp().to_string();
+        let id = TUTOR_ID.to_string();
+        let fields = [
+            ("auth_date", now.as_str()),
+            ("first_name", testing::FIRST_NAME),
+            ("id", id.as_str()),
+        ];
+        let body = widget_body(&fields, TOKEN);
+        let (status, _, _) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (replay_status, replay_headers, replay_bytes) = post_widget(&app.router, &body).await;
+        let invalid = widget_body(&fields, "0:other");
+        let (invalid_status, invalid_headers, invalid_bytes) =
+            post_widget(&app.router, &invalid).await;
+        assert_eq!(replay_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(replay_status, invalid_status);
+        assert_eq!(replay_bytes, invalid_bytes);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replay_bytes).unwrap(),
+            json!({ "error": BAD_AUTH })
+        );
+        assert!(replay_headers.get("set-cookie").is_none());
+        assert!(invalid_headers.get("set-cookie").is_none());
+        let text = String::from_utf8(replay_bytes.to_vec()).unwrap();
+        assert!(!text.contains(&TUTOR_ID.to_string()));
+        assert!(!text.contains(testing::FIRST_NAME));
     }
 
     /// Свежая ссылка входа для пользователя; возвращает токен.

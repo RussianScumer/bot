@@ -21,6 +21,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Старше этого initData не принимается.
 pub const MAX_AGE_SECS: i64 = 24 * 60 * 60;
+/// Максимальный запас часов сервера для auth_date из Telegram.
+pub const MAX_FUTURE_SKEW_SECS: i64 = 300;
 pub const NO_AUTH: &str = "Откройте приложение из Telegram";
 pub const BAD_AUTH: &str = "Подпись Telegram не сошлась. Откройте приложение заново";
 pub const EXPIRED: &str = "Сессия устарела. Откройте приложение заново";
@@ -108,7 +110,7 @@ pub fn validate(init_data: &str, token: &str, now: i64) -> Result<InitUser, &'st
     let auth_date: i64 = field("auth_date")
         .and_then(|v| v.parse().ok())
         .ok_or(BAD_AUTH)?;
-    if now - auth_date > MAX_AGE_SECS {
+    if auth_date_expired(auth_date, now) {
         return Err(EXPIRED);
     }
     field("user")
@@ -131,10 +133,26 @@ pub struct WidgetBody {
     pub hash: String,
 }
 
-/// Проверяет поля Telegram Login Widget и возвращает пользователя.
-/// Строка проверки: все поля кроме `hash` (необязательные — только если не null),
-/// сортировка по ключу, `key=value` через `\n`; ключ — SHA256(bot_token).
-pub fn validate_widget(body: &WidgetBody, token: &str, now: i64) -> Result<InitUser, &'static str> {
+fn auth_date_expired(auth_date: i64, now: i64) -> bool {
+    now.saturating_sub(auth_date) > MAX_AGE_SECS
+        || auth_date.saturating_sub(now) > MAX_FUTURE_SKEW_SECS
+}
+
+/// Проверенный вход через виджет: пользователь и хеш доказательства входа.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidgetProof {
+    pub user: InitUser,
+    /// SHA-256 (lowercase hex) канонической подписанной строки виджета вместе с `hash`.
+    pub proof_hash: String,
+}
+
+/// Проверяет виджет и возвращает пользователя вместе с хешем доказательства.
+/// Та же проверка подписи/времени, что у `validate_widget`.
+pub fn validate_widget_proof(
+    body: &WidgetBody,
+    token: &str,
+    now: i64,
+) -> Result<WidgetProof, &'static str> {
     let mut pairs: Vec<(&str, String)> = vec![
         ("auth_date", body.auth_date.to_string()),
         ("first_name", body.first_name.clone()),
@@ -159,14 +177,26 @@ pub fn validate_widget(body: &WidgetBody, token: &str, now: i64) -> Result<InitU
     mac_widget(token, &data_check_string)
         .verify_slice(&tag)
         .map_err(|_| BAD_AUTH)?;
-    if now - body.auth_date > MAX_AGE_SECS {
+    if auth_date_expired(body.auth_date, now) {
         return Err(EXPIRED);
     }
-    Ok(InitUser {
-        id: body.id,
-        first_name: body.first_name.clone(),
-        last_name: body.last_name.clone(),
+    let canonical = format!("{data_check_string}\n{}", hex::encode(&tag));
+    let proof_hash = session_hash(&canonical);
+    Ok(WidgetProof {
+        user: InitUser {
+            id: body.id,
+            first_name: body.first_name.clone(),
+            last_name: body.last_name.clone(),
+        },
+        proof_hash,
     })
+}
+
+/// Проверяет поля Telegram Login Widget и возвращает пользователя.
+/// Строка проверки: все поля кроме `hash` (необязательные — только если не null),
+/// сортировка по ключу, `key=value` через `\n`; ключ — SHA256(bot_token).
+pub fn validate_widget(body: &WidgetBody, token: &str, now: i64) -> Result<InitUser, &'static str> {
+    validate_widget_proof(body, token, now).map(|proof| proof.user)
 }
 
 /// Случайный токен сессии: 32 символа латиницы и цифр, как `invite::new_token`.
@@ -191,8 +221,7 @@ pub fn clear_session_cookie() -> String {
 
 /// Создаёт сессию на 30 дней и возвращает СЫРОЙ токен: cookie строит маршрут.
 /// Доли секунды срезаются: база сравнивает время как текст (`Config::now`).
-/// Только для тестов: выдача входа идёт через `issue_tenant_session`, которая
-/// проверяет членство в кабинете.
+/// Только для тестов.
 #[cfg(test)]
 pub async fn issue_session(db: &Db, user_id: i64, now: DateTime<Utc>) -> anyhow::Result<String> {
     let now = now.trunc_subsecs(0);
@@ -200,29 +229,6 @@ pub async fn issue_session(db: &Db, user_id: i64, now: DateTime<Utc>) -> anyhow:
     db.create_session(user_id, &session_hash(&token), now, now + TimeDelta::days(SESSION_DAYS))
         .await?;
     Ok(token)
-}
-
-/// Сессия в кабинете `tutor`; кабинет уже разрешён вызывающим. `None` — кабинет
-/// больше не обслуживает пользователя: членство проверилось и записалось в
-/// одной транзакции (`create_tutor_session`), cookie выдавать нельзя.
-pub async fn issue_tenant_session(
-    db: &Db,
-    tutor: i64,
-    user_id: i64,
-    now: DateTime<Utc>,
-) -> anyhow::Result<Option<String>> {
-    let now = now.trunc_subsecs(0);
-    let token = new_session_token();
-    let issued = db
-        .scoped(tutor)
-        .create_tutor_session(
-            user_id,
-            &session_hash(&token),
-            now,
-            now + TimeDelta::days(SESSION_DAYS),
-        )
-        .await?;
-    Ok(issued.then_some(token))
 }
 
 /// Первое непустое значение cookie `session` из заголовков запроса.
@@ -741,6 +747,32 @@ mod tests {
     }
 
     #[test]
+    fn future_skew_boundaries() {
+        assert!(validate(VECTOR, VECTOR_TOKEN, VECTOR_DATE - MAX_FUTURE_SKEW_SECS).is_ok());
+        assert_eq!(
+            validate(VECTOR, VECTOR_TOKEN, VECTOR_DATE - MAX_FUTURE_SKEW_SECS - 1),
+            Err(EXPIRED)
+        );
+        let body = WidgetBody {
+            id: 5,
+            first_name: "Аня".into(),
+            last_name: None,
+            username: None,
+            photo_url: None,
+            auth_date: 1000,
+            hash: testing::sign_widget(
+                &[("auth_date", "1000"), ("first_name", "Аня"), ("id", "5")],
+                TOKEN,
+            ),
+        };
+        assert!(validate_widget(&body, TOKEN, 1000 - MAX_FUTURE_SKEW_SECS).is_ok());
+        assert_eq!(
+            validate_widget(&body, TOKEN, 1000 - MAX_FUTURE_SKEW_SECS - 1),
+            Err(EXPIRED)
+        );
+    }
+
+    #[test]
     fn signature_field_is_signed() {
         let user = json!({"id": 5, "first_name": "Аня"}).to_string();
         let signed = testing::sign(
@@ -945,6 +977,78 @@ mod tests {
         assert_eq!(nulls.username, None);
         assert_eq!(nulls.photo_url, None);
         assert!(validate_widget(&nulls, TOKEN, 1000).is_ok());
+    }
+
+    #[test]
+    fn widget_proof_is_canonical() {
+        let signed = |fields: &[(&str, &str)]| {
+            let get = |key: &str| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+            WidgetBody {
+                id: get("id").unwrap().parse().unwrap(),
+                first_name: get("first_name").unwrap().into(),
+                last_name: get("last_name").map(str::to_string),
+                username: get("username").map(str::to_string),
+                photo_url: get("photo_url").map(str::to_string),
+                auth_date: get("auth_date").unwrap().parse().unwrap(),
+                hash: testing::sign_widget(fields, TOKEN),
+            }
+        };
+        let base_fields = [("auth_date", "1000"), ("first_name", "Аня"), ("id", "5")];
+        let base = signed(&base_fields);
+        let proof = validate_widget_proof(&base, TOKEN, 1000).unwrap();
+        assert_eq!(proof.proof_hash.len(), 64);
+        assert!(
+            proof
+                .proof_hash
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        );
+
+        // Регистр hex-подписи не меняет доказательство.
+        let upper = WidgetBody { hash: base.hash.to_uppercase(), ..base.clone() };
+        assert_eq!(validate_widget_proof(&upper, TOKEN, 1000).unwrap(), proof);
+
+        // Явные null необязательных полей — как отсутствующие.
+        let nulls: WidgetBody = serde_json::from_value(json!({
+            "id": 5,
+            "first_name": "Аня",
+            "auth_date": 1000,
+            "last_name": null,
+            "username": null,
+            "photo_url": null,
+            "hash": base.hash,
+        }))
+        .unwrap();
+        assert_eq!(validate_widget_proof(&nulls, TOKEN, 1000).unwrap(), proof);
+
+        // Изменение любого подписанного поля меняет доказательство.
+        for fields in [
+            vec![("auth_date", "1001"), ("first_name", "Аня"), ("id", "5")],
+            vec![("auth_date", "1000"), ("first_name", "Другая"), ("id", "5")],
+            vec![("auth_date", "1000"), ("first_name", "Аня"), ("id", "6")],
+            vec![
+                ("auth_date", "1000"),
+                ("first_name", "Аня"),
+                ("id", "5"),
+                ("last_name", "Петрова"),
+            ],
+            vec![
+                ("auth_date", "1000"),
+                ("first_name", "Аня"),
+                ("id", "5"),
+                ("username", "anna"),
+            ],
+            vec![
+                ("auth_date", "1000"),
+                ("first_name", "Аня"),
+                ("id", "5"),
+                ("photo_url", "https://example.ru/p.jpg"),
+            ],
+        ] {
+            let changed = signed(&fields);
+            let changed = validate_widget_proof(&changed, TOKEN, 1000).unwrap();
+            assert_ne!(changed.proof_hash, proof.proof_hash, "{fields:?}");
+        }
     }
 
     #[tokio::test]

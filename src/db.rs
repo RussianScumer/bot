@@ -149,6 +149,14 @@ pub enum WebLoginRedeemError {
     NotServed,
 }
 
+/// Итог входа через Telegram Login Widget в одной транзакции.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WidgetLoginOutcome {
+    Issued,
+    Replayed,
+    NotServed,
+}
+
 /// Итог принятия приглашения: запись и признак повтора. `replay` выставлен,
 /// если ссылку уже принял этот же пользователь до транзакции принятия.
 #[derive(Debug)]
@@ -810,16 +818,7 @@ impl Db {
 
     /// Добавляет пользователя или обновляет username и имя, если он уже есть.
     pub async fn upsert_user(&self, user: &User) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO users (id, username, name) VALUES (?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET username = excluded.username, name = excluded.name",
-        )
-        .bind(user.id)
-        .bind(&user.username)
-        .bind(&user.name)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        upsert_user_on(&self.pool, user).await
     }
 
     /// Часовой пояс пользователя (IANA-имя) или `None`, если он не задан:
@@ -1730,6 +1729,67 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Один `BEGIN IMMEDIATE`: чистит истёкшие повторы, отклоняет уже
+    /// использованное доказательство, проверяет активный кабинет/членство,
+    /// обновляет пользователя и вставляет строку повтора и сессию.
+    pub async fn create_widget_session(
+        &self,
+        user: &User,
+        proof_hash: &str,
+        token_hash: &str,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+        replay_expires_at: DateTime<Utc>,
+    ) -> Result<WidgetLoginOutcome> {
+        let now = now.trunc_subsecs(0);
+        let expires_at = expires_at.trunc_subsecs(0);
+        let replay_expires_at = replay_expires_at.trunc_subsecs(0);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM widget_logins WHERE expires_at < ?")
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        let replayed: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM widget_logins WHERE proof_hash = ?")
+                .bind(proof_hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if replayed.is_some() {
+            tx.commit().await?;
+            return Ok(WidgetLoginOutcome::Replayed);
+        }
+        let Some(tutor) = active_tutor_on(&mut *tx, user.id).await? else {
+            tx.commit().await?;
+            return Ok(WidgetLoginOutcome::NotServed);
+        };
+        if !served_tutor_on(&mut *tx, tutor, user.id).await? {
+            tx.commit().await?;
+            return Ok(WidgetLoginOutcome::NotServed);
+        }
+        upsert_user_on(&mut *tx, user).await?;
+        sqlx::query(
+            "INSERT INTO widget_logins (proof_hash, created_at, expires_at) VALUES (?, ?, ?)",
+        )
+        .bind(proof_hash)
+        .bind(now)
+        .bind(replay_expires_at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sessions (token_hash, user_id, tutor_id, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(token_hash)
+        .bind(user.id)
+        .bind(tutor)
+        .bind(now)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(WidgetLoginOutcome::Issued)
     }
 
     /// Сессия в кабинет дескриптора: проверка «кабинет активен и пользователь в
@@ -7927,6 +7987,23 @@ async fn unique_membership_tutor(
     Ok(owner)
 }
 
+/// Добавляет пользователя или обновляет username и имя для любого executor.
+async fn upsert_user_on<'e, E>(executor: E, user: &User) -> Result<()>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    sqlx::query(
+        "INSERT INTO users (id, username, name) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET username = excluded.username, name = excluded.name",
+    )
+    .bind(user.id)
+    .bind(&user.username)
+    .bind(&user.name)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
 /// Обслуживает ли активный кабинет `tutor` пользователя `user_id`: он сам
 /// репетитор или его активный участник. Одно правило для проверки сессии
 /// (`session_viewer`) и её выдачи (`create_tutor_session`).
@@ -12090,6 +12167,319 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(plan.contains("login_attempts_at"), "{plan}");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    async fn widget_replay_count(db: &Db, proof_hash: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM widget_logins WHERE proof_hash = ?")
+            .bind(proof_hash)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn session_count(db: &Db) -> i64 {
+        db.scalar_test_sql("SELECT COUNT(*) FROM sessions")
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn widget_logins_migration_has_table_and_expiry_index() {
+        let (db, path) = open_web("widget-logins-index").await;
+        assert_eq!(
+            db.scalar_test_sql(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'widget_logins'"
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.scalar_test_sql(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'widget_logins_expires_at'"
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as("EXPLAIN QUERY PLAN DELETE FROM widget_logins WHERE expires_at < ?")
+                .bind(Utc::now().trunc_subsecs(0))
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        let plan = plan.into_iter().map(|row| row.3).collect::<Vec<_>>().join("\n");
+        assert!(plan.contains("widget_logins_expires_at"), "{plan}");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn widget_session_issues_and_records_rows() {
+        let (db, path) = open_web("widget-issue").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let replay_expires = now + TimeDelta::days(1);
+        let anna = user(1, Some("anna"), "Анна Петрова");
+
+        assert_eq!(
+            db.create_widget_session(
+                &anna,
+                "proof-issue",
+                "tok-issue",
+                now,
+                expires,
+                replay_expires,
+            )
+            .await
+            .unwrap(),
+            WidgetLoginOutcome::Issued
+        );
+        let stored = db.user_by_id(1).await.unwrap().unwrap();
+        assert_eq!(stored.name, "Анна Петрова");
+        assert_eq!(stored.username.as_deref(), Some("anna"));
+        let (created_at, row_expires): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+            "SELECT created_at, expires_at FROM widget_logins WHERE proof_hash = ?",
+        )
+        .bind("proof-issue")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!((created_at, row_expires), (now, replay_expires));
+        let (user_id, tutor_id): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT user_id, tutor_id FROM sessions WHERE token_hash = ?",
+        )
+        .bind("tok-issue")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!((user_id, tutor_id), (1, Some(1)));
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn widget_session_replay_leaves_single_session() {
+        let (db, path) = open_web("widget-replay-db").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let replay_expires = now + TimeDelta::days(1);
+        let anna = user(1, None, "Анна");
+
+        assert_eq!(
+            db.create_widget_session(
+                &anna,
+                "proof-replay",
+                "tok-first",
+                now,
+                expires,
+                replay_expires,
+            )
+            .await
+            .unwrap(),
+            WidgetLoginOutcome::Issued
+        );
+        assert_eq!(
+            db.create_widget_session(
+                &anna,
+                "proof-replay",
+                "tok-second",
+                now,
+                expires,
+                replay_expires,
+            )
+            .await
+            .unwrap(),
+            WidgetLoginOutcome::Replayed
+        );
+        assert_eq!(session_count(&db).await, 1);
+        assert_eq!(widget_replay_count(&db, "proof-replay").await, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn widget_session_not_served_does_not_burn_proof() {
+        let (db, path) = open_web("widget-not-served-db").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let replay_expires = now + TimeDelta::days(1);
+        let masha = user(42, Some("masha"), "Мария");
+
+        assert_eq!(
+            db.create_widget_session(
+                &masha,
+                "proof-not-served",
+                "tok-not-served",
+                now,
+                expires,
+                replay_expires,
+            )
+            .await
+            .unwrap(),
+            WidgetLoginOutcome::NotServed
+        );
+        assert!(db.user_by_id(42).await.unwrap().is_none());
+        assert_eq!(widget_replay_count(&db, "proof-not-served").await, 0);
+        assert_eq!(session_count(&db).await, 0);
+
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        db.add_student(42, "Маша", None).await.unwrap();
+        assert_eq!(
+            db.create_widget_session(
+                &masha,
+                "proof-not-served",
+                "tok-not-served",
+                now,
+                expires,
+                replay_expires,
+            )
+            .await
+            .unwrap(),
+            WidgetLoginOutcome::Issued
+        );
+        assert_eq!(widget_replay_count(&db, "proof-not-served").await, 1);
+        assert_eq!(session_count(&db).await, 1);
+        assert_eq!(db.user_by_id(42).await.unwrap().unwrap().name, "Мария");
+        assert_no_fk_violations(&db).await;
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn widget_session_refuses_legacy_selection_without_membership() {
+        let (db, path) = open_web("widget-legacy-unserved-db").await;
+        db.bootstrap_owner(1).await.unwrap();
+        db.upsert_user(&user(43, None, "Без членства"))
+            .await
+            .unwrap();
+        db.exec_test_sql(
+            "UPDATE users SET role = NULL, legacy_ambiguous = 1, active_tutor_id = 1 \
+             WHERE id = 43",
+        )
+        .await
+        .unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let replay_expires = now + TimeDelta::days(1);
+
+        assert_eq!(
+            db.create_widget_session(
+                &user(43, None, "Другое имя"),
+                "proof-legacy",
+                "tok-legacy",
+                now,
+                expires,
+                replay_expires,
+            )
+            .await
+            .unwrap(),
+            WidgetLoginOutcome::NotServed
+        );
+        assert_eq!(widget_replay_count(&db, "proof-legacy").await, 0);
+        assert_eq!(session_count(&db).await, 0);
+        assert_eq!(
+            db.user_by_id(43).await.unwrap().unwrap().name,
+            "Без членства"
+        );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn widget_session_keeps_boundary_row_and_prunes_expired_rows() {
+        let (db, path) = open_web("widget-boundary-db").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let anna = user(1, None, "Анна");
+
+        // Строка с expires_at == now ещё хранится и отклоняет повтор.
+        assert_eq!(
+            db.create_widget_session(&anna, "proof-old", "tok-old", now, expires, now)
+                .await
+                .unwrap(),
+            WidgetLoginOutcome::Issued
+        );
+        assert_eq!(
+            db.create_widget_session(&anna, "proof-old", "tok-old-2", now, expires, now)
+                .await
+                .unwrap(),
+            WidgetLoginOutcome::Replayed
+        );
+        assert_eq!(widget_replay_count(&db, "proof-old").await, 1);
+        assert_eq!(session_count(&db).await, 1);
+
+        // Более поздний вход удаляет истёкшую строку и пишет свою.
+        let later = now + TimeDelta::seconds(1);
+        assert_eq!(
+            db.create_widget_session(&anna, "proof-new", "tok-new", later, expires, later)
+                .await
+                .unwrap(),
+            WidgetLoginOutcome::Issued
+        );
+        assert_eq!(widget_replay_count(&db, "proof-old").await, 0);
+        assert_eq!(widget_replay_count(&db, "proof-new").await, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_widget_logins_issue_single_session() {
+        let (db, path) = open_web("widget-concurrent-db").await;
+        db.bootstrap_owner(1).await.unwrap();
+        let now = Utc::now().trunc_subsecs(0);
+        let expires = now + TimeDelta::days(30);
+        let replay_expires = now + TimeDelta::days(1);
+        let anna = user(1, None, "Анна");
+
+        let mut tasks = Vec::new();
+        for n in 0..8 {
+            let db = db.clone();
+            let anna = anna.clone();
+            let token = format!("tok-{n}");
+            tasks.push(tokio::spawn(async move {
+                db.create_widget_session(
+                    &anna,
+                    "proof-concurrent",
+                    &token,
+                    now,
+                    expires,
+                    replay_expires,
+                )
+                .await
+                .unwrap()
+            }));
+        }
+        let mut issued = 0;
+        let mut replayed = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                WidgetLoginOutcome::Issued => issued += 1,
+                WidgetLoginOutcome::Replayed => replayed += 1,
+                WidgetLoginOutcome::NotServed => panic!("active tutor must be served"),
+            }
+        }
+        assert_eq!(issued, 1);
+        assert_eq!(replayed, 7);
+        assert_eq!(widget_replay_count(&db, "proof-concurrent").await, 1);
+        assert_eq!(session_count(&db).await, 1);
+        assert_no_fk_violations(&db).await;
 
         drop(db);
         let _ = std::fs::remove_file(&path);
