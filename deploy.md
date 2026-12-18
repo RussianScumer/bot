@@ -102,7 +102,8 @@ Production TLS: Cloudflare proxied (orange-cloud) A records `app` and `site` poi
 `app.vasiavoron.ru` and `site.vasiavoron.ru` at the VPS, and Caddy 2.8+ on the VPS terminates
 HTTPS with automatic Let's Encrypt certificates. Caddy is the sanitizing proxy: its global
 config trusts Cloudflare's published IP ranges and reads `CF-Connecting-IP` only from those
-peers, then forwards the resolved user address as `X-Forwarded-For` to the loopback-only app:
+peers, and each `reverse_proxy` block overwrites the upstream `X-Forwarded-For` header with the
+resolved `{client_ip}` so the loopback-only app receives the real client address:
 
 ```
 {
@@ -113,11 +114,15 @@ peers, then forwards the resolved user address as `X-Forwarded-For` to the loopb
 }
 
 app.vasiavoron.ru {
-	reverse_proxy 127.0.0.1:8080
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-For {client_ip}
+	}
 }
 
 site.vasiavoron.ru {
-	reverse_proxy 127.0.0.1:8080
+	reverse_proxy 127.0.0.1:8080 {
+		header_up X-Forwarded-For {client_ip}
+	}
 }
 ```
 
@@ -125,26 +130,35 @@ site.vasiavoron.ru {
   `https://www.cloudflare.com/ips-v4` and `https://www.cloudflare.com/ips-v6`; update them in
   Caddy when Cloudflare publishes changes. Cloudflare ranges belong only in Caddy, never in the
   app's `TRUSTED_PROXIES`.
-- Caddy trusts `CF-Connecting-IP` only from Cloudflare peers and forwards the resolved client
-  as the `X-Forwarded-For` value. Direct connections to the origin use their real remote address
-  and cannot spoof that header. The app ignores `CF-Connecting-IP` entirely, trusts
+- Caddy trusts `CF-Connecting-IP` only from Cloudflare peers. The
+  `header_up X-Forwarded-For {client_ip}` directive in every `reverse_proxy` block replaces the
+  forwarded chain with the resolved client address (`CF-Connecting-IP` for Cloudflare peers, the
+  real socket address for direct connections). Without that override `reverse_proxy` carries the
+  incoming header and appends the socket peer (the Cloudflare edge IP), so the app would select
+  the edge IP as the rightmost untrusted hop; direct connections to the origin cannot spoof the
+  header because Caddy overwrites it. The app ignores `CF-Connecting-IP` entirely, trusts
   `X-Forwarded-For` only from an immediate peer in `TRUSTED_PROXIES` (loopback here), and picks
   the rightmost untrusted hop.
 - Cloudflare SSL/TLS encryption mode: **Full (strict)**.
 - The VPS must accept inbound 80 and 443; the HTTP-01 challenge works through the Cloudflare proxy.
 - `~/bot/.env` on the server gets `WEBAPP_URL=https://app.vasiavoron.ru`. A non-`https` value stops
   the bot at startup.
-- Rollout: update Caddy (the global `servers` block and both site blocks) and reload it, and
-  update `docker-compose.yml` (`scp docker-compose.yml user@host:~/bot/`, then on the server
+- Rollout: update Caddy (the global `servers` block and both site blocks, including
+  `header_up X-Forwarded-For {client_ip}`) and reload it, and update `docker-compose.yml`
+  (`scp docker-compose.yml user@host:~/bot/`, then on the server
   `cd ~/bot && docker compose up -d`) before or together with the new image. With the old compose
-  bridge port mapping the app sees the Docker gateway address, and with the old plain Caddy
-  blocks it sees the Cloudflare edge IP, so users are grouped into one or a few throttle buckets.
+  bridge port mapping the app sees the Docker gateway address, and without
+  `header_up X-Forwarded-For {client_ip}` in Caddy (including the old plain blocks) it sees the
+  Cloudflare edge IP, so users are grouped into one or a few throttle buckets.
 - Verification: after the rollout, make password-login attempts from two different client
   networks, then inspect
   `SELECT DISTINCT key FROM login_attempts WHERE key LIKE 'ip:%'` in `~/bot/data/bot.db`.
   Confirm the recorded IPs are the real client addresses (not `127.0.0.1`, a Docker gateway such
-  as `172.*`, or Cloudflare edge addresses), and that a spoofed forwarding header sent directly
-  to the origin is not recorded.
+  as `172.*`, or Cloudflare edge addresses; Cloudflare edge addresses mean
+  `header_up X-Forwarded-For {client_ip}` is missing or Caddy was not reloaded). Also send a
+  request with a spoofed `X-Forwarded-For`/`CF-Connecting-IP` directly to Caddy on the VPS
+  (bypassing Cloudflare) and confirm the recorded IP is the real direct connection address, not
+  the spoofed value.
 
 Browser login lives on `site.vasiavoron.ru`; `app.vasiavoron.ru` remains the Mini App URL. Both
 domains point at the same backend `127.0.0.1:8080` and the same image; the frontend tells Telegram
@@ -171,11 +185,14 @@ volume and the host-network loopback listener are already correct.
    existing `app` record. SSL/TLS encryption mode stays **Full (strict)**.
 2. Caddy on the VPS: make sure the global `servers` block from the Web app section
    (`trusted_proxies` with Cloudflare's published ranges and `client_ip_headers
-   CF-Connecting-IP`) is present, add the `site` block next to `app`, and reload Caddy:
+   CF-Connecting-IP`) is present, add the `site` block next to `app` with
+   `header_up X-Forwarded-For {client_ip}`, and reload Caddy:
 
    ```
    site.vasiavoron.ru {
-       reverse_proxy 127.0.0.1:8080
+       reverse_proxy 127.0.0.1:8080 {
+           header_up X-Forwarded-For {client_ip}
+       }
    }
    ```
 
