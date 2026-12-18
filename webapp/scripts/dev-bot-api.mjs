@@ -31,6 +31,7 @@ const server = createServer((req, res) => {
           can_join_groups: false,
           can_read_all_group_messages: false,
           supports_inline_queries: false,
+          has_main_web_app: false,
         })
       case 'getwebhookinfo':
         return ok(res, { url: '', has_custom_certificate: false, pending_update_count: 0 })

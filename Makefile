@@ -5,7 +5,8 @@
 # из webapp/.dev-auth.local (режим 0600, git-ignored, не production TELOXIDE_TOKEN) и
 # добавляется серверным прокси Vite, а не клиентским кодом. Браузерные цели требуют
 # dev-токеновый бэкенд (`make dev` или `make dev-backend`); `make backend` запускает
-# production Telegram по .env и dev-подпись не принимает.
+# production Telegram по .env и dev-подпись не принимает. Устаревший
+# webapp/.env.development.local удалите: Vite больше не читает .env-файлы.
 #
 #   make          — полный стек офлайн: заглушка Bot API, бэкенд с dev-токеном, seed,
 #                   репетитор http://localhost:5173, ученик http://localhost:5174,

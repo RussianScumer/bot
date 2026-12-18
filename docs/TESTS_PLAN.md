@@ -230,12 +230,17 @@ Browser dev auth uses a **separate random development bot token** stored in
 `BOT_DEV_INIT_DATA`. It is never read from the production `../.env` token and
 never exposed to client code: Vite's `/api` proxy injects
 `Authorization: tma <initData>` only for loopback `Host` values and same-origin
-browser requests. The dev server binds to `127.0.0.1` and denies
-`.dev-auth.local`. Browser dev targets require the dev-token backend
-(`make dev` or `make dev-backend` with the Bot API stub on `127.0.0.1:8081`);
-`make backend` runs production Telegram from `.env` and will not accept
-dev-signed initData. The old `webapp/.env.development.local` is no longer read
-and can be deleted.
+browser requests. In dev-credential mode the proxy strips any incoming
+`Authorization` header before injecting; without a dev credential it leaves
+incoming auth headers untouched so genuine Telegram `tma` auth still works.
+The dev server binds to `127.0.0.1` with a strict port and denies
+`.dev-auth.local` and its `.dev-auth.local.*` temporary files (both
+git-ignored). Vite does not load `.env*` files (`envDir: false`), so the stale
+legacy `webapp/.env.development.local` cannot expose its legacy `VITE_` dev
+auth to the client; remove it with `rm webapp/.env.development.local` (it is no
+longer read). Browser dev targets require the dev-token backend (`make dev` or
+`make dev-backend` with the Bot API stub on `127.0.0.1:8081`); `make backend`
+runs production Telegram from `.env` and will not accept dev-signed initData.
 
 1. `make dev` — starts the whole offline stack: Bot API stub, backend on
    **:8080** with the dev token, seed, and the three Vite instances. To run

@@ -3,9 +3,11 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import {
+  API_PROXY_CONTEXT,
   BOT_DEV_INIT_DATA,
   DEV_AUTH_FILE,
   isAllowedDevHost,
+  isApiPath,
   isDefinitelyUntrustedDevRequest,
   readDevAuth,
   shouldInjectDevAuth,
@@ -28,15 +30,13 @@ const devInitData =
   process.env[BOT_DEV_INIT_DATA] ??
   readDevAuth(join(webappDir, DEV_AUTH_FILE))[BOT_DEV_INIT_DATA] ??
   ''
-
-function isApiPath(url: string | undefined): boolean {
-  const path = (url ?? '').split('?')[0]
-  return path === '/api' || path.startsWith('/api/')
-}
+const devCredentialMode = devInitData !== ''
 
 export default defineConfig({
   base: '/',
   cacheDir: `node_modules/.vite-${port}`,
+  // Never load stale .env files (notably legacy .env.development.local with client dev auth).
+  envDir: false,
   envPrefix: 'VITE_',
   plugins: [
     vue(),
@@ -44,9 +44,14 @@ export default defineConfig({
       name: 'dev-auth-proxy-guard',
       configureServer(server) {
         server.middlewares.use((req, res, next) => {
+          const apiRequest = isApiPath(req.url)
+          // In dev-credential mode the proxy is the only auth injector: drop any client
+          // Authorization before proxying, for every /api request. Outside this mode, keep
+          // genuine Telegram tma (and other supported) Authorization headers intact.
+          if (apiRequest && devCredentialMode) delete req.headers.authorization
           const invalidHost = !isAllowedDevHost(req.headers.host, port)
           const untrustedApi =
-            isApiPath(req.url) && isDefinitelyUntrustedDevRequest(req.headers, port, req.method)
+            apiRequest && isDefinitelyUntrustedDevRequest(req.headers, port, req.method)
           if (invalidHost || untrustedApi) {
             res.statusCode = 403
             res.setHeader('Content-Type', 'text/plain; charset=utf-8')
@@ -62,6 +67,7 @@ export default defineConfig({
   css: { preprocessorOptions: { scss: { api: 'modern-compiler', silenceDeprecations: ['import', 'if-function', 'global-builtin', 'color-functions'] } } },
   server: {
     host: '127.0.0.1',
+    strictPort: true,
     allowedHosts: ['localhost', '127.0.0.1', '[::1]'],
     fs: {
       deny: [
@@ -72,16 +78,18 @@ export default defineConfig({
         '.yarnrc.yml',
         '**/.git/**',
         '**/.dev-auth.local',
+        '**/.dev-auth.local.*',
       ],
     },
     proxy: {
-      '/api': {
+      [API_PROXY_CONTEXT]: {
         target: 'http://127.0.0.1:8080',
         changeOrigin: false,
         configure(proxy) {
           proxy.on('proxyReq', (proxyReq, req) => {
+            if (!devCredentialMode) return
             proxyReq.removeHeader('authorization')
-            if (devInitData && shouldInjectDevAuth(req.headers, port, req.method)) {
+            if (shouldInjectDevAuth(req.headers, port, req.method)) {
               proxyReq.setHeader('Authorization', `tma ${devInitData}`)
             }
           })

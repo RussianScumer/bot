@@ -42,16 +42,16 @@ const explicitToken = firstNonEmpty(process.env.DEV_BOT_TOKEN)?.trim() || undefi
 if (print) {
   let token = explicitToken
   if (!token) {
-    const tutorIdRaw = firstNonEmpty(process.env.ADMIN_ID) ?? readEnvSetting(envPath, 'ADMIN_ID')
-    const tutorId = Number(tutorIdRaw)
-    if (tutorIdRaw !== undefined && Number.isSafeInteger(tutorId)) {
-      token = ensureDevAuth({ webappDir: webapp, adminId: tutorId }).token
+    const file = join(webapp, DEV_AUTH_FILE)
+    const existing = readDevAuth(file)
+    if (existing[DEV_BOT_TOKEN]) {
+      try { chmodSync(file, 0o600) } catch {}
+      token = existing[DEV_BOT_TOKEN]
     } else {
-      const file = join(webapp, DEV_AUTH_FILE)
-      const existing = readDevAuth(file)
-      if (existing[DEV_BOT_TOKEN]) {
-        try { chmodSync(file, 0o600) } catch {}
-        token = existing[DEV_BOT_TOKEN]
+      const tutorIdRaw = firstNonEmpty(process.env.ADMIN_ID) ?? readEnvSetting(envPath, 'ADMIN_ID')
+      const tutorId = Number(tutorIdRaw)
+      if (tutorIdRaw !== undefined && Number.isSafeInteger(tutorId)) {
+        token = ensureDevAuth({ webappDir: webapp, adminId: tutorId }).token
       }
     }
     if (!token) throw new Error('Run `pnpm dev:auth` or set DEV_BOT_TOKEN or ADMIN_ID')

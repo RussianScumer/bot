@@ -1,16 +1,30 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHmac } from 'node:crypto'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import test from 'node:test'
 import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import {
+  API_PROXY_CONTEXT,
   DEV_ADMIN_ID,
   DEV_AUTH_FILE,
   DEV_BOT_TOKEN,
   BOT_DEV_INIT_DATA,
   ensureDevAuth,
   isAllowedDevHost,
+  isApiPath,
   isDefinitelyUntrustedDevRequest,
   parseEnvLines,
   readDevAuth,
@@ -29,6 +43,25 @@ function tempWebapp(t) {
   // The parent directory fixture mimics a production ../.env with a planted token.
   writeFileSync(join(root, '.env'), `TELOXIDE_TOKEN=${SYNTHETIC_PROD_TOKEN}\nADMIN_ID=424242\n`)
   return { root, webappDir }
+}
+
+function tempCliWebapp(t) {
+  const fixture = tempWebapp(t)
+  const scriptsDir = join(fixture.webappDir, 'scripts')
+  mkdirSync(scriptsDir, { recursive: true })
+  const sourceDir = dirname(fileURLToPath(import.meta.url))
+  for (const name of ['dev-auth-lib.mjs', 'dev-init-data.mjs']) {
+    copyFileSync(join(sourceDir, name), join(scriptsDir, name))
+  }
+  return fixture
+}
+
+function runCli(webappDir, args, extraEnv = {}) {
+  return spawnSync(process.execPath, ['scripts/dev-init-data.mjs', ...args], {
+    cwd: webappDir,
+    env: { PATH: process.env.PATH ?? '', ...extraEnv },
+    encoding: 'utf8',
+  })
 }
 
 test('parseEnvLines ignores comments/blank lines and strips matching quotes', () => {
@@ -107,6 +140,66 @@ test('signInitData produces the Telegram WebApp shape and never includes the tok
   assert.match(params.get('hash'), /^[0-9a-f]{64}$/)
   assert.ok(!initData.includes(SYNTHETIC_DEV_TOKEN))
   assert.ok(!initData.includes(SYNTHETIC_PROD_TOKEN))
+})
+
+test('API proxy context and middleware matcher agree on the /api path boundary', () => {
+  const proxyContext = new RegExp(API_PROXY_CONTEXT)
+  for (const url of ['/api', '/api/', '/api/me', '/api?x=1', '/api/?x=1', '/api#frag']) {
+    assert.equal(isApiPath(url), true, url)
+    assert.equal(proxyContext.test(url), true, url)
+  }
+  for (const url of ['/apiary', '/apiary/me', '/api-v2', '/', '/ap', '/api%2Fme', '']) {
+    assert.equal(isApiPath(url), false, url)
+    assert.equal(proxyContext.test(url), false, url)
+  }
+})
+
+test('CLI --print signs with the dev token fixture and keeps tutor identity untouched', (t) => {
+  const { webappDir } = tempCliWebapp(t)
+  const init = runCli(webappDir, [])
+  assert.equal(init.status, 0, init.stderr)
+  assert.ok(!init.stdout.includes(SYNTHETIC_PROD_TOKEN))
+
+  const file = join(webappDir, DEV_AUTH_FILE)
+  const before = readFileSync(file, 'utf8')
+  const parsed = parseEnvLines(before)
+  const tutorAuthDate = Number(new URLSearchParams(parsed[BOT_DEV_INIT_DATA]).get('auth_date'))
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  assert.match(parsed[DEV_BOT_TOKEN], /^[0-9a-f]{64}$/)
+  assert.notEqual(parsed[DEV_BOT_TOKEN], SYNTHETIC_PROD_TOKEN)
+  assert.ok(!before.includes(SYNTHETIC_PROD_TOKEN))
+  assert.equal(
+    parsed[BOT_DEV_INIT_DATA],
+    signInitData(parsed[DEV_BOT_TOKEN], 424242, 'Dev', tutorAuthDate),
+  )
+
+  const printed = runCli(webappDir, ['--print', '900001', 'Иван'], { ADMIN_ID: '777777' })
+  assert.equal(printed.status, 0, printed.stderr)
+  assert.ok(!printed.stdout.includes(SYNTHETIC_PROD_TOKEN))
+  assert.ok(!printed.stdout.includes(parsed[DEV_BOT_TOKEN]))
+  const params = new URLSearchParams(printed.stdout)
+  assert.deepEqual(JSON.parse(params.get('user')), { id: 900001, first_name: 'Иван' })
+  const authDate = Number(params.get('auth_date'))
+  assert.equal(printed.stdout, signInitData(parsed[DEV_BOT_TOKEN], 900001, 'Иван', authDate))
+  assert.notEqual(printed.stdout, signInitData(SYNTHETIC_PROD_TOKEN, 900001, 'Иван', authDate))
+  assert.equal(readFileSync(file, 'utf8'), before)
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+})
+
+test('CLI --print honors DEV_BOT_TOKEN without reading a planted production token', (t) => {
+  const { webappDir } = tempCliWebapp(t)
+  const printed = runCli(webappDir, ['--print', '900001', 'Иван'], {
+    DEV_BOT_TOKEN: SYNTHETIC_DEV_TOKEN,
+    ADMIN_ID: '777777',
+  })
+  assert.equal(printed.status, 0, printed.stderr)
+  assert.ok(!printed.stdout.includes(SYNTHETIC_PROD_TOKEN))
+  assert.ok(!printed.stdout.includes(SYNTHETIC_DEV_TOKEN))
+  const params = new URLSearchParams(printed.stdout)
+  const authDate = Number(params.get('auth_date'))
+  assert.equal(printed.stdout, signInitData(SYNTHETIC_DEV_TOKEN, 900001, 'Иван', authDate))
+  assert.notEqual(printed.stdout, signInitData(SYNTHETIC_PROD_TOKEN, 900001, 'Иван', authDate))
+  assert.equal(existsSync(join(webappDir, DEV_AUTH_FILE)), false)
 })
 
 test('isAllowedDevHost accepts only exact loopback hosts on the dev port', () => {

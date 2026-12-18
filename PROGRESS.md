@@ -393,9 +393,13 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
   напрямую в SQLite — API записи отказывает на прошлое время), `dev-init-data.mjs --print`
   (initData ученика и родителя для второго и третьего vite через `BOT_DEV_INIT_DATA`),
   `dev-bot-api.mjs` (заглушка Bot API, печать уведомлений). Отдельный случайный dev-токен
-  живёт в `webapp/.dev-auth.local` (режим 0600, git-ignored) и не совпадает с production
-  токеном; прокси Vite подставляет подпись только для loopback same-origin запросов.
-  Браузерные цели требуют `make dev` или `make dev-backend`, а не production `make backend`.
+  живёт в `webapp/.dev-auth.local` (режим 0600, git-ignored; временные файлы
+  `.dev-auth.local.*` тоже игнорируются и закрыты Vite) и не совпадает с production
+  токеном; прокси Vite подставляет подпись только для loopback same-origin запросов,
+  а в dev-режиме удаляет входящий `Authorization`. Vite не читает `.env*`-файлы
+  (`envDir: false`), поэтому устаревший `webapp/.env.development.local` удалите:
+  `rm webapp/.env.development.local`. Браузерные цели требуют `make dev` или
+  `make dev-backend`, а не production `make backend`.
   Тесты: Db/сервис/роуты в общем стиле.
 
 ### Браузерный вход (`src/web/auth.rs`, `src/web/routes/auth.rs`, `src/web_login.rs`)
@@ -702,7 +706,8 @@ Rust 2024, `teloxide` 0.13, `tokio`, `axum` 0.8 (веб-API и раздача we
   `action.ts` — общая механика действий списков (busy/note/haptic).
 - Разработка: отдельный dev-токен и tutor `BOT_DEV_INIT_DATA` в
   `webapp/.dev-auth.local` (режим 0600, git-ignored), `pnpm dev:auth`, vite-прокси `/api`
-  с guarded server-only инъекцией `tma`, `make`-цели для браузера репетитора, ученика и
+  с guarded server-only инъекцией `tma` (strict port, env-файлы не читаются; устаревший
+  `webapp/.env.development.local` удалите), `make`-цели для браузера репетитора, ученика и
   родителя (`make dev`, `make dev-backend`, `make parent`, порт 5175),
   `webapp/scripts/dev-seed.mjs`, `dev-init-data.mjs`, `dev-bot-api.mjs`. Браузерным целям
   нужен dev-токеновый бэкенд, production `make backend` dev-подпись не принимает.

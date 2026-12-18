@@ -18,6 +18,14 @@ export const DEV_BOT_TOKEN = 'DEV_BOT_TOKEN'
 export const DEV_ADMIN_ID = 'DEV_ADMIN_ID'
 export const BOT_DEV_INIT_DATA = 'BOT_DEV_INIT_DATA'
 
+// Path-boundary /api match shared by the Vite guard middleware and proxy context.
+export const API_PROXY_CONTEXT = '^/api(?:[/?#]|$)'
+
+export function isApiPath(url) {
+  const path = String(url ?? '').split(/[?#]/)[0]
+  return /^\/api(?:\/|$)/.test(path)
+}
+
 export function parseEnvLines(text) {
   const result = {}
   for (const rawLine of String(text).split(/\r?\n/)) {
