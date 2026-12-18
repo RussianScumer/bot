@@ -19,7 +19,10 @@ use crate::models::{DraftKind, MaterialKind, Student};
 use crate::service::{Refusal, lessons, locked, now_utc};
 use crate::text;
 use anyhow::Result;
-use teloxide::{prelude::*, types::InlineKeyboardMarkup};
+use teloxide::{
+    prelude::*,
+    types::{ChatId, InlineKeyboardMarkup},
+};
 
 /// Экран прикрепления: следующие сообщения репетитора пойдут к этому уроку.
 pub async fn attach_screen(
@@ -95,11 +98,16 @@ pub async fn on_message(bot: Bot, msg: Message, ctx: AppContext) -> ResponseResu
     let Some(from) = &msg.from else {
         return Ok(());
     };
+    let user_id = from.id.0 as i64;
+    // Личные черновики и подсказки — только в личке владельца: в группе или
+    // чужом чате сообщение не должно читать и менять черновик и отвечать туда.
+    if !msg.chat.is_private() || msg.chat.id != ChatId(user_id) {
+        return Ok(());
+    }
     // Неизвестная команда тоже попадает сюда: это не материал, и подсказка ей не нужна.
     if msg.text().is_some_and(|t| t.starts_with('/')) {
         return Ok(());
     }
-    let user_id = from.id.0 as i64;
     let current = match ctx.resolve(Some(from)).await {
         Ok(current) => current,
         Err(err) => {
@@ -125,9 +133,6 @@ pub async fn on_message(bot: Bot, msg: Message, ctx: AppContext) -> ResponseResu
                 .await?;
             return Ok(());
         }
-    }
-    if !msg.chat.is_private() {
-        return Ok(());
     }
     // Посторонний с живым черновиком регистрации отвечает мастеру, а не подсказке.
     if super::registration::on_text(&bot, &msg, &ctx, &role).await? {
@@ -395,6 +400,48 @@ mod tests {
         }))
     }
 
+    /// Текст в группе: отправитель тот же, но чат общий.
+    fn group_text_message(user_id: i64, chat_id: i64, text: &str) -> Message {
+        message(serde_json::json!({
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": chat_id, "type": "group", "title": "Группа"},
+            "text": text,
+        }))
+    }
+
+    /// Документ в группе.
+    fn group_document_message(user_id: i64, chat_id: i64) -> Message {
+        message(serde_json::json!({
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": chat_id, "type": "group", "title": "Группа"},
+            "document": {
+                "file_id": "D", "file_unique_id": "U", "file_name": "a.pdf",
+                "mime_type": "application/pdf", "file_size": 1234,
+            },
+        }))
+    }
+
+    /// Текст в чужом личном чате: чат не принадлежит отправителю.
+    fn foreign_text_message(user_id: i64, chat_id: i64, text: &str) -> Message {
+        message(serde_json::json!({
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": chat_id, "type": "private", "first_name": "Другой"},
+            "text": text,
+        }))
+    }
+
+    /// Документ в чужом личном чате.
+    fn foreign_document_message(user_id: i64, chat_id: i64) -> Message {
+        message(serde_json::json!({
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": chat_id, "type": "private", "first_name": "Другой"},
+            "document": {
+                "file_id": "D", "file_unique_id": "U", "file_name": "a.pdf",
+                "mime_type": "application/pdf", "file_size": 1234,
+            },
+        }))
+    }
+
     #[test]
     fn material_sizes_from_telegram() {
         let document = message(serde_json::json!({
@@ -595,6 +642,119 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0, testing::TUTOR_ID);
         assert!(sent[0].1.starts_with("📎 Добавлено к уроку"), "{}", sent[0].1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_and_foreign_text_do_not_touch_tutor_draft() {
+        let (db, path) = open("tutor-group-foreign").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let masha = testing::student(&db, 42, "Маша").await;
+        let start = testing::tomorrow(&base, 11).and_utc();
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(masha.id),
+                &[UtcInterval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        db.start_draft(
+            testing::TUTOR_ID,
+            id,
+            DraftKind::Materials,
+            now_utc(&base) + TimeDelta::minutes(30),
+        )
+        .await
+        .unwrap();
+        let before = db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap();
+        assert_eq!(before, Some((id, DraftKind::Materials)));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        for msg in [
+            group_text_message(testing::TUTOR_ID, -100, "Групповой текст"),
+            group_document_message(testing::TUTOR_ID, -100),
+            foreign_text_message(testing::TUTOR_ID, 999, "Чужой текст"),
+            foreign_document_message(testing::TUTOR_ID, 999),
+        ] {
+            on_message(bot.clone(), msg, ctx(&base, &db)).await.unwrap();
+        }
+        assert!(testing::sent(&log).is_empty(), "{:?}", testing::sent(&log));
+        assert_eq!(db.material_count(id).await.unwrap(), 0);
+        assert_eq!(
+            db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap(),
+            before
+        );
+
+        // В личке владельца поведение прежнее: файл прикрепляется к уроку.
+        on_message(
+            bot,
+            document_message(testing::TUTOR_ID),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.material_count(id).await.unwrap(), 1);
+        let sent = testing::sent(&log);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, testing::TUTOR_ID);
+        assert!(sent[0].1.starts_with("📎 Добавлено к уроку"), "{}", sent[0].1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_and_foreign_text_do_not_advance_or_clear_other_tutor_drafts() {
+        let (db, path) = open("tutor-group-duration").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let masha = testing::student(&db, 42, "Маша").await;
+        let start = testing::tomorrow(&base, 11).and_utc();
+        let Booking::Added(lessons) = db
+            .add_lessons(
+                Who::Student(masha.id),
+                &[UtcInterval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let id = lessons[0].id;
+        let ends_before = db.lesson(id).await.unwrap().unwrap().ends_at;
+        db.start_draft(
+            testing::TUTOR_ID,
+            id,
+            DraftKind::Duration,
+            now_utc(&base) + TimeDelta::minutes(30),
+        )
+        .await
+        .unwrap();
+        let before = db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap();
+        assert_eq!(before, Some((id, DraftKind::Duration)));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        for msg in [
+            group_text_message(testing::TUTOR_ID, -100, "90"),
+            foreign_text_message(testing::TUTOR_ID, 999, "Не задание"),
+        ] {
+            on_message(bot.clone(), msg, ctx(&base, &db)).await.unwrap();
+        }
+        assert!(testing::sent(&log).is_empty(), "{:?}", testing::sent(&log));
+        assert_eq!(
+            db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap(),
+            before
+        );
+        assert_eq!(db.lesson(id).await.unwrap().unwrap().ends_at, ends_before);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

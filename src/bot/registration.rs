@@ -554,7 +554,9 @@ pub async fn on_callback(
     let prompt_message_id = q
         .message
         .as_ref()
-        .filter(|message| message.chat().id == ChatId(user_id))
+        .filter(|message| {
+            message.chat().is_private() && message.chat().id == ChatId(user_id)
+        })
         .map(|message| message.id().0 as i64);
     let reply = handle(
         ctx,
@@ -748,16 +750,19 @@ pub async fn on_text(
     ctx: &AppContext,
     role: &Role,
 ) -> ResponseResult<bool> {
-    if !ctx.registration_open || !matches!(role, Role::Stranger) {
-        return Ok(false);
-    }
     let Some(from) = &msg.from else {
         return Ok(false);
     };
+    let user_id = from.id.0 as i64;
+    if !msg.chat.is_private() || msg.chat.id != ChatId(user_id) {
+        return Ok(false);
+    }
+    if !ctx.registration_open || !matches!(role, Role::Stranger) {
+        return Ok(false);
+    }
     let Some(text) = msg.text() else {
         return Ok(false);
     };
-    let user_id = from.id.0 as i64;
     let reply = match text_step(ctx, user_id, text).await {
         Ok(Some(reply)) => reply,
         Ok(None) => return Ok(false),
@@ -921,6 +926,33 @@ mod tests {
             "message": {
                 "message_id": message_id, "date": 1,
                 "chat": {"id": user_id, "type": "private"},
+            },
+        }))
+        .unwrap()
+    }
+
+    /// Текстовое сообщение в группе.
+    fn group_text_message(user_id: i64, chat_id: i64, text: &str) -> Message {
+        serde_json::from_value(json!({
+            "message_id": 1,
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": chat_id, "type": "group", "title": "Группа"},
+            "date": 1,
+            "text": text,
+        }))
+        .unwrap()
+    }
+
+    /// Нажатие кнопки мастера на сообщении в группе.
+    fn group_query(user_id: i64, data: &str, message_id: i64) -> CallbackQuery {
+        serde_json::from_value(json!({
+            "id": "q1",
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat_instance": "ci",
+            "data": data,
+            "message": {
+                "message_id": message_id, "date": 1,
+                "chat": {"id": -100, "type": "group"},
             },
         }))
         .unwrap()
@@ -1998,6 +2030,189 @@ mod tests {
             db.tutor_row(784).await.unwrap().unwrap().name,
             "Имя из Mini App"
         );
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn signup_group_text_does_not_touch_draft() {
+        let (db, path) = open("wizard-group-text").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 792,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        edited(
+            handle(&ctx, 792, "Пётр", SignupStep::Start, None, Some(1))
+                .await
+                .unwrap(),
+        );
+        let before = db.signup_draft(792, now()).await.unwrap().unwrap();
+        let revision = draft_revision(&before).unwrap();
+        let rev = revision_hex(revision);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        assert!(
+            !on_text(
+                &bot,
+                &group_text_message(792, -100, "Групповое имя"),
+                &ctx,
+                &Role::Stranger,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(log.lock().unwrap().is_empty());
+        let draft = db.signup_draft(792, now()).await.unwrap().unwrap();
+        assert_eq!(draft, before);
+        assert_eq!(draft.stage, SignupStage::Name);
+        assert_eq!(draft.name.as_deref(), Some("Пётр"));
+        assert_eq!(draft.prompt_message_id, Some(1));
+        assert_eq!(draft.revision.as_deref(), Some(rev.as_str()));
+        assert!(db.tutor_row(792).await.unwrap().is_none());
+
+        // Чужой личный чат от того же пользователя тоже не двигает черновик.
+        let foreign: Message = serde_json::from_value(json!({
+            "message_id": 1,
+            "from": {"id": 792, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": 999, "type": "private", "first_name": "Другой"},
+            "date": 1,
+            "text": "Чужое имя",
+        }))
+        .unwrap();
+        assert!(
+            !on_text(&bot, &foreign, &ctx, &Role::Stranger)
+                .await
+                .unwrap()
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(db.signup_draft(792, now()).await.unwrap(), Some(before.clone()));
+        assert!(db.tutor_row(792).await.unwrap().is_none());
+
+        // Посторонний в группе без черновика тоже ничего не создаёт.
+        assert!(
+            !on_text(
+                &bot,
+                &group_text_message(793, -100, "Групповое имя"),
+                &ctx,
+                &Role::Stranger,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(log.lock().unwrap().is_empty());
+        assert!(db.signup_draft(793, now()).await.unwrap().is_none());
+
+        // В личке владельца тот же текст по-прежнему двигает мастер.
+        let owner: Message = serde_json::from_value(json!({
+            "message_id": 1,
+            "from": {"id": 792, "is_bot": false, "first_name": "Тест"},
+            "chat": {"id": 792, "type": "private", "first_name": "Тест"},
+            "date": 1,
+            "text": "Иван Петров",
+        }))
+        .unwrap();
+        assert!(
+            on_text(&bot, &owner, &ctx, &Role::Stranger)
+                .await
+                .unwrap()
+        );
+        let entries = log.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "send");
+        assert_eq!(entries[0].1["chat_id"], 792);
+        assert!(
+            entries[0].1["text"]
+                .as_str()
+                .unwrap()
+                .contains("Часовой пояс"),
+            "{:?}",
+            entries[0].1
+        );
+        drop(entries);
+        let draft = db.signup_draft(792, now()).await.unwrap().unwrap();
+        assert_eq!(draft.stage, SignupStage::Timezone);
+        assert_eq!(draft.name.as_deref(), Some("Иван Петров"));
+        assert_eq!(draft_revision(&draft), Some(revision));
+        assert_eq!(draft.prompt_message_id, Some(2));
+        assert!(db.tutor_row(792).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_signup_callback_is_refused_and_keeps_draft() {
+        let (db, path) = open("wizard-group-callback").await;
+        seed_tutor(&db).await;
+        db.upsert_user(&User {
+            id: 794,
+            username: None,
+            name: "Пётр".to_string(),
+        })
+        .await
+        .unwrap();
+        let base = Arc::new(config());
+        let wizard_ctx = ctx(&base, &db);
+        edited(
+            handle(&wizard_ctx, 794, "Пётр", SignupStep::Start, None, Some(1))
+                .await
+                .unwrap(),
+        );
+        text_step(&wizard_ctx, 794, "Иван Петров").await.unwrap();
+        text_step(&wizard_ctx, 794, "Asia/Vladivostok").await.unwrap();
+        let before = db.signup_draft(794, now()).await.unwrap().unwrap();
+        let revision = draft_revision(&before).unwrap();
+        let rev = revision_hex(revision);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        flow::on_callback(
+            bot.clone(),
+            group_query(794, &format!("rg:c:{rev}"), 1),
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        {
+            let entries = log.lock().unwrap();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].0, "answer");
+            assert_eq!(
+                entries[0].1["text"],
+                "Кнопки кабинета работают только в личном чате с ботом"
+            );
+        }
+        assert_eq!(db.signup_draft(794, now()).await.unwrap(), Some(before.clone()));
+        assert!(db.tutor_row(794).await.unwrap().is_none());
+
+        // Прямой вызов обработчика мастера тоже не принимает групповое сообщение.
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        on_callback(
+            &bot,
+            &group_query(794, &format!("rg:c:{rev}"), 1),
+            &wizard_ctx,
+            SignupStep::Confirm,
+            Some(revision),
+        )
+        .await
+        .unwrap();
+        {
+            let entries = log.lock().unwrap();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].0, "answer");
+            assert!(entries[0].1["text"].is_null(), "{entries:?}");
+        }
+        assert_eq!(db.signup_draft(794, now()).await.unwrap(), Some(before));
+        assert!(db.tutor_row(794).await.unwrap().is_none());
 
         drop(db);
         let _ = std::fs::remove_file(&path);

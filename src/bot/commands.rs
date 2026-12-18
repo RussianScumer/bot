@@ -82,11 +82,11 @@ impl Command {
         )
     }
 
-    /// Команды, чей ответ содержит учётные данные или данные кабинета: в группе
-    /// их увидели бы посторонние. `/my` репетитора показывает уроки учеников,
-    /// поэтому ему тоже нужен личный чат; у ученика и родителя это свои данные.
-    pub fn needs_private_chat(&self, role: &Role) -> bool {
-        self.is_tutor_only() || matches!((self, role), (Command::My, Role::Tutor))
+    /// Команды, чей ответ содержит данные кабинета: в группе их увидят посторонние.
+    /// `/my` и `/children` открывают личные данные для любой роли, поэтому им нужен
+    /// личный чат; `/start` в группе отвечает отдельной безопасной подсказкой.
+    pub fn needs_private_chat(&self, _role: &Role) -> bool {
+        self.is_tutor_only() || matches!(self, Command::My | Command::Children)
     }
 
     /// Команды, доступные всем: всё, кроме команд репетитора.
@@ -294,7 +294,7 @@ pub async fn answer(
     let role = current.role;
 
     // Учётные данные и данные кабинета не отвечаем в группу: там их прочитают
-    // посторонние. Публичные команды (/start, /help, /my ученика) работают везде.
+    // посторонние. В группе работают только /start и /help.
     if !msg.chat.is_private() && cmd.needs_private_chat(&role) {
         bot.send_message(msg.chat.id, PRIVATE_CHAT).await?;
         return Ok(());
@@ -1381,31 +1381,55 @@ mod tests {
     }
 
     #[test]
-    fn tutor_commands_need_a_private_chat() {
-        for cmd in [
-            Command::Add,
-            Command::AddGroup(String::new()),
-            Command::Week,
-            Command::Homework,
-            Command::AddStudent(String::new()),
-            Command::Students,
-            Command::DelStudent(String::new()),
-            Command::Users,
-            Command::Invite(String::new()),
-            Command::InvitePhone(String::new()),
-            Command::InviteParent(String::new()),
-            Command::ParentPhone(String::new()),
-            Command::Parents,
-            Command::DelParent(String::new()),
-        ] {
-            assert!(cmd.needs_private_chat(&Role::Tutor));
+    fn my_and_children_need_a_private_chat_for_every_role() {
+        let roles = [
+            Role::Tutor,
+            Role::Student(Student {
+                id: 1,
+                user_id: 1001,
+                name: "Иван".to_string(),
+                note: None,
+                active: true,
+                price: None,
+                lesson_minutes: None,
+                payment_mode_individual: PaymentMode::Package,
+                payment_mode_group: PaymentMode::Package,
+                payment_reminder_recipient: ReminderRecipient::Student,
+            }),
+            Role::Parent(Parent {
+                id: 1,
+                user_id: 2001,
+                name: "Ольга".to_string(),
+                active: true,
+            }),
+            Role::Stranger,
+        ];
+        for role in &roles {
+            for cmd in [
+                Command::Add,
+                Command::AddGroup(String::new()),
+                Command::Week,
+                Command::Homework,
+                Command::AddStudent(String::new()),
+                Command::Students,
+                Command::DelStudent(String::new()),
+                Command::Users,
+                Command::Invite(String::new()),
+                Command::InvitePhone(String::new()),
+                Command::InviteParent(String::new()),
+                Command::ParentPhone(String::new()),
+                Command::Parents,
+                Command::DelParent(String::new()),
+            ] {
+                assert!(cmd.needs_private_chat(role));
+            }
+            // /my и /children открывают личные данные любой роли.
+            assert!(Command::My.needs_private_chat(role));
+            assert!(Command::Children.needs_private_chat(role));
+            // /help и /start в группе отвечают безопасно.
+            assert!(!Command::Help.needs_private_chat(role));
+            assert!(!Command::Start(String::new()).needs_private_chat(role));
         }
-        // /my репетитора показывает уроки учеников, а публичные команды — нет.
-        assert!(Command::My.needs_private_chat(&Role::Tutor));
-        assert!(!Command::My.needs_private_chat(&Role::Stranger));
-        assert!(!Command::Help.needs_private_chat(&Role::Tutor));
-        assert!(!Command::Start(String::new()).needs_private_chat(&Role::Tutor));
-        assert!(!Command::Children.needs_private_chat(&Role::Tutor));
     }
 
     #[test]
@@ -1414,7 +1438,7 @@ mod tests {
         assert!(Command::ParentPhone(String::new()).is_tutor_only());
         assert!(Command::Parents.is_tutor_only());
         assert!(Command::DelParent(String::new()).is_tutor_only());
-        // /children публичная.
+        // /children не команда репетитора, но работает только в личном чате.
         assert!(!Command::Children.is_tutor_only());
         // Command не реализует Debug, поэтому сравнение через PartialEq.
         assert!(
@@ -1987,6 +2011,70 @@ mod tests {
         assert!(last.1.starts_with("Готово, Маша, вы в списке учеников"));
         assert!(db.student_by_user_id(42).await.unwrap().unwrap().active);
         assert_eq!(db.invite_scope(&token).await.unwrap().unwrap().2, Some(42));
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_my_and_children_reveal_no_account_data() {
+        let (db, path) = open("group-my-children").await;
+        seed_tutor(&db).await;
+        let ivan = testing::student(&db, 42, "Иван").await;
+        let masha = testing::student(&db, 43, "Маша").await;
+        let parent = testing::parent(&db, 55, "Ольга").await;
+        db.link_child(parent.id, masha.id).await.unwrap();
+        let base = Arc::new(config());
+        let start = testing::tomorrow(&base, 11).and_utc();
+        let Booking::Added(_) = db
+            .add_lessons(
+                Who::Student(ivan.id),
+                &[UtcInterval::new(start, start + TimeDelta::hours(1))],
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("свободное время должно записаться");
+        };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(testing::send_stub(log.clone()).await);
+
+        for (user_id, command, input) in [
+            (42, Command::My, "/my"),
+            (42, Command::Children, "/children"),
+            (55, Command::My, "/my"),
+            (55, Command::Children, "/children"),
+        ] {
+            answer(
+                bot.clone(),
+                group_message(user_id, -100, input),
+                command,
+                ctx(&base, &db),
+            )
+            .await
+            .unwrap();
+        }
+        let sent = testing::sent(&log);
+        assert_eq!(sent, vec![(-100, PRIVATE_CHAT.to_string()); 4]);
+        assert!(!sent.iter().any(|(_, text)| text.contains("Иван")));
+        assert!(!sent.iter().any(|(_, text)| text.contains("Маша")));
+        let bodies = log.lock().unwrap();
+        for body in bodies.iter() {
+            assert!(body.get("reply_markup").is_none(), "{body}");
+        }
+        drop(bodies);
+
+        // В личке родитель по-прежнему видит список детей.
+        answer(
+            bot,
+            text_message(55, "/children"),
+            Command::Children,
+            ctx(&base, &db),
+        )
+        .await
+        .unwrap();
+        let sent = testing::sent(&log);
+        assert!(sent.last().unwrap().1.starts_with("Ваши дети: Маша"));
 
         drop(db);
         let _ = std::fs::remove_file(&path);

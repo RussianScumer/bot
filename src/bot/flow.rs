@@ -25,7 +25,7 @@ use chrono::{NaiveDate, NaiveDateTime};
 use teloxide::{
     ApiError, RequestError,
     prelude::*,
-    types::{InlineKeyboardMarkup, MessageId},
+    types::{ChatId, InlineKeyboardMarkup, MessageId},
 };
 
 /// На сколько дней вперёд предлагать даты.
@@ -72,15 +72,15 @@ pub async fn on_callback(
             return Ok(());
         }
     };
-    // Кнопки старого сообщения в группе отвечают подсказкой и ничего не правят:
+    // Кнопки из группы или чужого чата отвечают подсказкой и ничего не правят:
     // иначе экран кабинета с учениками, уроками или материалами попал бы в чат.
-    if q.message
-        .as_ref()
-        .is_some_and(|message| !message.chat().is_private())
-    {
-        log::warn!("Нажатие {action} в общем чате от {}", q.from.id);
-        answer(&bot, &q, Some(CALLBACK_PRIVATE)).await;
-        return Ok(());
+    if let Some(message) = q.message.as_ref() {
+        let owner = ChatId(q.from.id.0 as i64);
+        if !message.chat().is_private() || message.chat().id != owner {
+            log::warn!("Нажатие {action} не в личном чате с отправителем от {}", q.from.id);
+            answer(&bot, &q, Some(CALLBACK_PRIVATE)).await;
+            return Ok(());
+        }
     }
     // Мастер регистрации решает сам: роль ещё посторонний, кабинета нет.
     if let Action::Signup { step, revision } = action {
@@ -864,6 +864,21 @@ mod tests {
         .unwrap()
     }
 
+    /// Нажатие в личном чате, который принадлежит не отправителю.
+    fn foreign_query(user_id: i64, chat_id: i64, data: &str) -> CallbackQuery {
+        serde_json::from_value(json!({
+            "id": "q1",
+            "from": {"id": user_id, "is_bot": false, "first_name": "Тест"},
+            "chat_instance": "ci",
+            "data": data,
+            "message": {
+                "message_id": 1, "date": 1,
+                "chat": {"id": chat_id, "type": "private", "first_name": "Другой"},
+            },
+        }))
+        .unwrap()
+    }
+
     /// Прошедший урок ученика: кончился час назад.
     async fn past_lesson(db: &Db, student: &Student) -> i64 {
         let start = now_utc(&testing::config()) - TimeDelta::hours(2);
@@ -951,6 +966,67 @@ mod tests {
         assert_eq!(db.lesson(id).await.unwrap().unwrap().attendance, None);
 
         drop(log);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn group_and_foreign_draft_callback_keeps_draft() {
+        let (db, path) = open("draft-callback-guard").await;
+        seed_tutor(&db).await;
+        let base = Arc::new(config());
+        let ivan = student(&db, 2, "Иван").await;
+        let id = past_lesson(&db, &ivan).await;
+        db.start_draft(
+            testing::TUTOR_ID,
+            id,
+            DraftKind::Materials,
+            now_utc(&base) + TimeDelta::minutes(30),
+        )
+        .await
+        .unwrap();
+        let before = db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap();
+        assert_eq!(before, Some((id, DraftKind::Materials)));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+
+        for q in [
+            group_query(testing::TUTOR_ID, &format!("mf:{id}")),
+            foreign_query(testing::TUTOR_ID, 999, &format!("mf:{id}")),
+        ] {
+            log.lock().unwrap().clear();
+            on_callback(bot.clone(), q, ctx(&base, &db)).await.unwrap();
+            let requests = log.lock().unwrap();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(requests[0].0, "answer");
+            assert_eq!(requests[0].1["text"], CALLBACK_PRIVATE);
+            drop(requests);
+            assert_eq!(
+                db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap(),
+                before
+            );
+            assert_eq!(db.material_count(id).await.unwrap(), 0);
+        }
+
+        db.end_draft(testing::TUTOR_ID).await.unwrap();
+        assert!(db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap().is_none());
+        for data in [format!("am:{id}"), format!("mz:{id}"), format!("mw:{id}")] {
+            for q in [
+                group_query(testing::TUTOR_ID, &data),
+                foreign_query(testing::TUTOR_ID, 999, &data),
+            ] {
+                log.lock().unwrap().clear();
+                on_callback(bot.clone(), q, ctx(&base, &db)).await.unwrap();
+                let requests = log.lock().unwrap();
+                assert_eq!(requests.len(), 1, "{data}: {requests:?}");
+                assert_eq!(requests[0].0, "answer");
+                assert_eq!(requests[0].1["text"], CALLBACK_PRIVATE);
+                drop(requests);
+                assert!(db.draft(testing::TUTOR_ID, now_utc(&base)).await.unwrap().is_none());
+                assert_eq!(db.material_count(id).await.unwrap(), 0);
+            }
+        }
+
         drop(db);
         let _ = std::fs::remove_file(&path);
     }
