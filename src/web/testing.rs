@@ -17,10 +17,47 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, Once, RwLock},
 };
 use teloxide::Bot;
 use tower::ServiceExt;
+
+static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LOG_CAPTURE: Once = Once::new();
+
+struct CaptureLogger;
+
+impl log::Log for CaptureLogger {
+    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            CAPTURED_LOGS
+                .lock()
+                .unwrap()
+                .push(format!("{}", record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static LOGGER: CaptureLogger = CaptureLogger;
+
+/// Один глобальный перехватчик логов для тестовых проверок отсутствия токенов.
+pub fn install_log_capture() {
+    LOG_CAPTURE.call_once(|| {
+        let _ = log::set_logger(&LOGGER);
+        log::set_max_level(log::LevelFilter::Trace);
+    });
+}
+
+/// Все записанные с момента установки перехватчика строки логов.
+pub fn captured_logs() -> Vec<String> {
+    CAPTURED_LOGS.lock().unwrap().clone()
+}
 
 pub const TOKEN: &str = "123456:test-token";
 pub const TUTOR_ID: i64 = 1;

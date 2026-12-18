@@ -54,8 +54,8 @@ impl IntoResponse for ApiError {
                     ApiError::Unauthorized(text) | ApiError::Forbidden(text) => text.to_string(),
                     ApiError::Refused(refusal) => refusal.text(),
                     ApiError::TooManyRequests { .. } => unreachable!(),
-                    ApiError::Internal(err) => {
-                        log::error!("Сбой в веб-запросе: {err:#}");
+                    ApiError::Internal(_) => {
+                        log::error!("Сбой в веб-запросе");
                         "Внутренняя ошибка".to_string()
                     }
                 };

@@ -47,7 +47,7 @@ mod tests {
     fn login(used_at: Option<DateTime<Utc>>) -> WebLogin {
         let created_at = Utc.with_ymd_and_hms(2026, 11, 18, 12, 0, 0).unwrap();
         WebLogin {
-            token: "abc".to_string(),
+            token_hash: "abc".to_string(),
             user_id: 42,
             created_at,
             expires_at: expires_at(created_at),

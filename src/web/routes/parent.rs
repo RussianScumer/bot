@@ -276,7 +276,7 @@ mod tests {
 
         // Вход по паролю: телефон нормализуется, сессия — в cookie.
         let login = json!({"login": "8 (999) 123-45-67", "password": web.password.clone()});
-        let (status, headers, _) = testing::call_raw(
+        let (status, headers, bytes) = testing::call_raw(
             &app.router,
             Method::POST,
             "/api/auth/password",
@@ -285,7 +285,8 @@ mod tests {
             login.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let cookie =
             headers["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
 

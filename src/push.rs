@@ -188,7 +188,7 @@ impl FcmClient {
         {
             return Ok(SendOutcome::InvalidToken);
         }
-        bail!("FCM вернул {status}: {text}")
+        bail!("FCM вернул {status}")
     }
 }
 

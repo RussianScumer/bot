@@ -155,7 +155,8 @@ pub enum InviteKind {
 #[derive(Debug, Clone, FromRow)]
 pub struct Invite {
     pub id: i64,
-    pub token: String,
+    /// В базе хранится только SHA-256 токена, не сам токен.
+    pub token_hash: String,
     /// Имя и заметка для карточки будущего ученика или родителя.
     pub name: String,
     pub note: Option<String>,
@@ -170,7 +171,8 @@ pub struct Invite {
 /// Одноразовая ссылка входа в браузере: бот создаёт её по `/start weblogin`.
 #[derive(Debug, Clone, FromRow)]
 pub struct WebLogin {
-    pub token: String,
+    /// В базе хранится только SHA-256 токена, не сам токен.
+    pub token_hash: String,
     pub user_id: i64,
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,

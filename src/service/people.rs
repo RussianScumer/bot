@@ -331,7 +331,10 @@ pub async fn create_invite(
         return Ok(Err(Refusal::Invalid(NO_NAME.to_string())));
     }
     // Имя бота для ссылки берём у Telegram: так ссылка не устареет при переименовании.
-    let me = bot.get_me().await.context("Не удалось узнать имя бота")?;
+    let me = bot
+        .get_me()
+        .await
+        .map_err(|_| anyhow::anyhow!("Не удалось узнать имя бота"))?;
     Ok(Ok(
         store_invite(config, db, me.username(), name, note, InviteKind::Student).await?
     ))
@@ -349,7 +352,10 @@ pub async fn create_parent_invite(
     if name.is_empty() {
         return Ok(Err(Refusal::Invalid(NO_PARENT_NAME.to_string())));
     }
-    let me = bot.get_me().await.context("Не удалось узнать имя бота")?;
+    let me = bot
+        .get_me()
+        .await
+        .map_err(|_| anyhow::anyhow!("Не удалось узнать имя бота"))?;
     Ok(Ok(
         store_invite(config, db, me.username(), name, note, InviteKind::Parent).await?
     ))
@@ -374,7 +380,7 @@ async fn store_invite(
         .context("Не удалось сохранить приглашение")?;
     Ok(NewInvite {
         name: created.name,
-        link: invite::link(bot_username, &created.token),
+        link: invite::link(bot_username, &token),
         expires: config.local(created.expires_at),
         kind,
     })

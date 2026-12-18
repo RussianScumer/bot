@@ -36,7 +36,7 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> impl I
     )
 }
 
-/// Вход через Telegram Login Widget: подпись → кабинет → сессия в cookie; токен сессии также в JSON-теле.
+/// Вход через Telegram Login Widget: подпись → кабинет → сессия в cookie.
 pub async fn telegram(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<auth::WidgetBody>,
@@ -68,9 +68,8 @@ pub async fn telegram(
         .await?;
     match outcome {
         WidgetLoginOutcome::Issued => Ok((
-            StatusCode::OK,
+            StatusCode::NO_CONTENT,
             [(header::SET_COOKIE, auth::session_cookie(&token))],
-            axum::Json(serde_json::json!({ "token": token })),
         )),
         WidgetLoginOutcome::Replayed => Err(ApiError::Unauthorized(auth::BAD_AUTH)),
         WidgetLoginOutcome::NotServed => Err(ApiError::Forbidden(auth::STRANGER)),
@@ -83,7 +82,7 @@ pub struct LinkBody {
     token: String,
 }
 
-/// Вход по одноразовой ссылке от бота: токен → сессия в cookie; токен сессии также в JSON-теле.
+/// Вход по одноразовой ссылке от бота: токен → сессия в cookie.
 pub async fn link(
     State(state): State<AppState>,
     ApiJson(body): ApiJson<LinkBody>,
@@ -120,9 +119,8 @@ pub async fn link(
         }
     }
     Ok((
-        StatusCode::OK,
+        StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
-        axum::Json(serde_json::json!({ "token": token })),
     ))
 }
 
@@ -139,8 +137,7 @@ pub struct PasswordBody {
     password: String,
 }
 
-/// Вход по паролю для ученика без Telegram: телефон → хеш → роль → сессия в cookie;
-/// токен сессии также в JSON-теле.
+/// Вход по паролю для ученика без Telegram: телефон → хеш → роль → сессия в cookie.
 pub async fn password(
     State(state): State<AppState>,
     auth::ClientIp(ip): auth::ClientIp,
@@ -211,9 +208,8 @@ pub async fn password(
         }
     }
     Ok((
-        StatusCode::OK,
+        StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
-        axum::Json(serde_json::json!({ "token": token })),
     ))
 }
 
@@ -242,8 +238,7 @@ pub struct ChangePasswordBody {
     new: String,
 }
 
-/// Самостоятельная смена пароля: проверки, новый хеш и одна свежая сессия;
-/// токен сессии также в JSON-теле.
+/// Самостоятельная смена пароля: проверки, новый хеш и одна свежая сессия.
 ///
 /// Порядок проверок — часть контракта: наличие входа, ограничение частоты по
 /// `user:<id>`, длина и отличие нового пароля (не считаются неудачами), проверка
@@ -307,9 +302,8 @@ pub async fn change_password(
         return Err(err);
     }
     Ok((
-        StatusCode::OK,
+        StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, auth::session_cookie(&token))],
-        axum::Json(serde_json::json!({ "token": token })),
     ))
 }
 
@@ -345,9 +339,9 @@ pub async fn telegram_link(
     }
     let me = match state.bot.get_me().await {
         Ok(me) => me,
-        Err(err) => {
-            log::error!("Не удалось узнать имя бота: {err}");
-            return Err(ApiError::Internal(err.into()));
+        Err(_) => {
+            log::error!("Не удалось узнать имя бота");
+            return Err(ApiError::Internal(anyhow::anyhow!("Не удалось узнать имя бота")));
         }
     };
     // Слияние переносит все членства аккаунта в Telegram. Сессия (пароль)
@@ -391,8 +385,8 @@ pub async fn info(State(state): State<AppState>) -> impl IntoResponse {
     let bot_username = if enabled {
         match state.bot.get_me().await {
             Ok(me) => Some(me.username().to_string()),
-            Err(err) => {
-                log::error!("Не удалось узнать имя бота: {err}");
+            Err(_) => {
+                log::error!("Не удалось узнать имя бота");
                 None
             }
         }
@@ -679,7 +673,7 @@ mod tests {
             ],
             TOKEN,
         );
-        let (status, headers, _) = testing::call_cookie(
+        let (status, headers, bytes) = testing::call_cookie(
             &app.router,
             Method::POST,
             "/api/auth/telegram",
@@ -688,7 +682,8 @@ mod tests {
             body.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         assert_eq!(
             stored_session_tutor(&app, &session_token(&headers)).await,
             Some(TUTOR_ID)
@@ -718,12 +713,9 @@ mod tests {
             body.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let token = session_token(&headers);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": token })
-        );
         assert_eq!(
             headers["set-cookie"].to_str().unwrap(),
             auth::session_cookie(&token)
@@ -791,12 +783,12 @@ mod tests {
             minimal.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": session_token(&headers) })
+            headers["set-cookie"].to_str().unwrap(),
+            auth::session_cookie(&session_token(&headers))
         );
-        assert!(headers.get("set-cookie").is_some());
     }
 
     #[tokio::test]
@@ -822,12 +814,9 @@ mod tests {
             body.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let token = session_token(&headers);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": token })
-        );
 
         let cookie = format!("session={token}");
         let (status, _, bytes) = testing::call_cookie(
@@ -886,7 +875,7 @@ mod tests {
             ],
             TOKEN,
         );
-        let (status, headers, _) = testing::call_cookie(
+        let (status, headers, bytes) = testing::call_cookie(
             &app.router,
             Method::POST,
             "/api/auth/telegram",
@@ -895,7 +884,8 @@ mod tests {
             body.to_string().into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         assert_eq!(
             stored_session_tutor(&app, &session_token(&headers)).await,
             Some(TUTOR_ID)
@@ -1142,8 +1132,9 @@ mod tests {
             TOKEN,
         );
 
-        let (status, headers, _) = post_widget(&app.router, &body).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, headers, bytes) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         assert!(headers.get("set-cookie").is_some());
 
         let (status, headers, bytes) = post_widget(&app.router, &body).await;
@@ -1205,8 +1196,9 @@ mod tests {
         }
 
         testing::student(&app.state.db, 42, "Маша").await;
-        let (status, headers, _) = post_widget(&app.router, &body).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, headers, bytes) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         assert!(headers.get("set-cookie").is_some());
 
         let (status, headers, bytes) = post_widget(&app.router, &body).await;
@@ -1279,8 +1271,9 @@ mod tests {
             ("id", id.as_str()),
         ];
         let body = widget_body(&fields, TOKEN);
-        let (status, _, _) = post_widget(&app.router, &body).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, _, bytes) = post_widget(&app.router, &body).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
 
         let (replay_status, replay_headers, replay_bytes) = post_widget(&app.router, &body).await;
         let invalid = widget_body(&fields, "0:other");
@@ -1478,7 +1471,7 @@ mod tests {
             );
         }
         let (status, _, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
 
         // Успех очистил счётчик логина: одна новая ошибка — снова 401, не 429.
         let (status, _, _) = post_password(&app.router, &web.login, "непароль").await;
@@ -1524,7 +1517,7 @@ mod tests {
             &web.password,
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(headers.get("set-cookie").is_some());
     }
 
@@ -1646,19 +1639,16 @@ mod tests {
             .unwrap();
 
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let old_token = session_token(&headers);
         let old_cookie = format!("session={old_token}");
 
         let new_password = "новыйпароль123";
         let (status, headers, bytes) =
             post_change(&app.router, &old_cookie, &web.password, new_password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let new_token = session_token(&headers);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": new_token })
-        );
         assert_eq!(
             headers["set-cookie"].to_str().unwrap(),
             auth::session_cookie(&new_token)
@@ -1703,7 +1693,7 @@ mod tests {
 
         // Новый пароль пускает, старый — нет.
         let (status, _, _) = post_password(&app.router, &web.login, new_password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _, bytes) = post_password(&app.router, &web.login, &web.password).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(
@@ -1723,7 +1713,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         for _ in 0..4 {
@@ -1733,7 +1723,7 @@ mod tests {
         }
         let (status, headers, _) =
             post_change(&app.router, &cookie, &web.password, "новыйпароль123").await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let new_cookie = format!("session={}", session_token(&headers));
 
         // Успешная смена очистила счётчик: новая ошибка снова 422, не 429.
@@ -1758,17 +1748,17 @@ mod tests {
             .unwrap();
         let (status, headers, _) =
             post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         let new_password = "новыйпароль123";
         let (status, headers, _) =
             post_change(&app.router, &cookie, &web.password, new_password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(headers.get("set-cookie").is_some());
 
         let (status, _, _) = post_password(&app.router, &web.login, new_password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let (status, _, _) = post_password(&app.router, &web.login, &web.password).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
@@ -1877,23 +1867,27 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let (status, body) = testing::call(
+        let (status, headers, bytes) = testing::call_raw(
             &app.router,
             Method::POST,
             "/api/auth/password/change",
             Some(web.student.user_id),
-            Some(json!({ "current": web.password, "new": "новыйпароль123" })),
+            Some("application/json"),
+            json!({ "current": web.password, "new": "новыйпароль123" })
+                .to_string()
+                .into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
-        let token = body["token"].as_str().unwrap().to_string();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
+        let token = session_token(&headers);
         assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
 
         // Старый пароль больше не пускает, новый — да.
         let (status, _, _) = post_password(&app.router, &web.login, &web.password).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let (status, _, _) = post_password(&app.router, &web.login, "новыйпароль123").await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
@@ -1932,7 +1926,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         // Четыре неверных текущих: счётчик user:<id> доходит до 4 из 5.
@@ -1998,7 +1992,7 @@ mod tests {
         // Счётчик всё ещё 4 из 5: верная смена проходит, а не упирается в лимит.
         let (status, _, _) =
             post_change(&app.router, &cookie, &web.password, "новыйпароль123").await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
@@ -2012,7 +2006,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         for _ in 0..5 {
@@ -2061,7 +2055,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         let (status, _, bytes) = testing::call_cookie(
@@ -2120,7 +2114,7 @@ mod tests {
             .unwrap();
 
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         let (status, _, bytes) = testing::call_cookie(
@@ -2162,7 +2156,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         let (status, _, bytes) = testing::call_cookie(
@@ -2265,7 +2259,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
 
         let router = app.router.clone();
@@ -2354,7 +2348,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let token = session_token(&headers);
         let cookie = format!("session={token}");
         let session_hash = auth::session_hash(&token);
@@ -2464,7 +2458,7 @@ mod tests {
             .unwrap();
 
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let token = session_token(&headers);
         assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
 
@@ -2538,7 +2532,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let cookie = format!("session={}", session_token(&headers));
         let (status, _, bytes) = testing::call_cookie(
             &app.router,
@@ -2571,12 +2565,9 @@ mod tests {
 
         let (status, headers, bytes) =
             post_password(&app.router, "+7 (999) 123-45-67", &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let token = session_token(&headers);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": token })
-        );
         assert_eq!(
             headers["set-cookie"].to_str().unwrap(),
             auth::session_cookie(&token)
@@ -2627,11 +2618,8 @@ mod tests {
         // Форма с ведущей `8` нормализуется в тот же логин: новая сессия.
         let (status, headers, bytes) =
             post_password(&app.router, "89991234567", &web.password).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": session_token(&headers) })
-        );
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         assert_ne!(session_token(&headers), token);
     }
 
@@ -2659,7 +2647,7 @@ mod tests {
         // Старый пароль A выдаёт сессию A, хотя выбран B.
         let (status, headers, _) =
             post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let a_token = session_token(&headers);
         assert_eq!(
             stored_session_tutor(&app, &a_token).await,
@@ -2705,12 +2693,12 @@ mod tests {
         // Новый пароль всё ещё открывает A при выбранном B.
         db.set_active_tutor(user_id, other).await.unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &reset).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let token = session_token(&headers);
         assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
 
         // Смена пароля из сессии A не очищает и не расширяет область.
-        let (status, headers, _) = testing::call_cookie(
+        let (status, headers, bytes) = testing::call_cookie(
             &app.router,
             Method::POST,
             "/api/auth/password/change",
@@ -2721,7 +2709,8 @@ mod tests {
                 .into_bytes(),
         )
         .await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let changed = session_token(&headers);
         let (_, _, pin) = db
             .web_account_by_login(&web.login)
@@ -2763,7 +2752,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let (status, headers, _) = post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(
             stored_session_tutor(&app, &session_token(&headers)).await,
             Some(TUTOR_ID)
@@ -2848,7 +2837,7 @@ mod tests {
             url::Url::parse("http://127.0.0.1:9/").unwrap(),
         );
         let (status, headers, _) = post_password(&app.router, "79990000020", "secret123").await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let token = session_token(&headers);
         assert_eq!(stored_session_tutor(&app, &token).await, Some(TUTOR_ID));
 
@@ -3018,12 +3007,9 @@ mod tests {
 
         let (status, headers, bytes) =
             post_password(&app.router, "+7 (999) 123-45-67", &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let token = session_token(&headers);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": token })
-        );
         assert_eq!(
             headers["set-cookie"].to_str().unwrap(),
             auth::session_cookie(&token)
@@ -3105,7 +3091,7 @@ mod tests {
             .unwrap();
         let (status, headers, _) =
             post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let token = session_token(&headers);
 
         let sid = app
@@ -3155,7 +3141,7 @@ mod tests {
             .unwrap();
         let (status, headers, _) =
             post_password(&app.router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         let token = session_token(&headers);
 
         let sid = app
@@ -3193,7 +3179,7 @@ mod tests {
             json!({ "error": NO_SESSION })
         );
         let (status, _, _) = post_password(&app.router, &web.login, &new_password).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]
@@ -3221,11 +3207,8 @@ mod tests {
 
         let (status, headers, bytes) =
             post_password(&router, &web.login, &web.password).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": session_token(&headers) })
-        );
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let cookie = format!("session={}", session_token(&headers));
         let (status, _, bytes) = testing::call_cookie(
             &router,
@@ -3248,12 +3231,9 @@ mod tests {
         let link_token = web_login_token(&app, 42).await;
 
         let (status, headers, bytes) = post_link(&app.router, &link_token).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let token = session_token(&headers);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": token })
-        );
         assert_eq!(
             headers["set-cookie"].to_str().unwrap(),
             auth::session_cookie(&token)
@@ -3324,7 +3304,7 @@ mod tests {
             .unwrap();
 
         let (status, headers, _) = post_link(&app.router, &link_token).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(
             stored_session_tutor(&app, &session_token(&headers)).await,
             Some(TUTOR_ID)
@@ -3374,7 +3354,8 @@ mod tests {
             .state
             .db
             .scalar_test_sql(&format!(
-                "SELECT COUNT(*) FROM web_logins WHERE token = '{link_token}' AND used_at IS NOT NULL"
+                "SELECT COUNT(*) FROM web_logins WHERE token_hash = '{}' AND used_at IS NOT NULL",
+                auth::sha256_hex(&link_token)
             ))
             .await
             .unwrap();
@@ -3416,7 +3397,8 @@ mod tests {
             .state
             .db
             .scalar_test_sql(&format!(
-                "SELECT COUNT(*) FROM web_logins WHERE token = '{link_token}' AND used_at IS NOT NULL"
+                "SELECT COUNT(*) FROM web_logins WHERE token_hash = '{}' AND used_at IS NOT NULL",
+                auth::sha256_hex(&link_token)
             ))
             .await
             .unwrap();
@@ -3439,11 +3421,8 @@ mod tests {
         let link_token = web_login_token(&app, TUTOR_ID).await;
 
         let (status, headers, bytes) = post_link(&app.router, &link_token).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes).unwrap(),
-            json!({ "token": session_token(&headers) })
-        );
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(bytes.is_empty());
         let cookie = format!("session={}", session_token(&headers));
         let (status, _, bytes) = testing::call_cookie(
             &app.router,
@@ -3568,7 +3547,7 @@ mod tests {
         );
         assert!(headers.get("set-cookie").is_none());
         let (status, _, _) = post_link(&app.router, &token).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NO_CONTENT);
 
         let (status, _, bytes) = testing::call_cookie(
             &router,
@@ -3584,6 +3563,75 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({ "enabled": false, "bot_username": null })
         );
+    }
+
+    #[tokio::test]
+    async fn login_routes_return_204_cookie_only() {
+        let app = testing::app("auth-login-204").await;
+        let web = app
+            .state
+            .db
+            .create_web_student("Маша", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        testing::student(&app.state.db, 43, "Петя").await;
+        let link_token = web_login_token(&app, 43).await;
+
+        async fn check_me(router: &axum::Router, token: &str) {
+            let (status, _, bytes) = testing::call_cookie(
+                router,
+                Method::GET,
+                "/api/me",
+                Some(&format!("session={token}")),
+                None,
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let me = serde_json::from_slice::<Value>(&bytes).unwrap();
+            assert!(me.get("role").is_some(), "{me}");
+            assert!(me.get("token").is_none(), "{me}");
+        }
+
+        let assert_cookie_only = |status: StatusCode, headers: &axum::http::HeaderMap, bytes: &axum::body::Bytes| {
+            assert_eq!(status, StatusCode::NO_CONTENT);
+            assert!(bytes.is_empty());
+            let token = session_token(headers);
+            assert_eq!(
+                headers["set-cookie"].to_str().unwrap(),
+                auth::session_cookie(&token)
+            );
+            token
+        };
+
+        let now = chrono::Utc::now().timestamp().to_string();
+        let tutor_id = TUTOR_ID.to_string();
+        let widget = widget_body(
+            &[
+                ("auth_date", now.as_str()),
+                ("first_name", testing::FIRST_NAME),
+                ("id", tutor_id.as_str()),
+            ],
+            TOKEN,
+        );
+        let (status, headers, bytes) = post_widget(&app.router, &widget).await;
+        let widget_token = assert_cookie_only(status, &headers, &bytes);
+        check_me(&app.router, &widget_token).await;
+
+        let (status, headers, bytes) = post_password(&app.router, &web.login, &web.password).await;
+        let password_token = assert_cookie_only(status, &headers, &bytes);
+        check_me(&app.router, &password_token).await;
+
+        let (status, headers, bytes) = post_link(&app.router, &link_token).await;
+        let link_token = assert_cookie_only(status, &headers, &bytes);
+        check_me(&app.router, &link_token).await;
+
+        let cookie = format!("session={password_token}");
+        let (status, headers, bytes) =
+            post_change(&app.router, &cookie, &web.password, "новыйпароль123").await;
+        let changed_token = assert_cookie_only(status, &headers, &bytes);
+        check_me(&app.router, &changed_token).await;
     }
 
     #[tokio::test]

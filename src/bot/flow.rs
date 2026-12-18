@@ -67,7 +67,7 @@ pub async fn on_callback(
     let action = match q.data.as_deref().unwrap_or("").parse::<Action>() {
         Ok(action) => action,
         Err(err) => {
-            log::warn!("{err}: {:?}", q.data);
+            log::warn!("Не удалось разобрать нажатие: {err}");
             answer(&bot, &q, None).await;
             return Ok(());
         }
@@ -394,8 +394,8 @@ pub(super) async fn answer(bot: &Bot, q: &CallbackQuery, text: Option<&str>) {
     if let Some(text) = text {
         request = request.text(text);
     }
-    if let Err(err) = request.await {
-        log::warn!("Не удалось ответить на нажатие: {err}");
+    if request.await.is_err() {
+        log::warn!("Не удалось ответить на нажатие: ошибка Telegram");
     }
 }
 
@@ -1230,6 +1230,35 @@ mod tests {
         assert_eq!(log[0].1["text"], "Эта кнопка не для вас");
         drop(log);
         assert_eq!(db.submission(id, ivan.id).await.unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn invalid_callback_log_omits_callback_data() {
+        let (db, path) = open("callback-invalid-log").await;
+        let base = Arc::new(config());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let bot = Bot::new(testing::TOKEN).set_api_url(callback_stub(log.clone()).await);
+        let synthetic = "synthetic-callback-token-8f3a1c2b";
+        testing::install_log_capture();
+
+        on_callback(bot, query(1, synthetic, true), ctx(&base, &db))
+            .await
+            .unwrap();
+
+        let logs = testing::captured_logs();
+        assert!(
+            logs.iter().any(|line| line.contains("Не удалось разобрать нажатие")),
+            "{logs:?}"
+        );
+        assert!(
+            !logs.iter().any(|line| line.contains(synthetic)),
+            "{logs:?}"
+        );
+        let requests = log.lock().unwrap();
+        assert!(requests.iter().any(|(method, _)| method == "answer"));
+
+        drop(db);
         let _ = std::fs::remove_file(&path);
     }
 

@@ -181,7 +181,7 @@ pub fn validate_widget_proof(
         return Err(EXPIRED);
     }
     let canonical = format!("{data_check_string}\n{}", hex::encode(&tag));
-    let proof_hash = session_hash(&canonical);
+    let proof_hash = sha256_hex(&canonical);
     Ok(WidgetProof {
         user: InitUser {
             id: body.id,
@@ -204,9 +204,14 @@ pub fn new_session_token() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), 32)
 }
 
+/// SHA-256 в lowercase hex: единое хранилище токенов (сессии, ссылки, приглашения, повтор виджета).
+pub fn sha256_hex(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
 /// В базе лежит только SHA-256 токена: lowercase hex, 64 символа.
 pub fn session_hash(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+    sha256_hex(token)
 }
 
 /// Полный заголовок Set-Cookie для входа (30 дней).
@@ -996,6 +1001,10 @@ mod tests {
         let base_fields = [("auth_date", "1000"), ("first_name", "Аня"), ("id", "5")];
         let base = signed(&base_fields);
         let proof = validate_widget_proof(&base, TOKEN, 1000).unwrap();
+        assert_eq!(
+            proof.proof_hash,
+            "67d1fb4e74c93f472d5eeb05dadcd8bafc1e3437b6ff998add54d9a9c0502842"
+        );
         assert_eq!(proof.proof_hash.len(), 64);
         assert!(
             proof
@@ -1119,9 +1128,11 @@ mod tests {
             assert!(token.chars().all(|c| c.is_ascii_alphanumeric()));
         }
         assert_eq!(
-            session_hash("abc"),
+            sha256_hex("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(session_hash("abc"), sha256_hex("abc"));
+        assert_eq!(session_hash(&a), sha256_hex(&a));
         assert_eq!(session_hash(&a).len(), 64);
     }
 

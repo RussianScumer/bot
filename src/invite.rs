@@ -108,7 +108,7 @@ mod tests {
         let created_at = Utc.with_ymd_and_hms(2026, 10, 23, 12, 0, 0).unwrap();
         Invite {
             id: 1,
-            token: "abc".to_string(),
+            token_hash: "abc".to_string(),
             name: "Маша".to_string(),
             note: None,
             kind: InviteKind::Student,

@@ -102,9 +102,9 @@ Status: plan agreed with the user, implementation not started.
 
 ### Task 3. One-time login link via the bot
 
-- Migration: `web_logins` table (token PK, `user_id`, `expires_at`,
-  `used_at` or a used mark). 20-char token like invites, ~10-minute TTL,
-  one-time.
+- Migration: `web_logins` table (`token_hash` PK — only the SHA-256 of the
+  token is stored, `user_id`, `expires_at`, `used_at` or a used mark).
+  20-char token like invites, ~10-minute TTL, one-time.
 - Config: `SITE_URL` (optional, must be `https://`); browser login is enabled
   only when it is set. Bot name from `get_me`, as in `invite.rs`.
 - The login screen shows a "Log in via the bot" button → deep link

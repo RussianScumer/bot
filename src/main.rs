@@ -85,8 +85,10 @@ async fn main() -> anyhow::Result<()> {
                         continue;
                     }
                 };
-                if let Err(err) = set_command_menus(&bot, &menu_config).await {
-                    log::warn!("Не удалось обновить меню команд кабинета {tutor}: {err}");
+                if set_command_menus(&bot, &menu_config).await.is_err() {
+                    log::warn!(
+                        "Не удалось обновить меню команд кабинета {tutor}: ошибка Telegram"
+                    );
                 }
             }
         }

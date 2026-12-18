@@ -12,6 +12,7 @@ use crate::models::{
     Work, Workspace,
 };
 use crate::schedule::Interval;
+use crate::web::auth::sha256_hex;
 use crate::web_account::{self, WebAccountError};
 use crate::web_login::{self, WebLoginError};
 use anyhow::{anyhow, bail, Context, Result};
@@ -465,6 +466,60 @@ where
     Ok(())
 }
 
+/// Переносит приглашения из `invites_legacy` в новую таблицу с хешами токенов
+/// одной транзакцией `BEGIN IMMEDIATE`. Повторный старт без legacy-таблицы —
+/// пустой повтор; ошибка откатывает всё и оставляет legacy-таблицу для повтора.
+async fn backfill_invite_hashes(pool: &SqlitePool) -> Result<()> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let legacy: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'invites_legacy'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if legacy == 0 {
+        tx.commit().await?;
+        return Ok(());
+    }
+    let rows: Vec<(
+        i64,
+        String,
+        String,
+        Option<String>,
+        InviteKind,
+        DateTime<Utc>,
+        DateTime<Utc>,
+        Option<i64>,
+        Option<i64>,
+    )> = sqlx::query_as(
+        "SELECT id, token, name, note, kind, created_at, expires_at, used_by, owner_id
+         FROM invites_legacy ORDER BY id",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, token, name, note, kind, created_at, expires_at, used_by, owner_id) in rows {
+        let token_hash = sha256_hex(&token);
+        sqlx::query(
+            "INSERT INTO invites
+                 (id, token_hash, name, note, kind, created_at, expires_at, used_by, owner_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(token_hash)
+        .bind(name)
+        .bind(note)
+        .bind(kind)
+        .bind(created_at)
+        .bind(expires_at)
+        .bind(used_by)
+        .bind(owner_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DROP TABLE invites_legacy").execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 impl Db {
     /// Открывает базу (создаёт файл, если его нет) и применяет миграции.
     pub async fn connect(url: &str) -> Result<Db> {
@@ -481,6 +536,9 @@ impl Db {
             .run(&pool)
             .await
             .context("не удалось применить миграции")?;
+        backfill_invite_hashes(&pool)
+            .await
+            .context("не удалось перенести приглашения")?;
 
         Ok(Db { pool, owner: None })
     }
@@ -1400,13 +1458,14 @@ impl Db {
     /// обслуживается, поэтому его приглашение не принимается. `used_by` нужен
     /// `/start`, чтобы отличить свой повтор от чужого активного участника.
     pub async fn invite_scope(&self, token: &str) -> Result<Option<(InviteKind, i64, Option<i64>)>> {
+        let token_hash = sha256_hex(token);
         let mut tx = self.pool.begin_with("BEGIN DEFERRED").await?;
         let row: Option<(InviteKind, Option<i64>, Option<TutorStatus>, Option<i64>)> = sqlx::query_as(
             "SELECT i.kind, i.owner_id, t.status, i.used_by
              FROM invites i LEFT JOIN tutors t ON t.id = i.owner_id
-             WHERE i.token = ?",
+             WHERE i.token_hash = ?",
         )
-        .bind(token)
+        .bind(token_hash)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((kind, stored_owner, status, used_by)) = row else {
@@ -1502,12 +1561,13 @@ impl Db {
         expires_at: DateTime<Utc>,
     ) -> Result<Invite> {
         let owner = self.people_owner().await?;
+        let token_hash = sha256_hex(token);
         let invite = sqlx::query_as::<_, Invite>(
-            "INSERT INTO invites (token, name, note, kind, created_at, expires_at, owner_id)
+            "INSERT INTO invites (token_hash, name, note, kind, created_at, expires_at, owner_id)
              VALUES (?, ?, ?, ?, ?, ?, ?)
-             RETURNING id, token, name, note, kind, created_at, expires_at, used_by",
+             RETURNING id, token_hash, name, note, kind, created_at, expires_at, used_by",
         )
-        .bind(token)
+        .bind(token_hash)
         .bind(name)
         .bind(note)
         .bind(kind)
@@ -1522,11 +1582,12 @@ impl Db {
     /// Приглашение по токену; `None`, если такого нет.
     /// Kind нужен вызывающей стороне, чтобы выбрать способ принятия (ученик или родитель).
     pub async fn invite_by_token(&self, token: &str) -> Result<Option<Invite>> {
+        let token_hash = sha256_hex(token);
         let invite = sqlx::query_as::<_, Invite>(
-            "SELECT id, token, name, note, kind, created_at, expires_at, used_by
-             FROM invites WHERE token = ?",
+            "SELECT id, token_hash, name, note, kind, created_at, expires_at, used_by
+             FROM invites WHERE token_hash = ?",
         )
-        .bind(token)
+        .bind(token_hash)
         .fetch_optional(&self.pool)
         .await?;
         Ok(invite)
@@ -1553,13 +1614,14 @@ impl Db {
         user_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Result<Accepted<Student>, InviteError>> {
+        let token_hash = sha256_hex(token);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let invite = sqlx::query_as::<_, InviteWithOwner>(
-            "SELECT id, token, name, note, kind, created_at, expires_at, used_by, owner_id
-             FROM invites WHERE token = ?",
+            "SELECT id, token_hash, name, note, kind, created_at, expires_at, used_by, owner_id
+             FROM invites WHERE token_hash = ?",
         )
-        .bind(token)
+        .bind(token_hash)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(InviteWithOwner { invite, owner_id: stored_owner }) = invite else {
@@ -1648,19 +1710,20 @@ impl Db {
         user_id: i64,
         now: DateTime<Utc>,
     ) -> Result<Result<Accepted<Parent>, InviteError>> {
+        let token_hash = sha256_hex(token);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let invite = sqlx::query_as::<_, InviteWithOwner>(
-            "SELECT id, token, name, note, kind, created_at, expires_at, used_by, owner_id
-             FROM invites WHERE token = ?",
+            "SELECT id, token_hash, name, note, kind, created_at, expires_at, used_by, owner_id
+             FROM invites WHERE token_hash = ?",
         )
-        .bind(token)
+        .bind(token_hash)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(InviteWithOwner { invite, owner_id: stored_owner }) = invite else {
             return Ok(Err(InviteError::NotFound));
         };
-        // Ученическое приглашение принимается только через accept_invite.
+        // Ученическое приглашение принимается только через accept_parent_invite.
         if invite.kind != InviteKind::Parent {
             return Ok(Err(InviteError::NotFound));
         }
@@ -1890,8 +1953,9 @@ impl Db {
     /// такой ссылки.
     #[cfg(test)]
     pub(crate) async fn telegram_link_tutor(&self, token: &str) -> Result<Option<Option<i64>>> {
-        let pin = sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token = ?")
-            .bind(token)
+        let token_hash = sha256_hex(token);
+        let pin = sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token_hash = ?")
+            .bind(token_hash)
             .fetch_optional(&self.pool)
             .await?;
         Ok(pin)
@@ -2038,11 +2102,12 @@ impl Db {
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
+        let token_hash = sha256_hex(token);
         sqlx::query(
-            "INSERT INTO web_logins (token, user_id, tutor_id, created_at, expires_at)
+            "INSERT INTO web_logins (token_hash, user_id, tutor_id, created_at, expires_at)
              VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(token)
+        .bind(token_hash)
         .bind(user_id)
         .bind(self.owner)
         .bind(now)
@@ -2064,11 +2129,12 @@ impl Db {
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
+        let token_hash = sha256_hex(token);
         sqlx::query(
-            "INSERT INTO telegram_links (token, user_id, tutor_id, created_at, expires_at)
+            "INSERT INTO telegram_links (token_hash, user_id, tutor_id, created_at, expires_at)
              VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(token)
+        .bind(token_hash)
         .bind(user_id)
         .bind(self.owner)
         .bind(now)
@@ -2099,6 +2165,7 @@ impl Db {
         expires_at: DateTime<Utc>,
     ) -> Result<Result<(), TelegramLinkIssue>> {
         let tutor = self.tenant()?;
+        let token_hash = sha256_hex(token);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let session: Option<(i64, Option<i64>)> = sqlx::query_as(
             "SELECT user_id, tutor_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
@@ -2134,10 +2201,10 @@ impl Db {
             return Ok(Err(TelegramLinkIssue::Shared));
         }
         sqlx::query(
-            "INSERT INTO telegram_links (token, user_id, tutor_id, created_at, expires_at)
+            "INSERT INTO telegram_links (token_hash, user_id, tutor_id, created_at, expires_at)
              VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(token)
+        .bind(token_hash)
         .bind(user_id)
         .bind(tutor)
         .bind(now)
@@ -2181,13 +2248,14 @@ impl Db {
         tg: &User,
         now: DateTime<Utc>,
     ) -> Result<Result<(), TelegramLinkError>> {
+        let link_hash = sha256_hex(token);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let link = sqlx::query_as::<_, WebLogin>(
-            "SELECT token, user_id, created_at, expires_at, used_at
-             FROM telegram_links WHERE token = ?",
+            "SELECT token_hash, user_id, created_at, expires_at, used_at
+             FROM telegram_links WHERE token_hash = ?",
         )
-        .bind(token)
+        .bind(&link_hash)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(link) = link else {
@@ -2219,8 +2287,8 @@ impl Db {
         // кабинетов или с единственным активным кабинетом — там кросс-кабинетного
         // слияния быть не может.
         let link_tutor: Option<i64> =
-            sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token = ?")
-                .bind(token)
+            sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token_hash = ?")
+                .bind(&link_hash)
                 .fetch_one(&mut *tx)
                 .await?;
         let tutors: Vec<(i64, TutorStatus)> =
@@ -2342,12 +2410,13 @@ impl Db {
             return Ok(Err(TelegramLinkError::AlreadyRegistered));
         }
 
-        let marked =
-            sqlx::query("UPDATE telegram_links SET used_at = ? WHERE token = ? AND used_at IS NULL")
-                .bind(now)
-                .bind(token)
-                .execute(&mut *tx)
-                .await?;
+        let marked = sqlx::query(
+            "UPDATE telegram_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
+        )
+        .bind(now)
+        .bind(&link_hash)
+        .execute(&mut *tx)
+        .await?;
         if marked.rows_affected() == 0 {
             return Ok(Err(TelegramLinkError::Used));
         }
@@ -2436,9 +2505,9 @@ impl Db {
         // Другие ожидающие ссылки на освобождаемый синтетический id не должны
         // достаться новому аккаунту, который займёт тот же отрицательный id.
         // Израсходованную строку оставляем: повтор остаётся `Used`.
-        sqlx::query("DELETE FROM telegram_links WHERE user_id = ? AND token <> ?")
+        sqlx::query("DELETE FROM telegram_links WHERE user_id = ? AND token_hash <> ?")
             .bind(link.user_id)
-            .bind(token)
+            .bind(&link_hash)
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM users WHERE id = ?")
@@ -2454,9 +2523,11 @@ impl Db {
     /// ссылка без кабинета; `Some(Some(t))` — кабинет, в котором ссылку выдали.
     /// Читается до обмена, чтобы вход не открывал сессию в чужом кабинете.
     pub async fn web_login_tutor(&self, token: &str) -> Result<Option<Option<i64>>> {
-        let tutor =
-            sqlx::query_scalar::<_, Option<i64>>("SELECT tutor_id FROM web_logins WHERE token = ?")
-                .bind(token)
+        let token_hash = sha256_hex(token);
+        let tutor = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT tutor_id FROM web_logins WHERE token_hash = ?",
+        )
+        .bind(token_hash)
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(tutor)
@@ -2472,13 +2543,14 @@ impl Db {
         token: &str,
         now: DateTime<Utc>,
     ) -> Result<Result<i64, WebLoginError>> {
+        let token_hash = sha256_hex(token);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let login = sqlx::query_as::<_, WebLogin>(
-            "SELECT token, user_id, created_at, expires_at, used_at
-             FROM web_logins WHERE token = ?",
+            "SELECT token_hash, user_id, created_at, expires_at, used_at
+             FROM web_logins WHERE token_hash = ?",
         )
-        .bind(token)
+        .bind(&token_hash)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(login) = login else {
@@ -2489,9 +2561,9 @@ impl Db {
         }
 
         let marked =
-            sqlx::query("UPDATE web_logins SET used_at = ? WHERE token = ? AND used_at IS NULL")
+            sqlx::query("UPDATE web_logins SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
                 .bind(now)
-                .bind(token)
+                .bind(&token_hash)
                 .execute(&mut *tx)
                 .await?;
         if marked.rows_affected() == 0 {
@@ -2513,13 +2585,14 @@ impl Db {
         now: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<Result<(), WebLoginRedeemError>> {
+        let login_hash = sha256_hex(token);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let login = sqlx::query_as::<_, WebLogin>(
-            "SELECT token, user_id, created_at, expires_at, used_at
-             FROM web_logins WHERE token = ?",
+            "SELECT token_hash, user_id, created_at, expires_at, used_at
+             FROM web_logins WHERE token_hash = ?",
         )
-        .bind(token)
+        .bind(&login_hash)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(login) = login else {
@@ -2542,8 +2615,8 @@ impl Db {
         }
 
         let link_tutor: Option<i64> =
-            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token = ?")
-                .bind(token)
+            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token_hash = ?")
+                .bind(&login_hash)
                 .fetch_one(&mut *tx)
                 .await?;
         let tutor = match link_tutor {
@@ -2560,9 +2633,9 @@ impl Db {
         };
 
         let marked =
-            sqlx::query("UPDATE web_logins SET used_at = ? WHERE token = ? AND used_at IS NULL")
+            sqlx::query("UPDATE web_logins SET used_at = ? WHERE token_hash = ? AND used_at IS NULL")
                 .bind(now)
-                .bind(token)
+                .bind(&login_hash)
                 .execute(&mut *tx)
                 .await?;
         if marked.rows_affected() == 0 {
@@ -11140,18 +11213,21 @@ mod tests {
                 .unwrap(),
             Err(WebLoginError::Used)
         );
-        // Строка легла с нужным токеном и пользователем и читается в модель.
+        // Строка легла только с хешем токена и читается в модель.
         let row = sqlx::query_as::<_, WebLogin>(
-            "SELECT token, user_id, created_at, expires_at, used_at
-             FROM web_logins WHERE token = 'tok1'",
+            "SELECT token_hash, user_id, created_at, expires_at, used_at
+             FROM web_logins WHERE token_hash = ?",
         )
+        .bind(sha256_hex("tok1"))
         .fetch_one(&db.pool)
         .await
         .unwrap();
-        assert_eq!(row.token, "tok1");
+        assert_eq!(row.token_hash, sha256_hex("tok1"));
+        assert_ne!(row.token_hash, "tok1");
         assert_eq!(row.user_id, 42);
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token = 'tok1'")
+            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token_hash = ?")
+                .bind(sha256_hex("tok1"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11171,7 +11247,8 @@ mod tests {
             Err(WebLoginError::Expired)
         );
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token = 'tok2'")
+            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token_hash = ?")
+                .bind(sha256_hex("tok2"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11203,7 +11280,8 @@ mod tests {
         );
         assert_eq!(db.web_login_tutor("no-user").await.unwrap(), Some(None));
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token = 'no-user'")
+            sqlx::query_scalar("SELECT used_at FROM web_logins WHERE token_hash = ?")
+                .bind(sha256_hex("no-user"))
                 .fetch_optional(&db.pool)
                 .await
                 .unwrap()
@@ -11256,7 +11334,8 @@ mod tests {
         // Общий дескриптор пишет прежнюю форму строки: кабинета нет.
         db.create_web_login("plain", 42, now, expires).await.unwrap();
         let tutor: Option<i64> =
-            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token = 'plain'")
+            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token_hash = ?")
+                .bind(sha256_hex("plain"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11268,7 +11347,8 @@ mod tests {
             .await
             .unwrap();
         let tutor: Option<i64> =
-            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token = 'scoped'")
+            sqlx::query_scalar("SELECT tutor_id FROM web_logins WHERE token_hash = ?")
+                .bind(sha256_hex("scoped"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11360,7 +11440,8 @@ mod tests {
             Err(TelegramLinkError::Expired)
         );
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'tok2'")
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("tok2"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11455,7 +11536,8 @@ mod tests {
             Err(WebLoginError::NotFound)
         );
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("link-token"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11529,7 +11611,8 @@ mod tests {
             .await
             .unwrap();
         let link_pin: Option<i64> =
-            sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token = 'link-token'")
+            sqlx::query_scalar("SELECT tutor_id FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("link-token"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11553,7 +11636,8 @@ mod tests {
             Err(TelegramLinkError::Shared)
         );
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("link-token"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -11606,8 +11690,8 @@ mod tests {
                 "{token}"
             );
             let used_at: Option<DateTime<Utc>> =
-                sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = ?")
-                    .bind(token)
+                sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                    .bind(sha256_hex(token))
                     .fetch_one(&db.pool)
                     .await
                     .unwrap();
@@ -11802,13 +11886,17 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            db.scalar_test_sql("SELECT COUNT(*) FROM telegram_links WHERE token = 'link-two'")
-                .await
-                .unwrap(),
+            db.scalar_test_sql(&format!(
+                "SELECT COUNT(*) FROM telegram_links WHERE token_hash = '{}'",
+                sha256_hex("link-two")
+            ))
+            .await
+            .unwrap(),
             0
         );
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-one'")
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("link-one"))
                 .fetch_optional(&db.pool)
                 .await
                 .unwrap()
@@ -11868,7 +11956,8 @@ mod tests {
         );
         assert_eq!(db.telegram_link_tutor("link-token").await.unwrap(), Some(Some(1)));
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("link-token"))
                 .fetch_optional(&db.pool)
                 .await
                 .unwrap()
@@ -11898,7 +11987,8 @@ mod tests {
             Err(TelegramLinkError::Shared)
         );
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'legacy-link'")
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("legacy-link"))
                 .fetch_optional(&db.pool)
                 .await
                 .unwrap()
@@ -11961,8 +12051,8 @@ mod tests {
         );
         assert!(db.parent_by_user_id(42).await.unwrap().is_none());
         let used_by: Option<i64> =
-            sqlx::query_scalar("SELECT used_by FROM invites WHERE token = ?")
-                .bind(&token)
+            sqlx::query_scalar("SELECT used_by FROM invites WHERE token_hash = ?")
+                .bind(sha256_hex(&token))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -12011,7 +12101,8 @@ mod tests {
 
         // Отказы не потратили токен и не тронули web-аккаунт или кабинет.
         let used_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token = 'link-token'")
+            sqlx::query_scalar("SELECT used_at FROM telegram_links WHERE token_hash = ?")
+                .bind(sha256_hex("link-token"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -13448,6 +13539,361 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hash_tokens_schema_uses_token_hash_columns() {
+        let (db, path) = test_db("hash-tokens-schema").await;
+
+        for table in ["web_logins", "telegram_links", "invites"] {
+            let columns: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT name FROM pragma_table_info('{table}')"
+            )))
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+            assert!(columns.contains(&"token_hash".to_string()), "{table}: {columns:?}");
+            assert!(!columns.contains(&"token".to_string()), "{table}: {columns:?}");
+        }
+        let invite_hash: (String, i64) = sqlx::query_as(
+            "SELECT name, \"notnull\" FROM pragma_table_info('invites') WHERE name = 'token_hash'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(invite_hash, ("token_hash".to_string(), 1));
+        let index: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'invites_owner'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(index, 1);
+        let legacy: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'invites_legacy'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(legacy, 0);
+        let fk = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert!(fk.is_empty());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn hash_tokens_migration_preserves_invites_and_invalidates_pending_links() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-hash-tokens-backfill-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261218000001, &pool)
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
+        for sql in [
+            "INSERT INTO users (id, username, name) VALUES (1, NULL, 'Репетитор')",
+            "INSERT INTO users (id, username, name) VALUES (2, NULL, 'Ученик')",
+            "INSERT INTO tutors (id, name, status, created_at, activated_at)
+             VALUES (1, 'Кабинет', 'active', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+        ] {
+            sqlx::query(sql).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO invites
+                 (token, name, note, kind, created_at, expires_at, used_by, owner_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind("legacy-invite-raw")
+        .bind("Маша")
+        .bind("9 класс")
+        .bind(InviteKind::Parent)
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .bind(2)
+        .bind(1)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO web_logins (token, user_id, tutor_id, created_at, expires_at)
+             VALUES ('legacy-web-raw', 2, 1, ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::minutes(10))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO telegram_links (token, user_id, tutor_id, created_at, expires_at)
+             VALUES ('legacy-tg-raw', 2, 1, ?, ?)",
+        )
+        .bind(now)
+        .bind(now + TimeDelta::minutes(10))
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::connect(&url).await.unwrap();
+        let pending_logins: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM web_logins")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let pending_links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM telegram_links")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(pending_logins, 0);
+        assert_eq!(pending_links, 0);
+        assert_eq!(db.take_web_login("legacy-web-raw", now).await.unwrap(), Err(WebLoginError::NotFound));
+        assert_eq!(db.telegram_link_tutor("legacy-tg-raw").await.unwrap(), None);
+
+        let rows: Vec<(i64, String, String, Option<String>, InviteKind, DateTime<Utc>, DateTime<Utc>, Option<i64>, Option<i64>)> =
+            sqlx::query_as(
+                "SELECT id, token_hash, name, note, kind, created_at, expires_at, used_by, owner_id
+                 FROM invites ORDER BY id",
+            )
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let (id, token_hash, name, note, kind, created_at, expires_at, used_by, owner_id) = &rows[0];
+        assert_eq!(*token_hash, sha256_hex("legacy-invite-raw"));
+        assert_ne!(*token_hash, "legacy-invite-raw");
+        assert_eq!(name, "Маша");
+        assert_eq!(note.as_deref(), Some("9 класс"));
+        assert_eq!(*kind, InviteKind::Parent);
+        assert_eq!(*created_at, now);
+        assert_eq!(*expires_at, now + TimeDelta::days(7));
+        assert_eq!(*used_by, Some(2));
+        assert_eq!(*owner_id, Some(1));
+        let invite = db.invite_by_token("legacy-invite-raw").await.unwrap().unwrap();
+        assert_eq!(invite.id, *id);
+        assert_eq!(db.invite_scope("legacy-invite-raw").await.unwrap(), Some((InviteKind::Parent, 1, Some(2))));
+        let legacy: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'invites_legacy'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(legacy, 0);
+        drop(db);
+
+        // Повторный старт не хеширует строку второй раз.
+        let db = Db::connect(&url).await.unwrap();
+        let (count, token_hash): (i64, String) = sqlx::query_as(
+            "SELECT COUNT(*), MAX(token_hash) FROM invites",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(token_hash, sha256_hex("legacy-invite-raw"));
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn hash_tokens_backfill_failure_rolls_back_and_keeps_legacy() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let path = std::env::temp_dir().join(format!(
+            "bot-test-hash-tokens-conflict-{}.db",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite://{}", path.display());
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261218000001, &pool)
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
+        for (id, token) in [(7, "legacy-conflict-raw"), (8, "legacy-second-raw")] {
+            sqlx::query(
+                "INSERT INTO invites (id, token, name, kind, created_at, expires_at)
+                 VALUES (?, ?, 'Маша', 'student', ?, ?)",
+            )
+            .bind(id)
+            .bind(token)
+            .bind(now)
+            .bind(now + TimeDelta::days(7))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::migrate!("./migrations")
+            .run_to(20261218000002, &pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO invites (id, token_hash, name, kind, created_at, expires_at)
+             VALUES (7, ?, 'Конфликт', 'student', ?, ?)",
+        )
+        .bind(sha256_hex("different-token"))
+        .bind(now)
+        .bind(now + TimeDelta::days(7))
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let err = match Db::connect(&url).await {
+            Ok(_) => panic!("миграция должна упасть на конфликте id"),
+            Err(err) => err,
+        };
+        let text = format!("{err:#}");
+        assert!(text.contains("не удалось перенести приглашения"), "{text}");
+        assert!(!text.contains("legacy-conflict-raw"), "{text}");
+
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::from_str(&url)
+                    .unwrap()
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        let legacy: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'invites_legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(legacy, 1);
+        let legacy_rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, token FROM invites_legacy ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            legacy_rows,
+            [
+                (7, "legacy-conflict-raw".to_string()),
+                (8, "legacy-second-raw".to_string())
+            ]
+        );
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM invites ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [7]);
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn hash_tokens_store_only_hashes_and_look_up_by_raw_token() {
+        use chrono::{TimeDelta, TimeZone};
+
+        let (db, path) = test_db("hash-tokens-storage").await;
+        seed_tutor(&db, 1, "Первый", "active").await;
+        db.upsert_user(&user(42, None, "Маша")).await.unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 10, 0, 0).unwrap();
+
+        let created = db
+            .scoped(1)
+            .create_invite("invite-raw", "Маша", None, InviteKind::Student, now, now + TimeDelta::days(7))
+            .await
+            .unwrap();
+        assert_eq!(created.token_hash, sha256_hex("invite-raw"));
+        let invite_hash: String = sqlx::query_scalar("SELECT token_hash FROM invites WHERE id = ?")
+            .bind(created.id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(invite_hash, sha256_hex("invite-raw"));
+        assert_ne!(invite_hash, "invite-raw");
+        assert_eq!(db.invite_by_token("invite-raw").await.unwrap().unwrap().id, created.id);
+        assert!(db.accept_invite("invite-raw", 42, now).await.unwrap().is_ok());
+
+        let web = db
+            .scoped(1)
+            .create_web_student("Петя", None, "89991234567")
+            .await
+            .unwrap()
+            .unwrap();
+        db.scoped(1)
+            .create_web_login("weblogin-raw", web.student.user_id, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        let login_hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM web_logins")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(login_hash, sha256_hex("weblogin-raw"));
+        assert_ne!(login_hash, "weblogin-raw");
+        assert_eq!(db.web_login_tutor("weblogin-raw").await.unwrap(), Some(Some(1)));
+        assert_eq!(
+            db.redeem_web_login(
+                "weblogin-raw",
+                &sha256_hex("session-raw"),
+                now,
+                now + TimeDelta::days(30),
+            )
+            .await
+            .unwrap(),
+            Ok(())
+        );
+        assert_eq!(db.session_user(&sha256_hex("session-raw"), now).await.unwrap(), Some(web.student.user_id));
+
+        db.create_telegram_link("tglink-raw", web.student.user_id, now, web_login::expires_at(now))
+            .await
+            .unwrap();
+        let link_hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM telegram_links")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(link_hash, sha256_hex("tglink-raw"));
+        assert_ne!(link_hash, "tglink-raw");
+        assert_eq!(db.telegram_link_tutor("tglink-raw").await.unwrap(), Some(None));
+        assert_eq!(
+            db.accept_telegram_link("tglink-raw", &user(77, Some("tg"), "Петя TG"), now)
+                .await
+                .unwrap(),
+            Ok(())
+        );
+        let raw_like: i64 = sqlx::query_scalar(
+            "SELECT
+                 (SELECT COUNT(*) FROM invites WHERE token_hash = 'invite-raw') +
+                 (SELECT COUNT(*) FROM web_logins WHERE token_hash = 'weblogin-raw') +
+                 (SELECT COUNT(*) FROM telegram_links WHERE token_hash = 'tglink-raw')",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(raw_like, 0);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
     async fn migration_parent_accounts_on_existing_db() {
         use chrono::{TimeDelta, TimeZone};
 
@@ -13527,9 +13973,10 @@ mod tests {
 
         // CHECK новых колонок: неизвестные значения не сохраняются.
         let bad_kind = sqlx::query(
-            "INSERT INTO invites (token, name, kind, created_at, expires_at)
-             VALUES ('bad', 'X', 'teacher', ?, ?)",
+            "INSERT INTO invites (token_hash, name, kind, created_at, expires_at)
+             VALUES (?, 'X', 'teacher', ?, ?)",
         )
+        .bind(sha256_hex("bad"))
         .bind(now)
         .bind(now + TimeDelta::days(7))
         .execute(&db.pool)
@@ -13981,7 +14428,19 @@ mod tests {
             .unwrap();
             after.push(count);
         }
-        assert_eq!(after, before);
+        // Одноразовые ссылки входа и привязки инвалидируются миграцией;
+        // приглашения сохраняются и переводятся на хеши.
+        for (i, table) in legacy_tables().iter().enumerate() {
+            if ["web_logins", "telegram_links"].contains(table) {
+                assert_eq!(before[i], 1, "{table}");
+                assert_eq!(after[i], 0, "{table}");
+            } else {
+                assert_eq!(after[i], before[i], "{table}");
+            }
+        }
+        let legacy_invite = db.invite_by_token("legacy").await.unwrap().unwrap();
+        assert_eq!(legacy_invite.token_hash, sha256_hex("legacy"));
+        assert_eq!(legacy_invite.name, "Маша");
         let tutors: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tutors")
             .fetch_one(&db.pool)
             .await
@@ -14037,6 +14496,23 @@ mod tests {
         assert!(db.latest_submission(400).await.unwrap().is_some());
         assert!(db.upload(600).await.unwrap().is_some());
         assert!(db.lesson_warning(200, 10).await.unwrap().is_some());
+
+        // Приглашение сохранено, но хранится уже под SHA-256 токена.
+        let preserved_invite: (String, String) = sqlx::query_as(
+            "SELECT token_hash, name FROM invites WHERE name = 'Маша'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(preserved_invite.0, sha256_hex("legacy"));
+        assert_eq!(preserved_invite.1, "Маша");
+        let legacy_table: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'invites_legacy'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(legacy_table, 0);
 
         // Миграция ничего не записала: все владельцы и роли пусты.
         for table in TENANT_TABLES {
@@ -14572,12 +15048,13 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(pins, [(-4, Some(1))]);
+        // Одноразовые ссылки входа инвалидированы миграцией.
         let logins: Vec<(Option<i64>, Option<String>)> =
             sqlx::query_as("SELECT tutor_id, used_at FROM web_logins")
                 .fetch_all(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(logins, [(None, None)]);
+        assert!(logins.is_empty());
 
         let fk = sqlx::query("PRAGMA foreign_key_check")
             .fetch_all(&db.pool)
@@ -16774,7 +17251,8 @@ mod tests {
                     .unwrap();
             assert_eq!(students, 0);
             let used: Option<i64> =
-                sqlx::query_scalar("SELECT used_by FROM invites WHERE token = 'tok'")
+                sqlx::query_scalar("SELECT used_by FROM invites WHERE token_hash = ?")
+                    .bind(sha256_hex("tok"))
                     .fetch_one(&db.pool)
                     .await
                     .unwrap();
@@ -16905,8 +17383,8 @@ mod tests {
         );
         assert!(db.parent_by_user_id(10).await.unwrap().is_none());
         let used_by: Option<i64> =
-            sqlx::query_scalar("SELECT used_by FROM invites WHERE token = ?")
-                .bind(&token)
+            sqlx::query_scalar("SELECT used_by FROM invites WHERE token_hash = ?")
+                .bind(sha256_hex(&token))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -18392,9 +18870,10 @@ mod tests {
         // Ученик по приглашению тоже принадлежит принявшему его кабинету.
         let now = Utc::now();
         sqlx::query(
-            "INSERT INTO invites (token, name, kind, created_at, expires_at, owner_id)
-             VALUES ('invited', 'Оля', 'student', ?, ?, 1)",
+            "INSERT INTO invites (token_hash, name, kind, created_at, expires_at, owner_id)
+             VALUES (?, 'Оля', 'student', ?, ?, 1)",
         )
+        .bind(sha256_hex("invited"))
         .bind(now)
         .bind(now + TimeDelta::days(1))
         .execute(&db.pool)
@@ -18517,9 +18996,10 @@ mod tests {
         // назначается напрямую, как в тестах доски.
         let now = Utc::now().trunc_subsecs(0);
         sqlx::query(
-            "INSERT INTO invites (token, name, kind, created_at, expires_at, owner_id)
-             VALUES ('second', 'Иван', 'student', ?, ?, 2)",
+            "INSERT INTO invites (token_hash, name, kind, created_at, expires_at, owner_id)
+             VALUES (?, 'Иван', 'student', ?, ?, 2)",
         )
+        .bind(sha256_hex("second"))
         .bind(now)
         .bind(now + TimeDelta::days(1))
         .execute(&db.pool)
@@ -19106,7 +19586,8 @@ mod tests {
         );
         assert!(db.student_by_user_id(2).await.unwrap().is_none());
         let used_by: Option<i64> =
-            sqlx::query_scalar("SELECT used_by FROM invites WHERE token = 'tokenB'")
+            sqlx::query_scalar("SELECT used_by FROM invites WHERE token_hash = ?")
+                .bind(sha256_hex("tokenB"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -19129,7 +19610,8 @@ mod tests {
             .create_invite("owned", "Маша", None, InviteKind::Student, now, expires)
             .await
             .unwrap();
-        sqlx::query("UPDATE invites SET owner_id = 9 WHERE token = 'owned'")
+        sqlx::query("UPDATE invites SET owner_id = 9 WHERE token_hash = ?")
+            .bind(sha256_hex("owned"))
             .execute(&db.pool)
             .await
             .unwrap();
@@ -19144,7 +19626,8 @@ mod tests {
             .create_invite("suspended", "Пётр", None, InviteKind::Parent, now, expires)
             .await
             .unwrap();
-        sqlx::query("UPDATE invites SET owner_id = 8 WHERE token = 'suspended'")
+        sqlx::query("UPDATE invites SET owner_id = 8 WHERE token_hash = ?")
+            .bind(sha256_hex("suspended"))
             .execute(&db.pool)
             .await
             .unwrap();
@@ -19164,9 +19647,10 @@ mod tests {
         // Безвладельную строку пишем напрямую: scoped `create_invite` записал бы
         // владельца и уничтожил смысл проверки.
         sqlx::query(
-            "INSERT INTO invites (token, name, kind, created_at, expires_at)
-             VALUES ('legacy', 'Маша', 'student', ?, ?)",
+            "INSERT INTO invites (token_hash, name, kind, created_at, expires_at)
+             VALUES (?, 'Маша', 'student', ?, ?)",
         )
+        .bind(sha256_hex("legacy"))
         .bind(now)
         .bind(now + TimeDelta::days(7))
         .execute(&db.pool)
@@ -19213,7 +19697,8 @@ mod tests {
             .await
             .unwrap();
         let owner: Option<i64> =
-            sqlx::query_scalar("SELECT owner_id FROM invites WHERE token = 'owned'")
+            sqlx::query_scalar("SELECT owner_id FROM invites WHERE token_hash = ?")
+                .bind(sha256_hex("owned"))
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
@@ -19231,16 +19716,17 @@ mod tests {
 
         // Токен остаётся глобально уникальным: вторая строка — ошибка.
         let dup = sqlx::query(
-            "INSERT INTO invites (token, name, kind, created_at, expires_at)
-             VALUES ('owned', 'Пётр', 'student', ?, ?)",
+            "INSERT INTO invites (token_hash, name, kind, created_at, expires_at)
+             VALUES (?, 'Пётр', 'student', ?, ?)",
         )
+        .bind(sha256_hex("owned"))
         .bind(now)
         .bind(now + TimeDelta::days(7))
         .execute(&db.pool)
         .await
         .unwrap_err()
         .to_string();
-        assert!(dup.contains("UNIQUE constraint failed: invites.token"), "{dup}");
+        assert!(dup.contains("UNIQUE constraint failed: invites.token_hash"), "{dup}");
 
         assert_no_fk_violations(&db).await;
         drop(db);
@@ -19663,8 +20149,9 @@ mod tests {
         let expires = now + TimeDelta::days(7);
         for (token, kind) in [("second", "student"), ("parent", "parent")] {
             db.exec_test_sql(&format!(
-                "INSERT INTO invites (token, name, kind, created_at, expires_at, owner_id)
-                 VALUES ('{token}', 'Маша', '{kind}', '{}', '{}', 2)",
+                "INSERT INTO invites (token_hash, name, kind, created_at, expires_at, owner_id)
+                 VALUES ('{}', 'Маша', '{kind}', '{}', '{}', 2)",
+                sha256_hex(token),
                 now.to_rfc3339(),
                 expires.to_rfc3339()
             ))
@@ -19726,8 +20213,9 @@ mod tests {
 
         // Прежняя NULL-строка при двух кабинетах не угадывается.
         db.exec_test_sql(&format!(
-            "INSERT INTO invites (token, name, kind, created_at, expires_at, owner_id)
-             VALUES ('legacy', 'Пётр', 'student', '{}', '{}', NULL)",
+            "INSERT INTO invites (token_hash, name, kind, created_at, expires_at, owner_id)
+             VALUES ('{}', 'Пётр', 'student', '{}', '{}', NULL)",
+            sha256_hex("legacy"),
             now.to_rfc3339(),
             expires.to_rfc3339()
         ))

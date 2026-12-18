@@ -734,7 +734,7 @@ async fn join(bot: &Bot, ctx: &AppContext, sender: Role, msg: &Message, token: &
     let scope = match ctx.db.invite_scope(token).await {
         Ok(scope) => scope,
         Err(err) => {
-            log::error!("Не удалось найти приглашение {token}: {err:#}");
+            log::error!("Не удалось найти приглашение для {user_id}: {err:#}");
             return FAILED.to_string();
         }
     };
@@ -3472,6 +3472,43 @@ mod tests {
         assert!(db.invite_by_token("missing").await.unwrap().is_none());
         assert!(db.student_by_user_id(777).await.unwrap().is_none());
         assert!(db.parent_by_user_id(777).await.unwrap().is_none());
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn join_lookup_error_log_omits_invite_token() {
+        let (db, path) = open("join-lookup-log").await;
+        seed_tutor(&db).await;
+        db.exec_test_sql("DROP TABLE invites").await.unwrap();
+        let base = Arc::new(config());
+        let ctx = ctx(&base, &db);
+        let bot = Bot::new("123456:test-token");
+        let synthetic = "synthetic-invite-token-7d4b2e9f";
+        testing::install_log_capture();
+
+        let reply = join(
+            &bot,
+            &ctx,
+            Role::Stranger,
+            &text_message(777, "/start"),
+            synthetic,
+        )
+        .await;
+        assert_eq!(
+            reply,
+            "Не удалось принять приглашение, попробуйте ещё раз позже"
+        );
+        let logs = testing::captured_logs();
+        assert!(
+            logs.iter().any(|line| line.contains("Не удалось найти приглашение для 777")),
+            "{logs:?}"
+        );
+        assert!(
+            !logs.iter().any(|line| line.contains(synthetic)),
+            "{logs:?}"
+        );
 
         drop(db);
         let _ = std::fs::remove_file(&path);

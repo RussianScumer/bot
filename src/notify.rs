@@ -28,8 +28,8 @@ pub async fn send(bot: &Bot, user_id: i64, text: impl Into<Notice>) -> bool {
     }
     match request.await {
         Ok(_) => true,
-        Err(err) => {
-            log::warn!("Не удалось отправить сообщение {user_id}: {err}");
+        Err(_) => {
+            log::warn!("Не удалось отправить сообщение {user_id}: ошибка Telegram");
             false
         }
     }
@@ -67,8 +67,8 @@ pub async fn send_with(
     }
     match request.await {
         Ok(_) => true,
-        Err(err) => {
-            log::warn!("Не удалось отправить сообщение {user_id}: {err}");
+        Err(_) => {
+            log::warn!("Не удалось отправить сообщение {user_id}: ошибка Telegram");
             false
         }
     }
@@ -101,8 +101,8 @@ pub async fn send_photo_with(
     }
     match request.await {
         Ok(_) => true,
-        Err(err) => {
-            log::warn!("Не удалось отправить фото {user_id}: {err}");
+        Err(_) => {
+            log::warn!("Не удалось отправить фото {user_id}: ошибка Telegram");
             false
         }
     }
@@ -154,9 +154,9 @@ pub async fn send_materials(
         } else {
             send_material(bot, &config.uploads_dir, ChatId(user_id), material).await
         };
-        if let Err(err) = result {
+        if result.is_err() {
             log::warn!(
-                "Не удалось отправить материал {} пользователю {user_id}: {err}",
+                "Не удалось отправить материал {} пользователю {user_id}: ошибка Telegram",
                 material.id
             );
             delivered = false;

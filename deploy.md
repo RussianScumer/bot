@@ -401,6 +401,14 @@ Verify after deploy:
 Registration policy: production remains closed in this rollout. Opening it later is a separate
 change with its own release note.
 
+## Token hash migration
+
+This release's migration stores only SHA-256 token hashes for login links, Telegram link tokens
+and invitations. Pending `web_logins` and `telegram_links` rows (ten-minute browser login and
+Telegram linking links) are intentionally invalidated; users simply request a new link. Existing
+invitations are preserved by the atomic startup hash backfill, which runs once before the server
+starts and is idempotent on later restarts. No token values are logged or included in this note.
+
 ## Release notes
 
 To announce a release, add a new entry at the top of `src/RELEASES.md` before merging to `master`. On start the bot sends it once to the tutor and the active students.
