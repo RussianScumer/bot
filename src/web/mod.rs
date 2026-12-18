@@ -112,6 +112,7 @@ mod tests {
             uploads_dir: dir.join("uploads"),
             lesson_file_max_mb: 50,
             fcm_service_account: None,
+            trusted_proxies: Vec::new(),
         };
         let bot = Bot::new("0:test").set_api_url(url::Url::parse("http://127.0.0.1:9/").unwrap());
         let config = Arc::new(config);

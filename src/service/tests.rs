@@ -1285,6 +1285,7 @@ mod tests {
             )),
             lesson_file_max_mb: 50,
             fcm_service_account: None,
+            trusted_proxies: Vec::new(),
         }
     }
 

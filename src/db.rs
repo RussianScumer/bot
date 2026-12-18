@@ -394,7 +394,7 @@ fn tenant_tables() -> impl Iterator<Item = &'static str> {
 // viewer_timezone, init_viewer_timezone, create_session, session_user,
 // session_viewer, delete_session, web_*, create_telegram_link, accept_telegram_link,
 // take_web_login, web_login_tutor, upsert_device, devices_of_user, delete_device,
-// throttle_check, throttle_record, throttle_clear, can_register.
+// throttle_check, try_reserve_attempt, throttle_clear, can_register.
 // `tutors_of_user`, `tutor_row`, `user_role`, `active_tutor`, `set_active_tutor` —
 // резолверы: читают членства только чтобы вернуть id кабинета, строк кабинета не отдают.
 // `can_register` читает `students`/`parents` без `owner_id` намеренно: членство в
@@ -2525,10 +2525,11 @@ impl Db {
         Ok(Ok(()))
     }
 
-    /// Проверка ограничения частоты ключа: удаляет его строки старше окна и считает
-    /// оставшиеся. `Some(retry_seconds)` — попыток не меньше лимита, повторить можно
-    /// через столько целых секунд (не меньше одной); `None` — можно пробовать.
-    /// Одна транзакция `BEGIN IMMEDIATE`: чистка и подсчёт — по одному состоянию.
+    /// Проверка ограничения частоты ключа без записи попытки: удаляет истёкшие
+    /// строки всех ключей и считает оставшиеся строки ключа. `Some(retry_seconds)` —
+    /// попыток не меньше лимита, повторить можно через столько целых секунд (не
+    /// меньше одной); `None` — можно пробовать. Одна транзакция `BEGIN IMMEDIATE`:
+    /// чистка и подсчёт — по одному состоянию.
     pub async fn throttle_check(
         &self,
         key: &str,
@@ -2536,10 +2537,9 @@ impl Db {
         now: DateTime<Utc>,
     ) -> Result<Option<i64>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let cutoff =
-            (now - TimeDelta::minutes(crate::login_throttle::WINDOW_MINUTES)).trunc_subsecs(0);
-        sqlx::query("DELETE FROM login_attempts WHERE key = ? AND at < ?")
-            .bind(key)
+        let now = now.trunc_subsecs(0);
+        let cutoff = now - TimeDelta::minutes(crate::login_throttle::WINDOW_MINUTES);
+        sqlx::query("DELETE FROM login_attempts WHERE at < ?")
             .bind(cutoff)
             .execute(&mut *tx)
             .await?;
@@ -2561,17 +2561,48 @@ impl Db {
         Ok(retry)
     }
 
-    /// Записывает попытку входа под ключом; считаются и успешные попытки.
-    pub async fn throttle_record(&self, key: &str, now: DateTime<Utc>) -> Result<()> {
-        sqlx::query("INSERT INTO login_attempts (key, at) VALUES (?, ?)")
-            .bind(key)
-            .bind(now.trunc_subsecs(0))
-            .execute(&self.pool)
+    /// Атомарно чистит истёкшие попытки всех ключей и резервирует попытку, если
+    /// лимит не достигнут. `Some(retry_seconds)` — лимит достигнут, строка не
+    /// вставлена; `None` — попытка вставлена.
+    pub async fn try_reserve_attempt(
+        &self,
+        key: &str,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = now.trunc_subsecs(0);
+        let cutoff = now - TimeDelta::minutes(crate::login_throttle::WINDOW_MINUTES);
+        sqlx::query("DELETE FROM login_attempts WHERE at < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        let (count, first) = sqlx::query_as::<_, (i64, Option<DateTime<Utc>>)>(
+            "SELECT COUNT(*), MIN(at) FROM login_attempts WHERE key = ?",
+        )
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        let retry = match first {
+            Some(first) if count >= limit => Some(
+                (first + TimeDelta::minutes(crate::login_throttle::WINDOW_MINUTES) - now)
+                    .num_seconds()
+                    .max(1),
+            ),
+            _ => None,
+        };
+        if retry.is_none() {
+            sqlx::query("INSERT INTO login_attempts (key, at) VALUES (?, ?)")
+                .bind(key)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(retry)
     }
 
-    /// Сбрасывает счётчик ключа: успешный вход по паролю.
+    /// Сбрасывает счётчик ключа: успешный вход по паролю или смена пароля.
     pub async fn throttle_clear(&self, key: &str) -> Result<()> {
         sqlx::query("DELETE FROM login_attempts WHERE key = ?")
             .bind(key)
@@ -11941,39 +11972,196 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    async fn throttle_count(db: &Db, key: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM login_attempts WHERE key = ?")
+            .bind(key)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn throttle_window_pruning_and_retry() {
         let (db, path) = open_web("throttle").await;
         let now = Utc::now().trunc_subsecs(0);
         let key = "ip:203.0.113.7";
 
-        // Строки старше окна проверка удаляет: они не блокируют.
+        // Строки старше окна удаляются и не блокируют.
         for _ in 0..5 {
-            db.throttle_record(key, now - TimeDelta::minutes(16))
-                .await
-                .unwrap();
+            assert_eq!(
+                db.try_reserve_attempt(key, 10, now - TimeDelta::minutes(16))
+                    .await
+                    .unwrap(),
+                None
+            );
         }
-        assert_eq!(db.throttle_check(key, 5, now).await.unwrap(), None);
+        assert_eq!(db.try_reserve_attempt(key, 5, now).await.unwrap(), None);
+        assert_eq!(throttle_count(&db, key).await, 1);
 
-        // Пять свежих попыток: ждать до конца окна от самой старой.
+        // Пять свежих попыток: шестая не вставляется, ждать до конца окна
+        // от самой старой.
+        let fresh = "ip:203.0.113.8";
         for _ in 0..5 {
-            db.throttle_record(key, now).await.unwrap();
+            assert_eq!(db.try_reserve_attempt(fresh, 5, now).await.unwrap(), None);
         }
-        assert_eq!(db.throttle_check(key, 5, now).await.unwrap(), Some(900));
+        assert_eq!(db.try_reserve_attempt(fresh, 5, now).await.unwrap(), Some(900));
+        assert_eq!(throttle_count(&db, fresh).await, 5);
         // Через 10 минут до выхода самой старой строки из окна остаётся 5 минут.
         assert_eq!(
-            db.throttle_check(key, 5, now + TimeDelta::minutes(10))
+            db.try_reserve_attempt(fresh, 5, now + TimeDelta::minutes(10))
                 .await
                 .unwrap(),
             Some(300)
         );
+        assert_eq!(throttle_count(&db, fresh).await, 5);
+        // После окна строка снова резервируется, старые удалены.
+        assert_eq!(
+            db.try_reserve_attempt(fresh, 5, now + TimeDelta::minutes(16))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(throttle_count(&db, fresh).await, 1);
 
-        // Очистка снимает блокировку и не трогает другие ключи.
-        let other = "login:79991234567";
-        db.throttle_record(other, now).await.unwrap();
+        // Очистка удаляет только свой ключ.
         db.throttle_clear(key).await.unwrap();
-        assert_eq!(db.throttle_check(key, 5, now).await.unwrap(), None);
-        assert_eq!(db.throttle_check(other, 1, now).await.unwrap(), Some(900));
+        assert_eq!(throttle_count(&db, key).await, 0);
+        assert_eq!(throttle_count(&db, fresh).await, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn throttle_check_is_read_only_and_prunes_all_keys() {
+        let (db, path) = open_web("throttle-check").await;
+        let now = Utc::now().trunc_subsecs(0);
+
+        assert_eq!(
+            db.try_reserve_attempt("fresh", 1, now).await.unwrap(),
+            None
+        );
+        // Вставка с прошлым временем не трогает свежую строку: её cutoff ещё раньше.
+        assert_eq!(
+            db.try_reserve_attempt("expired", 1, now - TimeDelta::minutes(16))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(throttle_count(&db, "expired").await, 1);
+        assert_eq!(throttle_count(&db, "fresh").await, 1);
+
+        // Проверка не вставляет попытку и чистит истёкшие строки всех ключей.
+        assert_eq!(db.throttle_check("checked", 1, now).await.unwrap(), None);
+        assert_eq!(db.throttle_check("checked", 1, now).await.unwrap(), None);
+        assert_eq!(throttle_count(&db, "checked").await, 0);
+        assert_eq!(throttle_count(&db, "expired").await, 0);
+        assert_eq!(throttle_count(&db, "fresh").await, 1);
+
+        // Лимит достигнут: та же проверка возвращает Retry-After без вставки.
+        assert_eq!(db.throttle_check("fresh", 1, now).await.unwrap(), Some(900));
+        assert_eq!(throttle_count(&db, "fresh").await, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn login_attempts_at_index_exists_and_is_used() {
+        let (db, path) = open_web("throttle-index").await;
+        assert_eq!(
+            db.scalar_test_sql(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'login_attempts_at'"
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let plan: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as("EXPLAIN QUERY PLAN DELETE FROM login_attempts WHERE at < ?")
+                .bind(Utc::now().trunc_subsecs(0))
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        let plan = plan
+            .into_iter()
+            .map(|row| row.3)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plan.contains("login_attempts_at"), "{plan}");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_attempt_reservations_respect_limit() {
+        let (db, path) = open_web("throttle-concurrent").await;
+        let now = Utc::now().trunc_subsecs(0);
+        let key = "ip:203.0.113.20";
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            tasks.push(tokio::spawn(async move {
+                db.try_reserve_attempt(key, 5, now).await.unwrap()
+            }));
+        }
+        let mut refused = 0;
+        let mut reserved = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                None => reserved += 1,
+                Some(_) => refused += 1,
+            }
+        }
+        assert_eq!(reserved, 5);
+        assert_eq!(refused, 3);
+        assert_eq!(throttle_count(&db, key).await, 5);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_clear_and_reserve_isolate_keys() {
+        let (db, path) = open_web("throttle-clear-other").await;
+        let now = Utc::now().trunc_subsecs(0);
+        assert_eq!(db.try_reserve_attempt("a", 5, now).await.unwrap(), None);
+
+        let clear_db = db.clone();
+        let clear = tokio::spawn(async move { clear_db.throttle_clear("a").await });
+        let reserve_db = db.clone();
+        let reserve = tokio::spawn(async move {
+            reserve_db.try_reserve_attempt("b", 5, now).await
+        });
+        clear.await.unwrap().unwrap();
+        assert_eq!(reserve.await.unwrap().unwrap(), None);
+        assert_eq!(throttle_count(&db, "a").await, 0);
+        assert_eq!(throttle_count(&db, "b").await, 1);
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_clear_and_reserve_same_key_serialize() {
+        let (db, path) = open_web("throttle-clear-same").await;
+        let now = Utc::now().trunc_subsecs(0);
+        assert_eq!(db.try_reserve_attempt("same", 5, now).await.unwrap(), None);
+        assert_eq!(db.try_reserve_attempt("other", 5, now).await.unwrap(), None);
+
+        let clear_db = db.clone();
+        let clear = tokio::spawn(async move { clear_db.throttle_clear("same").await });
+        let reserve_db = db.clone();
+        let reserve = tokio::spawn(async move {
+            reserve_db.try_reserve_attempt("same", 5, now).await
+        });
+        clear.await.unwrap().unwrap();
+        assert_eq!(reserve.await.unwrap().unwrap(), None);
+        let rows = throttle_count(&db, "same").await;
+        assert!(rows == 0 || rows == 1, "same key rows: {rows}");
+        assert_eq!(throttle_count(&db, "other").await, 1);
 
         drop(db);
         let _ = std::fs::remove_file(&path);

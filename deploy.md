@@ -6,7 +6,7 @@ The bot runs on a VPS as a Docker container. Every push to `master` triggers Git
 
 - `Dockerfile` — multi-stage build; the runtime image is `debian:bookworm-slim`, runs as a non-root user (uid 10001) and stores the database in `/data/bot.db`.
 - `.dockerignore` — keeps `.env`, `bot.db*`, `target` and `.git` out of the build context.
-- `docker-compose.yml` — runs `ghcr.io/russianscumer/bot:latest` with `env_file: .env`, the `./data:/data` volume, `restart: unless-stopped` and log rotation.
+- `docker-compose.yml` — runs `ghcr.io/russianscumer/bot:latest` with host networking (`network_mode: host`), `HTTP_ADDR=127.0.0.1:8080`, `env_file: .env`, the `./data:/data` volume, `restart: unless-stopped` and log rotation.
 - `.github/workflows/deploy.yml` — `test` → `build` (push to GHCR) → `deploy` (SSH: `docker compose pull && docker compose up -d`).
 
 ## Configuration
@@ -22,11 +22,19 @@ schedule settings live in the database and are edited in the web app, see below.
 | `RUST_LOG` | no | `info` in the image |
 | `WEBAPP_URL` | no | — (web app off; must start with `https://`) |
 | `SITE_URL` | no | — (browser link login off; must start with `https://`) |
-| `HTTP_ADDR` | no | `0.0.0.0:8080` |
+| `HTTP_ADDR` | no | `0.0.0.0:8080` (compose overrides to `127.0.0.1:8080`) |
+| `TRUSTED_PROXIES` | no | `127.0.0.1,::1` (comma-separated IPs of immediate proxy peers whose `X-Forwarded-For` is trusted; invalid entries stop startup) |
 | `WEBAPP_DIR` | no | `/app/webapp` |
 | `UPLOADS_DIR` | no | `uploads` (the image sets `/data/uploads`) |
 | `PUBLIC_REGISTRATION` | no | `false` (closed): tutor self-registration in the bot and Mini App; production stays closed in this rollout |
 | `LESSON_FILE_MAX_MB` | no | `50` MiB per browser upload for lesson materials, homework, and student work |
+
+`TRUSTED_PROXIES` is a comma-separated list of IP addresses (not CIDRs); unset or empty uses
+`127.0.0.1,::1`. Forwarding headers are read only when the immediate socket peer is in this
+list; otherwise the socket address is used. The app never trusts `CF-Connecting-IP`, and
+Cloudflare's published ranges belong in Caddy, not in the app's `TRUSTED_PROXIES`. An invalid
+entry stops startup with
+`TRUSTED_PROXIES должен быть списком IP-адресов через запятую, например 127.0.0.1,::1, а получено «<value>»`.
 
 Attachments above Telegram’s 20 MB download limit need to be uploaded through the
 site. The sender can upload the original in place from the lesson page. Students
@@ -84,25 +92,59 @@ The image builds the Vue app in `webapp/` in a Node stage (`pnpm build`) and put
 `HTTP_ADDR`. The web server starts only when `WEBAPP_URL` is set, and the tutor's chat menu button
 («Приложение») then opens the Mini App at that URL.
 
-`docker-compose.yml` publishes the port on the loopback interface only
-(`127.0.0.1:8080:8080`), so the app answers on the VPS itself and is not reachable from the
-internet directly.
+`docker-compose.yml` uses host networking for the bot container and sets
+`HTTP_ADDR=127.0.0.1:8080` (compose `environment` overrides `.env`), so the app listens only on
+the VPS loopback interface, is not reachable from the internet directly, and Caddy's immediate
+peer is really `127.0.0.1` rather than a Docker bridge gateway. The default `TRUSTED_PROXIES`
+list keeps that loopback peer trusted.
 
-Production TLS: a Cloudflare proxied (orange-cloud) A record `app` points `app.vasiavoron.ru` at
-the VPS, and Caddy on the VPS terminates HTTPS with an automatic Let's Encrypt certificate:
+Production TLS: Cloudflare proxied (orange-cloud) A records `app` and `site` point
+`app.vasiavoron.ru` and `site.vasiavoron.ru` at the VPS, and Caddy 2.8+ on the VPS terminates
+HTTPS with automatic Let's Encrypt certificates. Caddy is the sanitizing proxy: its global
+config trusts Cloudflare's published IP ranges and reads `CF-Connecting-IP` only from those
+peers, then forwards the resolved user address as `X-Forwarded-For` to the loopback-only app:
 
 ```
+{
+	servers {
+		trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
 app.vasiavoron.ru {
-    reverse_proxy 127.0.0.1:8080
+	reverse_proxy 127.0.0.1:8080
+}
+
+site.vasiavoron.ru {
+	reverse_proxy 127.0.0.1:8080
 }
 ```
 
+- The ranges above are Cloudflare's published IPv4/IPv6 lists at
+  `https://www.cloudflare.com/ips-v4` and `https://www.cloudflare.com/ips-v6`; update them in
+  Caddy when Cloudflare publishes changes. Cloudflare ranges belong only in Caddy, never in the
+  app's `TRUSTED_PROXIES`.
+- Caddy trusts `CF-Connecting-IP` only from Cloudflare peers and forwards the resolved client
+  as the `X-Forwarded-For` value. Direct connections to the origin use their real remote address
+  and cannot spoof that header. The app ignores `CF-Connecting-IP` entirely, trusts
+  `X-Forwarded-For` only from an immediate peer in `TRUSTED_PROXIES` (loopback here), and picks
+  the rightmost untrusted hop.
 - Cloudflare SSL/TLS encryption mode: **Full (strict)**.
 - The VPS must accept inbound 80 and 443; the HTTP-01 challenge works through the Cloudflare proxy.
 - `~/bot/.env` on the server gets `WEBAPP_URL=https://app.vasiavoron.ru`. A non-`https` value stops
   the bot at startup.
-- Once, after this change, the server needs the updated compose file:
-  `scp docker-compose.yml user@host:~/bot/`, then on the server `cd ~/bot && docker compose up -d`.
+- Rollout: update Caddy (the global `servers` block and both site blocks) and reload it, and
+  update `docker-compose.yml` (`scp docker-compose.yml user@host:~/bot/`, then on the server
+  `cd ~/bot && docker compose up -d`) before or together with the new image. With the old compose
+  bridge port mapping the app sees the Docker gateway address, and with the old plain Caddy
+  blocks it sees the Cloudflare edge IP, so users are grouped into one or a few throttle buckets.
+- Verification: after the rollout, make password-login attempts from two different client
+  networks, then inspect
+  `SELECT DISTINCT key FROM login_attempts WHERE key LIKE 'ip:%'` in `~/bot/data/bot.db`.
+  Confirm the recorded IPs are the real client addresses (not `127.0.0.1`, a Docker gateway such
+  as `172.*`, or Cloudflare edge addresses), and that a spoofed forwarding header sent directly
+  to the origin is not recorded.
 
 Browser login lives on `site.vasiavoron.ru`; `app.vasiavoron.ru` remains the Mini App URL. Both
 domains point at the same backend `127.0.0.1:8080` and the same image; the frontend tells Telegram
@@ -123,11 +165,13 @@ single domain.
 These steps happen outside the repo — in the Cloudflare dashboard, on the VPS and in BotFather.
 They are MANUAL: CI and agents cannot perform them. Do them once, by hand, when shipping the
 browser feature. No repo config change is required: `UPLOADS_DIR=/data/uploads`, the `/data`
-volume and the loopback-only port are already correct.
+volume and the host-network loopback listener are already correct.
 
 1. Cloudflare DNS: add a proxied (orange-cloud) A record `site` pointing at the same VPS IP as the
    existing `app` record. SSL/TLS encryption mode stays **Full (strict)**.
-2. Caddy on the VPS: add a second block next to the `app` one and reload Caddy:
+2. Caddy on the VPS: make sure the global `servers` block from the Web app section
+   (`trusted_proxies` with Cloudflare's published ranges and `client_ip_headers
+   CF-Connecting-IP`) is present, add the `site` block next to `app`, and reload Caddy:
 
    ```
    site.vasiavoron.ru {

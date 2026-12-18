@@ -53,6 +53,7 @@ pub fn config() -> Config {
         uploads_dir: std::env::temp_dir().join("bot-test-uploads"),
         lesson_file_max_mb: 50,
         fcm_service_account: None,
+        trusted_proxies: crate::config::default_trusted_proxies(),
     }
 }
 

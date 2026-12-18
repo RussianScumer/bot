@@ -12,7 +12,10 @@ use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
 use rand::distr::{Alphanumeric, SampleString};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -248,23 +251,41 @@ pub(crate) fn bearer_session(headers: &axum::http::HeaderMap) -> Option<String> 
         .map(str::to_string)
 }
 
-/// IP клиента для ограничения частоты входа; без ConnectInfo (тесты oneshot) — по заголовкам.
+/// IP клиента для ограничения частоты входа: заголовки прокси читаются только
+/// от доверенного адреса соединения.
 pub struct ClientIp(pub String);
+
+static UNTRUSTED_FORWARDED_HEADERS_WARNED: AtomicBool = AtomicBool::new(false);
 
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(
         parts: &mut Parts,
-        _state: &AppState,
+        state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let peer = parts
             .extensions
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|connect| connect.0);
+        if let Some(addr) = peer {
+            let trusted = &state.config.trusted_proxies;
+            let has_forwarding_header = parts.headers.contains_key("x-forwarded-for")
+                || parts.headers.contains_key("cf-connecting-ip");
+            if has_forwarding_header
+                && !crate::login_throttle::is_trusted_proxy(addr.ip(), trusted)
+                && !UNTRUSTED_FORWARDED_HEADERS_WARNED.swap(true, Ordering::Relaxed)
+            {
+                log::warn!(
+                    "Заголовки прокси получены от недоверенного адреса соединения; \
+                     используется адрес соединения"
+                );
+            }
+        }
         Ok(ClientIp(crate::login_throttle::client_ip(
             &parts.headers,
             peer,
+            &state.config.trusted_proxies,
         )))
     }
 }

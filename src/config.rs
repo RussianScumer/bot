@@ -4,7 +4,7 @@ use chrono_tz::Tz;
 use std::{
     collections::HashMap,
     env,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     str::FromStr,
     sync::{
@@ -61,6 +61,8 @@ pub struct Config {
     pub lesson_file_max_mb: u64,
     /// Путь к JSON сервисного аккаунта Firebase для push; `None` — push выключен.
     pub fcm_service_account: Option<PathBuf>,
+    /// IP-адреса доверенных обратных прокси для ограничения частоты входа.
+    pub trusted_proxies: Vec<IpAddr>,
 }
 
 impl BehaviorSettings {
@@ -230,6 +232,7 @@ impl Config {
                 .unwrap_or_else(|| PathBuf::from("uploads")),
             lesson_file_max_mb,
             fcm_service_account: read_optional("FCM_SERVICE_ACCOUNT")?.map(PathBuf::from),
+            trusted_proxies: parse_trusted_proxies(read_optional("TRUSTED_PROXIES")?.as_deref())?,
         })
     }
 
@@ -250,6 +253,7 @@ impl Config {
             uploads_dir: base.uploads_dir.clone(),
             lesson_file_max_mb: base.lesson_file_max_mb,
             fcm_service_account: base.fcm_service_account.clone(),
+            trusted_proxies: base.trusted_proxies.clone(),
         }
     }
 
@@ -598,6 +602,30 @@ fn parse_public_registration(value: Option<&str>) -> Result<bool> {
     }
 }
 
+/// Доверенные обратные прокси по умолчанию: только loopback.
+pub(crate) fn default_trusted_proxies() -> Vec<IpAddr> {
+    vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()]
+}
+
+/// Список доверенных прокси из `TRUSTED_PROXIES`: пустой — только loopback.
+pub(crate) fn parse_trusted_proxies(value: Option<&str>) -> Result<Vec<IpAddr>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(default_trusted_proxies());
+    };
+    let mut proxies = Vec::new();
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        match entry.parse::<IpAddr>() {
+            Ok(ip) => proxies.push(ip),
+            Err(_) => bail!(
+                "TRUSTED_PROXIES должен быть списком IP-адресов через запятую, \
+                 например 127.0.0.1,::1, а получено «{value}»"
+            ),
+        }
+    }
+    Ok(proxies)
+}
+
 /// Адрес веб-приложения: только https, иначе Telegram его не откроет.
 fn parse_webapp_url(value: &str) -> Result<Url> {
     let url: Url = parse_value("WEBAPP_URL", value, "адресом вида https://app.example.ru")?;
@@ -699,6 +727,40 @@ mod tests {
     }
 
     #[test]
+    fn trusted_proxies_default_and_parse() {
+        let loopback: Vec<IpAddr> = [
+            "127.0.0.1".parse().unwrap(),
+            "::1".parse().unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(parse_trusted_proxies(None).unwrap(), loopback);
+        assert_eq!(parse_trusted_proxies(Some("")).unwrap(), loopback);
+        assert_eq!(parse_trusted_proxies(Some("   ")).unwrap(), loopback);
+        assert_eq!(
+            parse_trusted_proxies(Some(" 127.0.0.1 , 10.0.0.5,::1 ")).unwrap(),
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "10.0.0.5".parse::<IpAddr>().unwrap(),
+                "::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            parse_trusted_proxies(Some("2001:db8::1")).unwrap(),
+            vec!["2001:db8::1".parse::<IpAddr>().unwrap()]
+        );
+
+        let expected =
+            "TRUSTED_PROXIES должен быть списком IP-адресов через запятую, например 127.0.0.1,::1, а получено «{value}»";
+        for value in ["not-an-ip", "127.0.0.1,"] {
+            assert_eq!(
+                parse_trusted_proxies(Some(value)).unwrap_err().to_string(),
+                expected.replace("{value}", value)
+            );
+        }
+    }
+
+    #[test]
     fn webapp_url_must_be_https() {
         let url = parse_webapp_url("https://app.vasiavoron.ru").unwrap();
         assert_eq!(url.as_str(), "https://app.vasiavoron.ru/");
@@ -765,6 +827,7 @@ mod tests {
             uploads_dir: PathBuf::new(),
             lesson_file_max_mb: 50,
             fcm_service_account: None,
+            trusted_proxies: Vec::new(),
         };
         assert_eq!(config.behavior().step_minutes, 60);
         assert_eq!(config.lesson_file_max(), 50 * 1024 * 1024);
@@ -800,6 +863,7 @@ mod tests {
             uploads_dir: PathBuf::from("uploads"),
             lesson_file_max_mb: 50,
             fcm_service_account: None,
+            trusted_proxies: vec!["10.0.0.5".parse().unwrap()],
         }
     }
 
@@ -835,6 +899,7 @@ mod tests {
         assert_eq!(tutor.uploads_dir, base.uploads_dir);
         assert_eq!(tutor.lesson_file_max_mb, base.lesson_file_max_mb);
         assert_eq!(tutor.fcm_service_account, base.fcm_service_account);
+        assert_eq!(tutor.trusted_proxies, base.trusted_proxies);
 
         // Снимки настроек — разные блокировки.
         tutor.update_behavior(|b| b.step_minutes = 30);

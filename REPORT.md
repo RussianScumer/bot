@@ -43,7 +43,8 @@ the `app_settings` table and are edited in the web app.
 | `DATABASE_URL` | no | `sqlite://bot.db` | database |
 | `WEBAPP_URL` | no | — | Mini App address (`https://app.vasiavoron.ru`); enables the web server |
 | `SITE_URL` | no | — | browser address (`https://site.vasiavoron.ru`); enables bot-link login |
-| `HTTP_ADDR` | no | `0.0.0.0:8080` | web server bind address |
+| `HTTP_ADDR` | no | `0.0.0.0:8080` | web server bind address (compose sets `127.0.0.1:8080`) |
+| `TRUSTED_PROXIES` | no | `127.0.0.1,::1` | comma-separated immediate proxy peer IPs whose `X-Forwarded-For` is trusted; `CF-Connecting-IP` is ignored by the app and Cloudflare ranges belong in Caddy |
 | `WEBAPP_DIR` | no | `/app/webapp` | built webapp files |
 | `UPLOADS_DIR` | no | `uploads` (`/data/uploads` in image) | uploaded files |
 | `TELOXIDE_API_URL` | no | — | custom Bot API (dev stub `webapp/scripts/dev-bot-api.mjs`) |

@@ -30,9 +30,13 @@ Status: plan agreed with the user, implementation not started.
   migrations in `migrations/` applied on `Db::connect`).
 - Web server (`src/web/mod.rs`) starts only when `WEBAPP_URL` is set (must be
   `https://`), serves the build from `WEBAPP_DIR` plus the JSON API under
-  `/api`. docker-compose publishes the port on loopback only
-  (`127.0.0.1:8080:8080`); TLS is terminated by Caddy on the VPS (Cloudflare
-  proxied A record `app`, Full (strict) mode, HTTP-01 works through the proxy).
+  `/api`. docker-compose uses host networking with `HTTP_ADDR=127.0.0.1:8080`,
+  so the app listens only on host loopback and Caddy's peer is `127.0.0.1`;
+  TLS is terminated by Caddy on the VPS (Cloudflare proxied A records `app`
+  and `site`, Full (strict) mode, HTTP-01 works through the proxy). Caddy 2.8+
+  trusts Cloudflare's published ranges and reads `CF-Connecting-IP` only from
+  them; the app trusts only loopback `TRUSTED_PROXIES` and picks the rightmost
+  untrusted `X-Forwarded-For` hop.
 - API auth (`src/web/auth.rs`): header `Authorization: tma <initData>`,
   HMAC-SHA256 signature with key `HMAC_SHA256("WebAppData", token)`,
   `auth_date` freshness ≤ 24 h (`MAX_AGE_SECS`). Extractors `Caller` (tutor or
@@ -164,8 +168,9 @@ Status: plan agreed with the user, implementation not started.
 ### Task 7. Deployment and docs
 
 - Cloudflare: proxied A record `site` → VPS. Caddy on the VPS: second block
-  `site.vasiavoron.ru { reverse_proxy 127.0.0.1:8080 }` (auto TLS, Full
-  strict).
+  `site.vasiavoron.ru { reverse_proxy 127.0.0.1:8080 }` reusing the global
+  `trusted_proxies` (Cloudflare ranges) and `client_ip_headers
+  CF-Connecting-IP` config (auto TLS, Full strict).
 - `~/bot/.env` on the server: `SITE_URL=https://site.vasiavoron.ru`.
 - BotFather: `/setdomain site.vasiavoron.ru` (one-time).
 - Update `deploy.md` (domains, variables, widget setup), `PROGRESS.md`, new

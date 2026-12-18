@@ -1,11 +1,12 @@
 services:
   bot:
     image: ghcr.io/russianscumer/bot:latest
+    network_mode: host
+    environment:
+      HTTP_ADDR: "127.0.0.1:8080"
     env_file: .env
     volumes:
       - ./data:/data
-    ports:
-      - "127.0.0.1:8080:8080"
     restart: unless-stopped
     logging:
       driver: json-file
